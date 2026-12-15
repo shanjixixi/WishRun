@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_HOST } from '../src/config.mjs'
@@ -118,8 +118,11 @@ test('src/http.mjs: pure Origin/Host/LAN guards, MIME table, and safeJoin', () =
   assert.equal(DEFAULT_HOST, '127.0.0.1')
   assert.equal(MIME['.svg'], 'image/svg+xml')
   assert.equal(MIME['.css'], 'text/css; charset=utf-8')
-  assert.equal(safeJoin('/root/dist', 'app.js'), '/root/dist/app.js')
-  assert.equal(safeJoin('/root/dist', '../secret.txt'), null)
+  const dist = resolve('root', 'dist')
+  assert.equal(safeJoin(dist, 'app.js'), join(dist, 'app.js'))
+  assert.equal(safeJoin(dist, 'assets/app.js'), join(dist, 'assets', 'app.js'))
+  assert.equal(safeJoin(dist, '../secret.txt'), null)
+  assert.equal(safeJoin(dist, join('..', 'dist-other', 'secret.txt')), null)
 
   assert.equal(isLoopbackBindHost('127.0.0.1'), true)
   assert.equal(isLoopbackBindHost('localhost'), true)

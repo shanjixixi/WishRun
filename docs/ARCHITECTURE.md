@@ -103,6 +103,8 @@
 | 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |
 | 文档（#73） | `save_document` |
 
+`list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞和排队信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
+
 ### 话题内直接执行（#66、#68）
 
 每个新话题都从大总管开始。前端调用 `create-topic` 时只提交项目 ID，`db.createTopic` 固定写入 `executor_agent_id = ''`，忽略调用方传入的执行者。输入区胶囊按当前话题的 `executorAgentId` 显示所选 Agent 名。空值与下拉首项都显示总管配置名，内置短名「总管」和缺省名显示为「大总管」（英文 Chief）。消息窗口缓存与本地草稿均不保存执行者。无话题参数刷新时，工作台按置顶和更新时间打开列表首条，可能重新打开旧话题。

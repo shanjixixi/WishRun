@@ -100,7 +100,18 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
     })()`)
     const tap = async id => {
-      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(id)] })
+      // Crossing 860px slides the sidebar over the tab. A nonzero size alone
+      // doesn't mean a touch at the centre will reach it after the next paint.
+      const target = await waitFor(() => evaluate(`(async () => {
+        const button = byId('${id}')
+        const before = button.getBoundingClientRect()
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        const rect = button.getBoundingClientRect()
+        const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2
+        return rect.x === before.x && rect.y === before.y && rect.width === before.width &&
+          rect.height === before.height && button.contains(document.elementFromPoint(x, y)) && { x, y }
+      })()`), `stable, unobstructed ${id}`)
+      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [target] })
       await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     }
     const opened = () => wait("panel()?.id && tab().ariaExpanded === 'true' && tab().getAttribute('aria-describedby') === panel().id")
@@ -283,8 +294,8 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
     for (const [w, h] of [[860, 390], [390, 844]]) {
       await size(w, h)
       await wait(`innerWidth === ${w} && byId('phone-board')?.offsetHeight`)
-      if (!await evaluate("tab()?.offsetHeight")) await tap('phone-board')
-      await wait("tab()?.offsetHeight && byId('board-progress')?.textContent === '5/6' && byId('board-progress').offsetWidth > 0")
+      if (!await evaluate("byId('phone-board').ariaPressed === 'true'")) await tap('phone-board')
+      await wait("byId('phone-board').ariaPressed === 'true' && tab()?.offsetHeight && byId('board-progress')?.textContent === '5/6' && byId('board-progress').offsetWidth > 0")
       assert.equal(await evaluate("getComputedStyle(byId('board-progress')).opacity"), '1')
       await closed()
       await tap('board-tab')

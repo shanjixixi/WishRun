@@ -44,7 +44,7 @@ function probe({ home, kernelHome, env = {} }) {
 }
 
 function setup(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-roots-')))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-roots-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, 'home')
   for (const rel of [...DEFAULT_HOME_ROOTS, LOCAL_MOUNT, 'Music']) mkdirSync(join(home, rel), { recursive: true })

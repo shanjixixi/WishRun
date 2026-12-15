@@ -48,7 +48,7 @@
 | ATTACHMENT_NOT_FOUND | ATTACHMENT_NOT_FOUND | internal | 请求的附件 ID 或项目仓库图片不存在或文件已丢失（HTTP 404） | 核对附件 ID 或仓库相对路径，若已被清理请重新上传图片 | src/attachments.mjs:600 |
 | ATTACHMENT_IN_USE | ATTACHMENT_IN_USE | internal | 附件仍被全库文本字段引用、已发生去重复用或超过 1 小时直接删除窗口，拒绝直接删除（HTTP 409） | 先移除引用该附件的文本或等待保留期清理回收，勿直接硬删 | src/server.mjs:583 |
 | COMPLETE_REFUSED | COMPLETE_REFUSED | internal | complete_todo / 标记完成拒绝把未合入主分支的代码卡（代码类 kind，或登记了 worktree/分支，且无 mergeCommitSha）标为 done；仅用户显式 force 可越过（HTTP 409） | 走 merge_build 合入（过门禁与审查），不要的改动用 cancel_build 或关闭卡片 | src/core/orchestrator.mjs:3408 |
-| QUEUE_ROW_CONFLICT | QUEUE_ROW_CONFLICT | internal | 构建队列行已作为新建启动（startBuild，含 fresh / withPlan）排队，拒绝把它改写为续跑行；一行只有一种语义，防止全新重跑被静默执行成续聊旧会话 | 内核内部护栏：续跑指令会作为启动附言随该次启动发送；如需改为续跑，先取消该卡的排队再重新发起 | src/core/db.mjs:3528 |
+| QUEUE_ROW_CONFLICT | QUEUE_ROW_CONFLICT | internal | 构建队列行已作为新建启动（startBuild，含 fresh / withPlan）排队，拒绝把它改写为续跑行；一行只有一种语义，防止全新重跑被静默执行成续聊旧会话 | 内核内部护栏：续跑指令会作为启动附言随该次启动发送；如需改为续跑，先取消该卡的排队再重新发起 | src/core/db.mjs:3543 |
 | QUOTA_BLOCKED | QUOTA_BLOCKED | internal | 任务卡因额度类失败（provider_quota_exceeded / provider_rate_limited）达到单卡上限（默认 3 次，settings.quotaFailLimit）被标记 quota_blocked；队列出队、失败自动换模重跑、定时触发与总管 MCP 等自动路径拒绝再派发（HTTP 409） | 确认账号额度已恢复后由用户在卡片上手动重跑（会解除标记并清零计数），或在设置里调大上限 | src/core/orchestrator.mjs:2561 |
 | KERNEL_RESTART_INTERRUPTED | KERNEL_RESTART_INTERRUPTED | internal | 内核启动对账：上一进程退出时卡片仍处于 building/reviewing/merging，运行已随进程中断；卡片退回 failed 并写时间线，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6145 |
 | RUN_ORPHANED | RUN_ORPHANED | internal | 停滞看门狗发现库中卡片处于 building/reviewing/merging，但本进程没有对应运行且超过硬阈值无写入（孤儿）；卡片退回 failed，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6146 |
@@ -67,8 +67,8 @@
 | COMPACT_TIMEOUT | COMPACT_TIMEOUT | internal | 手动压缩超过清单 timeouts.compactMs（默认 300 s）仍未完成；适配器已结束该引擎进程，下一条消息会重新拉起会话（HTTP 504） | 稍后重试；长期超时可调大该引擎清单的 timeouts.compactMs 或改用「新开话题」 | src/core/orchestrator.mjs:8459 |
 | COMPACT_FAILED | COMPACT_FAILED | internal | 手动压缩时引擎返回错误（压缩斜杠命令的 session/prompt 失败），原因原样附在错误信息里（HTTP 502） | 按错误信息排查引擎侧（登录、模型、网络）后重试，或改用「新开话题」 | src/core/orchestrator.mjs:8465 |
 | MEMORY_UNDO_CONFLICT | MEMORY_UNDO_CONFLICT | internal | 撤销记忆历史记录时目标记忆已在之后被修改或版本不匹配，拒绝静默覆盖较新内容（HTTP 409） | 刷新记忆列表核对最新内容，或基于当前版本手动编辑覆盖后重试 | src/core/db.mjs:2277 |
-| DEPENDENCY_CYCLE | DEPENDENCY_CYCLE | internal | 任务卡的 depends_on 声明包含自身引用或与现有依赖构成有向环路，拒绝保存（HTTP 400） | 检查并移除导致环路的前置 depends_on 任务卡 ID 后重新保存 | src/core/db.mjs:3111 |
-| DEPENDENCY_NOT_FOUND | DEPENDENCY_NOT_FOUND | internal | 任务卡的 depends_on 指向不存在的任务卡 ID，拒绝保存（HTTP 400） | 先调用 list_todos 确认前置任务卡仍存在，修正 depends_on 后重试 | src/core/db.mjs:3117 |
+| DEPENDENCY_CYCLE | DEPENDENCY_CYCLE | internal | 任务卡的 depends_on 声明包含自身引用或与现有依赖构成有向环路，拒绝保存（HTTP 400） | 检查并移除导致环路的前置 depends_on 任务卡 ID 后重新保存 | src/core/db.mjs:3126 |
+| DEPENDENCY_NOT_FOUND | DEPENDENCY_NOT_FOUND | internal | 任务卡的 depends_on 指向不存在的任务卡 ID，拒绝保存（HTTP 400） | 先调用 list_todos 确认前置任务卡仍存在，修正 depends_on 后重试 | src/core/db.mjs:3132 |
 | ITEM_HAS_OPEN_WORK | ITEM_HAS_OPEN_WORK | internal | 任务卡仍有进行中的构建、审查、合入或待派发队列项，拒绝直接完成或关闭（HTTP 409） | 等待或先取消该卡正在进行的构建、审查、合入或队列任务后再完成/关闭 | src/core/orchestrator.mjs:602 |
 | AGENT_DISPATCH_FORBIDDEN | AGENT_DISPATCH_FORBIDDEN | internal | 临时任务缺少 agent_id，或指定的 Agent 不存在、属于不可派工角色（chief/reviewer）、审查官角色不合法或自审，或属于其他项目的专属主程（跨项目派单被硬拦截）（HTTP 400/403） | 临时任务用 list_agents 选择非专属执行者并传 agent_id。普通项目可省略 agent_id 使用专属主程 | src/core/orchestrator.mjs:1077 |
 | AGENT_OWNERSHIP_REQUIRED | AGENT_OWNERSHIP_REQUIRED | internal | 项目已配置专属主程，总管在未显式声明 allow_agent_override 与 override_reason 时试图外派非专属 Agent，或试图通过 configure_project 改换/清空现有专属主程（HTTP 403） | 省略 agent_id 派给项目专属主程（支持多卡并发），确需借调则补齐 override 参数 | src/core/orchestrator.mjs:1151 |

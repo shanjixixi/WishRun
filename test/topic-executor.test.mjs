@@ -14,11 +14,11 @@ import { resolveSafeLocalFile } from '../src/local-files.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
+import { tempDir } from './helpers/temp-dir.mjs'
 
 function paths(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-executor-')))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  return { dataDir: join(root, 'data'), workspaceDir: join(root, 'ws') }
+  const { root, defer } = tempDir(t, 'ic-executor-')
+  return { dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), defer }
 }
 
 test('话题目录直接使用完整话题 ID，旧双前缀目录的文件保留在原处', t => {
@@ -40,8 +40,9 @@ test('话题目录拒绝路径穿越', t => {
 })
 
 test('新话题始终交给大总管，即使请求带上了前一个话题的 Codex 执行者', t => {
-  const db = openCoreDb(paths(t))
-  t.after(() => db.close())
+  const opts = paths(t)
+  const db = openCoreDb(opts)
+  opts.defer(() => db.close())
   const agent = db.saveAgent({ name: 'Codex', harness: 'codex-acp' })
   const first = db.createTopic()
   db.setTopicExecutor(first.id, agent.id)
@@ -67,7 +68,7 @@ test('旧话题补齐两列，升级幂等且保留两种会话', t => {
   upgraded.startExecutorTurn(id, 'agent-builder', 'separate')
   upgraded.close()
   const reopened = openCoreDb(opts)
-  t.after(() => reopened.close())
+  opts.defer(() => reopened.close())
   const topic = reopened.getTopic(id)
   assert.equal(topic.sessionId, 'original')
   assert.equal(topic.executorAgentId, 'agent-builder')
@@ -115,7 +116,7 @@ function boot(opts) {
 test('话题串行队列按发送时身份投递，自动唤醒与用户决策留在总管，重启后只带回自己的历史', async t => {
   const opts = paths(t)
   let f = boot(opts)
-  t.after(() => f.close())
+  opts.defer(() => f.close())
   const { db, rpc, select, send, turn, topic, topicId, runtime } = f
   const a = db.saveAgent({ name: '未绑定', harness: 'codex-acp', systemPrompt: '独立角色指令' })
   const b = db.saveAgent({ name: '项目专属', harness: 'antigravity-cli' })
@@ -196,7 +197,7 @@ test('话题串行队列按发送时身份投递，自动唤醒与用户决策�
 test('话题产物按目录隔离，限制跨会话写入，删除话题保留文件', async t => {
   const opts = paths(t)
   const f = boot(opts)
-  t.after(f.close)
+  opts.defer(f.close)
   const { db, topicId, core, rpc } = f
   db.createTopic({ id: topicId })
   db.createTopic({ id: 'other' })

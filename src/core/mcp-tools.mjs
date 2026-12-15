@@ -8,12 +8,15 @@ import {
   MAX_TAG_CHARS,
   MAX_TAGS,
   MAX_TITLE_CHARS,
+  SNAPSHOT_BUDGET,
   clampText,
   findOversizedBriefFields,
 } from './diff-budget.mjs'
 import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
 
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
+const DEFAULT_TODO_LIST_LIMIT = 50
+const MAX_TODO_LIST_LIMIT = 100
 
 export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'list_projects',
@@ -182,7 +185,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 4. list_todos
   register({
     name: 'list_todos',
-    description: '列出任务卡，可按 project_id、topic_id、phase 过滤。话题已绑定项目时，查临时卡需显式传 topic_id，并省略 project_id。',
+    description: '按最近更新顺序列出任务卡摘要，可按 project_id、topic_id、phase 过滤。hasMore 为 true 时保留筛选条件，把 nextCursor 传给 cursor 继续查。详情用 get_todo_detail。话题已绑定项目时，查临时卡需显式传 topic_id，并省略 project_id。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -191,6 +194,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topic_id: { type: 'string' },
         phase: { type: 'string' },
         all_projects: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_TODO_LIST_LIMIT, default: DEFAULT_TODO_LIST_LIMIT },
+        cursor: { type: 'string', description: '上一页返回的 nextCursor' },
       },
     },
     execute: async (args, run) => {
@@ -199,12 +204,25 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         const topic = orchestrator.db.getTopicBySessionId(callerSessionId(run))
         if (topic?.projectId) projectId = topic.projectId
       }
-      const todos = orchestrator.db.listTodos({
+      let limit = args.limit ?? DEFAULT_TODO_LIST_LIMIT
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TODO_LIST_LIMIT) return fail(`limit 必须是 1 至 ${MAX_TODO_LIST_LIMIT} 的整数`)
+      const filters = {
         projectId,
         topicId: args.topic_id || '',
-        phase: args.phase || '',
-      })
-      return ok({ todos: typeof orchestrator.annotateTodosForListing === 'function' ? orchestrator.annotateTodosForListing(todos) : todos })
+        phases: args.phase ? [args.phase] : null,
+        projection: 'summary',
+        cursor: args.cursor,
+      }
+      // Leave room for JSON-RPC escaping under Hermes' 10 MiB HTTP cap. If dependency information
+      // dominates the page, query a smaller page so its cursor still follows the last returned row.
+      for (;;) {
+        const { todos, hasMore, nextCursor } = orchestrator.db.listTodosPage({ ...filters, limit })
+        const data = { hasMore, nextCursor, todos: orchestrator.annotateTodosForListing?.(todos) ?? todos }
+        const content = JSON.stringify(data)
+        if (Buffer.byteLength(content) <= SNAPSHOT_BUDGET) return ok(data, content)
+        if (todos.length <= 1) return fail('单张任务卡的摘要过大，请用 get_todo_detail 查询。')
+        limit = Math.floor(todos.length / 2)
+      }
     },
   })
 

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -17,12 +16,11 @@ import { authFingerprintFor, resolveNativeBinary, windowsLaunchCommand } from '.
 import { probeHarnessCatalog } from '../src/harness/model-discovery.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { localRequestPath, resolveSafeLocalFile } from '../src/local-files.mjs'
+import { tempDir } from './helpers/temp-dir.mjs'
 
 const platform = 'win32'
 function scratch(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ic win83-')))
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
-  return dir
+  return tempDir(t, 'ic win83-').root
 }
 
 test('Windows PATH and PATHEXT select the same launcher for doctor, detection and stdio MCP', t => {
@@ -143,6 +141,25 @@ test('Windows local paths accept drive letters and reject namespaces, streams an
   } finally { closeSync(doc.fd) }
 })
 
+test('Windows fixture teardown drains handles before removing files and propagates lock failures', async () => {
+  let cleanup
+  const { root, defer } = tempDir({ after(fn) { cleanup = fn } }, 'ic-locks-')
+  const file = join(root, 'open.sqlite')
+  const fd = openSync(file, 'w')
+  const order = []
+  const busy = Object.assign(new Error('file in use'), { code: 'EBUSY' })
+  defer(async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    closeSync(fd)
+    assert.ok(existsSync(file))
+    order.push('database')
+  })
+  defer(() => { order.push('server'); throw busy })
+  await assert.rejects(cleanup(), err => err === busy)
+  assert.deepEqual(order, ['server', 'database'])
+  assert.equal(existsSync(root), false)
+})
+
 test('Windows teardown uses taskkill on the live parent first, with direct kill only on failure', () => {
   const calls = []
   const child = { pid: 1234, exitCode: null, signalCode: null, kill: sig => calls.push(sig) }
@@ -164,7 +181,7 @@ test('Windows teardown uses taskkill on the live parent first, with direct kill 
 })
 
 test('gate abort terminates a real child and grandchild and returns 130', async t => {
-  const dir = scratch(t)
+  const { root: dir, defer } = tempDir(t, 'ic win83-')
   writeFileSync(join(dir, '.node-version'), process.version)
   writeFileSync(join(dir, 'start.cjs'), [
     "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'])",
@@ -175,7 +192,10 @@ test('gate abort terminates a real child and grandchild and returns 130', async 
   // An empty Windows PATH forces the version resolver to supply node.exe without creating a symlink.
   const env = process.platform === 'win32' ? { ...process.env, PATH: '' } : process.env
   const gate = runDeterministicTestGate({ command: 'node start.cjs', cwd: dir, env, signal: controller.signal, timeoutMs: 15000 })
-  t.after(() => controller.abort())
+  defer(async () => {
+    controller.abort()
+    await gate
+  })
   const file = join(dir, 'pids')
   for (let i = 0; i < 200 && !existsSync(file); i++) await delay(50)
   assert.ok(existsSync(file))

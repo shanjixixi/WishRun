@@ -3041,11 +3041,25 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     t.cardProjection = true
     return t
   }
-  function listTodosPage({ projectId = '', phases = null, limit = 200, cursor = '', includeArchived = false, archivedOnly = false, projection = 'full' } = {}) {
+  // list_todos needs routing and dependency state, never the accumulated contents of every card.
+  const SUMMARY_COLUMNS = `id, project_id, number, title, kind, phase, topic_id, agent_id, reviewer_agent_id,
+    tags_json, depends_on_json, last_error, rework_count, failed_count, quota_blocked_at, created_at, updated_at`
+  const mapTodoSummary = row => {
+    const t = mapTodo(row)
+    return {
+      id: t.id, projectId: t.projectId, number: t.number, title: t.title, kind: t.kind, phase: t.phase,
+      ...(t.projectName ? { projectName: t.projectName, projectSystemKey: t.projectSystemKey } : {}),
+      topicId: t.topicId, agentId: t.agentId, reviewerAgentId: t.reviewerAgentId, tags: t.tags,
+      dependsOn: t.dependsOn, lastError: clampText(t.lastError, 300), reworkCount: t.reworkCount,
+      failedCount: t.failedCount, quotaBlockedAt: t.quotaBlockedAt, createdAt: t.createdAt, updatedAt: t.updatedAt,
+    }
+  }
+  function listTodosPage({ projectId = '', topicId = '', phases = null, limit = 200, cursor = '', includeArchived = false, archivedOnly = false, projection = 'full' } = {}) {
     const lim = pageLimit(limit, 200, 2000)
     const clauses = []
     const params = []
     if (projectId) { clauses.push('project_id = ?'); params.push(String(projectId)) }
+    if (topicId) { clauses.push('topic_id = ?'); params.push(String(topicId)) }
     if (Array.isArray(phases)) {
       const list = phases.map(p => String(p)).filter(p => TODO_PHASES.includes(p))
       if (!list.length) return { todos: [], hasMore: false, nextCursor: '' }
@@ -3060,10 +3074,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       params.push(Number(after[0]) || 0, String(after[1]))
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
-    const card = projection === 'card'
-    const rows = db.prepare(`SELECT ${card ? CARD_COLUMNS : '*'} FROM todos ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, lim + 1)
+    const [columns, mapRow] = projection === 'summary' ? [SUMMARY_COLUMNS, mapTodoSummary]
+      : projection === 'card' ? [CARD_COLUMNS, mapTodoCard] : ['*', mapTodo]
+    const rows = db.prepare(`SELECT ${columns} FROM todos ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, lim + 1)
     const hasMore = rows.length > lim
-    const page = rows.slice(0, lim).map(card ? mapTodoCard : mapTodo)
+    const page = rows.slice(0, lim).map(mapRow)
     const last = page[page.length - 1]
     return { todos: page, hasMore, nextCursor: hasMore && last ? encodeCursor([last.updatedAt, last.id]) : '' }
   }

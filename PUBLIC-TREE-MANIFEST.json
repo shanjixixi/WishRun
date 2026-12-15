@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "355c8814718920353afa366f03dd8d06e7cad720",
-    "tree": "7e320115011d6c280f3a9a609a59481d82418b8a"
+    "commit": "4b352dfbfb48192110f38a0b4bae5021410e6684",
+    "tree": "b84fe53deb05e233c776fec181ffa98716576acb"
   },
   "counts": {
-    "sourceBlobs": 3694,
-    "exportedBlobs": 440,
-    "excludedBlobs": 3254,
+    "sourceBlobs": 3699,
+    "exportedBlobs": 444,
+    "excludedBlobs": 3255,
     "transformedFiles": 6
   },
-  "filesSha256": "3e76340c6f34cd7bc5d3f251a9fc900c8cdf9de42590864480484a630ce1f10b",
+  "filesSha256": "e64561e52a57a59c432ae72633d2e53b3a97b688e366509f06e6f6b1782abe54",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 3251,
-      "pathsSha256": "70efa04ad063f5378385320dc72d4a1cecf91bc212e5ff16781039208285fc7d"
+      "count": 3252,
+      "pathsSha256": "db626a4b9c477c700ce21c449a6dcdffc1608125ca2fe902e517e3be9e5727cb"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -60,12 +60,12 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "19b58807c0851d8743c04b25de096c4d1ff1d9b0",
+      "sourceBlob": "0ead32b5ff273c4e482a1db945298c1905226db1",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "1f29828f7d40a53497c190b9894b7a164b226251"
+      "exportedBlob": "d51f6bbf1e981f8aaf8decbbc9fd1960d4a56be3"
     },
     {
       "path": "README.en.md",
@@ -93,12 +93,12 @@
     },
     {
       "path": "docs/ARCHITECTURE.md",
-      "sourceBlob": "d3241f5906d43e1fe5722813508c5b7d00431a6c",
+      "sourceBlob": "e0863cad75c826be8f75823fe9dfe5430d25a02d",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 4,
-      "exportedBlob": "bd40c6739dd8eaae8a41168cc6f894264332fe1a"
+      "exportedBlob": "a0ec3fecb911eb030c33f36008f9333b43fd4ea9"
     },
     {
       "path": "docs/archive/02-kernel-minimal.md",
@@ -174,9 +174,19 @@
       "blob": "a74bb650e97d340e933cbec257e5beadbb84ee2c"
     },
     {
+      "path": ".agents/skills/verify-mcp-response/SKILL.md",
+      "mode": "100644",
+      "blob": "f2ccfb8b82b49e49a28835a79f719335f8fc03f2"
+    },
+    {
       "path": ".agents/skills/verify-topic-executor/SKILL.md",
       "mode": "100644",
       "blob": "1b8bdb50eb9147821e7a2b3aeb75904f2ef843d6"
+    },
+    {
+      "path": ".agents/skills/verify-windows-ci/SKILL.md",
+      "mode": "100644",
+      "blob": "ca35c359af7dd21b0068802aa6c6ea490de52ace"
     },
     {
       "path": ".agents/skills/webhook-verification/SKILL.md",
@@ -231,7 +241,7 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "1f29828f7d40a53497c190b9894b7a164b226251"
+      "blob": "d51f6bbf1e981f8aaf8decbbc9fd1960d4a56be3"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -281,7 +291,7 @@
     {
       "path": "docs/ARCHITECTURE.md",
       "mode": "100644",
-      "blob": "bd40c6739dd8eaae8a41168cc6f894264332fe1a"
+      "blob": "a0ec3fecb911eb030c33f36008f9333b43fd4ea9"
     },
     {
       "path": "docs/ONBOARDING.md",
@@ -361,7 +371,7 @@
     {
       "path": "docs/errors.md",
       "mode": "100644",
-      "blob": "5da1e6e7d4c4d13f6fdd5c4080f6819e3e4774bf"
+      "blob": "5fa7f1b9d654870772eedc0851a3580fdf7061cd"
     },
     {
       "path": "docs/known-limitations.md",
@@ -396,12 +406,12 @@
     {
       "path": "frontend/package-lock.json",
       "mode": "100644",
-      "blob": "7f0efee871cfd36122cd0d71ee5b514a83d20878"
+      "blob": "4345d18abfa27fd1d5b3640f38eb5fcb366ee3fb"
     },
     {
       "path": "frontend/package.json",
       "mode": "100644",
-      "blob": "759daa067e25ab1e8efbde4ca5c44371e3b98b97"
+      "blob": "10abb43615d515e1ea0ebb3da30ff68b29f570b5"
     },
     {
       "path": "frontend/src/App.jsx",
@@ -966,7 +976,7 @@
     {
       "path": "package.json",
       "mode": "100644",
-      "blob": "3c2353f1f4207bc31595846da8d730ea65a46d05"
+      "blob": "e8aa48e008d9d08739518599d5a5697e9bd2be98"
     },
     {
       "path": "scripts/a3-screenshot.py",
@@ -1141,7 +1151,7 @@
     {
       "path": "src/core/db.mjs",
       "mode": "100644",
-      "blob": "2c24bee482416feadd6d2f38502d5b730d0e6fd2"
+      "blob": "6be229bbccf195c121bbde389f21b1e34709d06a"
     },
     {
       "path": "src/core/diff-budget.mjs",
@@ -1181,7 +1191,7 @@
     {
       "path": "src/core/mcp-tools.mjs",
       "mode": "100644",
-      "blob": "01a9e6a192b7b48f63f713e8d889ce947243931d"
+      "blob": "b5a0245ede158f4ef3b6fa8c43acba2b1449a604"
     },
     {
       "path": "src/core/memory-governance.mjs",
@@ -1211,7 +1221,7 @@
     {
       "path": "src/core/prompts.mjs",
       "mode": "100644",
-      "blob": "887ff24f9384a4a05f5554009df1a47f4007346a"
+      "blob": "2508c494d8a47ea8be480bbdacaa8e4b8e229378"
     },
     {
       "path": "src/core/quota-engine.mjs",
@@ -1391,7 +1401,7 @@
     {
       "path": "src/shared/errors.mjs",
       "mode": "100644",
-      "blob": "4ccfdae05b1322d62370b8a80d9e77ede5aa9bfb"
+      "blob": "0d118cf04042187a93917dc1e0472a109237ba11"
     },
     {
       "path": "src/shared/failure-classifier.mjs",
@@ -1456,7 +1466,7 @@
     {
       "path": "test/adhoc-rework.test.mjs",
       "mode": "100644",
-      "blob": "94392e0ea18d01c218f1a05adf0f4c08cd415879"
+      "blob": "3b2a156e17d567af7f6b9ae87daa96cdeeaf9266"
     },
     {
       "path": "test/adhoc.test.mjs",
@@ -1496,7 +1506,7 @@
     {
       "path": "test/board-summary-popover.test.mjs",
       "mode": "100644",
-      "blob": "e19b322b1a787e3680618f7725af9897474374ce"
+      "blob": "160ecaa70f705ba61397e20c4d5c303cd3fb311e"
     },
     {
       "path": "test/chat-stream.test.mjs",
@@ -1596,7 +1606,7 @@
     {
       "path": "test/cross-net-local-files.test.mjs",
       "mode": "100644",
-      "blob": "ac0dd8ba469d97bce2608e0d9d004b3f8acc5422"
+      "blob": "58a1c7c15c89599ea07842ac76c49e899668df65"
     },
     {
       "path": "test/default-agents.test.mjs",
@@ -1834,6 +1844,11 @@
       "blob": "e2b482f61d413bb476c28af8c3c3842f32f16b71"
     },
     {
+      "path": "test/helpers/temp-dir.mjs",
+      "mode": "100644",
+      "blob": "25f0b5675f98e20786512696f00efa143971deaf"
+    },
+    {
       "path": "test/helpers/zh-source.mjs",
       "mode": "100644",
       "blob": "cfdbc0e534816d628cf6b47f591b47cca98a2b4f"
@@ -1841,7 +1856,7 @@
     {
       "path": "test/http-web.test.mjs",
       "mode": "100644",
-      "blob": "07b17c5f5b492baac31192445e216f81dd74d6c2"
+      "blob": "0d84449e2f268e8c23d51a76d876cc2668180236"
     },
     {
       "path": "test/init-lock-state.test.mjs",
@@ -1876,7 +1891,7 @@
     {
       "path": "test/k38-webhook-notify.test.mjs",
       "mode": "100644",
-      "blob": "8026574e482fe22e2e467a6bd38180fdd5582aad"
+      "blob": "535e9d26e0bebd770a2517024749c28f2b761251"
     },
     {
       "path": "test/k39-done-lane-cap.test.mjs",
@@ -2171,7 +2186,12 @@
     {
       "path": "test/local-file-roots.test.mjs",
       "mode": "100644",
-      "blob": "c855f399e33d38bdd111aec37b712b26037bd328"
+      "blob": "da7cb3cdfb6902000edef680c9c500e3371caf42"
+    },
+    {
+      "path": "test/mcp-list-todos.test.mjs",
+      "mode": "100644",
+      "blob": "50cd8de7015654c3fe5399da7d0576d92104e906"
     },
     {
       "path": "test/migrate-legacy.test.mjs",
@@ -2191,7 +2211,7 @@
     {
       "path": "test/multi-engine-runtime.test.mjs",
       "mode": "100644",
-      "blob": "586105a216211ea1289ffda4f6065c7320c4b9c7"
+      "blob": "582daa73f1d03d7fc64d63e1804af1530732d695"
     },
     {
       "path": "test/native-agents.test.mjs",
@@ -2311,7 +2331,7 @@
     {
       "path": "test/topic-executor.test.mjs",
       "mode": "100644",
-      "blob": "f60f2cfdf069affe5b9e458039115a5cde2b0489"
+      "blob": "cbc1e86dd8eba87ce7b5e38f4015289cb11f62f7"
     },
     {
       "path": "test/waiting-overflow.test.mjs",
@@ -2321,7 +2341,7 @@
     {
       "path": "test/windows-compat.test.mjs",
       "mode": "100644",
-      "blob": "f5279cbbfad47d387856ae518113fde237b73226"
+      "blob": "6cbdc5422f0eef446567716dc980d97898965342"
     },
     {
       "path": "test/worker-prompts.test.mjs",

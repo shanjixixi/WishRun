@@ -1,21 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
 import { openCoreDb } from '../src/core/db.mjs'
 import { buildChiefRulesUpdateNotice, computeChiefInstructionsKey } from '../src/core/prompts.mjs'
-
-function temp(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-dispatch-runtime-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  return dir
-}
+import { tempDir } from './helpers/temp-dir.mjs'
 
 function setup(t, overrides = {}) {
-  const dataDir = temp(t)
+  const { root: dataDir, defer } = tempDir(t, 'ic-dispatch-runtime-')
   const adapter = {
     onUpdate(fn) { this.emit = fn; return () => {} },
     async createSession() {},
@@ -23,7 +16,7 @@ function setup(t, overrides = {}) {
     ...overrides,
   }
   const rt = createSessionRuntime({ dataDir, adapter, defaultCwd: dataDir, mcpUrlFor: () => 'http://localhost/mock' })
-  t.after(() => rt.close())
+  defer(() => rt.close())
   return rt
 }
 
@@ -100,9 +93,9 @@ test('hot Chief instructions track agent roles and ownership across projects, wi
 
 
 test('Chief loads only open work and preserves closed dependencies without reading task payloads', t => {
-  const dataDir = temp(t)
+  const { root: dataDir, defer } = tempDir(t, 'ic-dispatch-runtime-')
   const db = openCoreDb({ dataDir })
-  t.after(() => db.close())
+  defer(() => db.close())
   const projectId = db.createProject({ name: 'a', repoPath: dataDir }).id
   const other = db.createProject({ name: 'b', repoPath: join(dataDir, 'b') })
   const make = title => db.createTodo({ projectId, title })
@@ -148,7 +141,7 @@ test('removing idle and still-opening sessions releases the adapter and never st
 })
 
 test('unassigned work prefers a healthy engine, honors explicit assignment and never borrows another project owner', async t => {
-  const dataDir = temp(t)
+  const { root: dataDir, defer } = tempDir(t, 'ic-dispatch-runtime-')
   const gate = Promise.withResolvers()
   const adapter = state => ({
     health: () => ({ state, at: 1 }), onUpdate: () => () => {}, async createSession() {},
@@ -156,13 +149,13 @@ test('unassigned work prefers a healthy engine, honors explicit assignment and n
   })
   const adapters = new Map([['hermes', adapter('needs-auth')], ['devin', adapter('available')]])
   const runtime = createSessionRuntime({ dataDir, adapters })
+  defer(() => runtime.close())
   const orch = createOrchestrator({ dataDir, workspaceDir: dataDir, runtime, adapters, log: {} })
   const { db } = orch
-  t.after(async () => {
+  defer(() => orch.dispose())
+  defer(async () => {
     gate.resolve()
     await new Promise(resolve => setImmediate(resolve))
-    orch.dispose()
-    runtime.close()
   })
   const target = db.createProject({ name: 'free', repoPath: dataDir, mode: 'workspace' })
   const primary = db.listAgents().find(a => a.role === 'builder')

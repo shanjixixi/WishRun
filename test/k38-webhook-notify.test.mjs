@@ -2,14 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createCoreEngine, createOrchestrator, gitExec } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
+import { tempDir } from './helpers/temp-dir.mjs'
 
 async function receiver(t, respond = res => res.end('ok')) {
   const hits = []
@@ -51,12 +51,6 @@ async function until(check) {
   assert.fail('deadline exceeded')
 }
 
-function temp(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k38-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  return root
-}
-
 function setup(t) {
   const logs = [], events = [], waits = []
   let now = Date.parse('2026-01-01T12:00:00+08:00')
@@ -64,12 +58,12 @@ function setup(t) {
   const advance = ms => { now += ms }
   const collect = (...args) => logs.push(args)
   const log = { info: collect, warn: collect, error: collect }
-  const dataDir = temp(t)
+  const { root: dataDir, defer } = tempDir(t, 'ic-k38-')
   const core = createOrchestrator({
     dataDir, log, clock, emitEvent: (...args) => events.push(args),
     notificationSleep: async ms => { waits.push(ms); advance(ms) },
   })
-  t.after(() => core.dispose())
+  defer(() => core.dispose())
   const project = core.db.createProject({ name: 'local' })
   const card = async (kind = 'code') => (await core.createTodo({ projectId: project.id, title: 'Check', kind })).todo
   const ask = todo => core.askUser({ todoId: todo.id, title: 'Approve?' })
@@ -80,7 +74,7 @@ function setup(t) {
     const rows = await history()
     return rows.length === n && rows.every(row => row.outcome !== 'queued') && rows
   })
-  return { core, project, card, ask, rpc, save, history, settled, logs, events, log, waits, clock, advance, dataDir }
+  return { core, project, card, ask, rpc, save, history, settled, logs, events, log, waits, clock, advance, dataDir, defer }
 }
 
 test('#37 defaults, switches, deployment policy, decision window, Beijing quiet hours and channel spacing', async t => {
@@ -135,10 +129,10 @@ test('#37/#77 signed Feishu and Server酱: masked GET/save/logs/events, explicit
     res.end(JSON.stringify({ code: n === 1 ? 19021 : 0, msg: token }))
   })
   const sct = await serverchan(t)
-  const { core, card, ask, history, rpc, save, logs, events, log, clock } = setup(t)
+  const { core, card, ask, history, rpc, save, logs, events, log, clock, defer } = setup(t)
   const server = createStandaloneServer({ core, log })
   const { port } = await server.listen(0)
-  t.after(() => server.close())
+  defer(() => server.close())
   const base = 'http://127.0.0.1:' + port
   const saved = await save({ feishu: { url: url + '/' + token, secret }, serverchan: { key: KEY } })
   const view = await (await fetch(base + '/api/notifications')).json()
@@ -243,13 +237,13 @@ test('#77 Server酱: SendKey or .send link only, title cut by character, redacte
 test('#77 retired generic webhook: old row kept and flagged, never sent, channel=webhook is a 400', async t => {
   const legacy = await receiver(t)
   const sct = await serverchan(t)
-  const { core, project, log, dataDir, clock } = setup(t)
+  const { core, project, log, dataDir, clock, defer } = setup(t)
   const old = { enabled: true, url: legacy.url + '/hook?token=' + randomUUID(), contentType: 'application/json', headers: [{ name: 'X-Key', value: randomUUID() }] }
   core.db.db.prepare('UPDATE settings SET notifications_json = ? WHERE id = 1')
     .run(JSON.stringify({ events: { ask_user: true }, minIntervalSec: 0, webhook: old }))
   core.dispose()
   const reopened = createCoreEngine({ dataDir, clock, log })
-  t.after(() => reopened.dispose())
+  defer(() => reopened.dispose())
   const view = await reopened.dispatchRpc('get-notifications')
   assert.equal(view.settings.legacyWebhookConfigured, true)
   assert.equal('webhook' in view.settings, false)
@@ -276,10 +270,10 @@ test('#77 retired generic webhook: old row kept and flagged, never sent, channel
 })
 
 test('#77 channel=webhook over HTTP RPC answers 400 NOTIFY_CHANNEL_RETIRED, not 500', async t => {
-  const { core, log } = setup(t)
+  const { core, log, defer } = setup(t)
   const server = createStandaloneServer({ core, log })
   const { port } = await server.listen(0)
-  t.after(() => server.close())
+  defer(() => server.close())
   const res = await fetch('http://127.0.0.1:' + port + '/api/rpc/test-notification', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { channel: 'webhook' } }),
   })
@@ -289,7 +283,7 @@ test('#77 channel=webhook over HTTP RPC answers 400 NOTIFY_CHANNEL_RETIRED, not 
 
 test('#37 restart keeps masked channel configuration and the dedup window', async t => {
   const { hits } = await serverchan(t, (res, n) => n === 1 ? res.writeHead(503).end() : res.end(ok))
-  const { core, card, ask, save, settled, log, clock, waits, dataDir } = setup(t)
+  const { core, card, ask, save, settled, log, clock, waits, dataDir, defer } = setup(t)
   await save({ serverchan: { key: KEY, enabled: true, channel: '66' }, events: { ask_user: true } })
   const todo = await card()
   await ask(todo)
@@ -299,7 +293,7 @@ test('#37 restart keeps masked channel configuration and the dedup window', asyn
   assert.deepEqual(waits, [1000])
   core.dispose()
   const reopened = createCoreEngine({ dataDir, clock, log })
-  t.after(() => reopened.dispose())
+  defer(() => reopened.dispose())
   await reopened.orchestrator.askUser({ todoId: todo.id })
   const view = await reopened.dispatchRpc('get-notifications')
   assert.equal(view.deliveries[0].count, 2)
@@ -348,7 +342,7 @@ test('#37 real 5s timeout, hung Server酱 never blocks task or the other channel
 // A local file writer replaces the external model only. The session runtime, event forwarder,
 // Git worktree, gate subprocess, merge, HTTP RPC and receiving HTTP socket are real.
 async function repository(t) {
-  const root = temp(t)
+  const { root, defer } = tempDir(t, 'ic-k38-')
   const repo = join(root, 'repo')
   const dataDir = join(root, 'data')
   mkdirSync(repo)
@@ -371,19 +365,19 @@ async function repository(t) {
   const log = { info() {}, warn() {}, error() {} }
   const events = createRuntimeEventForwarder(() => core)
   const runtime = createSessionRuntime({ dataDir, adapters, log, emitPluginEvent: events.emit })
+  defer(() => runtime.close())
   let now = Date.now()
   const core = createCoreEngine({ dataDir, workspaceDir: repo, runtime, adapters, log, clock: () => now })
+  defer(() => core.dispose())
   const server = createStandaloneServer({ core, runtime, log })
   const { port } = await server.listen(0)
   const base = 'http://127.0.0.1:' + port
   const drain = () => events.drain({ isIdle: () => runtime.listSessions().every(s => !s.is_running) })
-  t.after(async () => {
-    await server.close()
+  defer(async () => {
     await drain()
-    core.dispose()
-    runtime.close()
     assert.deepEqual(events.failures, [])
   })
+  defer(() => server.close())
   const rpc = async (name, input) => {
     const response = await fetch(base + '/api/rpc/' + name, {
       method: 'POST', headers: { 'content-type': 'application/json', origin: base },

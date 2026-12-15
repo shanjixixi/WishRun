@@ -90,6 +90,7 @@ for (const change of ['绑定其他项目', '变更卡片执行者', '目录变�
   test('临时卡异步准备结束后复核派工资格 · ' + change, async t => {
     const { db, runtime, todo, first, second, orchestrator } = await fixture(t, true)
     const run = t.mock.method(runtime, 'run')
+    const create = t.mock.method(runtime, 'createSession')
     const pending = orchestrator.startBuild({ todoId: todo.id })
     // startBuild has reserved a slot and yielded to asynchronous skill discovery.
     assert.notEqual(db.getTodo(todo.id).phase, 'building')
@@ -97,15 +98,24 @@ for (const change of ['绑定其他项目', '变更卡片执行者', '目录变�
     if (change === '绑定其他项目') db.createProject({ name: '其他项目', ownerAgentId: first.id })
     if (change === '变更卡片执行者') db.updateTodo(todo.id, { agentId: second.id })
     if (change.startsWith('目录')) {
-      rmSync(cwd, { recursive: true })
-      if (change.endsWith('软链')) symlinkSync(db.dataDir, cwd, process.platform === 'win32' ? 'junction' : 'dir')
-      else writeFileSync(cwd, '占位')
+      // Git holds cwd on Windows during skill discovery. Replace it at the first
+      // post-discovery re-read, after Git exits and before the launch check.
+      const getTodo = db.getTodo
+      t.mock.method(db, 'getTodo', id => {
+        assert.equal(id, todo.id)
+        rmSync(cwd, { recursive: true, maxRetries: 3 })
+        if (change.endsWith('软链')) symlinkSync(db.dataDir, cwd, process.platform === 'win32' ? 'junction' : 'dir')
+        else writeFileSync(cwd, '占位')
+        return getTodo(id)
+      }, { times: 1 })
     }
-    await assert.rejects(pending, /禁止跨项目派单|执行者|目录/)
+    const expected = change.startsWith('目录') ? /临时任务目录/ : /禁止跨项目派单|执行者/
+    await assert.rejects(pending, expected)
     const current = db.getTodo(todo.id)
     assert.notEqual(current.phase, 'building')
-    assert.match(current.lastError, /禁止跨项目派单|执行者|目录/)
+    assert.match(current.lastError, expected)
     assert.equal(current.agentId, change === '变更卡片执行者' ? second.id : first.id)
+    assert.equal(create.mock.callCount(), 0)
     assert.equal(run.mock.callCount(), 0)
   })
 }

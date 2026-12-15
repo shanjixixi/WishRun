@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { delimiter, join, resolve, sep } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { createServer as createNetServer } from 'node:net'
 import { createServer, request as httpRequest } from 'node:http'
@@ -212,14 +212,21 @@ test('local file security guard blocks credentials, database files, outside root
     symlinkSync(secretOutside, symOutside)
     symlinkSync(envFile, symEnv)
 
-    const allowedRoots = [realpathSync(allowedDir)]
+    // Match resolveAllowedReadRoots: only the native lookup expands Windows 8.3 aliases.
+    const allowedRoots = [realpathSync.native(allowedDir)]
     const opts = { homeDir: fakeHome, dataDir, allowedRoots }
 
+    const entry = resolveSafeLocalFile({ rawPath: okFile, ...opts })
+    try { assert.equal(entry.realPath, realpathSync.native(okFile)) } finally { closeSync(entry.fd) }
     assert.equal(isSensitiveLocalPath(envExample, { homeDir: fakeHome, dataDir }), false)
     for (const blocked of [envFile, keyFile, claudeCred, dbFile, symOutside, symEnv, secretOutside]) {
       assert.throws(() => resolveSafeLocalFile({ rawPath: blocked, ...opts }), err => err.status === 403)
     }
     assert.throws(() => resolveSafeLocalFile({ rawPath: join(allowedDir, 'gone.png'), ...opts }), err => err.status === 404 && err.reason === 'not_found')
+    const alias = join(root, 'alias')
+    symlinkSync(allowedDir, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    assert.throws(() => resolveSafeLocalFile({ rawPath: join(alias, 'gone.png'), ...opts }), { status: 404, reason: 'not_found' })
+    assert.throws(() => resolveSafeLocalFile({ rawPath: join(outsideDir, 'gone.png'), ...opts }), { status: 403, reason: 'outside_root' })
 
     assert.deepEqual(parseByteRange('bytes=0-3', 10), { start: 0, end: 3 })
     assert.deepEqual(parseByteRange('bytes=6-', 10), { start: 6, end: 9 })
@@ -232,7 +239,7 @@ test('local file security guard blocks credentials, database files, outside root
 })
 
 test('local file proxy allows delivery workspaces without exposing their siblings, data, or credentials', () => {
-  const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'ic-lf-workspaces-')))
+  const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-lf-workspaces-')))
   const root = join(fixture, 'kernel')
   const dataDir = join(root, 'data')
   const home = join(fixture, 'custom-home')
@@ -282,7 +289,7 @@ test('local file proxy allows delivery workspaces without exposing their sibling
 })
 
 test('missing inferred directories are skipped without authorizing the parent', t => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'ic-lf-missing-')))
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-lf-missing-')))
   t.after(() => rmSync(base, { recursive: true, force: true }))
   const dataDir = join(base, 'data')
   mkdirSync(dataDir)
@@ -672,12 +679,13 @@ test('#70 sensitive dirs: built-in ~/.config entries unchanged; machine-local ex
     // No env, no local file: nothing extra.
     const kernelHome = join(root, 'kernel-home')
     assert.deepEqual(localSensitiveDirs({ INFINITE_CODE_HOME: kernelHome }), [])
-    // Env (`:`-separated) and the local file (one per line, comments) are merged and de-duplicated.
+    // PATH-delimited env and the local file (one per line, comments) are merged and de-duplicated.
     mkdirSync(kernelHome, { recursive: true })
-    writeFileSync(join(kernelHome, 'sensitive-dirs'), '# private gateway\n.config/demo-gw\n~/.config/demo-gw\n\n/abs/secret  # trailing\n')
+    writeFileSync(join(kernelHome, 'sensitive-dirs'), '# private gateway\n.config/demo-gw\n.config/file-only\n~/.config/demo-gw\n\n/abs/secret  # trailing\n')
+    const extras = ['.config/other-gw', '.config/demo-gw', '', '.config/env-only', ''].join(delimiter)
     assert.deepEqual(
-      localSensitiveDirs({ INFINITE_CODE_HOME: kernelHome, INFINITE_CODE_EXTRA_SENSITIVE_DIRS: '.config/other-gw::' }),
-      ['.config/other-gw', '.config/demo-gw', '~/.config/demo-gw', '/abs/secret'],
+      localSensitiveDirs({ INFINITE_CODE_HOME: kernelHome, INFINITE_CODE_EXTRA_SENSITIVE_DIRS: extras }),
+      ['.config/other-gw', '.config/demo-gw', '.config/env-only', '.config/file-only', '~/.config/demo-gw', '/abs/secret'],
     )
   } finally {
     rmSync(root, { recursive: true, force: true })
