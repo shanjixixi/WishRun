@@ -2,16 +2,16 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "cce282e2dc88262b251af2a64be91cd7608789b7",
-    "tree": "8ac50214e460c3dbfc2ade36053e56f48bf2c2d7"
+    "commit": "23b860ae24fc3528385acca7c81e6bdfbcff47a9",
+    "tree": "231a28e9a87473c1e314efd3e854f1b50bf385fd"
   },
   "counts": {
-    "sourceBlobs": 3703,
-    "exportedBlobs": 446,
+    "sourceBlobs": 3699,
+    "exportedBlobs": 442,
     "excludedBlobs": 3257,
     "transformedFiles": 6
   },
-  "filesSha256": "16ad87218f9e484f887cd7556315404196a10d2052fe5bb306b16decd11df398",
+  "filesSha256": "083b23916ae3ba050e260766f0c4dcdbfcc1d605b27009909a2cc865c1308726",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
@@ -60,36 +60,36 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "9bab5b531a11d1cdd074b8b9d6fc67feac7db54f",
+      "sourceBlob": "defa56e0d726d4f991d332296f925b042a0a9f6c",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "2f203d1a153ac28a834cbc269e9e100adc5f7262"
+      "exportedBlob": "07ad8438520df97bb50353b7263d6df9dc4b06e9"
     },
     {
       "path": "README.en.md",
-      "sourceBlob": "9bf84e27b0a157c28a8210fa092f3347baff94e8",
+      "sourceBlob": "f3715a56de17c40841de1abc529195d976c6f29a",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        251,
-        252
+        239,
+        240
       ],
-      "exportedBlob": "6eb9e2e8caf6d4c523bb620c3c2a3868f0e3cd07"
+      "exportedBlob": "4e35db26ac4e30e873ab734e9f594b5b8b003c7f"
     },
     {
       "path": "README.md",
-      "sourceBlob": "3288814d8e72788e732621f369f8cc3431f0d958",
+      "sourceBlob": "dd37776f4c6a43e64bc8abdd550ff1374a63b3c7",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        249,
-        250
+        237,
+        238
       ],
-      "exportedBlob": "bc08abe9484dd36845daad1386075b6fc15bb68a"
+      "exportedBlob": "f9ce55fd80d4238b708f657568c0ff7f3c4cf550"
     },
     {
       "path": "docs/ARCHITECTURE.md",
@@ -204,11 +204,6 @@
       "blob": "72c7a042712917e9bea866ea7b0a1dfac67a0df3"
     },
     {
-      "path": ".dockerignore",
-      "mode": "100644",
-      "blob": "cf1d7556dfa337032b5372a96505f8aa460aafd3"
-    },
-    {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
       "mode": "100644",
       "blob": "ba8129b355422de936afd77e320e47a4308801a8"
@@ -226,7 +221,7 @@
     {
       "path": ".github/workflows/ci.yml",
       "mode": "100644",
-      "blob": "4b800817ca05cde7b6b235ee1c8d8219573b9037"
+      "blob": "6f696e73ec1b94b2649c156f7ece1947660151e1"
     },
     {
       "path": ".gitignore",
@@ -246,17 +241,12 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "2f203d1a153ac28a834cbc269e9e100adc5f7262"
+      "blob": "07ad8438520df97bb50353b7263d6df9dc4b06e9"
     },
     {
       "path": "CONTRIBUTING.md",
       "mode": "100644",
-      "blob": "36a261c3993ba7fa5d8cd7cf5d8288cb7e2295c4"
-    },
-    {
-      "path": "Dockerfile",
-      "mode": "100644",
-      "blob": "f99c57c740b2db918dcd2eccbbb7bd1189a0789f"
+      "blob": "670b68a404878fc2d5e111505b80befe11bc2621"
     },
     {
       "path": "LICENSE",
@@ -266,12 +256,12 @@
     {
       "path": "README.en.md",
       "mode": "100644",
-      "blob": "6eb9e2e8caf6d4c523bb620c3c2a3868f0e3cd07"
+      "blob": "4e35db26ac4e30e873ab734e9f594b5b8b003c7f"
     },
     {
       "path": "README.md",
       "mode": "100644",
-      "blob": "bc08abe9484dd36845daad1386075b6fc15bb68a"
+      "blob": "f9ce55fd80d4238b708f657568c0ff7f3c4cf550"
     },
     {
       "path": "SECURITY.md",
@@ -287,11 +277,6 @@
       "path": "acp-probe/mcp-probe-server.mjs",
       "mode": "100644",
       "blob": "ff305122587ef56847db3dd77190d5f1ffbe96cb"
-    },
-    {
-      "path": "docker-compose.yml",
-      "mode": "100644",
-      "blob": "1ae18a5cf2b1d2fffbc41a91e4f048532d7121ab"
     },
     {
       "path": "docs/ARCHITECTURE.md",
@@ -364,11 +349,6 @@
       "blob": "a47dae3223f735c91c0f39133b68f82663553c87"
     },
     {
-      "path": "docs/docker.md",
-      "mode": "100644",
-      "blob": "c5d1f798830eb3ba6d8d072d79fe2a33922a6c46"
-    },
-    {
       "path": "docs/engine-audit.md",
       "mode": "100644",
       "blob": "d4dcc810f331d2ec64464334bc09c7a21b168850"
@@ -411,12 +391,12 @@
     {
       "path": "frontend/package-lock.json",
       "mode": "100644",
-      "blob": "a33db11860452558807278d69d0bd57fefa974fb"
+      "blob": "97b3895bb19ff32e541089a98f37b7bb27eef19f"
     },
     {
       "path": "frontend/package.json",
       "mode": "100644",
-      "blob": "1f668548ff48adb8899b40501cf5bd66746f286e"
+      "blob": "81a61beea545cd259159584f42bafc678ceabb57"
     },
     {
       "path": "frontend/src/App.jsx",
@@ -981,7 +961,7 @@
     {
       "path": "package.json",
       "mode": "100644",
-      "blob": "7363af303a66e6cac8503b82bc83a9b9493b66af"
+      "blob": "b8660e17f9ed74eb6dfd7e68b54e377d6def94b0"
     },
     {
       "path": "scripts/a3-screenshot.py",
@@ -2301,7 +2281,7 @@
     {
       "path": "test/readme.test.mjs",
       "mode": "100644",
-      "blob": "3061fb0465809b0cdb812ca10687f81495764e5a"
+      "blob": "326b55ff95a64e8fb385150d26c1973146f4207a"
     },
     {
       "path": "test/render-lock.test.mjs",

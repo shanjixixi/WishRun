@@ -33,7 +33,7 @@ bash scripts/evidence.sh                    # 一键取证（默认写入独立�
 5. 改了 `evidence/` 或录制夹具的，运行 `node scripts/redact-evidence.mjs`（夹具用 `--dir test/fixtures/recorded`）确认 `unredacted: 0`。`evidence/` 只在开发仓里有，公开仓没有这个目录，跳过默认目录这一步。
 6. `git status` 里只出现这次改动应有的文件。
 
-向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-latest` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。另有独立的 Docker 构建与冒烟测试。
+向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-latest` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。
 
 ### 产物一致性校验（构建确定性）
 

@@ -102,17 +102,6 @@ To just try the UI, install the frontend dependencies and start with a temporary
 demo_home=$(mktemp -d) && INFINITE_CODE_HOME="$demo_home" node main.mjs --no-engine --data-dir "$demo_home/data"
 ```
 
-### Deploy with Docker
-
-With Docker and Compose installed, run these commands from the repository root to build and start WishRun.
-
-```bash
-docker compose up -d --build
-docker compose logs -f wishrun
-```
-
-Open `http://127.0.0.1:47100`. By default, only the host's loopback interface publishes the workbench port. A named volume mounts at `/data`. The image includes no engine CLIs, and login protection is off by default. The [Docker deployment guide](docs/docker.md) covers a temporary `--no-engine` demo, engine credentials, upgrades and backups.
-
 ### Run your first code card
 
 1. Install and sign in to the CLI of your choice by following the [engine guide](harnesses/README.md). Under "Agent team", choose an engine and a model for the Lead, the Developer and the Reviewer. The default engine is `hermes-acp`.
@@ -246,7 +235,6 @@ The existing [general rendering check](scripts/a3-screenshot.py) uses Python Pla
 | [harnesses/README.md](harnesses/README.md) | How engines plug in, sign-in, capabilities and timeouts |
 | [docs/engine-audit.md](docs/engine-audit.md) | Multi-engine tests, failure recovery and retest steps |
 | [docs/errors.md](docs/errors.md) | Registry of JSON-RPC and internal error codes |
-| [docs/docker.md](docs/docker.md) | Docker deployment, data volumes, engine setup, upgrades and backups |
 | [docs/local-launchd-ops.md](docs/local-launchd-ops.md) | macOS LaunchAgent residency, logs, self-check and shutdown |
 
 ### Historical archive

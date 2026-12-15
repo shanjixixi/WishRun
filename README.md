@@ -100,17 +100,6 @@ npm start
 demo_home=$(mktemp -d) && INFINITE_CODE_HOME="$demo_home" node main.mjs --no-engine --data-dir "$demo_home/data"
 ```
 
-### Docker 部署
-
-已安装 Docker 和 Compose 时，在仓库根目录运行以下命令即可构建并启动 WishRun。
-
-```bash
-docker compose up -d --build
-docker compose logs -f wishrun
-```
-
-打开 `http://127.0.0.1:47100`。默认仅向宿主机本地发布工作台，命名卷挂载到 `/data`。镜像不含引擎 CLI，登录保护默认关闭。详见 [Docker 部署指南](docs/docker.md)，包括 `--no-engine` 临时演示、引擎与凭据配置、升级和备份。
-
 ### 跑通第一张代码卡
 
 1. 按[引擎说明](harnesses/README.md)安装并登录所选 CLI。在「Agent 团队」为总管、主程和审查官选择引擎及模型。默认引擎为 `hermes-acp`。
@@ -244,7 +233,6 @@ node scripts/readme-shots.mjs
 | [harnesses/README.md](harnesses/README.md) | 引擎接入方式、登录、能力和超时 |
 | [docs/engine-audit.md](docs/engine-audit.md) | 多引擎实测、异常恢复与复测步骤 |
 | [docs/errors.md](docs/errors.md) | JSON-RPC 与内部错误码登记表 |
-| [docs/docker.md](docs/docker.md) | Docker 部署、数据卷、引擎配置、升级与备份 |
 | [docs/local-launchd-ops.md](docs/local-launchd-ops.md) | macOS LaunchAgent 常驻、日志、自检与停机 |
 
 ### 历史归档

@@ -7,6 +7,13 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-15
+
+### Removed
+
+- **#100 移除 Docker 部署方式**　容器隔离使 WishRun 无法直接使用宿主机已安装的引擎 CLI，难以做到开箱即用。
+  删除 `Dockerfile`、`.dockerignore`、`docker-compose.yml`、`docs/docker.md` 和 CI 的 `docker` 作业。本机安装仍需 Node.js ≥ 22.13、npm 和 Git。
+
 ## [0.2.3] - 2026-12-15
 
 ### Added
@@ -236,7 +243,8 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.4
 [0.2.3]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.3
 [0.2.2]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.2
 [0.2.1]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.1

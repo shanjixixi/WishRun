@@ -61,7 +61,7 @@ test('README 功能全景表保留必备功能行及用法和链接', () => {
 test('CHANGELOG 保留近期必备任务编号的独立条目', () => {
   const changelog = readFileSync(new URL('CHANGELOG.md', source), 'utf8')
   const entries = new Set([...changelog.matchAll(/^- \*\*#(\d+) +[^\n*]+\*\*/gm)].map(match => Number(match[1])))
-  for (const id of [36, 37, 41, 43, 44, 45, 46, 47, 48, 49, 50, 96, 97]) {
+  for (const id of [36, 37, 41, 43, 44, 45, 46, 47, 48, 49, 50, 96, 97, 100]) {
     assert.ok(entries.has(id), 'CHANGELOG 缺少任务条目 #' + id)
   }
 })
@@ -105,7 +105,7 @@ test('README 事实核对清单的本地证据文件与引用行存在', () => {
 test('README 文档索引包含全部必备文档', () => {
   const required = [
     'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'harnesses/README.md',
-    'docs/ARCHITECTURE.md', 'docs/errors.md', 'docs/engine-audit.md', 'docs/docker.md', 'docs/local-launchd-ops.md', 'docs/readme-fact-check.md',
+    'docs/ARCHITECTURE.md', 'docs/errors.md', 'docs/engine-audit.md', 'docs/local-launchd-ops.md', 'docs/readme-fact-check.md',
   ]
   const index = sections.get('文档索引')
   assert.ok(index, 'README 缺少文档索引')
@@ -199,17 +199,26 @@ test('双语 README、贡献指南和已知限制明确 Windows 仅尽力支持�
   }
 })
 
-for (const [file, quickStart, title] of [
-  ['README.md', sections.get('快速开始'), 'Docker 部署'],
-  ['README.en.md', enSections.get('Quick start'), 'Deploy with Docker'],
+for (const [file, text, quickStart] of [
+  ['README.md', readme, sections.get('快速开始')],
+  ['README.en.md', readmeEn, enSections.get('Quick start')],
 ]) {
-  test(`${file} 快速开始中的 Docker 小节包含部署指南和启动命令`, () => {
-    const docker = quickStart?.split(/^### /m).find(part => part.startsWith(title + '\n'))
-    assert.ok(docker, '缺少小节 ' + title)
-    assert.match(docker, /\[[^\]\n]+\]\(docs\/docker\.md\)/, 'Docker 小节缺少部署指南链接')
-    assert.match(docker, /^docker compose up -d --build$/m, 'Docker 小节缺少构建启动命令')
+  test(`${file} 快速开始保留本机安装步骤，全文无 Docker 部署入口`, () => {
+    assert.match(quickStart, /^npm ci --prefix frontend$/m)
+    assert.match(quickStart, /^npm run init$/m)
+    assert.match(quickStart, /^npm start$/m)
+    assert.doesNotMatch(text, /docker/i)
   })
 }
+
+test('不再提供 Docker 部署文件、CI 作业及贡献指南入口', () => {
+  for (const path of ['Dockerfile', '.dockerignore', 'docker-compose.yml', 'docs/docker.md']) {
+    assert.equal(existsSync(new URL(path, source)), false, path)
+  }
+  for (const file of ['.github/workflows/ci.yml', 'CONTRIBUTING.md']) {
+    assert.doesNotMatch(readFileSync(new URL(file, source), 'utf8'), /docker/i, file)
+  }
+})
 
 test('README.en.md 章节与中文版一一对应', () => {
   const titles = text => [...text.matchAll(/^(#{2,3}) (.+)$/gm)].map(([, level]) => level)
@@ -246,7 +255,7 @@ test('README.en.md 本地链接、图片路径和锚点可达', () => {
 test('README.en.md 文档索引包含全部必备文档，且与中文版链接集合相同', () => {
   const required = [
     'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'harnesses/README.md',
-    'docs/ARCHITECTURE.md', 'docs/errors.md', 'docs/engine-audit.md', 'docs/docker.md', 'docs/local-launchd-ops.md', 'docs/readme-fact-check.md',
+    'docs/ARCHITECTURE.md', 'docs/errors.md', 'docs/engine-audit.md', 'docs/local-launchd-ops.md', 'docs/readme-fact-check.md',
   ]
   const linksOf = body => new Set([...body.matchAll(/\[[^\]\n]+\]\(([^)]+)\)/g)].map(match => match[1]))
   const index = enSections.get('Documentation index')
