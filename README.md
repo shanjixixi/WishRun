@@ -80,9 +80,11 @@ WishRun 是**本机单用户、多 Agent 自主编码工作台**。你在话题�
 
 准备 **Node.js ≥ 22.13**、npm 和 Git。后端仅使用 Node.js 内置模块与 Git CLI。前端依赖单独安装在 `frontend/`，根目录无需 `npm install`。
 
-macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。Linux 由 `ubuntu-latest` CI 验证。Windows 已加入兼容处理和 `windows-latest` CI，验证结果以对应提交的工作流为准。
+macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-latest`）上运行。
 
-Windows 安装前端依赖后，可在 PowerShell 中运行 `npm run init`，再用 `node main.mjs` 或 `npm start` 启动。引擎 CLI 本身须支持 Windows。`scripts/*.sh` 和下方 Bash 临时目录示例需用 Git Bash 或 WSL，项目未提供 Windows 常驻服务指南。
+**Windows 支持不完善（best-effort）。** WishRun 保留现有兼容代码，CI 不再验证 Windows。
+
+在 Windows 上安装前端依赖后，可在 PowerShell 中运行 `npm run init`，再用 `node main.mjs` 或 `npm start` 启动。引擎 CLI 本身须支持 Windows。`scripts/*.sh` 和下方 Bash 临时目录示例需用 Git Bash 或 WSL，项目未提供 Windows 常驻服务指南。
 
 ```bash
 npm ci --prefix frontend

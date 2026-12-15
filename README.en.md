@@ -82,7 +82,9 @@ Click the model name in the Lead's input box to search models or filter by provi
 
 You need **Node.js ≥ 22.13**, npm and Git. The backend uses only Node.js built-in modules and the Git CLI. Frontend dependencies are installed separately in `frontend/`; the repository root needs no `npm install`.
 
-macOS is the primary development platform. The `launchd` service guide applies only to macOS. CI tests Linux on `ubuntu-latest`. Windows compatibility changes include a `windows-latest` CI job. Check the workflow for the commit you use to see its results.
+macOS is the primary development platform. The `launchd` service guide applies only to macOS. CI runs only on Linux (`ubuntu-latest`).
+
+**Windows support is best-effort.** WishRun retains its Windows compatibility code. CI no longer tests Windows.
 
 On Windows, after installing frontend dependencies, run `npm run init` in PowerShell and start WishRun with `node main.mjs` or `npm start`. The engine CLI must itself support Windows. Use Git Bash or WSL for `scripts/*.sh` and the temporary directory example below. There is no Windows service setup guide.
 

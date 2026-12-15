@@ -5,7 +5,8 @@
 - Node **≥ 22.13.0**（`node:sqlite` 免 flag 的起点）。仓库根的 `.nvmrc` 写的是 `22`，`nvm use` 即可。
 - 后端零 npm 运行依赖：根仓库不需要 `npm install`。前端构建依赖隔离在 `frontend/`，克隆后执行一次 `npm ci --prefix frontend`。
 - `web/dist/` 是构建产物，**不入库**（`.gitignore`）。首次启动自动构建；改前端源码后重启即自动重建（也可手动 `npm run build:web`）。
-- macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。Linux 使用 Ubuntu CI 验证。Windows 已加入兼容处理和 Windows CI，验证状态以各提交的 CI 结果为准。
+- macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-latest`）上运行。
+- **Windows 支持不完善（best-effort）。** WishRun 保留现有兼容代码，CI 不再验证 Windows。
 - Windows 安装前端依赖后可在 PowerShell 运行 `npm run init`，再运行 `node main.mjs` 或 `npm start`。项目没有内置的 Windows 常驻服务指南。`scripts/*.sh` 需要 Git Bash 或 WSL。
 - 选择本身支持 Windows 的引擎 CLI。标准 npm Node 入口直接传递参数。普通 `.cmd`、`.bat` 遇到复杂引号、换行或命令控制符会拒绝启动，此时请使用原生 `.exe` 或 Node.js 入口。
 - macOS 上没有 `/usr/bin/sh`，脚本和 hook 里写 `/bin/sh` 或 `bash`。
@@ -32,7 +33,7 @@ bash scripts/evidence.sh                    # 一键取证（默认写入独立�
 5. 改了 `evidence/` 或录制夹具的，运行 `node scripts/redact-evidence.mjs`（夹具用 `--dir test/fixtures/recorded`）确认 `unredacted: 0`。`evidence/` 只在开发仓里有，公开仓没有这个目录，跳过默认目录这一步。
 6. `git status` 里只出现这次改动应有的文件。
 
-CI（`.github/workflows/ci.yml`）在 push / PR 到 `main` 时，在 `ubuntu-latest` 上使用 Node 22.13 和最新 22.x，在 `windows-latest` 上使用最新 22.x。每组都运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。
+向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-latest` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。另有独立的 Docker 构建与冒烟测试。
 
 ### 产物一致性校验（构建确定性）
 

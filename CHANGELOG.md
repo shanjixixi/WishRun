@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-15
+
+### Added
+
+- **#96 新增 `.coderabbit.yaml`**　CodeRabbit 忽略 Dependabot 和仓库所有者的 PR，仅自动审查外部贡献者的非草稿 PR。
+  关闭审查摘要（summary）和文件变更摘要，默认折叠 walkthrough。
+
+### Changed
+
+- **#97 移除 Windows CI**　Windows runner 与其他平台的差异导致 CI 长期不稳定。开发和验证聚焦 macOS 与 Linux，CI 仅在 `ubuntu-latest` 上运行。
+  文档明确说明 Windows 支持不完善（best-effort），现有兼容代码保留。
+
 ## [0.2.2] - 2026-12-15
 
 ### Fixed
@@ -224,7 +236,8 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.3
 [0.2.2]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.2
 [0.2.1]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.1
 [0.2.0]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.0

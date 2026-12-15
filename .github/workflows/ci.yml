@@ -17,24 +17,14 @@ jobs:
   test:
     name: test (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    # Run 49466261079 reached test 1089/1200 after 13m45s on Windows.
-    # Allow for the remaining 111 top-level tests (including four renders) and runner variance.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # 22.13 = engines floor (first release with unflagged node:sqlite); 22 = latest 22.x
         os: [ubuntu-latest]
         node: ['22.13', '22']
-        include:
-          - os: windows-latest
-            node: '22'
     steps:
-      # Match repository line endings for source/fixture checks and for the suite's temporary Git repos.
-      - name: Keep LF on Windows
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4

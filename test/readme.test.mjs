@@ -61,7 +61,7 @@ test('README 功能全景表保留必备功能行及用法和链接', () => {
 test('CHANGELOG 保留近期必备任务编号的独立条目', () => {
   const changelog = readFileSync(new URL('CHANGELOG.md', source), 'utf8')
   const entries = new Set([...changelog.matchAll(/^- \*\*#(\d+) +[^\n*]+\*\*/gm)].map(match => Number(match[1])))
-  for (const id of [36, 37, 41, 43, 44, 45, 46, 47, 48, 49, 50]) {
+  for (const id of [36, 37, 41, 43, 44, 45, 46, 47, 48, 49, 50, 96, 97]) {
     assert.ok(entries.has(id), 'CHANGELOG 缺少任务条目 #' + id)
   }
 })
@@ -188,6 +188,15 @@ test('README.md 与 README.en.md 顶部互相链接语言切换', () => {
   const head = text => text.split('\n').slice(0, 4).join('\n')
   assert.match(head(readme), /简体中文 \| \[English\]\(README\.en\.md\)/)
   assert.match(head(readmeEn), /English \| \[简体中文\]\(README\.md\)/)
+})
+
+test('双语 README、贡献指南和已知限制明确 Windows 仅尽力支持且不再由 CI 验证', () => {
+  for (const file of ['README.md', 'README.en.md', 'CONTRIBUTING.md', 'docs/known-limitations.md']) {
+    const text = readFileSync(new URL(file, source), 'utf8')
+    assert.match(text, /Windows[^\n]*best-effort/i, file)
+    assert.match(text, /CI (?:不再验证|no longer tests) Windows/, file)
+    assert.doesNotMatch(text, /windows-latest/i, file)
+  }
 })
 
 for (const [file, quickStart, title] of [
