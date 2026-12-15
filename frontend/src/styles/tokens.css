@@ -1,0 +1,754 @@
+/* WishRun
+ * 月青是初始配色。星岚保留为基础变量，素笺、玄墨、雾松和月青只替换颜色。
+ * 每组都支持亮暗模式，头像和语义色共用，文字与交互对比度由测试覆盖。
+ */
+
+/* 星岚 · Radix Colors Slate × Iris — light (base palette `iris`) */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* --- Core Surfaces (Airy Slate-1 pane over quiet Slate-3 chrome/board) --- */
+  --surface-base: #fcfcfd;
+  --surface-canvas: #f0f0f3;
+  --surface-panel: #f0f0f3;
+  --surface-raised: #fcfcfd;
+  --surface-row: #e8e8ec;
+  --surface-control: #e8e8ec;
+  --surface-control-hover: #e0e1e6;
+  --surface-code: #f0f0f3;
+  --surface-header-band: #f9f9fb;
+
+  /* --- Restrained Brand Accent (Iris 9/10/11 + soft Iris-3 wash) --- */
+  --accent-block: #5b5bd6;
+  --accent-block-hover: #5151cd;
+  --accent-block-active: #272962;
+  --accent-block-deep: #5753c6;
+  --accent-soft: #f0f1fe;
+  --accent-inset: rgba(28, 32, 36, 0.08);
+  --accent-border: #b8baf8;
+
+  /* --- Typography Ink (Radix Slate 12 / 11, zero pure black) --- */
+  --text-primary: #1c2024;
+  --text-heading: #1c2024;
+  --text-accent: #5753c6;
+  --text-accent-large: #5753c6;
+  --text-secondary: #60646c;
+  --text-muted: #60646c;
+  --text-on-accent: #fcfcfd;
+  --text-on-danger: #fcfcfd;
+
+  /* --- Translucent Hairline Borders (Slate-12 RGB) --- */
+  --border-subtle: rgba(28, 32, 36, 0.08);
+  --border-default: rgba(28, 32, 36, 0.14);
+  --border-strong: rgba(28, 32, 36, 0.24);
+  --border-empty: rgba(28, 32, 36, 0.19);
+
+  /* --- Actions (Neutral ink CTA decoupled from chromatic brand tint) --- */
+  --action-primary: #1c2024;
+  --action-primary-hover: #2e3135;
+  --action-primary-text: #fcfcfd;
+  --action-secondary: #f0f0f3;
+  --action-secondary-hover: #e8e8ec;
+
+  /* --- Semantic Status (Consistent across palettes, all >= 5.2:1) --- */
+  --status-current: #5753c6;
+  --status-current-bg: #f0f1fe;
+  --status-current-border: #b8baf8;
+
+  --status-todo: #60646c;
+  --status-todo-bg: #f0f0f3;
+  --status-todo-border: #d9d9e0;
+
+  --status-info: #0d4a7a;
+  --status-info-bg: #e6f4fe;
+  --status-info-border: #96c7f2;
+
+  --status-warn: #6e4500;
+  --status-warn-bg: #fff4d6;
+  --status-warn-border: #e7c268;
+
+  --status-danger: #9e1f24;
+  --status-danger-bg: #feebec;
+  --status-danger-border: #eb8e90;
+  --status-danger-solid: #b42329;
+  --status-danger-solid-hover: #8f1b20;
+
+  /* --- Code Diff Tokens --- */
+  --diff-add-bg: #e6f6eb;
+  --diff-add-text: #193b2d;
+  --diff-del-bg: #feebec;
+  --diff-del-text: #8c1d22;
+  --diff-hunk-bg: #e6f4fe;
+  --diff-hunk-text: #0d4a7a;
+
+  /* --- Illustration & BrandMark Palette --- */
+  --illust-leaf: #5b5bd6;
+  --illust-deep: #5753c6;
+  --illust-cream: #fcfcfd;
+  --illust-ink: #1c2024;
+  --illust-tint: #f0f1fe;
+  --brand-ink: var(--illust-cream);
+  /* Orbital Saturn (星环母星) brand mark, hero planet shading & subtle ambient Chief aurora */
+  --brand-plate: var(--illust-tint);
+  --brand-core: var(--illust-deep);
+  --brand-core-halo: color-mix(in srgb, var(--brand-core) 16%, transparent);
+  --brand-ring: color-mix(in srgb, var(--illust-ink) 32%, transparent);
+  --brand-planet-dark: var(--illust-ink);
+  --brand-planet-lit: color-mix(in srgb, var(--illust-leaf) 68%, var(--illust-cream));
+  --brand-planet-mid: color-mix(in srgb, var(--illust-ink) 68%, var(--brand-planet-lit));
+  --brand-planet-spec: var(--illust-cream);
+  --aurora-a: color-mix(in srgb, var(--illust-leaf) 10%, transparent);
+  --aurora-b: color-mix(in srgb, var(--illust-deep) 7%, transparent);
+  --aurora-wait: color-mix(in srgb, var(--status-warn) 14%, transparent);
+
+  /* --- Notion-Style Deterministic Agent Avatar Palette (Light, Identity — unchanged across palettes) --- */
+  --avatar-ink: #16261A;
+  --avatar-paper: #FFFDF3;
+  --avatar-hair: #1A2C1E;
+  --avatar-ring: rgba(22, 38, 26, 0.20);
+  --avatar-cheek: rgba(196, 108, 86, 0.26);
+  --avatar-mouth-fill: #d48472;
+  --avatar-bg-0: #dcefd6;
+  --avatar-bg-1: #f3e7c9;
+  --avatar-bg-2: #d8ecea;
+  --avatar-bg-3: #e6e2f2;
+  --avatar-bg-4: #f3dfd6;
+  --avatar-bg-5: #e3ebc9;
+  --avatar-bg-6: #dce7f2;
+  --avatar-bg-7: #efe8d6;
+  --avatar-shirt-0: #5b5bd6;
+  --avatar-shirt-1: #208368;
+  --avatar-shirt-2: #815e46;
+  --avatar-shirt-3: #c9a45e;
+  --avatar-shirt-4: #4a7d79;
+  --avatar-shirt-5: #645e84;
+
+  /* --- Whisper Elevation (Soft layered neutral depth, never heavy) --- */
+  --shadow-floating: 0 1px 2px rgba(24, 24, 27, 0.05), 0 10px 28px rgba(24, 24, 27, 0.09);
+  --shadow-control: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.04), 0 2px 6px rgba(24, 24, 27, 0.03);
+  --shadow-primary-button: 0 1px 2px rgba(24, 24, 27, 0.18), 0 3px 10px rgba(24, 24, 27, 0.08);
+  --shadow-modal: 0 20px 56px rgba(24, 24, 27, 0.16), 0 2px 8px rgba(24, 24, 27, 0.06);
+  --scrim: rgba(28, 32, 36, 0.42);
+  --focus-ring: 0 0 0 3px rgba(91, 91, 214, 0.28);
+
+  /* --- Typography (System Stacks Only, Zero External CDN) --- */
+  --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-serif: "Source Serif 4", "Newsreader", "Lora", "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, "Times New Roman", serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* --- Type Scale (the legacy plugin four steps: 12 / 13 / 15 / 20px) --- */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 15px;
+  --fs-lg: 20px;
+
+  /* --- Spacing Scale (4/8 Grid) --- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* --- Radius Hierarchy --- */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  /* --- Layout Dimensions (#38 Sidebar mirrors the legacy plugin) --- */
+  --sidebar-w: 252px;
+  --sidebar-rail-w: 68px;
+  --sidebar-pad-left: 16px;
+  --sidebar-row-pad: 10px;
+  --sidebar-row-h: 32px;
+  --guide-card-width: 416px;
+  --topbar-height: 52px;
+
+  /* --- Motion --- */
+  --motion-fast: 140ms;
+  --motion-normal: 200ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* --- Semantic Aliases (--ic-*) for Component Compatibility --- */
+  --ic-bg: var(--surface-base);
+  --ic-surface: var(--surface-raised);
+  --ic-surface-2: var(--surface-row);
+  --ic-surface-3: var(--surface-control-hover);
+  --ic-surface-hover: var(--surface-control-hover);
+  --ic-border: var(--border-default);
+  --ic-border-strong: var(--border-strong);
+  --ic-text: var(--text-primary);
+  --ic-text-secondary: var(--text-secondary);
+  --ic-text-muted: var(--text-muted);
+  --ic-accent: var(--text-accent);
+  --ic-accent-solid: var(--accent-block);
+  --ic-accent-solid-hover: var(--accent-block-hover);
+  --ic-accent-soft: var(--accent-soft);
+  --ic-accent-border: var(--accent-border);
+  --ic-on-solid: var(--text-on-accent);
+  --ic-success: var(--status-current);
+  --ic-success-soft: var(--status-current-bg);
+  --ic-success-border: var(--status-current-border);
+  --ic-warn: var(--status-warn);
+  --ic-warn-soft: var(--status-warn-bg);
+  --ic-warn-border: var(--status-warn-border);
+  --ic-danger: var(--status-danger);
+  --ic-danger-solid: var(--status-danger-solid);
+  --ic-danger-solid-hover: var(--status-danger-solid-hover);
+  --ic-danger-soft: var(--status-danger-bg);
+  --ic-danger-border: var(--status-danger-border);
+  --ic-info: var(--status-info);
+  --ic-info-soft: var(--status-info-bg);
+  --ic-scrim: var(--scrim);
+  --ic-code-bg: var(--surface-code);
+  --ic-diff-add-bg: var(--diff-add-bg);
+  --ic-diff-add-text: var(--diff-add-text);
+  --ic-diff-del-bg: var(--diff-del-bg);
+  --ic-diff-del-text: var(--diff-del-text);
+  --ic-diff-hunk-bg: var(--diff-hunk-bg);
+  --ic-diff-hunk-text: var(--diff-hunk-text);
+  --ic-shadow-sm: var(--shadow-control);
+  --ic-shadow-md: var(--shadow-floating);
+  --ic-shadow-modal: var(--shadow-modal);
+  --ic-focus-ring: var(--focus-ring);
+  --ic-font: var(--font-sans);
+  --ic-serif: var(--font-serif);
+  --ic-mono: var(--font-mono);
+}
+
+/* 星岚 · Radix Colors Slate × Iris — dark (base palette `iris`) */
+:root[data-theme="dark"],
+:root.dark {
+  color-scheme: dark;
+
+  /* --- Core Dark Obsidian Surfaces (lifted by luminance, zero heavy gray outlines) --- */
+  --surface-base: #111113;
+  --surface-canvas: #111113;
+  --surface-panel: #18191b;
+  --surface-raised: #18191b;
+  --surface-row: #212225;
+  --surface-control: #212225;
+  --surface-control-hover: #272a2d;
+  --surface-code: #18191b;
+  --surface-header-band: #18191b;
+
+  /* --- Dark Restrained Brand Accent --- */
+  --accent-block: #5b5bd6;
+  --accent-block-hover: #5958b1;
+  --accent-block-active: #4a4a95;
+  --accent-block-deep: #b1a9ff;
+  --accent-soft: #202248;
+  --accent-inset: rgba(237, 238, 240, 0.08);
+  --accent-border: #4a4a95;
+
+  /* --- Dark Typography (Radix Slate Dark 12 / 11, zero pure white) --- */
+  --text-primary: #edeef0;
+  --text-heading: #edeef0;
+  --text-accent: #b1a9ff;
+  --text-accent-large: #b1a9ff;
+  --text-secondary: #b0b4ba;
+  --text-muted: #b0b4ba;
+  --text-on-accent: #fcfcfd;
+  --text-on-danger: #fcfcfd;
+
+  /* --- Translucent Hairline Borders (Slate-Dark-12 RGB) --- */
+  --border-subtle: rgba(237, 238, 240, 0.08);
+  --border-default: rgba(237, 238, 240, 0.14);
+  --border-strong: rgba(237, 238, 240, 0.24);
+  --border-empty: rgba(237, 238, 240, 0.20);
+
+  /* --- Dark Actions (Crisp alabaster ink primary CTA) --- */
+  --action-primary: #edeef0;
+  --action-primary-hover: #fcfcfd;
+  --action-primary-text: #111113;
+  --action-secondary: #212225;
+  --action-secondary-hover: #272a2d;
+
+  /* --- Dark Semantic Status (All >= 5.5:1) --- */
+  --status-current: #b1a9ff;
+  --status-current-bg: #202248;
+  --status-current-border: #4a4a95;
+
+  --status-todo: #b0b4ba;
+  --status-todo-bg: #18191b;
+  --status-todo-border: #363a3f;
+
+  --status-info: #8cc8ff;
+  --status-info-bg: rgba(13, 116, 206, 0.18);
+  --status-info-border: rgba(140, 200, 255, 0.34);
+
+  --status-warn: #f4cf7a;
+  --status-warn-bg: rgba(244, 207, 122, 0.14);
+  --status-warn-border: rgba(244, 207, 122, 0.34);
+
+  --status-danger: #ffa3a0;
+  --status-danger-bg: rgba(229, 72, 77, 0.17);
+  --status-danger-border: rgba(255, 163, 160, 0.36);
+  --status-danger-solid: #b82d32;
+  --status-danger-solid-hover: #992327;
+
+  /* --- Dark Code Diff --- */
+  --diff-add-bg: rgba(48, 164, 108, 0.16);
+  --diff-add-text: #8ce5b4;
+  --diff-del-bg: rgba(229, 72, 77, 0.17);
+  --diff-del-text: #ffa8a5;
+  --diff-hunk-bg: rgba(13, 116, 206, 0.16);
+  --diff-hunk-text: #93ccff;
+
+  /* --- Dark Illustration & BrandMark Palette --- */
+  --illust-leaf: #5b5bd6;
+  --illust-deep: #b1a9ff;
+  --illust-cream: #111113;
+  --illust-ink: #edeef0;
+  --illust-tint: #202248;
+  --brand-ink: #edeef0;
+  --brand-plate: var(--illust-tint);
+  --brand-core: var(--text-accent);
+  --brand-core-halo: color-mix(in srgb, var(--brand-core) 20%, transparent);
+  --brand-ring: color-mix(in srgb, var(--illust-ink) 34%, transparent);
+  --brand-planet-dark: color-mix(in srgb, var(--surface-base) 90%, var(--illust-tint));
+  --brand-planet-mid: color-mix(in srgb, var(--illust-tint) 76%, var(--illust-leaf));
+  --brand-planet-lit: color-mix(in srgb, var(--illust-leaf) 68%, var(--brand-core));
+  --brand-planet-spec: var(--illust-ink);
+  --aurora-a: color-mix(in srgb, var(--illust-leaf) 14%, transparent);
+  --aurora-b: color-mix(in srgb, var(--illust-deep) 14%, transparent);
+  --aurora-wait: color-mix(in srgb, var(--status-warn) 16%, transparent);
+
+  /* --- Notion-Style Deterministic Agent Avatar Palette (Dark, Crisp Contrast) --- */
+  --avatar-ink: #111A13;
+  --avatar-paper: #EDF3DC;
+  --avatar-hair: #162319;
+  --avatar-ring: rgba(243, 248, 224, 0.42);
+  --avatar-cheek: rgba(214, 120, 96, 0.28);
+  --avatar-mouth-fill: #c97665;
+  --avatar-bg-0: #6e9572;
+  --avatar-bg-1: #9c8655;
+  --avatar-bg-2: #5f8f8c;
+  --avatar-bg-3: #7f799f;
+  --avatar-bg-4: #a37466;
+  --avatar-bg-5: #809455;
+  --avatar-bg-6: #6b88a3;
+  --avatar-bg-7: #8f876d;
+  --avatar-shirt-0: #5b5bd6;
+  --avatar-shirt-1: #29a383;
+  --avatar-shirt-2: #b88c67;
+  --avatar-shirt-3: #cca562;
+  --avatar-shirt-4: #568f8a;
+  --avatar-shirt-5: #7a749e;
+
+  /* --- Dark Elevation (Subtle lift without pure black rgb(0,0,0)) --- */
+  --shadow-floating: 0 2px 8px rgba(9, 9, 11, 0.42), 0 14px 36px rgba(9, 9, 11, 0.56);
+  --shadow-control: 0 1px 2px rgba(9, 9, 11, 0.28);
+  --shadow-card: 0 1px 3px rgba(9, 9, 11, 0.26);
+  --shadow-primary-button: 0 1px 2px rgba(9, 9, 11, 0.42), 0 4px 12px rgba(9, 9, 11, 0.32);
+  --shadow-modal: 0 26px 64px rgba(9, 9, 11, 0.68), 0 0 0 1px rgba(237, 238, 240, 0.08);
+  --scrim: rgba(17, 17, 19, 0.68);
+  --focus-ring: 0 0 0 3px rgba(177, 169, 255, 0.34);
+}
+
+/* Radix Colors 3.0 / Tailwind CSS 3.4.17 palette overrides. */
+
+/* 素笺 · Radix Colors Sand (neutral) × Brown (accent) — light */
+:root[data-palette="clay"] {
+  --surface-base: #fdfdfc;
+  --surface-canvas: #f1f0ef;
+  --surface-panel: #f1f0ef;
+  --surface-raised: #fdfdfc;
+  --surface-row: #e9e8e6;
+  --surface-control: #e9e8e6;
+  --surface-control-hover: #e2e1de;
+  --surface-code: #f1f0ef;
+  --surface-header-band: #f9f9f8;
+  --accent-block: #815e46;
+  --accent-block-hover: #3e332e;
+  --accent-block-active: #3e332e;
+  --accent-block-deep: #815e46;
+  --accent-soft: #f6eee7;
+  --accent-inset: rgba(33, 32, 28, 0.08);
+  --accent-border: #dcbc9f;
+  --text-primary: #21201c;
+  --text-heading: #21201c;
+  --text-accent: #815e46;
+  --text-accent-large: #815e46;
+  --text-secondary: #63635e;
+  --text-muted: #63635e;
+  --text-on-accent: #fdfdfc;
+  --border-subtle: rgba(33, 32, 28, 0.08);
+  --border-default: rgba(33, 32, 28, 0.14);
+  --border-strong: rgba(33, 32, 28, 0.24);
+  --border-empty: rgba(33, 32, 28, 0.19);
+  --action-primary: #21201c;
+  --action-primary-hover: #31312e;
+  --action-primary-text: #fdfdfc;
+  --action-secondary: #f1f0ef;
+  --action-secondary-hover: #e9e8e6;
+  --status-current: #815e46;
+  --status-current-bg: #f6eee7;
+  --status-current-border: #dcbc9f;
+  --status-todo: #63635e;
+  --status-todo-bg: #f1f0ef;
+  --status-todo-border: #dad9d6;
+  --illust-leaf: #815e46;
+  --illust-deep: #815e46;
+  --illust-cream: #fdfdfc;
+  --illust-ink: #21201c;
+  --illust-tint: #f6eee7;
+  --scrim: rgba(33, 32, 28, 0.42);
+  --focus-ring: 0 0 0 3px rgba(129, 94, 70, 0.28);
+}
+
+/* 素笺 · Radix Colors Sand (neutral) × Brown (accent) — dark */
+:root[data-palette="clay"][data-theme="dark"],
+:root[data-palette="clay"].dark {
+  --surface-base: #111110;
+  --surface-canvas: #111110;
+  --surface-panel: #191918;
+  --surface-raised: #191918;
+  --surface-row: #222221;
+  --surface-control: #222221;
+  --surface-control-hover: #2a2a28;
+  --surface-code: #191918;
+  --surface-header-band: #191918;
+  --accent-block: #b88c67;
+  --accent-block-hover: #dbb594;
+  --accent-block-active: #f2e1ca;
+  --accent-block-deep: #dbb594;
+  --accent-soft: #28211d;
+  --accent-inset: rgba(238, 238, 236, 0.08);
+  --accent-border: #614a39;
+  --text-primary: #eeeeec;
+  --text-heading: #eeeeec;
+  --text-accent: #dbb594;
+  --text-accent-large: #dbb594;
+  --text-secondary: #b5b3ad;
+  --text-muted: #b5b3ad;
+  --text-on-accent: #111110;
+  --border-subtle: rgba(238, 238, 236, 0.08);
+  --border-default: rgba(238, 238, 236, 0.14);
+  --border-strong: rgba(238, 238, 236, 0.24);
+  --border-empty: rgba(238, 238, 236, 0.20);
+  --action-primary: #eeeeec;
+  --action-primary-hover: #fdfdfc;
+  --action-primary-text: #111110;
+  --action-secondary: #222221;
+  --action-secondary-hover: #2a2a28;
+  --status-current: #dbb594;
+  --status-current-bg: #28211d;
+  --status-current-border: #614a39;
+  --status-todo: #b5b3ad;
+  --status-todo-bg: #191918;
+  --status-todo-border: #3b3a37;
+  --illust-leaf: #b88c67;
+  --illust-deep: #dbb594;
+  --illust-cream: #111110;
+  --illust-ink: #eeeeec;
+  --illust-tint: #28211d;
+  --scrim: rgba(17, 17, 16, 0.68);
+  --focus-ring: 0 0 0 3px rgba(219, 181, 148, 0.34);
+}
+
+/* 玄墨 · Tailwind CSS Zinc 单色 — light */
+:root[data-palette="graphite"] {
+  --surface-base: #fafafa;
+  --surface-canvas: #f4f4f5;
+  --surface-panel: #f4f4f5;
+  --surface-raised: #fafafa;
+  --surface-row: #e4e4e7;
+  --surface-control: #e4e4e7;
+  --surface-control-hover: #d4d4d8;
+  --surface-code: #f4f4f5;
+  --surface-header-band: #f4f4f5;
+  --accent-block: #18181b;
+  --accent-block-hover: #27272a;
+  --accent-block-active: #09090b;
+  --accent-block-deep: #18181b;
+  --accent-soft: #e4e4e7;
+  --accent-inset: rgba(24, 24, 27, 0.08);
+  --accent-border: #d4d4d8;
+  --text-primary: #18181b;
+  --text-heading: #18181b;
+  --text-accent: #18181b;
+  --text-accent-large: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #52525b;
+  --text-on-accent: #fafafa;
+  --border-subtle: rgba(24, 24, 27, 0.08);
+  --border-default: rgba(24, 24, 27, 0.14);
+  --border-strong: rgba(24, 24, 27, 0.24);
+  --border-empty: rgba(24, 24, 27, 0.19);
+  --action-primary: #18181b;
+  --action-primary-hover: #27272a;
+  --action-primary-text: #fafafa;
+  --action-secondary: #f4f4f5;
+  --action-secondary-hover: #e4e4e7;
+  --status-current: #18181b;
+  --status-current-bg: #e4e4e7;
+  --status-current-border: #d4d4d8;
+  --status-todo: #52525b;
+  --status-todo-bg: #f4f4f5;
+  --status-todo-border: #e4e4e7;
+  --illust-leaf: #18181b;
+  --illust-deep: #18181b;
+  --illust-cream: #fafafa;
+  --illust-ink: #18181b;
+  --illust-tint: #e4e4e7;
+  --scrim: rgba(9, 9, 11, 0.42);
+  --focus-ring: 0 0 0 3px rgba(24, 24, 27, 0.26);
+}
+
+/* 玄墨 · Tailwind CSS Zinc 单色 — dark */
+:root[data-palette="graphite"][data-theme="dark"],
+:root[data-palette="graphite"].dark {
+  --surface-base: #09090b;
+  --surface-canvas: #09090b;
+  --surface-panel: #18181b;
+  --surface-raised: #18181b;
+  --surface-row: #27272a;
+  --surface-control: #27272a;
+  --surface-control-hover: #3f3f46;
+  --surface-code: #18181b;
+  --surface-header-band: #18181b;
+  --accent-block: #fafafa;
+  --accent-block-hover: #f4f4f5;
+  --accent-block-active: #e4e4e7;
+  --accent-block-deep: #fafafa;
+  --accent-soft: #27272a;
+  --accent-inset: rgba(244, 244, 245, 0.08);
+  --accent-border: #3f3f46;
+  --text-primary: #f4f4f5;
+  --text-heading: #f4f4f5;
+  --text-accent: #fafafa;
+  --text-accent-large: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #a1a1aa;
+  --text-on-accent: #09090b;
+  --border-subtle: rgba(244, 244, 245, 0.08);
+  --border-default: rgba(244, 244, 245, 0.14);
+  --border-strong: rgba(244, 244, 245, 0.24);
+  --border-empty: rgba(244, 244, 245, 0.20);
+  --action-primary: #fafafa;
+  --action-primary-hover: #f4f4f5;
+  --action-primary-text: #09090b;
+  --action-secondary: #27272a;
+  --action-secondary-hover: #3f3f46;
+  --status-current: #fafafa;
+  --status-current-bg: #27272a;
+  --status-current-border: #3f3f46;
+  --status-todo: #a1a1aa;
+  --status-todo-bg: #18181b;
+  --status-todo-border: #27272a;
+  --illust-leaf: #fafafa;
+  --illust-deep: #fafafa;
+  --illust-cream: #09090b;
+  --illust-ink: #f4f4f5;
+  --illust-tint: #27272a;
+  --scrim: rgba(9, 9, 11, 0.68);
+  --focus-ring: 0 0 0 3px rgba(250, 250, 250, 0.32);
+}
+
+/* 雾松 · Radix Colors Sage (neutral) × Jade (accent) — light */
+:root[data-palette="pine"] {
+  --surface-base: #fbfdfc;
+  --surface-canvas: #eef1f0;
+  --surface-panel: #eef1f0;
+  --surface-raised: #fbfdfc;
+  --surface-row: #e6e9e8;
+  --surface-control: #e6e9e8;
+  --surface-control-hover: #dfe2e0;
+  --surface-code: #eef1f0;
+  --surface-header-band: #f7f9f8;
+  --accent-block: #208368;
+  --accent-block-hover: #1d3b31;
+  --accent-block-active: #1d3b31;
+  --accent-block-deep: #208368;
+  --accent-soft: #e6f7ed;
+  --accent-inset: rgba(26, 33, 30, 0.08);
+  --accent-border: #8bceb6;
+  --text-primary: #1a211e;
+  --text-heading: #1a211e;
+  --text-accent: #1d3b31;
+  --text-accent-large: #208368;
+  --text-secondary: #5f6563;
+  --text-muted: #5f6563;
+  --text-on-accent: #fbfdfc;
+  --border-subtle: rgba(26, 33, 30, 0.08);
+  --border-default: rgba(26, 33, 30, 0.14);
+  --border-strong: rgba(26, 33, 30, 0.24);
+  --border-empty: rgba(26, 33, 30, 0.19);
+  --action-primary: #1a211e;
+  --action-primary-hover: #2e3130;
+  --action-primary-text: #fbfdfc;
+  --action-secondary: #eef1f0;
+  --action-secondary-hover: #e6e9e8;
+  --status-current: #1d3b31;
+  --status-current-bg: #e6f7ed;
+  --status-current-border: #8bceb6;
+  --status-todo: #5f6563;
+  --status-todo-bg: #eef1f0;
+  --status-todo-border: #d7dad9;
+  --illust-leaf: #208368;
+  --illust-deep: #208368;
+  --illust-cream: #fbfdfc;
+  --illust-ink: #1a211e;
+  --illust-tint: #e6f7ed;
+  --scrim: rgba(26, 33, 30, 0.42);
+  --focus-ring: 0 0 0 3px rgba(32, 131, 104, 0.28);
+}
+
+/* 雾松 · Radix Colors Sage (neutral) × Jade (accent) — dark */
+:root[data-palette="pine"][data-theme="dark"],
+:root[data-palette="pine"].dark {
+  --surface-base: #101211;
+  --surface-canvas: #101211;
+  --surface-panel: #171918;
+  --surface-raised: #171918;
+  --surface-row: #202221;
+  --surface-control: #202221;
+  --surface-control-hover: #272a29;
+  --surface-code: #171918;
+  --surface-header-band: #171918;
+  --accent-block: #29a383;
+  --accent-block-hover: #1fd8a4;
+  --accent-block-active: #adf0d4;
+  --accent-block-deep: #1fd8a4;
+  --accent-soft: #0f2e22;
+  --accent-inset: rgba(236, 238, 237, 0.08);
+  --accent-border: #246854;
+  --text-primary: #eceeed;
+  --text-heading: #eceeed;
+  --text-accent: #1fd8a4;
+  --text-accent-large: #1fd8a4;
+  --text-secondary: #adb5b2;
+  --text-muted: #adb5b2;
+  --text-on-accent: #101211;
+  --border-subtle: rgba(236, 238, 237, 0.08);
+  --border-default: rgba(236, 238, 237, 0.14);
+  --border-strong: rgba(236, 238, 237, 0.24);
+  --border-empty: rgba(236, 238, 237, 0.20);
+  --action-primary: #eceeed;
+  --action-primary-hover: #fbfdfc;
+  --action-primary-text: #101211;
+  --action-secondary: #202221;
+  --action-secondary-hover: #272a29;
+  --status-current: #1fd8a4;
+  --status-current-bg: #0f2e22;
+  --status-current-border: #246854;
+  --status-todo: #adb5b2;
+  --status-todo-bg: #171918;
+  --status-todo-border: #373b39;
+  --illust-leaf: #29a383;
+  --illust-deep: #1fd8a4;
+  --illust-cream: #101211;
+  --illust-ink: #eceeed;
+  --illust-tint: #0f2e22;
+  --scrim: rgba(16, 18, 17, 0.68);
+  --focus-ring: 0 0 0 3px rgba(31, 216, 164, 0.32);
+}
+
+/* 月青 · 银白 — light */
+:root[data-palette="moon"] {
+  --surface-base: #f8fbfa;
+  --surface-canvas: #eef3f2;
+  --surface-panel: #edf3f1;
+  --surface-raised: #fefffe;
+  --surface-row: #e4edeb;
+  --surface-control: #e7efed;
+  --surface-control-hover: #d8e5e2;
+  --surface-code: #eaf1ef;
+  --surface-header-band: #f2f7f5;
+  --accent-block: #136f62;
+  --accent-block-hover: #0c5e53;
+  --accent-block-active: #104a43;
+  --accent-block-deep: #09675c;
+  --accent-soft: #d7eee7;
+  --accent-inset: rgba(23, 39, 37, 0.08);
+  --accent-border: #a3d1c4;
+  --text-primary: #172725;
+  --text-heading: #0f2321;
+  --text-accent: #0c6b60;
+  --text-accent-large: #0c6b60;
+  --text-secondary: #526462;
+  --text-muted: #596966;
+  --text-on-accent: #f5fffc;
+  --border-subtle: #dfe9e6;
+  --border-default: #d3e0dd;
+  --border-strong: #a3b8b3;
+  --border-empty: #bbcfc9;
+  --action-primary: #126d61;
+  --action-primary-hover: #0b5c52;
+  --action-primary-text: #f6fffd;
+  --action-secondary: #e8f0ee;
+  --action-secondary-hover: #d8e7e3;
+  --status-current: #0c6b60;
+  --status-current-bg: #d7eee7;
+  --status-current-border: #a3d1c4;
+  --status-todo: #526462;
+  --status-todo-bg: #e4edeb;
+  --status-todo-border: #d3e0dd;
+  --illust-leaf: #136f62;
+  --illust-deep: #0c6b60;
+  --illust-cream: #f8fbfa;
+  --illust-ink: #172725;
+  --illust-tint: #d7eee7;
+  --scrim: rgba(23, 39, 37, 0.42);
+  --focus-ring: 0 0 0 3px rgba(19, 111, 98, 0.28);
+}
+
+/* 月青 · 墨青 — dark */
+:root[data-palette="moon"][data-theme="dark"],
+:root[data-palette="moon"].dark {
+  --surface-base: #12181c;
+  --surface-canvas: #10161a;
+  --surface-panel: #0d1215;
+  --surface-raised: #1c252b;
+  --surface-row: #202b31;
+  --surface-control: #202a2f;
+  --surface-control-hover: #2a373d;
+  --surface-code: #0e1518;
+  --surface-header-band: #151d22;
+  --accent-block: #96decf;
+  --accent-block-hover: #ade8dc;
+  --accent-block-active: #73c6b7;
+  --accent-block-deep: #8dd7c8;
+  --accent-soft: #193835;
+  --accent-inset: rgba(150, 222, 207, 0.08);
+  --accent-border: #375e58;
+  --text-primary: #e8eeed;
+  --text-heading: #f1f6f5;
+  --text-accent: #96decf;
+  --text-accent-large: #96decf;
+  --text-secondary: #a6b5ba;
+  --text-muted: #9facb1;
+  --text-on-accent: #0a2b28;
+  --border-subtle: #253036;
+  --border-default: #2b373d;
+  --border-strong: #516068;
+  --border-empty: #39494c;
+  --action-primary: #96decf;
+  --action-primary-hover: #ade8dc;
+  --action-primary-text: #0a2b28;
+  --action-secondary: #202b31;
+  --action-secondary-hover: #2a373d;
+  --status-current: #96decf;
+  --status-current-bg: #193835;
+  --status-current-border: #375e58;
+  --status-todo: #a6b5ba;
+  --status-todo-bg: #202b31;
+  --status-todo-border: #2b373d;
+  --illust-leaf: #208577;
+  --illust-deep: #96decf;
+  --illust-cream: #12181c;
+  --illust-ink: #e8eeed;
+  --illust-tint: #193835;
+  --scrim: rgba(13, 18, 21, 0.68);
+  --focus-ring: 0 0 0 3px rgba(150, 222, 207, 0.34);
+}

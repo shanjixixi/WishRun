@@ -1,0 +1,212 @@
+# Changelog
+
+本文件记录 WishRun（原 Infinite-Code · 无限工作台）的所有显著变更。
+
+格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
+[语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-15
+
+### Changed
+
+- **#87 首次开源发布**　WishRun 采用 [Apache-2.0](LICENSE) 协议，公开仓库更名为 [WishRun](https://github.com/wuyangfan234/WishRun)。
+- **#81 主 Slogan 改为「念起，即行。」（Wish it. Run it.）**　界面 i18n `brand.slogan`、页面标题、README 与文档同步更新；
+  外部通知（Server酱 测试推送等）、诊断页品牌、`doctor`/`init`/迁移报告标题等面向用户的自称统一为 WishRun，标识符仍为 `infinite-code`。
+
+### Added
+
+- **#80 品牌更名为 WishRun（原 Infinite-Code · 无限工作台）**　README、docs 现役文档与本文件的对外品牌统一为 WishRun，
+  主 Slogan 与 #79 的界面文案一致（#81 起改为「念起，即行。」）。
+  包名、开发仓 slug、环境变量 `INFINITE_CODE_*` 与数据目录 `~/.infinite-code` 不变；`docs/archive/` 保留原文，仅在归档说明后注明品牌现名。
+
+- **#72 公开导出树**　`scripts/export-public-tree.mjs` 从一个提交导出公开树并写 `PUBLIC-TREE-MANIFEST.json`（逐文件 blob、排除规则计数、内容指纹），
+  `scripts/verify-public-tree.sh` 在临时单基线仓里按 CI 顺序跑构建、全量测试、gitleaks（含白名单金丝雀）、整树空白与隐私扫描。
+  新增 `.gitleaks.toml`（文件+取值双条件白名单）、Issue 模板（关空白 issue，安全问题指向私密报告）与 Dependabot。
+
+- **#50 仓库文档与界面演示**　[README](README.md) 补充产品定位、功能、品牌与文档索引。
+  [截图脚本](scripts/readme-shots.mjs)用临时内核和虚构项目复现明暗看板、卡片验收、Git 差异和模型选择器。
+- **#44 额度源自动检测**　添加监控源时可先检查本机 CLI 与凭据文件是否存在。检测不启动 CLI、不联网查询额度，
+  仍可手动配置来源。见检测与刷新验证。
+- **#43 看板概要浮层**　悬停、键盘聚焦或触屏操作可查看进度、泳道分布、近期完成和待决策等统计，
+  筛选后按当前范围计算。见交互记录。
+- **#37 外部通知**　飞书机器人与通用 Webhook 默认关闭，可选待决策、合入、失败和部署待放行事件。
+  两个通道独立排队，支持去重、静默、重试和看板深链。见[通知规则](docs/ARCHITECTURE.md#外部通知)。
+- **#36 共享知识库**　冷启动按全局、项目、角色加载已生效的记忆。Agent 可提交本项目经验，
+  总管可合并和归档，全局提议需审核。设置页支持精确去重、近似项提示和整理报告。见[记忆治理](src/core/memory-governance.mjs)。
+
+- **#59 规模与生命周期：** `get-state` 默认改为分页视图：话题按 `(pinned, updated_at, id)` Keyset 分页（默认 100），只有当前话题带
+  40 条消息窗口、其余话题只带最新 1 条；任务卡 = 全部未完成卡 + done/closed 卡按 `(updated_at, id)` Keyset 分页（默认 200，可按项目 /
+  状态筛选），卡片走窄列投影（不读 diff / 构建对话 / spec）；`{ full: true }` 保留旧的一次性全量快照。客户端视图经 HTTP 信封
+  `{ input, view }` 传入，所有带 `state` 的 RPC 都按它构建。看门狗孤儿扫描与启动对账改用 `listTodoRunStates` 投影 + 新索引
+  `idx_todos_phase_updated`。话题自动归档（默认开，闲置 30 天且无未完成卡/待决/排队/置顶/启用的定时，可关可调）挂在已有 15 秒轮询上
+  每 24 小时一次，审计表 `topic_archive_log`；新 RPC `archive-topic` / `run-topic-auto-archive` / `list-topic-archive-log` /
+  `list-topics-page` / `list-todos-page` / `get-storage-stats` / `trim-storage`；归档话题不再被唤醒（wake_log 记 `skipped_archived`）。
+  侧栏「显示已归档」开关与恢复按钮、「加载更多话题」，看板已完成列「加载更早完成的卡」，设置 → 运行环境「容量与负载」。
+  设置页原本写着的「每日自动清理」（保留期清理）现在真的每日运行；同一每日维护把内核 `logs/*.jsonl` 超过 50 MB 的文件轮转为 `.1`
+  （只留一份，过保留期删除），日志容量进「容量与负载」。在已归档话题里发消息会先自动恢复它（审计）。证据：`evidence/k59/`。
+
+- **#75 额度耗尽暂停闸门：** 某 Agent 的全部 `modelConfigs` 都处于额度冷却（`quota_spent`）时，`startBuild`、队列出队与
+  五条续跑路径不再起跑，卡保持 `queued`（原优先级与位置不变）并写时间线「额度耗尽，暂停派发（等待恢复）」；暂停按 Agent
+  记入新表 `quota_pauses`，`get-state.quotaPauses` 与 `get-diagnostics.quotaGate` 透出原因、预计恢复时间、排队数与历史。
+  单卡额度类失败（R13 / R14）计数，达 `settings.quotaFailLimit`（默认 3）标 `quota_blocked`，自动路径拒派（新错误码
+  `QUOTA_BLOCKED`），用户手动重跑解除。解除三条路且都留痕：用户「继续」（新 RPC `resume-quota-pause`，清该 Agent 额度冷却并立即出队）、
+  `settings.quotaAutoResume`（默认关）定时探测、冷却到期。工作台顶部警告横幅 + 诊断页「额度暂停闸门」卡。证据：`evidence/k75/`。
+
+- **#73 总管回复长度纪律：** 总管提示词新增硬性「回复长度纪律」一节（默认单条 ≤ 1200 字，设置项
+  `chiefReplyMaxChars` 400–4000 可配，后续每轮附一行提醒）；新增第 37 个 MCP 工具 `save_document`
+  （长内容落 `documents` 表，返回 `[标题](/api/documents/<id> "N 字")` 引用）；会话里的文档引用渲染为卡片，
+  点开抽屉预览、复制、下载 `.md`；每条总管回复记录 `meta.charCount / overLength`，诊断页统计近 50 条超限次数。
+  新路由 `GET /api/documents/:id`，新错误码 `DOCUMENT_NOT_FOUND`。证据：`evidence/k73/`。
+
+- **K4 真引擎（`e96f5b7`）：** Hermes ACP 适配器 + 每会话 MCP 桥 + 会话运行时；一张真卡走完
+  `building → review → reviewing → review(approved) → done` 并合并。证据：`evidence/k4-final/`（解读见其 README）。
+- **K6-1 通用 ACP 适配器（Todo #10）：** `src/harness/acp/adapter.mjs`（参数全部来自 manifest）+ `map-update.mjs`；
+  `src/adapters/hermes-acp.mjs` 改为薄封装（`HERMES_ACP_MANIFEST` + profile 隔离）。修 G8（19 种 `sessionUpdate` 逐一映射或显式忽略）、
+  G13（进程退出后重新 spawn，`session/resume`/`session/load` 恢复并重带 `mcpServers`，先取消被孤立的旧回合）、
+  G14（权限策略 `allow`/`reject`，默认取 manifest，可用 `INFINITE_CODE_PERMISSION` 覆盖，每次决定记日志并发 `status`）；
+  接口冻结为 `src/harness/types.d.ts`（G9）。新错误码 `HARNESS_MANIFEST_INVALID`、`HARNESS_MCP_UNSUPPORTED`。
+  证据：`evidence/k6/20261209-k6-1-g13/`；回放比对 `node scripts/replay-map-update.mjs`。
+- **K6-1 补充（对照 tds 0.1.75）：** mcpServers 发出前按 ACP `McpServer` 规整（`headers`/`env` 为 `[{name,value}]`，stdio `command`
+  须为绝对路径，否则 `HARNESS_MCP_INVALID`）；manifest 新增 `mode`（`session/set_mode`，`INFINITE_CODE_ACP_MODE` 覆盖，Hermes 默认
+  不设）；工具清单自证：MCP 桥记录每会话 `tools/list`（`toolsListedSince`），开会话后没取到就重启 agent 重开一次，仍没有则
+  `HARNESS_MCP_NOT_LISTED`。记录 `HERMES_ACP_SKIP_CONFIGURED_MCP` 在 Hermes 中无读取点（`docs/archive/04-mcp-isolation.md` §5.3）。
+- **K6-2 harness 注册表（Todo #11）：** `src/harness/manifest.mjs`（§4.2 全量手写校验，零依赖）+ `src/harness/registry.mjs`
+  （扫 `harnesses/*/harness.json`，`list`/`get`/`byEngine`，不合法的跳过并记入 `skipped`，重复 id/engine 报
+  `HARNESS_REGISTRY_DUPLICATE`）+ `harnesses/hermes-acp/harness.json`（`HERMES_ACP_MANIFEST` 改为读它，字段值不变）。
+  `agents.list` 改由注册表驱动，`status` 走 `detect()` 懒探测（失败降级、缓存 30 秒），跳过原因随 `agents.list` 返回；
+  修 G11：`modes` 只有 `['global']`（`ctx.mjs` 与 `host.mjs` 缺省值）。新错误码 `HARNESS_REGISTRY_DUPLICATE`。
+  K6-1 行为变化补记：适配器从 K6-1 起把 ACP `usage_update` 映射为 `usage` 事件（K4 丢弃），但 `session-runtime` 目前不消费该事件，
+  插件侧用量仍只来自 `session/prompt` 结果。
+- **K6-3 按会话路由与 K6-1/K6-2 遗留收口（Todo #12）：**
+  - 多 adapter 懒启动路由：`createSessionRuntime` 支持 `adapters`（按 `sessions.agent` 路由，保留单 `adapter` 兼容）与 `defaultAgent`；
+    未注册引擎名在 `run()` 时抛 `HARNESS_NOT_INSTALLED`（登记入 `src/shared/errors.mjs` 与 `docs/errors.md`）并恰好发一次 `run.failed`；
+    `onUpdate` 按命中适配器订阅并退订，`stop()` 向该会话对应适配器发 `cancel`；`execute()` 在 `ensureAdapterSession` 之后、`prompt`
+    之前若 `state.cancelled` 已置位，直接判 `stopped` 不再发 `prompt`。
+    `main.mjs` / `src/plugin-loader.mjs` / `src/ctx.mjs` 贯通 `createHarnessAdapters` 为全部已注册 harness 构造懒启动适配器（启动阶段
+    不再预启动；单份 manifest 构造抛错时由 `createHarnessAdapters` 捕获并 warn 跳过，记入 `adapters.failed` 与 `agents.list().skipped`，
+    不拖垮内核启动），全部传入 `createAgentProvider`（`models()` 合并全部适配器的 models）；
+    `INFINITE_CODE_HARNESS` 改为缺省引擎默认（`src/host.mjs` 不再硬写 `'hermes'`），若未匹配任何已注册 id/engine 则采用 fail-closed：
+    直接以该字符串作为 `defaultAgent`，未传 `agent` 的会话在 `run()` 时报 `HARNESS_NOT_INSTALLED`（不再静默回退到 `hermes`）；
+    `resolveAcpManifest` 补充 `distribution.npx`/`uvx` 回退。
+  - 收口 K6-1 边界与常量：工具清单自证失败且重启后若原本来自 `reattach` 先再次尝试 `reattach` 保留上下文，失败才退回 `newSession`
+    并提示，弃用旧 ACP 会话时发 `session/cancel` 防孤立；增加 `opening` 并发保护与 `prompt()` 对 `detached` 会话自动恢复，消除
+    `createSession → prompt` 窄竞态；`reattachRetries`（默认 5）与 `reattachRetryMs`（默认 1000）并入 manifest `timeouts` 及 `manifest.mjs` 校验。
+  - 收口 K6-2 遗留：`registry.mjs` 校验目录名 `ent.name === manifest.id`（不符跳过进 `skipped()`）；`adapter.mjs` `onClientExit` / `dispose`
+    清空 `agentInfo` 与 `agentCapabilities` 使进程死后 `detect()` 真重探；`docs/archive/04-oss-alignment.md` §4.2 补记 `timeouts.mcpListedMs` 及新增项。
+- **K6-4 Codex 接入与合约测试网（Todo #13）：**
+  - 新增 `harnesses/codex-acp/harness.json`（`@agentclientprotocol/codex-acp@2.13.0`，`engine: "codex"`，`modes: ["global"]`，
+    `mcp: { transport: "http", ignoreAdvertisedCapability: false, verifyListed: true }`，`envAllowlist: ["HOME", "PATH", "CODEX_HOME", "OPENAI_API_KEY"]`，
+    `mode: null`，`capabilities` 按 K6-0 实测填为 `{ loadSession: true, resumeSession: true, usage: true, http_mcp: true }`，附 OpenAI key `redact` 正则）；
+    `src/shared/redact.mjs`、`src/acp/client.mjs`、`src/harness/acp/adapter.mjs` 贯通 manifest `redact` 规则到帧日志与 stderr 脱敏。
+  - 新增 `test/harness-contract.test.mjs`：对 `harnesses/*/harness.json` 参数化执行离线层 C1–C6（含 C4 冻结口径 `{planning, working, compressing}`，
+    纳入默认 `npm test`）与在线层 L1–L6（仅在 `INFINITE_CODE_LIVE_HARNESS=<id>` 时激活，未传 env 自动 skip）。
+  - 同步 `docs/archive/04-oss-alignment.md`（修正 §4.4 C4 `status.phase` 口径并补记 `codex-acp` 落盘与 `npx` 暖缓存实测）、`docs/ARCHITECTURE.md` 与 `docs/errors.md`。
+- **K6-5 Claude Code 接入与 #13 审查收口（Todo #14）：**
+  - 新增 `harnesses/claude-acp/harness.json`（`@agentclientprotocol/claude-agent-acp@0.115.1`，`engine: "claude-code"`，`vendor: "anthropic"`，
+    `license: "proprietary"`，`modes: ["global"]`，`mcp: { transport: "http", ignoreAdvertisedCapability: false, verifyListed: true }`，
+    `envAllowlist: ["HOME", "PATH", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"]`，
+    `permission: "allow"`，`mode: null`，`capabilities: { loadSession: true, resumeSession: true, usage: true, http_mcp: true }`，
+    附 Anthropic key 脱敏正则）；确认遵循 §1.2 不含任何二进制或 vendor 包体，仅运行时由 `npx` 拉起。
+  - 收口 #13 审查建议：`src/shared/redact.mjs` 新增共享 `compileRedactPatterns`（对非数组输入抛错校验而非静默忽略，
+    `createAcpClient` 的 `redactPatterns` 亦适用；`stringsOnly` 模式下同时拒绝 `redact: null`）并在 `redactText` 直接复用预编译全局
+    `RegExp`（前后防御性重置 `lastIndex = 0`）；`src/harness/manifest.mjs`、`src/harness/acp/adapter.mjs`、`src/acp/client.mjs`
+    统一复用该校验与编译入口；`test/harness-contract.test.mjs` C6 合成样本改为字符串拼接（覆盖 OpenAI 与 Anthropic key）并补齐
+    `redact helpers` 单测；同步 `test/harness-registry.test.mjs`、`src/shared/errors.mjs`、`docs/errors.md`、`docs/archive/04-oss-alignment.md`
+    （含 §4.6 隔离环境跑在线合约 L1–L6 复现步骤，不含秘钥与本机地址）与 `docs/ARCHITECTURE.md`。
+- **K6-6 双引擎真卡跑通（Todo #15）：**
+  - 升级 `scripts/smoke-card.mjs` 支持 `--harness <id|engine>`（默认 `hermes-acp`）与 `--reviewer-harness <id|engine>`（默认 `hermes-acp`），
+    接入 `createHarnessRegistry` / `createHarnessAdapters`（未注册即报可用清单并退出 2，仅构建并预启动所用适配器）、通过 `save-agent`
+    锁定 builder/reviewer 引擎（关闭 `autoFallback`），增加 `buildSessionAgent` / `reviewSessionAgent` / `buildMcpTools` / `reviewMcpTools`
+    与 6 项硬断言（`done`+`mergedSha`、`sessions.agent` 匹配、`buildSessionId` 调用 `manage_memory`、`reviewSessionId` 调用 `list_memories`、
+    `greet` 合并落地），并改用 `src/shared/redact.mjs` 的 `redactText` + manifest `redact` 规则 + 运行时敏感环境变量/网关 host 脱敏写盘；
+    新增 `test/smoke-card.test.mjs` 7 条单测与 CLI 校验。
+  - 完成 `hermes-acp` 回归与 `codex-acp` / `claude-acp` 原生认证探活（均仍于 `session/prompt` 返回 `-32000 Authentication required`）
+    及隔离环境双引擎真卡端到端跑通（不改 `harnesses/*.json`），脱敏证据入 `evidence/k6/20261209-k6-6/{codex-acp,claude-acp}/`
+    （经 `scripts/redact-evidence.mjs` 扫描 `unredacted: 0`）；同步更新 `docs/archive/04-oss-alignment.md` §4.3 与 §4.6（对齐 `redact-evidence.mjs` 脚本名）。
+- `scripts/redact-evidence.mjs`：扫描 / 脱敏 `evidence/` 里的凭据（默认只扫，命中未脱敏令牌时退出码 1；`--write` 原地替换）。
+
+### Security
+
+- `evidence/k4-final/` 里 MCP 桥会话令牌的 10 字符前缀（8 处，2 枚令牌）统一脱敏为 `mcp_<redacted:S1|S2>`，只替换子串、
+  行数不变；扫描命令与前后对比见 `docs/evidence-redaction-report.md`。
+- 修正 `SECURITY.md`「关于 `evidence/` 里的令牌」与 `README.md` License 段：原文称全是测试用假值，与
+  `evidence/k4-final/README.md` 写明的「真实运行令牌前 10 个字符」矛盾；现按 K1–K3 夹具 / K4 真实令牌（已脱敏）/
+  运行时日志（K5 处理）分别如实描述。
+- **引擎 MCP 隔离（Todo #6，修复 G29）：** `hermes acp` 改在专用 Hermes profile `infinite-code`（无 `mcp_servers`、无插件）下运行，
+  引擎会话不再看到全局 MCP（含指向旧平台生产插件的全局 MCP 条目）。启动前 fail-closed 检查 profile，失败即拒绝启动；
+  开关 `INFINITE_CODE_HERMES_MCP_ISOLATION=off`。见 `docs/archive/04-mcp-isolation.md`，证据 `evidence/k6-mcp-isolation/`。
+
+- **K5 合约测试网（Todo #4）：** `test/contracts/` 七面（create / run / messages / stop / connect / events / scheduler）
+  共 30 条用例，经 `createPluginContext` 走插件实际调用的 `host.sessions.*`、`ctx.events.on`、`ctx.scheduler.every`；
+  另有 `test/k5-fixes.test.mjs` 5 条锁 G15 / G17。`npm test` 由 22 条增到 57 条。
+
+### Changed
+
+- **#48 当前模型置顶**　总管话题的模型选择器优先显示当前引擎组和当前模型，保留首选、备选次序及下一轮生效标记。
+  见[选择器示例](docs/assets/readme/composer-model.png)。
+- **#47 推理档位**　话题、Agent 配置和卡片统一显示上游英文值。按模型上报能力列出可选档位，
+  `default` 表示交给引擎决定。见不同模型的验证记录。
+- **#45 浏览器测试互斥**　真渲染用例通过 `renderTest` 跨进程串行，等锁与实际用例分别计时，
+  取消时中断等待并回收子进程。见[锁回归测试](test/render-lock.test.mjs)。
+- **#41 看板计数与手机输入**　桌面看板进度在悬停或聚焦时显示，触屏保留计数。手机输入区默认收为一行，
+  模型、推理和额度等选项按需展开。见手机渲染记录。
+- **#40 手机顶栏**　构建和审查状态收为图标加计数，给品牌标志和操作按钮留出空间。
+- **#38 已完成泳道**　首屏最多展示 50 张完成卡，点击「查看更多」每次再展开 50 张。
+
+### Fixed
+
+- **#49 跨列飞行动效**　从卡片移动前的可见位置连续飞到目标列，修复跨列时先消失再出现的问题。
+  见逐帧验证。
+- **#46 CI 与本机的视口时序差异**　手机输入区测试等待聊天外壳与可视视口同步后再取点击坐标，
+  失败时记录焦点和命中元素。额度检测用例也在释放互斥锁前清理浏览器和临时服务。见[视口回归测试](test/mobile-topic-composer.test.mjs)。
+- **#42 桌面计数回归测试**　明确模拟精细指针，切回桌面时先移开指针再检查未悬停状态。
+- **#39 手机布局**　修复侧栏话题行过高和短屏输入区溢出，保留触控操作空间。
+
+- **G1：** 停止的 run 在 connect 流上发 `abort.completed`（插件页面 `App.jsx:912` 认的终态），不再发页面不认的 `run.stopped`。
+- **G3：** 用量事件改名为插件实际读取的 `usage.updated`（connect 流）/ `chat.usage.updated`（业务事件），usage 补
+  `isEstimated:false`；harness 没给用量就不发，不编造。
+- **G5：** `stop()` 丢弃的每个排队 run 各发一次 `chat.run.stopped` + `abort.completed`；排队中 `wait:true` 的调用方随之返回
+  `status: stopped`，不再永远等。
+- **G15：** MCP 工具调用超时从 180 秒收回到 120 秒（与 `RUN_TIMEOUT_MS` 同源，`src/shared/limits.mjs`），并随 RunContext
+  的 signal 一起结束；超时文本回给 agent，不再是空串。
+
+### Security
+
+- **G17 / G27：** ACP 帧日志与 harness stderr 写盘前经 `src/shared/redact.mjs` 脱敏（MCP 令牌 → `mcp_<redacted>`、
+  记忆令牌、Bearer 值）；新建帧日志文件权限 600。`scripts/redact-evidence.mjs` 改为复用同一组正则。
+
+### Known limitations
+
+- G17 修复前写下的 `~/.infinite-code/logs/*.jsonl` 仍含明文令牌 URL（只在本机，令牌随进程失效），本卡不改写历史日志。
+- K5 仍未做：G2（`message.created`）、G4（`run.completed.output`）、G6（`wait:true` 的 `timeout_ms`）、G23、G24、G25。
+- 脱敏前的令牌前缀仍在 git 历史里（`f369597`），本仓不改写历史；令牌是进程内会话级令牌，运行结束即失效。
+
+## 0.1.0 - 2026-12-08
+
+首个基线：内核骨架 + K1–K3 已验证。证据在 `evidence/`，解读见 `docs/archive/02-kernel-minimal.md`。
+
+### Added
+
+- **K1 插件加载：** 用同形 `ctx` 原样加载 Studio 格式插件包的 `dist/server.mjs`，启动自检通过
+  （71 RPC / 36 工具 / 4 action / 1 hook）。证据：`evidence/a2-host-capabilities.json`、`evidence/a1-server.log`。
+- **K2 真浏览器渲染：** 看板在 Chromium 153（1440×900）下真实渲染，`get-state` 走内核 RPC。
+  证据：`evidence/a3-board.png`、`evidence/a3-board-first-screen.png`、`evidence/a3-render.json`。
+- **K3 每会话 MCP 注入：** 同名 MCP 服务在不同会话间不串，工具名按会话哈希隔离；基于真实 ACP 帧验证。
+  证据：`evidence/acp-frames.jsonl`、`evidence/acp-mcp-requests.jsonl`、`evidence/acp-summary.json`。
+- 入口 `main.mjs`：常驻服务（默认 `127.0.0.1:47100`）与 `--rpc <name>` 单次调用两种模式。
+- 生产目录护栏：`--data-dir` 落在 `~/.hermes-web-ui/plugins` 下时以退出码 2 拒绝启动
+  （realpath 解析 + 大小写不敏感比较）。
+- 测试 `npm test`（`node --test`）；无插件包时，依赖插件的两条用例自动 skip。
+- 一键取证脚本 `scripts/evidence.sh`：护栏 → 能力自检 → 服务生命周期 → 真浏览器截图。
+- 文档：`docs/ARCHITECTURE.md`、`docs/archive/01-feasibility.md`、`docs/archive/02-kernel-minimal.md`、`docs/archive/03-a4-spec.md`。
+
+### Known limitations
+
+- 内核还没有引擎：`host.sessions.run` 只记录输入并返回 `accepted`，建卡后不会真的执行（K4 补）。
+- MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
+- 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
+
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.0

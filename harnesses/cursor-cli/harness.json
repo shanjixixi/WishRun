@@ -1,0 +1,66 @@
+{
+  "id": "cursor-cli",
+  "name": "Cursor CLI",
+  "version": "2026.12.10-878bda3",
+  "description": "Cursor's terminal coding agent in print mode (cursor-agent -p --output-format stream-json)",
+  "license": "proprietary",
+  "license_url": "https://cursor.com/terms-of-service",
+  "launch": {
+    "command": "cursor-agent",
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--force",
+      "--trust",
+      "{{prompt}}"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "cursor",
+      "vendor": "cursor",
+      "protocol": "stream-json",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "CURSOR_API_KEY"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 180000,
+        "idleMs": 1800000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": false,
+        "interject": false,
+        "checkpoint": "restart",
+        "compaction": false
+      },
+      "streamJson": {
+        "dialect": "cursor",
+        "prompt": "arg"
+      },
+      "setup": {
+        "install": "curl https://cursor.com/install -fsS | bash",
+        "login": "cursor-agent login",
+        "note": "stream-json 族：一回合一个进程，续跑=新进程+上文摘要。cursor-agent 只从工作区 .cursor/mcp.json 读 MCP，没有每会话注入参数，内核会话会以 HARNESS_MCP_UNSUPPORTED 拒绝",
+        "docs": "https://cursor.com/docs/cli/headless"
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私密报告）
+    url: https://github.com/wuyangfan234/WishRun/security/advisories/new
+    about: 请勿在公开 issue 中披露漏洞，使用 GitHub 私密漏洞报告（见 SECURITY.md）。

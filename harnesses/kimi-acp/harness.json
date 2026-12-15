@@ -1,0 +1,78 @@
+{
+  "id": "kimi-acp",
+  "name": "Kimi Code",
+  "version": "2.6.3",
+  "description": "Kimi Code CLI over native ACP (kimi acp)",
+  "license": "MIT",
+  "license_url": "https://github.com/MoonshotAI/kimi-code/blob/main/LICENSE",
+  "launch": {
+    "command": "kimi",
+    "args": [
+      "acp"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "kimi",
+      "vendor": "moonshot",
+      "protocol": "acp",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "KIMI_CODE_HOME"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": false,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": "version"
+      },
+      "setup": {
+        "install": "curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash",
+        "login": "kimi login",
+        "note": "使用支持 kimi acp 的 Kimi Code CLI，沿用本机配置和登录。",
+        "docs": "https://moonshotai.github.io/kimi-code/en/reference/kimi-acp.html"
+      },
+      "acpProtocolVersion": 1,
+      "mode": null,
+      "redact": [
+        "\\bsk-[A-Za-z0-9]{20,}\\b"
+      ]
+    }
+  },
+  "repository": "https://github.com/MoonshotAI/kimi-code"
+}

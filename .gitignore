@@ -1,0 +1,23 @@
+# runtime data / logs never enter the repo
+.data/
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# 本机运行时产物，禁止入库
+.local/
+
+# real privacy denylist values (scripts/privacy-scan.mjs); only the shape rules are committed
+.privacy-denylist
+
+# evidence is committed on purpose (screenshots + JSON + frames); its captured logs too
+!evidence/*.log
+evidence/tmp/
+
+# isolated frontend build dependencies (installed with `npm ci --prefix frontend`)
+frontend/node_modules/
+
+# frontend build output: never committed, rebuilt by main.mjs before listening and by `npm test` (pretest)
+# (scripts/ensure-web-dist.mjs). Brand assets such as web/logo.svg stay in the repo.
+web/dist/

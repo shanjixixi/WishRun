@@ -1,0 +1,1031 @@
+import { t as translate, useI18n } from './lib/i18n/index.js'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  BookOpen,
+  Bot,
+  CalendarClock,
+  Compass,
+  FolderPlus,
+  Gauge,
+  Hammer,
+  ScanEye,
+  KanbanSquare,
+  Keyboard,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Moon,
+  Search,
+  Settings,
+  Sun,
+  X,
+} from 'lucide-react'
+import {
+  AUTH_REQUIRED_EVENT,
+  applyThemePref,
+  fetchAuthState,
+  fetchSystemInfo,
+  logout,
+  openWorkbenchStream,
+  readStoredThemePref,
+  rpc,
+  setRpcView,
+} from './lib/api.js'
+import {
+  TODO_PAGE_STEP,
+  TOPIC_PAGE_STEP,
+  buildStateView,
+  mergeTopicWindows,
+  nextActiveTopicId,
+  readShowArchived,
+  writeShowArchived,
+} from './lib/state-view.js'
+import { boardProjectIdFor, readBoardScope, writeBoardScope } from './lib/board-view.js'
+import { readSidebarRail, writeSidebarRail } from './lib/sidebar.js'
+
+// #57 Human-readable live-stream state for the top-bar dot (status values come from openWorkbenchStream).
+const SSE_STATUS_LABELS = { connected: 'stream.connected', reconnecting: 'stream.reconnecting', disconnected: 'stream.disconnected' }
+function sseStatusLabel(status) {
+  return SSE_STATUS_LABELS[status] && translate(SSE_STATUS_LABELS[status]) || String(status || translate('common.unknown'))
+}
+import { matchesSidebarToggleKey } from './lib/workbench-layout.js'
+import { matchesShortcutsKey } from './lib/shortcuts.js'
+import { installGlobalImeGuard } from './lib/ime.js'
+import { applyPalette, readStoredPalette } from './lib/theme.js'
+
+import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
+import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
+import {
+  BrandHeroIllustration,
+  BrandMark,
+  ErrorWiltIllustration,
+  LoadingSproutIllustration,
+} from './components/BrandIllustrations.jsx'
+import AgentsView from './components/AgentsView.jsx'
+import ApprovalInbox from './components/ApprovalInbox.jsx'
+import CommandPalette from './components/CommandPalette.jsx'
+import { describeModelSwitch } from './lib/model-picker.js'
+import { useConfirm } from './components/ConfirmDialog.jsx'
+import CreateTodoModal from './components/CreateTodoModal.jsx'
+import DocsMemoriesView from './components/DocsMemoriesView.jsx'
+import LanguageSwitch from './components/LanguageSwitch.jsx'
+import LoginView from './components/LoginView.jsx'
+import OnboardingModal from './components/OnboardingModal.jsx'
+import ProjectModal from './components/ProjectModal.jsx'
+import QuotaPauseBanner from './components/QuotaPauseBanner.jsx'
+import QuotaStrip from './components/QuotaStrip.jsx'
+import QuotaView from './components/QuotaView.jsx'
+import { QUOTA_VIEW_ID } from './lib/quota-view.js'
+import SchedulesView from './components/SchedulesView.jsx'
+import SettingsView from './components/SettingsView.jsx'
+import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
+import ShortcutsDialog from './components/ShortcutsDialog.jsx'
+import Sidebar from './components/Sidebar.jsx'
+import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
+import WorkbenchView from './components/WorkbenchView.jsx'
+
+const PRIMARY_NAV = [
+  { id: 'workbench', get label() { return translate('nav.workbench') }, get shortLabel() { return translate('nav.workbench') }, icon: KanbanSquare },
+  { id: 'agents', get label() { return translate('nav.agents') }, shortLabel: 'Agent', icon: Bot },
+  { id: 'schedules', get label() { return translate('nav.schedules') }, get shortLabel() { return translate('nav.scheduleShort') }, icon: CalendarClock },
+  { id: 'knowledge', get label() { return translate('nav.knowledge') }, get shortLabel() { return translate('nav.knowledge') }, icon: BookOpen },
+  // #78: quota & usage is its own page (the workbench quota strip and pause banner open it, not Settings).
+  { id: QUOTA_VIEW_ID, get label() { return translate('nav.quota') }, get shortLabel() { return translate('nav.quotaShort') }, icon: Gauge },
+]
+
+const SETTINGS_NAV = { id: 'settings', get label() { return translate('nav.settings') }, get shortLabel() { return translate('nav.settings') }, icon: Settings }
+
+const ALL_NAV = [...PRIMARY_NAV, SETTINGS_NAV]
+
+const MOBILE_QUERY = '(max-width: 860px)'
+
+function useIsMobile() {
+  const [isMobile, setIsMobile] = useState(() => (
+    typeof window !== 'undefined' && window.matchMedia ? window.matchMedia(MOBILE_QUERY).matches : false
+  ))
+  useEffect(() => {
+    if (!window.matchMedia) return () => {}
+    const mq = window.matchMedia(MOBILE_QUERY)
+    const onChange = () => setIsMobile(mq.matches)
+    onChange()
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+  return isMobile
+}
+
+/**
+ * #72 Auth gate. Nothing of the workbench mounts (no get-state, no SSE, no first paint of the board) until
+ * /api/auth/state says the browser may see it; until then the shell stays `data-ic-ready="booting"`, the same
+ * state the theme bootstrap already paints, so a logged-out visitor never sees the workbench flash.
+ */
+export default function App() {
+  useI18n()
+  const [auth, setAuth] = useState(null)
+  const [authError, setAuthError] = useState('')
+
+  const loadAuth = useCallback(async () => {
+    try {
+      const st = await fetchAuthState()
+      setAuth(st)
+      setAuthError('')
+    } catch (err) {
+      setAuthError(String(err?.message || err))
+    }
+  }, [])
+
+  useEffect(() => { loadAuth() }, [loadAuth])
+
+  // A 401 AUTH_REQUIRED anywhere (expired cookie, "登出所有会话" on another device) drops back to the login card.
+  useEffect(() => {
+    const onRequired = () => setAuth(prev => (prev ? { ...prev, authenticated: false } : prev))
+    window.addEventListener(AUTH_REQUIRED_EVENT, onRequired)
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onRequired)
+  }, [])
+
+  const handleLogout = useCallback(async () => {
+    try { await logout() } catch {}
+    await loadAuth()
+  }, [loadAuth])
+
+  if (!auth) {
+    if (authError) {
+      return (
+        <div className="ic-empty" style={{ height: '100dvh' }} data-ic-ready="error">
+          <ErrorWiltIllustration size={92} />
+          <h2 className="ic-page-title">{translate('app.unavailable')}</h2>
+          <p className="ic-dashed-desc">{translate('app.connectionHint')}</p>
+          <div className="ic-badge danger">{authError}</div>
+          <button type="button" className="ic-btn primary" onClick={loadAuth}>{translate('app.retry')}</button>
+        </div>
+      )
+    }
+    return <div className="ic-shell ic-auth-booting" data-ic-ready="booting" aria-busy="true" />
+  }
+  if (auth.enabled && !auth.authenticated) {
+    return <LoginView onLoggedIn={loadAuth} />
+  }
+  return <Workbench auth={auth} onAuthChanged={setAuth} onLogout={handleLogout} />
+}
+
+function Workbench({ auth, onAuthChanged, onLogout }) {
+  const WORKBENCH_NAME = translate('brand.name')
+  const WORKBENCH_SLOGAN = translate('brand.slogan')
+  const [state, setState] = useState(null)
+  const [systemInfo, setSystemInfo] = useState(null)
+  const [bootError, setBootError] = useState('')
+  const [sseStatus, setSseStatus] = useState('connected')
+
+  const [view, setView] = useState('workbench')
+  const [knowledgeTab, setKnowledgeTab] = useState('memories')
+  const [knowledgeFocus, setKnowledgeFocus] = useState(null) // { tab, id, seq }
+  const [incomingCardRef, setIncomingCardRef] = useState(null) // { card, seq }
+  const [settingsTab, setSettingsTab] = useState('general')
+  const viewDirtyRef = useRef(false)
+  const handleViewDirtyChange = useCallback(isDirty => {
+    viewDirtyRef.current = Boolean(isDirty)
+  }, [])
+  const [refreshingQuotas, setRefreshingQuotas] = useState(false)
+  const [catalogRevision, setCatalogRevision] = useState(0)
+  const [activeProjectId, setActiveProjectId] = useState('')
+  const [activeTopicId, setActiveTopicId] = useState(() => new URLSearchParams(window.location.search).get('topic') || '')
+  const [selectedTodoId, setSelectedTodoId] = useState(() => new URLSearchParams(window.location.search).get('todo') || '')
+  // #80 Topic list scope is the user's explicit choice ('all' by default, persisted); picking a project
+  // never switches it, so the topic list does not move under the user.
+  const [topicScope, setTopicScopeState] = useState(() => readTopicScope())
+  const setTopicScope = useCallback(next => setTopicScopeState(writeTopicScope(next)), [])
+  const [boardScope, setBoardScopeState] = useState(() => readBoardScope())
+  const setBoardScope = useCallback(next => setBoardScopeState(writeBoardScope(next)), [])
+  const boardProjectId = boardProjectIdFor(boardScope, activeProjectId)
+  // #59 paged get-state: page sizes grow with 「加载更多」, the archived toggle is persisted.
+  const [topicLimit, setTopicLimit] = useState(TOPIC_PAGE_STEP)
+  const [todoLimit, setTodoLimit] = useState(TODO_PAGE_STEP)
+  const [showArchivedTopics, setShowArchivedState] = useState(() => readShowArchived())
+  const setShowArchivedTopics = useCallback(on => setShowArchivedState(writeShowArchived(on)), [])
+  const windowCacheRef = useRef(new Map())
+
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarRail, setSidebarRail] = useState(() => readSidebarRail())
+  const isMobile = useIsMobile()
+  const [manualGuideOpen, setManualGuideOpen] = useState(false)
+  const [cmdOpen, setCmdOpen] = useState(false)
+  const [projectModal, setProjectModal] = useState({ open: false, project: null })
+  const [createTodoOpen, setCreateTodoOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
+  const [toasts, setToasts] = useState([])
+
+  const [themePref, setThemePref] = useState(() => readStoredThemePref())
+  const [resolvedTheme, setResolvedTheme] = useState(() => applyThemePref(readStoredThemePref()).resolved)
+  // #49 palette is independent of light/dark; index.html already set it before first paint, this keeps state in sync.
+  const [palette, setPalette] = useState(() => applyPalette(readStoredPalette()))
+
+  const notify = useCallback((message, tone = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    setToasts(prev => [...prev.slice(-4), { id, message, tone }])
+    setTimeout(() => {
+      setToasts(prev => prev.filter(t => t.id !== id))
+    }, 4200)
+  }, [])
+
+  const toggleSidebarRail = useCallback(() => {
+    setSidebarRail(prev => {
+      const next = !prev
+      writeSidebarRail(next)
+      return next
+    })
+  }, [])
+
+  const handlePaletteChange = useCallback(nextId => {
+    const applied = applyPalette(nextId)
+    setPalette(applied)
+    return applied
+  }, [])
+
+  const handleThemeChange = useCallback(nextPref => {
+    const { pref, resolved } = applyThemePref(nextPref)
+    setThemePref(pref)
+    setResolvedTheme(resolved)
+  }, [])
+
+  // Sync system color scheme when pref is 'system'
+  useEffect(() => {
+    if (themePref !== 'system' || !window.matchMedia) return () => {}
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => {
+      const { resolved } = applyThemePref('system')
+      setResolvedTheme(resolved)
+    }
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [themePref])
+
+  // IME guard for every input/textarea: the Enter that commits a Chinese candidate never submits.
+  useEffect(() => installGlobalImeGuard(document), [])
+
+  // Global Cmd+K / Ctrl+K shortcut, Cmd+B sidebar toggle (non-Alt), Cmd+/ cheat sheet & Esc handler
+  useEffect(() => {
+    const onKeyDown = e => {
+      if (matchesShortcutsKey(e)) {
+        e.preventDefault()
+        setShortcutsOpen(v => !v)
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdOpen(v => !v)
+      } else if (matchesSidebarToggleKey(e) && !window.matchMedia?.(MOBILE_QUERY).matches) {
+        e.preventDefault()
+        toggleSidebarRail()
+      } else if (e.key === 'Escape') {
+        setCmdOpen(false)
+        setSidebarOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [toggleSidebarRail])
+
+  // #67 Snapshot diff → popup (the toasts above) / chime / desktop notification. Every snapshot enters through
+  // applySnapshot (SSE refreshes are already debounced to one get-state per burst), so the diff runs once per
+  // snapshot, never per SSE frame.
+  const notifyCenterRef = useRef(null)
+  if (!notifyCenterRef.current) notifyCenterRef.current = createNotificationCenter()
+  const openNotificationTarget = useCallback(ev => {
+    if (ev?.todoId) {
+      setView('workbench')
+      setSelectedTodoId(ev.todoId)
+    } else if (ev?.topicId) {
+      setView('workbench')
+      setActiveTopicId(ev.topicId)
+    }
+  }, [])
+  useEffect(() => installAudioUnlock(document), [])
+
+  const latestSnapshotAt = useRef(0)
+  const applySnapshot = useCallback(snap => {
+    if (!snap) return
+    // Slow RPCs can arrive after the next SSE refresh. Ignore them before diffing notifications, too.
+    if (snap.updatedAt && snap.updatedAt < latestSnapshotAt.current) return
+    if (snap.updatedAt) latestSnapshotAt.current = snap.updatedAt
+    executeNotificationPlan(notifyCenterRef.current.ingest(snap), { notify, onOpen: openNotificationTarget })
+    // #59: a topic that arrives with only its newest message keeps the chat window seen earlier.
+    setState(mergeTopicWindows(snap, windowCacheRef.current))
+    setActiveProjectId(prev => {
+      if (prev && (snap.projects || []).some(p => p.id === prev)) return prev
+      return snap.projects?.[0]?.id || ''
+    })
+    setActiveTopicId(prev => nextActiveTopicId(prev, snap))
+  }, [notify, openNotificationTarget])
+
+  const refreshState = useCallback(async () => {
+    try {
+      const snap = await rpc('get-state', {})
+      applySnapshot(snap)
+      setBootError('')
+    } catch (err) {
+      setBootError(String(err?.message || err))
+    }
+  }, [applySnapshot])
+
+  // Install the board view before the bootstrap effect so even the first get-state uses this scope.
+  const viewKey = JSON.stringify(buildStateView({ activeTopicId, activeProjectId: boardProjectId, topicLimit, todoLimit, showArchivedTopics }))
+  const viewBootRef = useRef(true)
+  useEffect(() => {
+    setRpcView(JSON.parse(viewKey))
+    if (viewBootRef.current) {
+      viewBootRef.current = false
+      return
+    }
+    refreshState()
+  }, [viewKey, refreshState])
+
+  // Initial bootstrap + SSE live updates
+  useEffect(() => {
+    let active = true
+    Promise.all([
+      rpc('get-state', {}),
+      fetchSystemInfo().catch(() => null),
+    ]).then(([snap, info]) => {
+      if (!active) return
+      applySnapshot(snap)
+      if (info) setSystemInfo(info)
+      setBootError('')
+    }).catch(err => {
+      if (!active) return
+      setBootError(String(err?.message || err))
+    })
+
+    let debounceTimer = null
+    let reconnecting = false
+    const closeSse = openWorkbenchStream(
+      evt => {
+        const type = String(evt?.type || '')
+        if (type === 'core.harnesses.updated') setCatalogRevision(v => v + 1)
+        // Patch live card execution telemetry in-memory (zero get-state round-trips).
+        if (type === 'core.todo.activity') {
+          const tid = evt?.data?.todoId
+          if (tid) {
+            setState(prev => {
+              if (!prev?.todos) return prev
+              let hit = false
+              const todos = prev.todos.map(t => {
+                if (t.id !== tid) return t
+                hit = true
+                return { ...t, liveActivity: evt.data.liveActivity ?? evt.data.activity ?? null }
+              })
+              return hit ? { ...prev, todos } : prev
+            })
+          }
+          return
+        }
+        // RunLogPanel consumes `core.todo.runlog.appended` directly; skip redundant full get-state fetches.
+        if (type === 'core.todo.runlog.appended') return
+        // Bound the delay even when different agents keep producing events continuously.
+        if (debounceTimer) return
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null
+          if (active) refreshState()
+        }, 180)
+      },
+      status => {
+        if (!active) return
+        setSseStatus(status)
+        // /api/messages has no replay. A completed run may be the only event missed while offline.
+        if (status === 'connected' && reconnecting) refreshState()
+        reconnecting = status !== 'connected'
+      },
+    )
+
+    return () => {
+      active = false
+      if (debounceTimer) clearTimeout(debounceTimer)
+      closeSse()
+    }
+  }, [applySnapshot, refreshState])
+
+  const projects = state?.projects || []
+  const topics = state?.topics || []
+  const todos = state?.todos || []
+
+  const activeProject = useMemo(
+    () => projects.find(p => p.id === activeProjectId) || null,
+    [projects, activeProjectId],
+  )
+
+  // #80 The topic list is independent of the selected project.
+  const activeTopic = useMemo(
+    () => topics.find(t => t.id === activeTopicId) || topics[0] || null,
+    [topics, activeTopicId],
+  )
+
+  // #80 Ownership is written through the existing update-topic RPC (projectId '' = unassigned).
+  const handleAssignTopic = useCallback(async (topic, projectId) => {
+    try {
+      const res = await rpc('update-topic', assignTopicPayload(topic.id, projectId))
+      if (res?.state) applySnapshot(res.state)
+      else await refreshState()
+      const p = (res?.state?.projects || projects).find(x => x.id === projectId)
+      notify(projectId
+        ? translate('topic.assigned', { topic: topic.title, project: p ? (p.displayName || p.name) : projectId })
+        : translate('topic.unassigned', { title: topic.title }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [applySnapshot, refreshState, notify, projects])
+
+  // #77 Pin / unpin from the sidebar (user preference, stored in topics.pinned).
+  const handlePinTopic = useCallback(async (topic, pinned) => {
+    try {
+      const res = await rpc('set-topic-pinned', { topicId: topic.id, pinned: Boolean(pinned) })
+      if (res?.state) applySnapshot(res.state)
+      else await refreshState()
+      notify(pinned ? translate('topic.pinned', { title: topic.title }) : translate('topic.unpinned', { title: topic.title }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [applySnapshot, refreshState, notify])
+
+  // #59 Archive / restore (audited by the kernel; an archived topic is never woken). Restoring clears the idle clock.
+  const handleArchiveTopic = useCallback(async (topic, archived) => {
+    try {
+      const res = await rpc('archive-topic', { topicId: topic.id, archived: Boolean(archived) })
+      if (res?.state) applySnapshot(res.state)
+      else await refreshState()
+      notify(archived
+        ? translate('topic.archived', { title: topic.title })
+        : translate('topic.restored', { title: topic.title }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [applySnapshot, refreshState, notify])
+
+  // #80 Card → topic jump: select the topic without touching the active project (the board stays put).
+  const handleJumpToTopic = useCallback(topicId => {
+    if (!topicId || !topics.some(t => t.id === topicId)) return
+    setActiveTopicId(topicId)
+    setView('workbench')
+  }, [topics])
+
+  const handleCreateTopic = async () => {
+    try {
+      const res = await rpc('create-topic', {
+        projectId: activeProjectId || '',
+      })
+      if (res.state) applySnapshot(res.state)
+      if (res.topic?.id) setActiveTopicId(res.topic.id)
+      setView('workbench')
+      notify(translate('app.topicCreated'), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }
+
+  const handleDeleteTopic = async (e, topicId) => {
+    e.stopPropagation()
+    const tp = topics.find(t => t.id === topicId)
+    const ok = await confirm({
+      title: translate('app.deleteTopic'),
+      message: translate('app.permanentlyDeleteAndItsConversationHistory', { title: tp?.title || translate('app.untitledTopic') }),
+      detail: translate('app.cardsCreatedHereWillStayOn'),
+      confirmLabel: translate('topic.delete'),
+      testId: 'confirm-delete-topic',
+    })
+    if (!ok) return
+    try {
+      const res = await rpc('delete-topic', { id: topicId })
+      if (res.state) applySnapshot(res.state)
+      notify(translate('app.topicDeleted'), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }
+
+  const handleNavigate = async (targetView, opts = {}) => {
+    const resolvedView = targetView === 'diagnostics' ? 'settings' : targetView
+    if (viewDirtyRef.current && resolvedView !== view) {
+      const ok = await confirm({
+        title: translate('app.unsavedChanges'),
+        message: translate('app.leavingThisPageWillDiscardYour'),
+        confirmLabel: translate('app.discardAndLeave'),
+        testId: 'confirm-leave-dirty-view',
+      })
+      if (!ok) return
+      viewDirtyRef.current = false
+    }
+    setSelectedTodoId('')
+    if (targetView === 'diagnostics') {
+      setView('settings')
+      setSettingsTab('diagnostics')
+      setSidebarOpen(false)
+      return
+    }
+    setView(targetView)
+    if (targetView === 'knowledge') {
+      if (opts.tab) setKnowledgeTab(opts.tab)
+      if (opts.id) setKnowledgeFocus({ tab: opts.tab || 'memories', id: opts.id, seq: Date.now() })
+    }
+    if (targetView === 'settings') {
+      setSettingsTab(normalizeSettingsTab(opts.tab))
+    }
+    setSidebarOpen(false)
+  }
+
+  const handleReferenceCardToChat = useCallback(card => {
+    if (!card?.id) return
+    setView('workbench')
+    setIncomingCardRef({ card, seq: Date.now() })
+  }, [])
+
+  const handleRefreshQuotas = useCallback(async () => {
+    setRefreshingQuotas(true)
+    try {
+      const res = await rpc('refresh-all-quotas', {})
+      await refreshState()
+      notify(translate('app.checkedCredentialsForEngines', { count: res?.probes?.length || 0 }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    } finally {
+      setRefreshingQuotas(false)
+    }
+  }, [refreshState, notify])
+
+  // #75: lift a quota pause by hand (clears the agent's quota cooldowns and dispatches the queue at once).
+  const handleResumeQuotaPause = useCallback(async agentId => {
+    try {
+      const res = await rpc('resume-quota-pause', { agentId })
+      if (res?.state) applySnapshot(res.state)
+      else await refreshState()
+      notify(translate('app.quotaPauseLiftedDispatchedCards', { started: res?.started || 0 }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [applySnapshot, refreshState, notify])
+
+  const activeChiefAgent = useMemo(() => {
+    const list = state?.agents || []
+    return list.find(a => a.id === activeTopic?.chiefAgentId)
+      || list.find(a => a.id === state?.settings?.chiefAgentId)
+      || list.find(a => a.role === 'chief')
+      || null
+  }, [state?.agents, state?.settings?.chiefAgentId, activeTopic?.chiefAgentId])
+
+  const handleRefreshHarnesses = useCallback(async () => {
+    try {
+      const res = await rpc('refresh-harnesses', { force: true })
+      if (res?.state) applySnapshot(res.state)
+      else await refreshState()
+      setCatalogRevision(v => v + 1)
+      notify(translate('app.refreshedLocalEnginesAndModelsModels', { value: Array.isArray(res?.models) ? res.models.length : 0 }), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [applySnapshot, refreshState, notify])
+
+  const handlePaletteSelectModel = useCallback(async item => {
+    if (!activeTopic?.id || !item) return
+    try {
+      const payload = item.source === 'catalog'
+        ? { topicId: activeTopic.id, source: 'catalog', harness: item.harness, model: item.model, provider: item.provider || '', effort: item.effort || '' }
+        : { topicId: activeTopic.id, configId: item.configId }
+      const res = await rpc('set-topic-model', payload)
+      if (res?.state) applySnapshot(res.state)
+      notify(describeModelSwitch(res, item), 'success')
+    } catch (err) {
+      notify(String(err?.message || err), 'error')
+    }
+  }, [activeTopic?.id, applySnapshot, notify])
+
+  const autoShowOnboarding = Boolean(state && state.settings && state.settings.onboardingCompleted === false)
+  const showGuideCard = autoShowOnboarding || manualGuideOpen
+  const isEmptyProjects = Boolean(state) && projects.length === 0
+  const isEmptyWorkbench = isEmptyProjects && todos.length === 0 && topics.length === 0 && !activeTopic
+
+  if (bootError && !state) {
+    return (
+      <div className="ic-empty" style={{ height: '100dvh' }}>
+        <ErrorWiltIllustration size={92} />
+        <h2 className="ic-page-title">{translate('app.unavailable')}</h2>
+        <p className="ic-dashed-desc">{translate('app.connectionHint')}</p>
+        <div className="ic-badge danger">{bootError}</div>
+        <button type="button" className="ic-btn primary" onClick={refreshState}>{translate('app.retry')}</button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="ic-shell" data-ic-ready={state ? 'true' : 'booting'}>
+      {/* Top Window Chrome */}
+      <header className="ic-topbar">
+        <div className="ic-topbar-left">
+          <button
+            type="button"
+            className="ic-btn icon ghost ic-mobile-menu-btn"
+            onClick={() => setSidebarOpen(v => !v)}
+            aria-label={sidebarOpen ? translate('app.closeNavigation') : translate('app.openNavigation')}
+          >
+            {sidebarOpen ? <X size={18} strokeWidth={1.7} /> : <Menu size={18} strokeWidth={1.7} />}
+          </button>
+
+          <div className="ic-topbar-brand">
+            <BrandMark size={28} />
+            <span className="ic-brand-name">{WORKBENCH_NAME}</span>
+            {/* #57 The version number no longer sits in the top bar (it lives in 设置 → 诊断与额度 → 工作台版本);
+                only the live-stream dot stays, its state readable from title / aria-label. */}
+            <span
+              className="ic-brand-version ic-brand-live"
+              role="status"
+              title={translate('stream.status', { status: sseStatusLabel(sseStatus) })}
+              aria-label={translate('stream.status', { status: sseStatusLabel(sseStatus) })}
+              data-sse-status={sseStatus}
+              data-testid="topbar-sse-status"
+            >
+              <span className={`ic-sse-dot ${sseStatus}`} />
+            </span>
+          </div>
+
+          <div className="ic-topbar-context">
+            <div className="ic-topbar-title">
+              {view === 'workbench'
+                ? (activeProject ? (activeProject.displayName || activeProject.name) : translate('app.projectsWorkspace'))
+                : view === 'settings'
+                  ? translate('settings.breadcrumb', { tab: settingsTabLabel(settingsTab) })
+                  : (ALL_NAV.find(n => n.id === view)?.label || WORKBENCH_NAME)}
+            </div>
+            {view === 'workbench' && activeProject?.mode === 'workspace' ? (
+              <span className="ic-badge info" title={translate('app.folderWorkspaceWithoutGitWorktreesBranches')} data-testid="topbar-workspace-badge">{translate('project.folderWorkspace')}</span>
+            ) : view === 'workbench' && activeProject?.defaultBranch && (
+              <span className="ic-badge ic-mono">{activeProject.defaultBranch}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="ic-topbar-right">
+          {state?.activeBuilds?.length > 0 && (
+            <span className="ic-badge accent" role="status"
+              title={`${translate('phase.building')} ${state.activeBuilds.length}`}
+              aria-label={`${translate('phase.building')} ${state.activeBuilds.length}`}>
+              <Hammer className="ic-activity-icon" size={12} aria-hidden="true" />
+              <span className="ic-activity-label">{translate('phase.building')}</span> {state.activeBuilds.length}
+            </span>
+          )}
+          {state?.activeReviews?.length > 0 && (
+            <span className="ic-badge info" role="status"
+              title={`${translate('phase.reviewing')} ${state.activeReviews.length}`}
+              aria-label={`${translate('phase.reviewing')} ${state.activeReviews.length}`}>
+              <ScanEye className="ic-activity-icon" size={12} aria-hidden="true" />
+              <span className="ic-activity-label">{translate('phase.reviewing')}</span> {state.activeReviews.length}
+            </span>
+          )}
+
+          <ApprovalInbox
+            state={state}
+            onSelectTopic={handleJumpToTopic}
+            onSelectTodo={id => {
+              setView('workbench')
+              setSelectedTodoId(id)
+            }}
+          />
+
+          <button
+            type="button"
+            className="ic-search-pill"
+            onClick={() => setCmdOpen(true)}
+            aria-label={translate('app.searchTheCommandPalette')}
+            title={translate('app.searchWorkspaceK')}
+            data-testid="topbar-search-trigger"
+          >
+            <Search size={14} strokeWidth={1.6} />
+            <span className="ic-search-pill-text">{translate('app.searchWorkspace')}</span>
+            <span className="ic-kbd ic-search-pill-kbd">⌘K</span>
+          </button>
+
+          <button
+            type="button"
+            className="ic-btn icon ic-topbar-shortcuts"
+            onClick={() => setShortcutsOpen(true)}
+            aria-label={translate('app.keyboardShortcuts')}
+            title={translate('app.keyboardShortcuts2')}
+            data-testid="topbar-shortcuts-trigger"
+          >
+            <Keyboard size={16} strokeWidth={1.6} />
+          </button>
+
+          <button
+            type="button"
+            className={`ic-btn icon ${showGuideCard ? 'primary' : ''}`}
+            onClick={() => setManualGuideOpen(v => !v)}
+            aria-label={translate('app.quickStart')}
+            title={translate('app.showOrHideQuickStart')}
+          >
+            <Compass size={16} strokeWidth={1.6} />
+          </button>
+
+          <LanguageSwitch compact />
+
+          {auth?.enabled && auth?.authenticated && (
+            <button
+              type="button"
+              className="ic-btn icon"
+              onClick={onLogout}
+              aria-label={translate('app.signOut')}
+              title={translate('app.signOut2', { username: auth.username })}
+              data-testid="topbar-logout"
+            >
+              <LogOut size={16} strokeWidth={1.6} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="ic-btn icon"
+            onClick={() => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark')}
+            aria-label={translate('app.switchTheme')}
+            title={resolvedTheme === 'dark' ? translate('app.useLightTheme') : translate('app.useDarkTheme')}
+          >
+            {resolvedTheme === 'dark' ? <Sun size={16} strokeWidth={1.6} /> : <Moon size={16} strokeWidth={1.6} />}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Workspace Body */}
+      <div className="ic-body">
+        {sidebarOpen && (
+          <div className="ic-mobile-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
+        )}
+
+        {/* #38 Unified sidebar: 252px column / 68px icon rail (desktop), off-canvas drawer (mobile) */}
+        <Sidebar
+          navItems={PRIMARY_NAV}
+          settingsItem={SETTINGS_NAV}
+          view={view}
+          projects={projects}
+          topics={topics}
+          topicScope={topicScope}
+          onChangeTopicScope={setTopicScope}
+          onAssignTopic={handleAssignTopic}
+          onPinTopic={handlePinTopic}
+          onArchiveTopic={handleArchiveTopic}
+          showArchived={showArchivedTopics}
+          onToggleShowArchived={() => setShowArchivedTopics(!showArchivedTopics)}
+          topicPage={state?.page?.topics || null}
+          todoCounts={state?.todoCounts || null}
+          onLoadMoreTopics={() => setTopicLimit(n => n + TOPIC_PAGE_STEP)}
+          todos={todos}
+          activeProjectId={activeProjectId}
+          activeTopicId={activeTopic?.id || ''}
+          rail={sidebarRail}
+          isMobile={isMobile}
+          mobileOpen={sidebarOpen}
+          onToggleRail={toggleSidebarRail}
+          onCloseMobile={() => setSidebarOpen(false)}
+          onNavigate={id => handleNavigate(id)}
+          onSelectProject={id => {
+            setActiveProjectId(id)
+            setView('workbench')
+            setSidebarOpen(false)
+          }}
+          onSelectTopic={tp => {
+            setActiveTopicId(tp.id)
+            if (tp.projectId) setActiveProjectId(tp.projectId)
+            setView('workbench')
+            setSidebarOpen(false)
+          }}
+          onCreateTopic={handleCreateTopic}
+          onOpenCreateTodo={() => setCreateTodoOpen(true)}
+          onAddProject={() => setProjectModal({ open: true, project: null })}
+          onEditProject={p => setProjectModal({ open: true, project: p })}
+          onCreateAgent={() => handleNavigate('agents')}
+          onCreateSchedule={() => handleNavigate('schedules')}
+          onDeleteTopic={handleDeleteTopic}
+          onOpenSearch={() => {
+            setSidebarOpen(false)
+            setCmdOpen(true)
+          }}
+        />
+
+        {/* Main Content Canvas */}
+        <main className="ic-main">
+          <div className="ic-content">
+            {!state ? (
+              <div className="ic-empty" style={{ flex: 1 }}>
+                <LoadingSproutIllustration size={72} />
+                <div style={{ fontSize: '18px' }}>{translate('app.starting')}{WORKBENCH_NAME}…</div>
+                <div className="ic-hint">{translate('app.connectingToTheLocalKernelEngines')}</div>
+              </div>
+            ) : view === 'workbench' ? (
+              <div className="ic-workbench-shell">
+                <QuotaPauseBanner
+                  pauses={state?.quotaPauses || []}
+                  onResume={handleResumeQuotaPause}
+                  onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
+                />
+                <QuotaStrip
+                  providers={state?.quotaProviders || []}
+                  refreshing={refreshingQuotas}
+                  onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
+                  onRefreshAll={handleRefreshQuotas}
+                />
+                {isEmptyWorkbench ? (
+                  <div className="ic-canvas-empty">
+                    <div className="ic-canvas-empty-inner">
+                      <BrandHeroIllustration size={172} />
+                      <h2 className="ic-canvas-empty-title">{WORKBENCH_SLOGAN}</h2>
+                      <p className="ic-canvas-empty-desc">
+                        {translate('app.tellTheLeadWhatYouWant')}
+                      </p>
+                      <div className="ic-row" style={{ justifyContent: 'center' }}>
+                        <button
+                          type="button"
+                          className="ic-btn primary"
+                          onClick={handleCreateTopic}
+                        >
+                          <MessageSquare size={15} strokeWidth={1.7} />
+                          {translate('app.newLeadTopic')}
+                        </button>
+                        <button
+                          type="button"
+                          className="ic-btn"
+                          onClick={() => setProjectModal({ open: true, project: null })}
+                          data-testid="empty-add-project"
+                        >
+                          <FolderPlus size={15} strokeWidth={1.6} />
+                          {translate('project.create')}
+                        </button>
+                        <button
+                          type="button"
+                          className="ic-btn"
+                          onClick={() => handleNavigate('agents')}
+                        >
+                          <Bot size={15} strokeWidth={1.6} />
+                          {translate('app.viewAgentTeam')}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <WorkbenchView
+                    state={state}
+                    activeProject={activeProject}
+                    boardProjectId={boardProjectId}
+                    onChangeBoardScope={setBoardScope}
+                    activeTopic={activeTopic}
+                    catalogRevision={catalogRevision}
+                    incomingCardRef={incomingCardRef}
+                    onConsumeIncomingCard={() => setIncomingCardRef(null)}
+                    onSelectTodo={id => setSelectedTodoId(id)}
+                    onSelectTopic={handleJumpToTopic}
+                    onOpenCreateTodo={() => setCreateTodoOpen(true)}
+                    onCreateTopic={handleCreateTopic}
+                    onStateUpdated={applySnapshot}
+                    onLoadMoreTodos={() => setTodoLimit(n => n + TODO_PAGE_STEP)}
+                    notify={notify}
+                  />
+                )}
+              </div>
+            ) : view === 'agents' ? (
+              <AgentsView state={state} catalogRevision={catalogRevision} onStateUpdated={applySnapshot} onDirtyChange={handleViewDirtyChange} notify={notify} />
+            ) : view === 'schedules' ? (
+              <SchedulesView state={state} notify={notify} />
+            ) : view === 'knowledge' ? (
+              <DocsMemoriesView state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus} notify={notify} />
+            ) : view === QUOTA_VIEW_ID ? (
+              <QuotaView state={state} onStateUpdated={applySnapshot} notify={notify} />
+            ) : (
+              <SettingsView
+                state={state}
+                themePref={themePref}
+                activeTab={settingsTab}
+                onChangeTab={setSettingsTab}
+                onChangeTheme={handleThemeChange}
+                palette={palette}
+                onChangePalette={handlePaletteChange}
+                onStateUpdated={applySnapshot}
+                onAddProject={() => setProjectModal({ open: true, project: null })}
+                onEditProject={p => setProjectModal({ open: true, project: p })}
+                onNavigate={target => handleNavigate(target)}
+                notify={notify}
+                auth={auth}
+                onAuthChanged={onAuthChanged}
+                onDirtyChange={handleViewDirtyChange}
+              />
+            )}
+
+            {/* Floating Right Onboarding / Quickstart Card */}
+            {state && (
+              <OnboardingModal
+                open={showGuideCard}
+                state={state}
+                isAutoOnboarding={autoShowOnboarding}
+                onDismiss={() => setManualGuideOpen(false)}
+                onCompleted={nextState => {
+                  setManualGuideOpen(false)
+                  if (nextState) applySnapshot(nextState)
+                  else refreshState()
+                }}
+                notify={notify}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Modals & Drawers */}
+      <ProjectModal
+        open={projectModal.open}
+        project={projectModal.project}
+        agents={state?.agents || []}
+        defaultCloneRoot={state?.settings?.defaultCloneRoot || ''}
+        onSaved={res => {
+          if (res?.state) applySnapshot(res.state)
+          else refreshState()
+          if (res?.project?.id) setActiveProjectId(res.project.id)
+        }}
+        onClose={() => setProjectModal({ open: false, project: null })}
+        notify={notify}
+      />
+
+      <CreateTodoModal
+        open={createTodoOpen}
+        projects={projects}
+        agents={state?.agents || []}
+        defaultProjectId={activeProjectId}
+        defaultTopicId={activeTopic?.id || ''}
+        onCreated={res => {
+          if (res?.state) applySnapshot(res.state)
+          else refreshState()
+        }}
+        onClose={() => setCreateTodoOpen(false)}
+        notify={notify}
+      />
+
+      <TodoDetailDrawer
+        todoId={selectedTodoId}
+        agents={state?.agents || []}
+        modelWindows={state?.modelWindows || {}}
+        contextWarnPercent={state?.settings?.contextWarnPercent ?? 80}
+        onReferenceCard={handleReferenceCardToChat}
+        onClose={() => setSelectedTodoId('')}
+        onStateUpdated={applySnapshot}
+        notify={notify}
+      />
+
+      <CommandPalette
+        open={cmdOpen}
+        projectId={activeProjectId}
+        projects={projects}
+        topics={topics}
+        activeTopic={activeTopic}
+        chiefAgent={activeChiefAgent}
+        harnesses={state?.harnesses || []}
+        resolvedTheme={resolvedTheme}
+        palette={palette}
+        onClose={() => setCmdOpen(false)}
+        onSelectTodo={id => {
+          setView('workbench')
+          setSelectedTodoId(id)
+        }}
+        onSelectTopic={id => {
+          setView('workbench')
+          setActiveTopicId(id)
+        }}
+        onSelectProject={id => {
+          setView('workbench')
+          setActiveProjectId(id)
+        }}
+        onCreateTopic={handleCreateTopic}
+        onOpenCreateTodo={() => setCreateTodoOpen(true)}
+        onAddProject={() => setProjectModal({ open: true, project: null })}
+        onSelectModel={handlePaletteSelectModel}
+        onToggleTheme={() => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark')}
+        onChangePalette={(id, label) => {
+          handlePaletteChange(id)
+          if (label) notify(translate('app.switchedPaletteTo', { label }), 'success')
+        }}
+        onRefreshHarnesses={handleRefreshHarnesses}
+        onNavigate={handleNavigate}
+      />
+
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      {confirmDialog}
+
+      {/* Toasts */}
+      {toasts.length > 0 && (
+        <div className="ic-toasts" role="status" aria-live="polite">
+          {toasts.map(t => (
+            <div key={t.id} className={`ic-toast ${t.tone}`}>
+              <span>{t.message}</span>
+              <button
+                type="button"
+                className="ic-btn icon sm ghost"
+                onClick={() => setToasts(prev => prev.filter(x => x.id !== t.id))}
+                aria-label={translate('app.dismissNotification')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# 用临时内核和本地接收器验证外部通知，重建中英文截图并检查证据脱敏。
+set -eu
+cd "$(dirname "$0")/../.."
+npm run build:web
+node --test test/k38-webhook-notify.test.mjs
+node scripts/verify-notifications.mjs
+node scripts/redact-evidence.mjs --dir evidence/k38-webhook-notify

@@ -1,0 +1,73 @@
+{
+  "id": "antigravity-cli",
+  "name": "Antigravity",
+  "version": "1.5.30",
+  "description": "Google Antigravity CLI over native ACP (agy acp)",
+  "license": "proprietary",
+  "license_url": "https://antigravity.google/terms",
+  "launch": {
+    "command": "agy",
+    "args": [
+      "acp"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "antigravity",
+      "vendor": "google",
+      "protocol": "acp",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": "version"
+      },
+      "setup": {
+        "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "login": "agy login",
+        "note": "使用支持 agy acp 的反重力 CLI。沿用本机登录，每个会话单独连接工作台工具。",
+        "docs": "https://antigravity.google/docs/cli/reference/"
+      },
+      "acpProtocolVersion": 1,
+      "mode": null
+    }
+  }
+}

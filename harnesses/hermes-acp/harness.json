@@ -1,0 +1,32 @@
+{
+  "id": "hermes-acp",
+  "name": "Hermes Agent",
+  "version": "1.0.0",
+  "description": "Hermes Agent driven over its built-in ACP server (hermes acp)",
+  "repository": "https://github.com/NousResearch/hermes-agent",
+  "license": "MIT",
+  "license_url": "https://github.com/NousResearch/hermes-agent/blob/main/LICENSE",
+  "launch": { "command": "hermes", "args": ["acp", "--accept-hooks"] },
+  "_meta": {
+    "infinite-code": {
+      "engine": "hermes",
+      "vendor": "hermes",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": ["global"],
+      "mcp": { "transport": "http", "ignoreAdvertisedCapability": true, "verifyListed": true },
+      "permission": "allow",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 120000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 15000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": { "loadSession": true, "resumeSession": true, "usage": true, "http_mcp": false, "interject": false, "checkpoint": false, "compaction": true },
+      "setup": { "docs": "https://hermes-agent.nousresearch.com/docs" }
+    }
+  }
+}

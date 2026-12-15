@@ -1,0 +1,83 @@
+# Harnesses 注册表与每引擎阶段超时表
+
+本目录存放所有已注册 harness（ACP 族与 #65 起的 stream-json 族）的清单文件 `harnesses/<id>/harness.json`。启动时由 `src/harness/registry.mjs` 扫描并经 `src/harness/manifest.mjs` 零依赖校验（未知字段、非正整数均抛 `HARNESS_MANIFEST_INVALID` 并指名字段路径）。
+
+## 当前接入方式
+
+注册表保留 15 个引擎，其中 11 个使用 ACP，4 个使用 stream-json。下文 K6、#58、#65 的实测表保留原版本记录。当前清单与[多引擎验收](../docs/engine-audit.md)优先。
+
+| 引擎 | 运行命令 | 登录与模型 |
+| --- | --- | --- |
+| Codex | `npx -y @agentclientprotocol/codex-acp@2.14.1` | `codex login`，从本机 `codex app-server` 读取模型和推理档位 |
+| DeepSeek Harness | `dsh --profile acp` | `dsh` 登录。未指定模型且没设置 `DEEPSEEK_API_KEY` 时，若 ACP 提供账号线路并返回出厂 API 默认值，就仅为本会话选择账号 Flash |
+| Antigravity | `agy acp` | `agy login`。保留 `antigravity-cli` 标识，独立 Gemini CLI 已移除。可继续使用反重力提供的模型 |
+| Kimi Code | `kimi acp` | `kimi login`。支持 `~/.kimi-code/bin/kimi` 和 `INFINITE_CODE_KIMI_BIN` |
+
+四个引擎都接入每会话 HTTP MCP，沿用内核的角色权限和独立审查流程。切换模型走 `session/set_config_option`，不在聊天里发送斜杠命令。安装缺失时，DSH 可通过清单锁定的 npx 包启动。登录配置由各 CLI 维护。
+
+## 一、已知 ACP 协议事实（K6-0 / 实测）
+
+阶段超时不能用同一个拍脑袋数值，因为不同 ACP 阶段在引擎内部执行的开销完全不同：
+
+1. **`session/new` 会先拉起 MCP server 再应答**：引擎在返回 `session/new` 响应前，会先构建会话上下文（含 Python/SDK 初始化、模型目录同步、必要时检查认证）并连接全部 `mcpServers`；其中 `claude-agent-acp` 在 `session/new` 返回后约 `28 ms` 才向 MCP 桥发 `tools/list`（`evidence/k6/20261209-probe/claude-acp`，`frames 12.163Z` vs `mcp-requests 12.191Z`），因此另有 `mcpListedMs` 宽限。
+2. **`session/load`（及 Hermes / Codex / Claude 的 `session/resume`）会把整段会话当 `session/update` 通知回放完才应答**：恢复长会话时，引擎先读取全部历史转录并逐条发出历史通知（期间适配器 `muted` 屏蔽这些历史帧，避免污染当前回合），回放全部结束后才发 JSON-RPC 响应。因此 `loadMs` 必须远大于 `sessionNewMs`。
+3. **`compact` 是一次全上下文模型调用**：ACP v1 目前无独立 `session/compact` JSON-RPC 方法，压缩经 `session/prompt` 触发（Codex / Claude 为 `/compact`，Hermes 实测 `available_commands_update` 宣告 `/compress`）。引擎要把整段上下文送模型生成摘要后才返回，耗时长且与普通元信息 RPC 不同，必须单独使用 `compactMs`。
+4. **关闭 `stdin` 后进程需要自退出宽限（`exitGraceMs`）**：`src/acp/client.mjs` 的 `dispose({ timeoutMs })` 先 `stdin.end()`，给引擎 `exitGraceMs` 的自退出时间完成会话 SQLite / rollout / 转录写盘并自行退出；超时未退再依次升级 `SIGTERM` → `SIGKILL` 兜底，防止丢尾盘写入或泄漏子进程。
+5. **非目标边界**：普通对话回合 `session/prompt` 不设超时（靠结果或 `session/cancel` 结束）；MCP 工具调用 120 秒预算（`TOOL_TIMEOUT`，`src/shared/limits.mjs`）属于业务层护栏，不受本表影响。
+
+## 二、每引擎阶段超时表与取数依据
+
+默认值定义于 `src/harness/acp/adapter.mjs` `DEFAULT_TIMEOUTS`（校验白名单见 `src/harness/manifest.mjs` `TIMEOUT_KEYS`）。各 `harness.json` 缺省某键时自动回退到默认值；`reattachRetries`（默认 `5`）与 `reattachRetryMs`（默认 `1000`）用于恢复命中 `session_busy` 时的有界重试。
+
+| 键 | 默认值 | `hermes-acp` | `codex-acp` | `claude-acp` | 实测耗时与取数依据 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `initializeMs` | `60000` | `60000` | `60000` | `60000` | 保留 K4 默认值。本机实测：`hermes-acp` 暖态 `860–1004 ms`（`k6-1-g13` / `k6-6`）、冷态独立 `HERMES_HOME` `33.1 s`；`codex-acp` 暖态 `29–998 ms`；`claude-acp` 暖态 `13–759 ms`、冷 `npx` 拉包约 `9.4 s`（`docs/archive/04-oss-alignment.md` §4.2）。`60 s` 覆盖冷启动与 `npx` 拉包。 |
+| `sessionNewMs` | `120000` | `120000` | `60000` | `60000` | `session/new` 先拉起 MCP server 再应答。`hermes-acp` 需构建 Python agent 并连接 MCP，实测 `k6-6` 达 `20.8–22.9 s`（空 MCP 亦需 `11.8 s`），维持 K4 现值 `120 s`（对标 `@todos-dev/cli` `hermesRpc: 120s`）；`codex-acp` 实测 `49–53 ms`、`claude-acp` 实测 `167–615 ms`，取 `60 s`（对标 `@todos-dev/cli` `codexRpc: 60s`），保留约 100× 余量且 MCP 挂死时能更快暴露。 |
+| `loadMs` | `300000` | `300000` | `300000` | `300000` | `session/load` / `session/resume` 需回放整段历史通知后才应答。短会话实测 `208–506 ms`（`k6-1-g13`），长会话回放可达数分钟；三引擎统一取 `300 s`（对标 `@todos-dev/cli` `hermesLoad` / `codexResume: 300s`）。 |
+| `compactMs` | `300000` | `300000` | `300000` | `300000` | 压缩是一次全上下文 LLM 摘要调用；三引擎统一取 `300 s`（对标 `@todos-dev/cli` `codexCompact` / `devinCompact: 300s`）。 |
+| `exitGraceMs` | `10000` | `15000` | `10000` | `10000` | 关闭 `stdin` 后等进程写盘自退出。本机实测空会话 stdin EOF 自退出：`hermes-acp` `197 ms`（且关闭会话与 SQLite `state.db` WAL/缓存刷盘需更大余量，对标 `@todos-dev/cli` `hermesExit: 15s` 取 `15 s`）；`codex-acp` 实测 **`2021 ms`**（2 秒级收尾，对标 `codexExit: 10s` 取 `10 s`）；`claude-acp` 实测 `19 ms`（活跃回合转录刷盘留足余量取 `10 s`）。 |
+| `mcpListedMs` | `10000` | `10000` | `10000` | `10000` | 保留 K6-1 默认值。开会话后等待引擎向每会话 MCP 桥拉取 `tools/list` 的宽限（实测 `claude-agent-acp` 约 `28 ms`）。 |
+| `reattachRetries` | `5` | 缺省(`5`) | 缺省(`5`) | 缺省(`5`) | 进程重启后恢复命中 `session_busy` 的重试上限（`k6-1-g13` 实测 Hermes 网关会在刚被杀的回合收尾期间返回 `session_busy`）。 |
+| `reattachRetryMs` | `1000` | 缺省(`1000`) | 缺省(`1000`) | 缺省(`1000`) | 每次 `session_busy` 重试间隔。 |
+
+## 三、各引擎 `load` / `compact` 调用面现状（显式声明）
+
+| 引擎 | `session/load` / `session/resume` 调用面 | `compact` 调用面 |
+| --- | --- | --- |
+| `hermes-acp`（`hermes`） | `initialize` 宣告 `loadSession: true` 与 `sessionCapabilities.resume: {}`；`adapter.mjs` `reattach()` 优先 `session/resume`、失败降级 `session/load`，均使用 `loadMs`。 | 无独立 `session/compact` RPC；实测 `available_commands_update` 宣告 **`compress`**（无 `compact`）。`adapter.compact()` 自动发送 `/compress`，`adapter.prompt('/compress ...')` 亦套用 `compactMs`。 |
+| `codex-acp`（`codex`） | `initialize` 宣告 `loadSession: true` 与 `sessionCapabilities.resume: {}`；经 `reattach()` 使用 `loadMs`。 | 无独立 `session/compact` RPC；认证后会话 `available_commands_update` 宣告 **`compact`**（见 `evidence/k6/20261209-probe/codex-acp/frames.jsonl`）。`adapter.compact()` 发送 `/compact`，`adapter.prompt('/compact ...')` 亦套用 `compactMs`。 |
+| `claude-acp`（`claude-code`） | `initialize` 宣告 `loadSession: true` 与 `sessionCapabilities.resume: {}`；经 `reattach()` 使用 `loadMs`。 | 无独立 `session/compact` RPC；实测 `available_commands_update` 宣告 **`compact`** 与 `autocompact`。`adapter.compact()` 发送 `/compact`，`adapter.prompt('/compact ...')` 亦套用 `compactMs`。 |
+
+> 上层 `src/session-runtime.mjs` 与 `src/core/orchestrator.mjs` 目前不自动调度 `adapter.compact()`（自动压缩阈值留待上下文窗口感知卡接线）；适配器层已完整提供 `adapter.compact(sessionId, { instruction })` 与 `prompt('/compact' | '/compress')` 超时护栏，超限时抛 `ACP_TIMEOUT` 并按 `exitGraceMs` 清理挂死子进程。
+
+## 四、#58 ACP 族扩展：7 个新 harness（实测 2026-12-11，`evidence/k58/`）
+
+所有数字来自真实进程：`scripts/harness-acp-probe.mjs`（手写 JSON-RPC，HTTP + stdio 两个 whoami MCP）写 `evidence/k58/raw-probe/<id>/`，`evidence/k58/kernel-probe.mjs`（本目录的 harness.json → `createAcpAdapter` → 真 `createMcpBridge`）写 `evidence/k58/kernel-probe/<id>.json`，汇总由 `evidence/k58/build-probe-matrix.mjs` 生成 `probe-matrix.json`。临时安装一律 `npm --prefix ~/.hermes/cache/scratch/k58/...`，npx 缓存 `npm_config_cache` 指向同一 scratch，未动全局包。
+
+| harness（engine） | 入口（pin） | 内核路径实测状态 | initialize / session/new / prompt / 内核 MCP | 压缩 | 权限 | 非默认超时与依据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dsh-acp`（`dsh`） | `npx -y @deepseek-ai/dsh@0.2.2-rc.5 --profile acp` | 带 `DEEPSEEK_API_KEY`：**available**；不带：**needs-auth**（`session/new` 成功、首个 prompt 报 `no API key for provider route "deepseek-official"`） | 冷 npx 首跑 `32604 ms` / `420 ms` / `1128 ms`（`kernel-probe/dsh-acp.compact-unguarded.json`）；暖缓存 `5119 ms` / `260 ms` / `1341 ms`（`kernel-probe/dsh-acp.json`）；`k58_whoami` 1 次且回显本会话身份 | `false`：未宣告命令，`/compact` 被当普通聊天（回「Context compacted」，`usage_update.used` 13937→14100 不降反升） | `allow`（端到端已验） | `initializeMs: 120000`：冷 npx 拉包实测 32.6 s，占默认 60 s 的 54% |
+| `opencode-acp`（`opencode`） | `npx -y opencode-ai@1.19.6 acp` | **available**（默认免费模型 `opencode/big-pickle`） | 冷 npx `12424 ms` / `418 ms` / `7121 ms` / 1 次 | `false`：未宣告 `compact`/`compress` | `allow` | 默认 |
+| `devin-acp`（`devin`） | `devin acp`（launch，devin 自更新，无法 pin；记 `3000.17.16`） | **available** | `1036 ms` / `99 ms` / `3659 ms` / 1 次 | `true`：宣告 `compact`，`/compact` 由 CLI 本地处理（无聊天回复） | `allow`（实测收到 2 次 `session/request_permission`） | `mcp.verifyListed: false`：devin 只在首个 prompt 开始后才 `tools/list`，10 s 与 30 s 两档自证窗口均失败（`kernel-probe/devin-acp.mcpListed{10s,30s}.json`），关闭后 tools/call 正常 |
+| `gemini-acp`（`gemini`） | `npx -y @google/gemini-cli@0.73.0 --acp` | **needs-auth**：`Gemini API key is missing or not configured.` | `9406 ms` / 失败 / — / — | `false`（未到会话，未实测） | `reject`（未端到端验证） | 默认 |
+| `qwen-acp`（`qwen`） | `npx -y @qwen-code/qwen-code@0.29.8 --acp` | **needs-auth**：`Authentication required: Use /auth to sign in or configure a model first.` | `10214 ms` / 失败 / — / — | `false`（未实测） | `reject` | 默认 |
+| `cline-acp`（`cline`） | `npx -y cline@3.0.76 --acp` | 经 npmmirror：**not-installed**（npx 包装器 exit 127，镜像缺 `@cline/cli-darwin-arm64@3.0.76`）；官方源装好后 raw 探针：**needs-auth**（`Call authenticate before starting a session`） | — | `false`（未实测） | `reject` | 默认；未宣告 `mcpCapabilities.http`，`http_mcp: false` |
+| `auggie-acp`（`auggie`） | `npx -y @augmentcode/auggie@1.2.3 --acp` | **error**：未宣告 `mcpCapabilities.http`，内核每会话 HTTP MCP 被 `HARNESS_MCP_UNSUPPORTED` 拒绝（stdio 代理未实现）；raw 探针另报 needs-auth（`No API key found`） | `981 ms`（首跑冷 npx `8955 ms`）/ 内核拒绝 / — / — | `false`（未实测） | `reject` | 默认 |
+
+`interject` / `checkpoint` 对全部 10 个 harness 均为 `false`：内核按队列串行投递回合，ACP v1 没有回合中插话或回退检查点的 RPC，本卡不放宽这一结构前提。
+
+**DeepSeek Harness 三个入口的取舍**（均真跑通 initialize + session/new + 带 MCP 的 prompt，见 `raw-probe/dsh-acp*`、`raw-probe/dsh-openma*`）：官方 `@deepseek-ai/dsh --profile acp` 与 `dsh-acp-server@0.14.4` 是同一个 ACP profile（initialize 都回 `deepseek-harness-acp 0.0.1`）；第三方 `@openma/deepseek-harness-acp@0.4.43` 能力更多（`loadSession`、宣告 `compact`）但自带一份运行时（冷启动 33.2 s 下载到 `~/.cache/dsh-acp`）。选官方入口；干净 `DSH_HOME` 下 `dsh --profile acp --help` 也能从内置模板生成 acp profile，不依赖桌面版。**dsh 是 developer preview，上游 README 明写会有破坏性变更**，所以版本 pin 到 `0.2.2-rc.5`，失败按 `needs-auth` / `error` 归类显示原因，不会拖垮内核。
+
+## 五、#65 stream-json 族：5 个官方清单（实测 2026-12-11，`evidence/k65/`）
+
+`_meta["infinite-code"].protocol = "stream-json"` 的清单走 `src/harness/stream-json/adapter.mjs`（不写 `protocol` 的旧清单仍是 `acp`）。这一族一回合一个进程、stdout 逐行 JSON：没有 `session/load`/`resume`，续跑=新进程+上文摘要，所以清单校验强制 `loadSession=false`、`resumeSession=false`、`interject=false`、`checkpoint="restart"`，`http_mcp` 必须与是否写了 `streamJson.mcpArgs` 一致。超时键只收 `initializeMs`（`--version` 握手与首行 JSON 的上限）、`idleMs`（回合内 stdout 静默上限）、`exitGraceMs`、`mcpListedMs`。
+
+| 清单 | 命令 | 方言 | 每会话 MCP | 本机实测 |
+| --- | --- | --- | --- | --- |
+| `cursor-cli`（`cursor`） | `cursor-agent -p --output-format stream-json --force --trust <prompt>` | `cursor` | 无注入参数 → `HARNESS_MCP_UNSUPPORTED` | 隔离 HOME 实装 2026.12.10：`--version` 握手通过；回合以 `Authentication required` 退出码 1 结束 → `needs-auth` |
+| `antigravity-cli`（`antigravity`） | `agy -p <prompt> --output-format stream-json --dangerously-skip-permissions` | `antigravity` | 无注入参数 → `HARNESS_MCP_UNSUPPORTED` | 本机已装 1.5.28：init → step_update → result(status=ERROR) 真进程跑通；账号被服务端停用（403 ToS），回合内文本/工具事件未实测 |
+| `qoder-cli`（`qoder`） | `qodercli -p --output-format stream-json --include-partial-messages --dangerously-skip-permissions <prompt>` | `claude` | `--mcp-config {{mcpConfigJson}} --strict-mcp-config` | npm 隔离装 1.1.110：握手通过；`Not logged in` → `needs-auth`；MCP 注入未实测（`tools/list` 自检兜底） |
+| `amp-cli`（`amp`） | `amp --dangerously-allow-all --no-notifications -x <prompt> --stream-json` | `claude` | `--mcp-config {{mcpServersJson}}` | npm 隔离装：握手通过；未登录时停在设备码登录等待，90 s `initializeMs` 后被杀 → `HARNESS_STREAM_TIMEOUT` + `needs-auth`；MCP 注入未实测 |
+| `zcode-cli`（`zcode`） | `zcode --prompt=<prompt> --cwd=<cwd> --mode=yolo --output-format=stream-json --no-color` | `zcode` | 无注入参数 | **本机未安装，未验证** |
+
+本族端到端（握手 → 带每会话 MCP 的工具回合 → 重开续跑）由两个取证用替身在本机真进程跑通：`claude -p --output-format stream-json`（2.1.304）与 `codex exec --json`（0.138.0），清单在 `evidence/k65/manifests/`，不放进本目录（`claude-code`/`codex` 引擎已由 ACP 清单占用）。

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    # #96: the suite itself takes ~2 min on a 2-core runner; the old 10-min cancels were a hung real-render
+    # test (see test/helpers/real-render.mjs), not slowness. 15 leaves headroom without hiding a hang.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.13 = engines floor (first release with unflagged node:sqlite); 22 = latest 22.x
+        os: [ubuntu-latest]
+        node: ['22.13', '22']
+        include:
+          - os: windows-latest
+            node: '22'
+    steps:
+      # Match repository line endings for source/fixture checks and for the suite's temporary Git repos.
+      - name: Keep LF on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Node version
+        run: node --version
+
+      # Zero backend runtime dependencies: no root npm install. web/dist/ is NOT committed; it is built from
+      # frontend/ (dependencies isolated in frontend/package-lock.json) before the tests read it.
+      - name: Syntax check entrypoint
+        run: node --check main.mjs
+
+      - name: Install frontend build dependencies
+        run: npm ci --prefix frontend --no-audit --no-fund
+
+      - name: Build web/dist
+        run: node frontend/build.mjs
+
+      # pretest re-runs scripts/ensure-web-dist.mjs; right after the build above it finds the artifacts fresh.
+      - name: Test
+        run: npm test
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Compose and build the image
+        shell: bash
+        run: |
+          docker compose config --format json | jq -e '
+            .services.wishrun |
+            (.command == ["--host", "0.0.0.0"]) and
+            (.ports | length == 1) and
+            (.ports[0] | .host_ip == "127.0.0.1" and .published == "47100" and .target == 47100) and
+            any(.volumes[]; .type == "volume" and .source == "wishrun-data" and .target == "/data" and .read_only != true)'
+          # Recursive source patterns must not include hidden files or nested dependencies.
+          mkdir -p src/.local src/node_modules
+          touch src/.local/excluded.mjs src/node_modules/excluded.mjs
+          docker build -t wishrun:ci .
+      - name: Check the UI and system API without an engine
+        shell: bash
+        run: |
+          docker run --init -d --name wishrun-smoke -p 127.0.0.1:47100:47100 wishrun:ci --no-engine
+          trap 'docker logs wishrun-smoke; docker rm -fv wishrun-smoke' EXIT
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:47100/ | grep -Fq WishRun
+          curl -fsS http://127.0.0.1:47100/api/system/info | jq -e '.ok and .brand == "WishRun"'
+          docker exec wishrun-smoke sh -ec '
+            test "$(id -u)" -ne 0
+            for path in .git evidence test docs frontend src/.local/excluded.mjs src/node_modules/excluded.mjs; do
+              test ! -e "$path"
+            done'

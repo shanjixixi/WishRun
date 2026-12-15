@@ -1,0 +1,62 @@
+{
+  "id": "dsh-acp",
+  "name": "DeepSeek Harness",
+  "version": "0.2.2-rc.5",
+  "description": "DeepSeek Harness (dsh) official CLI, ACP profile over stdio (dsh --profile acp). Developer preview: upstream warns of compatibility-breaking changes.",
+  "repository": "https://github.com/deepseek-ai/deepseek-harness",
+  "license": "MIT",
+  "license_url": "https://github.com/deepseek-ai/deepseek-harness/blob/main/LICENSE",
+  "distribution": {
+    "npx": {
+      "package": "@deepseek-ai/dsh@0.2.2-rc.5",
+      "args": [
+        "--profile",
+        "acp"
+      ]
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "dsh",
+      "vendor": "deepseek",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "permission": "allow",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 120000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": false
+      },
+      "redact": [
+        "\\bsk-[A-Za-z0-9]{20,}\\b"
+      ],
+      "setup": {
+        "install": "npm install -g @deepseek-ai/dsh@0.2.2-rc.5",
+        "login": "dsh",
+        "note": "在 dsh 中登录 DeepSeek 账号。默认优先已登录的账号线路，设置 DEEPSEEK_API_KEY 或明确选择 API 线路时使用 API。",
+        "docs": "https://github.com/deepseek-ai/deepseek-harness"
+      }
+    }
+  }
+}

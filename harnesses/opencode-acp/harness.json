@@ -1,0 +1,57 @@
+{
+  "id": "opencode-acp",
+  "name": "OpenCode",
+  "version": "1.19.6",
+  "description": "OpenCode CLI ACP server (opencode acp)",
+  "repository": "https://github.com/sst/opencode",
+  "license": "MIT",
+  "license_url": "https://github.com/sst/opencode/blob/dev/LICENSE",
+  "distribution": {
+    "npx": {
+      "package": "opencode-ai@1.19.6",
+      "args": [
+        "acp"
+      ]
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "opencode",
+      "vendor": "sst",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "permission": "allow",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": false
+      },
+      "setup": {
+        "install": "npm install -g opencode-ai@1.19.6",
+        "login": "opencode auth login",
+        "docs": "https://opencode.ai/docs"
+      }
+    }
+  }
+}

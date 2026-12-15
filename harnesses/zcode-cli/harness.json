@@ -1,0 +1,65 @@
+{
+  "id": "zcode-cli",
+  "name": "ZCode",
+  "version": "3.14.3",
+  "description": "Z.ai ZCode agent CLI in prompt mode (zcode --prompt --output-format=stream-json)",
+  "repository": "https://github.com/zai-org/ZCode",
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/zai-org/ZCode/blob/main/LICENSE",
+  "launch": {
+    "command": "zcode",
+    "args": [
+      "--prompt={{prompt}}",
+      "--cwd={{cwd}}",
+      "--mode=yolo",
+      "--output-format=stream-json",
+      "--no-color"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "zcode",
+      "vendor": "zai",
+      "protocol": "stream-json",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 90000,
+        "idleMs": 1800000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": false,
+        "interject": false,
+        "checkpoint": "restart",
+        "compaction": false
+      },
+      "streamJson": {
+        "dialect": "zcode",
+        "prompt": "arg"
+      },
+      "setup": {
+        "install": "git clone https://github.com/zai-org/ZCode && cd ZCode && pnpm bootstrap && pnpm build:zcode",
+        "login": "zcode login zai",
+        "note": "本机未安装、未验证（事件格式按上游文档写）。没有每会话 MCP 注入参数，内核会话会以 HARNESS_MCP_UNSUPPORTED 拒绝",
+        "docs": "https://github.com/zai-org/ZCode"
+      }
+    }
+  }
+}

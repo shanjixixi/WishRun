@@ -1,0 +1,58 @@
+{
+  "id": "cline-acp",
+  "name": "Cline",
+  "version": "3.0.76",
+  "description": "Cline CLI in ACP mode (cline --acp)",
+  "repository": "https://github.com/cline/cline",
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/cline/cline/blob/main/LICENSE",
+  "distribution": {
+    "npx": {
+      "package": "cline@3.0.76",
+      "args": [
+        "--acp"
+      ]
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "cline",
+      "vendor": "cline",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "permission": "reject",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": false,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": false
+      },
+      "setup": {
+        "install": "npm install -g cline@3.0.76 --registry https://registry.npmjs.org",
+        "login": "cline auth",
+        "note": "npmmirror 尚未同步平台包 @cline/cli-darwin-arm64@3.0.76，安装需走官方源",
+        "docs": "https://docs.cline.bot"
+      }
+    }
+  }
+}

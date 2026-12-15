@@ -1,0 +1,70 @@
+{
+  "id": "qoder-cli",
+  "name": "Qoder CLI",
+  "version": "1.1.110",
+  "description": "Qoder's terminal agent in print mode (qodercli -p --output-format stream-json)",
+  "license": "proprietary",
+  "license_url": "https://qoder.com/cli",
+  "launch": {
+    "command": "qodercli",
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--dangerously-skip-permissions",
+      "{{prompt}}"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "qoder",
+      "vendor": "qoder",
+      "protocol": "stream-json",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 60000,
+        "idleMs": 1800000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": "restart",
+        "compaction": false
+      },
+      "streamJson": {
+        "dialect": "claude",
+        "prompt": "arg",
+        "mcpArgs": [
+          "--mcp-config",
+          "{{mcpConfigJson}}",
+          "--strict-mcp-config"
+        ]
+      },
+      "setup": {
+        "install": "npm install -g @qoder-ai/qodercli@1.1.110",
+        "login": "qodercli",
+        "note": "首次运行 qodercli 后在交互界面执行 /login。stream-json 族：一回合一个进程，续跑=新进程+上文摘要；每会话 MCP 经 --mcp-config 注入（未登录，未实测，tools/list 自检兜底）",
+        "docs": "https://docs.qoder.com/cli/quick-start"
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # frontend/ holds the only npm dependencies (build-time); the backend has none.
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

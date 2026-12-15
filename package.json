@@ -1,0 +1,28 @@
+{
+  "name": "infinite-code",
+  "version": "0.2.0",
+  "description": "Standalone harness-agnostic multi-agent coding workbench: native orchestration core (SQLite, Git worktrees, deterministic test gates, independent review, schedules, quotas), React 19 web UI, ACP agent runtime, and per-session MCP bridge.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wuyangfan234/WishRun.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wuyangfan234/WishRun/issues"
+  },
+  "homepage": "https://github.com/wuyangfan234/WishRun#readme",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node main.mjs",
+    "init": "node main.mjs --init",
+    "doctor": "node main.mjs --doctor",
+    "build:web": "npm --prefix frontend run build",
+    "pretest": "node scripts/ensure-web-dist.mjs --quiet",
+    "test": "node --test test/*.test.mjs test/contracts/*.test.mjs",
+    "evidence": "bash scripts/evidence.sh"
+  }
+}

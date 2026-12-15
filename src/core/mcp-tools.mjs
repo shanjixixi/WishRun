@@ -1,0 +1,1534 @@
+// Registers all 39 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
+import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
+import { memoryContentHash } from './memory-ops.mjs'
+import {
+  BRIEF_SOFT_LIMITS,
+  MAX_DOCUMENT_CONTENT_CHARS,
+  MAX_TAG_CHARS,
+  MAX_TAGS,
+  MAX_TITLE_CHARS,
+  clampText,
+  findOversizedBriefFields,
+} from './diff-budget.mjs'
+import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
+
+const COMPLETION_REPORT_SUFFIX = '（交付报告）'
+
+export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
+  'list_projects',
+  'inspect_project_repo',
+  'list_agents',
+  'list_todos',
+  'create_todo',
+  'update_todo',
+  'run_build',
+  'get_todo_conversation',
+  'get_todo_detail',
+  'get_todo_diff',
+  'run_review',
+  'ask_user',
+  'confirm_plan',
+  'message_todo',
+  'merge_build',
+  'retry_merge',
+  'watch_todos',
+  'cancel_build',
+  'complete_todo',
+  'rename_topic',
+  'update_topic_brief',
+  'set_topic_project',
+  'get_system_config',
+  'configure_chief',
+  'configure_agent',
+  'delete_agent',
+  'release_agent_cooldown',
+  'configure_project',
+  'import_github_project',
+  'list_memories',
+  'get_memory',
+  'manage_memory',
+  'propose_memory',
+  'curate_memories',
+  'list_schedules',
+  'create_schedule',
+  'update_schedule',
+  'delete_schedule',
+  'save_document',
+])
+
+function ok(data, content = '') {
+  return {
+    ok: true,
+    data,
+    content: content || JSON.stringify(data, null, 2),
+  }
+}
+
+function fail(message, data = undefined) {
+  return {
+    ok: false,
+    error: String(message || 'tool execution failed'),
+    ...(data !== undefined ? { data } : {}),
+  }
+}
+
+export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
+  const tools = targetMap instanceof Map ? targetMap : new Map()
+
+  const callerSessionId = run => String(run?.identity?.sessionId || '')
+  const callerTodoOf = run => {
+    const sid = callerSessionId(run)
+    return sid ? orchestrator.db.getTodoBySessionId(sid) : null
+  }
+  const isRetiredWorker = run => {
+    const sid = callerSessionId(run)
+    return Boolean(sid && orchestrator.isRetiredCardSession?.(sid))
+  }
+
+  function register({ name, description, inputSchema, readOnly = false, workerAllowed = false, execute }) {
+    tools.set(name, {
+      name,
+      description,
+      inputSchema: inputSchema || { type: 'object', properties: {} },
+      readOnly: Boolean(readOnly),
+      execute: async (args = {}, run = {}) => {
+        try {
+          if (!readOnly && isRetiredWorker(run)) {
+            return fail(`权限不足：该任务卡会话已被替换或删除，禁止调用写工具 ${name}`)
+          }
+          const role = !readOnly && orchestrator.sessionContext?.(callerSessionId(run))?.role
+          if (role === 'executor' && name !== 'save_document') return fail('执行会话仅可写入本话题产物')
+          if (!readOnly && !workerAllowed && (callerTodoOf(run) || (role && role !== 'chief'))) {
+            return fail(`权限不足：任务卡执行/审查会话无权调用总管写工具 ${name}`)
+          }
+          return await execute(args || {}, run || {})
+        } catch (err) {
+          return fail(err?.message || String(err))
+        }
+      },
+    })
+  }
+
+  // 1. list_projects
+  register({
+    name: 'list_projects',
+    description: '列出工作台中的所有项目（含专属主程 ownerAgentId/ownerAgentName、默认审查官、项目模式与自动化红线开关），或按 project_id 获取单个项目配置。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: { project_id: { type: 'string', description: '可选，按项目 ID 过滤' } },
+    },
+    execute: async args => {
+      const agentsById = new Map(orchestrator.db.listAgents().map(a => [a.id, a.name || a.id]))
+      const annotate = p => ({
+        ...p,
+        ownerAgentName: p.ownerAgentId ? (agentsById.get(p.ownerAgentId) || '') : '',
+        reviewerAgentName: p.reviewerAgentId ? (agentsById.get(p.reviewerAgentId) || '') : '',
+      })
+      if (args.project_id) {
+        const p = orchestrator.db.getProject(args.project_id)
+        return p ? ok({ projects: [annotate(p)] }) : fail(`Project not found: ${args.project_id}`)
+      }
+      return ok({ projects: orchestrator.db.listProjects().map(annotate) })
+    },
+  })
+
+  // 2. inspect_project_repo
+  register({
+    name: 'inspect_project_repo',
+    description: '只读检查项目的 Git 仓库状态、分支与最近提交。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: { project_id: { type: 'string' } },
+    },
+    execute: async args => ok(await orchestrator.inspectProjectRepo({ projectId: args.project_id })),
+  })
+
+  // 3. list_agents
+  register({
+    name: 'list_agents',
+    description: '列出所有已配置 Agent 及其所属项目（ownedProjects）、当前并发在飞数、原生 harness、备选链与冷却状态。注意：所有执行 Agent 均支持多张任务卡同时并发执行（concurrentCapable=true），严禁跨项目混用其他项目专属主程。',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => {
+      const ownedByAgent = new Map()
+      for (const p of orchestrator.db.listProjects()) {
+        if (!p.ownerAgentId) continue
+        const list = ownedByAgent.get(p.ownerAgentId) || []
+        list.push({ id: p.id, name: p.displayName || p.name })
+        ownedByAgent.set(p.ownerAgentId, list)
+      }
+      const agents = orchestrator.db.listAgents().map(a => {
+        const ownedProjects = ownedByAgent.get(a.id) || []
+        const load = typeof orchestrator.getAgentLoadStats === 'function'
+          ? orchestrator.getAgentLoadStats(a.id)
+          : { inFlightBuilds: 0, inFlightReviews: 0 }
+        return {
+          ...a,
+          ownedProjects,
+          isProjectDedicated: ownedProjects.length > 0,
+          inFlightBuilds: load.inFlightBuilds,
+          inFlightReviews: load.inFlightReviews,
+          concurrentCapable: a.role !== 'chief',
+        }
+      })
+      return ok({ agents })
+    },
+  })
+
+  // 4. list_todos
+  register({
+    name: 'list_todos',
+    description: '列出任务卡，可按 project_id、topic_id、phase 过滤。话题已绑定项目时，查临时卡需显式传 topic_id，并省略 project_id。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        phase: { type: 'string' },
+        all_projects: { type: 'boolean' },
+      },
+    },
+    execute: async (args, run) => {
+      let projectId = String(args.project_id || '')
+      if (!projectId && !args.all_projects && !args.topic_id) {
+        const topic = orchestrator.db.getTopicBySessionId(callerSessionId(run))
+        if (topic?.projectId) projectId = topic.projectId
+      }
+      const todos = orchestrator.db.listTodos({
+        projectId,
+        topicId: args.topic_id || '',
+        phase: args.phase || '',
+      })
+      return ok({ todos: typeof orchestrator.annotateTodosForListing === 'function' ? orchestrator.annotateTodosForListing(todos) : todos })
+    },
+  })
+
+  // 5. create_todo
+  register({
+    name: 'create_todo',
+    description: '创建任务卡并可选绑定管理话题。非项目工作请引导用户在话题内切换执行 Agent，不建卡。兼容旧流程的临时任务默认存 workspace/adhoc/<卡号>/，绝对路径见 deliverable.workspaceDir。项目已绑定专属主程时推荐省略 agent_id 由内核自动路由（同一专属主程支持多张无依赖卡同时并发）；有先后依赖请传 depends_on（todo_id 数组）。',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        project_id: { type: 'string', description: '目标项目 ID' },
+        tags: { type: 'array', items: { type: 'string' } },
+        topic_id: { type: 'string', description: '可选，管理话题 ID（留空默认取当前调用话题）' },
+        title: { type: 'string', description: '简洁清晰的任务卡标题' },
+        spec: { type: 'string', description: '完整任务规格、边界约束与文件路径说明' },
+        kind: { type: 'string', enum: ['code', 'question', 'content', 'deploy', 'research', 'ops'], description: 'code=隔离worktree+门禁+审查+合入；question/content/research/ops=非代码文本交付（complete_todo收口）；deploy=受部署人工红线保护' },
+        with_plan: { type: 'boolean', description: '为 true 时先输出实施方案等待确认再改代码' },
+        agent_id: { type: 'string', description: '临时任务必填。项目任务留空自动绑定项目专属主程（owner_agent_id）。项目已有专属主程时默认禁止外派通用开发 Agent，严禁跨项目借用其他项目专属主程；同一专属主程支持多卡并发。' },
+        allow_agent_override: { type: 'boolean', description: '仅当同项目确需细分专职 Agent 或用户本轮明确授权借调时设为 true（禁止因原主程在忙或为并行而借调通用开发 Agent）' },
+        override_reason: { type: 'string', description: 'allow_agent_override=true 时必填的具体原因（至少 4 字）' },
+        reviewer_agent_id: { type: 'string', description: '可选，留空自动使用项目默认审查官' },
+        depends_on: { type: 'array', items: { type: 'string' }, description: '可选，前置依赖任务卡的 todo_id 数组（如 ["td-xxxx"]，勿传 #编号）；前序完工后内核自动解锁' },
+        acceptance: { type: 'array', items: { type: 'string' }, description: '逐条验收清单' },
+      },
+    },
+    execute: async (args, run) => {
+      const topic = args.topic_id
+        ? orchestrator.db.getTopic(args.topic_id)
+        : orchestrator.db.getTopicBySessionId(callerSessionId(run))
+      const res = await orchestrator.createTodo({
+        projectId: args.project_id,
+        topicId: topic?.id || args.topic_id || '',
+        title: args.title,
+        spec: args.spec || '',
+        tags: args.tags,
+        kind: args.kind || 'code',
+        agentId: args.agent_id || '',
+        reviewerAgentId: args.reviewer_agent_id || '',
+        dependsOn: Array.isArray(args.depends_on) ? args.depends_on : undefined,
+        acceptance: Array.isArray(args.acceptance) ? args.acceptance : [],
+        withPlan: Boolean(args.with_plan),
+        caller: 'chief',
+        allowAgentOverride: Boolean(args.allow_agent_override),
+        overrideReason: String(args.override_reason || ''),
+      })
+      return ok({ todo: res.todo })
+    },
+  })
+
+  // 6. update_todo
+  register({
+    name: 'update_todo',
+    description: '更新任务卡的标题、规格、类型、依赖或验收标准（禁止在 deploy 与非 deploy 类型之间互相修改）。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        agent_id: { type: 'string', description: '临时卡只能传建卡时的执行者 ID，通常省略。' },
+        title: { type: 'string' },
+        spec: { type: 'string' },
+        kind: { type: 'string' },
+        reviewer_agent_id: { type: 'string' },
+        depends_on: { type: 'array', items: { type: 'string' }, description: '前置任务卡的 todo_id 数组（如 ["td-xxxx"]，勿传 #编号）' },
+        acceptance: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    execute: async args => {
+      const cur = orchestrator.db.getTodo(args.todo_id)
+      if (!cur) return fail(`Todo not found: ${args.todo_id}`)
+      orchestrator.assertAdhocAgentUnchanged(cur, args.agent_id)
+      orchestrator.assertAdhocAgentUnchanged(cur, args.agentId)
+      if (args.kind !== undefined) {
+        const nextKind = normalizeTodoKind(args.kind, cur.kind)
+        if (isDeployKind(cur.kind) !== isDeployKind(nextKind)) {
+          return fail('禁止通过 update_todo 在 deploy 与非 deploy 类型之间互相修改（部署红线）')
+        }
+      }
+      let nextReviewerId
+      if (args.reviewer_agent_id !== undefined) {
+        const proj = orchestrator.db.getProject(cur.projectId)
+        const revCheck = orchestrator.validateChiefReviewerDispatch({
+          project: proj,
+          todo: cur,
+          requestedReviewerId: args.reviewer_agent_id,
+          builderAgentId: cur.agentId || proj?.ownerAgentId || '',
+          caller: 'chief',
+        })
+        nextReviewerId = revCheck.reviewerAgentId
+      }
+      const todo = orchestrator.db.updateTodo(args.todo_id, {
+        ...(args.title !== undefined ? { title: args.title } : {}),
+        ...(args.spec !== undefined ? { spec: args.spec } : {}),
+        ...(args.kind !== undefined ? { kind: args.kind } : {}),
+        ...(nextReviewerId !== undefined ? { reviewerAgentId: nextReviewerId } : {}),
+        ...(args.depends_on !== undefined ? { dependsOn: args.depends_on } : {}),
+        ...(args.acceptance !== undefined ? { acceptance: args.acceptance } : {}),
+      })
+      if (args.depends_on !== undefined && todo?.phase === 'queued') {
+        await orchestrator.drainTodoQueue?.()
+        return ok({ todo: orchestrator.db.getTodo(args.todo_id) || todo })
+      }
+      return ok({ todo })
+    },
+  })
+
+  // 7. run_build
+  register({
+    name: 'run_build',
+    description: '启动或排队执行任务卡构建（Git 仓库 code 卡独立 Git worktree + 独立分支 + 独立会话；非代码卡独立会话）。同一项目专属 Agent 完全支持同时并发承接多张无依赖任务卡（超全局并发上限时内核自动排队并自动出队），禁止为并行而改派通用 Agent。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string', description: '任务卡 ID' },
+        agent_id: { type: 'string', description: '临时任务沿用建卡时的执行者，不能改派。项目任务留空沿用卡片/项目专属主程；项目已绑专属主程时默认禁止外派通用 Agent，严禁跨项目借用其他项目专属主程' },
+        allow_agent_override: { type: 'boolean', description: '仅当同项目细分专职或用户本轮明确授权借调时设为 true（禁止因原主程在忙或为并行借调通用 Agent）' },
+        override_reason: { type: 'string', description: 'allow_agent_override=true 时必填的具体原因（至少 4 字）' },
+        config_id: { type: 'string', description: '可选，指定该 Agent 的某条模型配置 ID' },
+        with_plan: { type: 'boolean', description: '为 true 时先输出方案进入 confirm，不直接改码' },
+        fresh: { type: 'boolean', description: '为 true 时丢弃旧会话上下文新开会话（仍保留 worktree）' },
+      },
+    },
+    execute: async args => {
+      // startBuild checks agent_id. A second spelling must not bypass it, even when both are present.
+      if (args.agentId !== undefined) {
+        const cur = orchestrator.db.getTodo(args.todo_id)
+        if (cur) orchestrator.assertAdhocAgentUnchanged(cur, args.agentId)
+      }
+      return ok(await orchestrator.startBuild({
+        todoId: args.todo_id,
+        agentId: args.agent_id,
+        configId: args.config_id || '',
+        explicitConfig: Boolean(args.config_id),
+        withPlan: Boolean(args.with_plan),
+        fresh: Boolean(args.fresh),
+        caller: 'chief',
+        allowAgentOverride: Boolean(args.allow_agent_override),
+        overrideReason: String(args.override_reason || ''),
+      }))
+    },
+  })
+
+  // 8. get_todo_conversation
+  register({
+    name: 'get_todo_conversation',
+    description: '获取任务卡执行或审查会话的消息记录。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        limit: { type: 'number' },
+      },
+    },
+    execute: async args => ok(await orchestrator.getTodoConversation({ todoId: args.todo_id, limit: args.limit })),
+  })
+
+  // 9. get_todo_detail
+  register({
+    name: 'get_todo_detail',
+    description: '获取任务卡完整详情（含时间线、门禁、审查结论与裁剪后的差异）。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: { todo_id: { type: 'string' } },
+    },
+    execute: async args => ok(await orchestrator.getTodoDetail({ todoId: args.todo_id })),
+  })
+
+  // 10. get_todo_diff
+  register({
+    name: 'get_todo_diff',
+    description: '实时采集任务卡 worktree 的最新 Git Diff 快照。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: { todo_id: { type: 'string' } },
+    },
+    execute: async args => ok(await orchestrator.refreshTodoDiff({ todoId: args.todo_id })),
+  })
+
+  // 11. run_review
+  register({
+    name: 'run_review',
+    description: '触发独立审查官（role=reviewer）会话对任务卡当前工作树进行只读审查并绑定 reviewSha；禁止指定总管或本卡执行主程自审。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        reviewer_agent_id: { type: 'string', description: '可选，留空自动使用任务卡/项目默认审查官（仅限 role=reviewer）' },
+      },
+    },
+    execute: async args => ok(await orchestrator.runIndependentReview({
+      todoId: args.todo_id,
+      reviewerAgentId: args.reviewer_agent_id || '',
+      caller: 'chief',
+    })),
+  })
+
+  // 12. ask_user
+  register({
+    name: 'ask_user',
+    description: '向用户发起单一决策提问。注意：传 todo_id 会把该任务卡挂起至 confirm；若仅在话题层面请用户拍板请只传 topic_id（勿传无关 todo_id）。',
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todo_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        title: { type: 'string' },
+        why: { type: 'string' },
+        recommendation: { type: 'string' },
+        options: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['label'],
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+              recommended: { type: 'boolean', description: '是否为推荐选项' },
+            },
+          },
+        },
+      },
+    },
+    execute: async (args, run) => {
+      const workerTodo = callerTodoOf(run)
+      if (workerTodo) {
+        if (args.todo_id && args.todo_id !== workerTodo.id) {
+          return fail('权限不足：任务卡会话只能针对本卡发起 ask_user')
+        }
+        if (args.topic_id && args.topic_id !== workerTodo.topicId) {
+          return fail('权限不足：任务卡会话无权挂起其他话题')
+        }
+      }
+      return ok(await orchestrator.askUser({
+        todoId: args.todo_id || workerTodo?.id || '',
+        topicId: workerTodo ? '' : (args.topic_id || orchestrator.db.getTopicBySessionId(callerSessionId(run))?.id || ''),
+        title: args.title || '需要你的决策',
+        why: args.why || '',
+        recommendation: args.recommendation || '',
+        options: Array.isArray(args.options) ? args.options : [],
+      }))
+    },
+  })
+
+  // 13. confirm_plan
+  register({
+    name: 'confirm_plan',
+    description: '确认任务卡的实施方案并转入执行阶段。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        note: { type: 'string' },
+      },
+    },
+    execute: async args => ok(await orchestrator.confirmPlan({
+      todoId: args.todo_id,
+      note: args.note || '',
+      caller: 'chief',
+    })),
+  })
+
+  // 14. message_todo
+  register({
+    name: 'message_todo',
+    description: '向任务卡主程发送补充指令、需求纠偏，或为未通过文本交付判定（deliverable_insufficient）的非代码卡补证据。若卡片当前正在构建中：传 interrupt=true 可立刻打断当前回合马上转向纠偏；默认 interrupt=false 会安全暂存且仅在本轮失败时接续（若本轮先顺利完工进入待处理，系统会自动作废过期暂存指令避免重复返工）。勿无事催进度。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id', 'message'],
+      properties: {
+        todo_id: { type: 'string' },
+        message: { type: 'string' },
+        interrupt: {
+          type: 'boolean',
+          description: '卡片正在构建中且需立刻打断当前回合马上纠偏时设为 true；默认 false。',
+        },
+      },
+    },
+    execute: async args => {
+      const res = await orchestrator.messageTodo({
+        todoId: args.todo_id,
+        note: args.message,
+        caller: 'chief',
+        interrupt: Boolean(args.interrupt),
+      })
+      if (res?.supersededByCompletion) {
+        return ok(res, '原构建回合已在打断落地前抢先完成，已放弃自动打断以避免重复返工；请先查看本轮最新产出再决定是否需要返工。')
+      }
+      if (res?.stopUnconfirmed) {
+        return ok(res, `尝试打断当前构建回合但宿主未确认停止（${res.stopError || '超时'}），原回合未被覆盖；指令已安全暂存，请稍后确认运行态再决定是否重试打断。`)
+      }
+      if (res?.interrupted && res?.queued) {
+        return ok(res, '已打断原构建回合，但当前受并发上限/前置依赖/额度暂停限制，新纠偏指令已转入排队等待派发。')
+      }
+      if (res?.interrupted) {
+        return ok(res, '已打断当前构建回合，并立即将纠偏指令送达主程开始新回合。')
+      }
+      if (res?.queuedDuringActiveRun) {
+        return ok(res, '该任务卡正在构建中，指令已安全暂存（未覆盖运行中回合）。若需立刻打断当前回合马上转向，请带 interrupt=true 重调；若当前回合先顺利完工，此条暂存指令将自动作废以免触发过期重复返工。')
+      }
+      return ok(res)
+    },
+  })
+
+  // 15. merge_build
+  register({
+    name: 'merge_build',
+    description: '将通过门禁与独立审查的代码卡分支合入项目主分支并记录验收结果（若项目开启 autoMergeAfterReview，审查通过后内核会自动合入；deploy 卡受部署人工红线保护须人工先放行）。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        commit_message: { type: 'string' },
+        acceptance_results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['item', 'result', 'evidence'],
+            properties: {
+              item: { type: 'string' },
+              result: { type: 'string' },
+              evidence: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+    execute: async (args, run) => ok(await orchestrator.mergeBuild({
+      todoId: args.todo_id,
+      commitMessage: args.commit_message || '',
+      acceptanceResults: Array.isArray(args.acceptance_results) ? args.acceptance_results : [],
+      caller: 'chief',
+      callerSessionId: callerSessionId(run),
+    })),
+  })
+
+  // 16. retry_merge
+  register({
+    name: 'retry_merge',
+    description: '将合入失败的任务卡退回 review 等待重新合入。对已完成的卡只补写待同步的完工流水，保留完成状态，不再执行 Git 操作。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: { todo_id: { type: 'string' } },
+    },
+    execute: async args => ok(await orchestrator.retryMerge({ todoId: args.todo_id })),
+  })
+
+  // 17. watch_todos
+  register({
+    name: 'watch_todos',
+    description: '将话题登记为任务卡的唯一管理话题（单卡唯一约束；接管需 take_over=true）。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id', 'todo_id'],
+      properties: {
+        topic_id: { type: 'string' },
+        todo_id: { type: 'string' },
+        reason: { type: 'string' },
+        take_over: { type: 'boolean' },
+      },
+    },
+    execute: async args => ok({
+      watch: orchestrator.db.setTodoWatch({
+        todoId: args.todo_id,
+        topicId: args.topic_id,
+        reason: args.reason || '',
+        takeOver: Boolean(args.take_over),
+      }),
+    }),
+  })
+
+  // 18. cancel_build
+  register({
+    name: 'cancel_build',
+    description: '取消任务卡正在执行或排队的构建任务，可选丢弃工作树。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        discard: { type: 'boolean' },
+      },
+    },
+    execute: async args => ok(await orchestrator.cancelBuild({ todoId: args.todo_id, discard: Boolean(args.discard) })),
+  })
+
+  // 19. complete_todo
+  register({
+    name: 'complete_todo',
+    description: '将调研/运维或无需代码合入的任务卡标记为完成（done）。COMPLETE_REFUSED：未合入主分支的代码卡（代码类 kind，或登记了 worktree/分支）一律拒绝，请走 merge_build 或 cancel_build。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string' },
+        acceptance_results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['item', 'result', 'evidence'],
+            properties: {
+              item: { type: 'string' },
+              result: { type: 'string' },
+              evidence: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+    execute: async args => ok(await orchestrator.completeTodo({
+      todoId: args.todo_id,
+      acceptanceResults: Array.isArray(args.acceptance_results) ? args.acceptance_results : [],
+      caller: 'chief',
+    })),
+  })
+
+  // 20. rename_topic
+  register({
+    name: 'rename_topic',
+    description: '重命名话题标题（仅在话题尚未由用户手动命名，或用户明确要求改名并传 force=true 时允许更新）。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id', 'title'],
+      properties: {
+        topic_id: { type: 'string' },
+        title: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+    },
+    execute: async args => {
+      const cur = orchestrator.db.getTopic(args.topic_id)
+      if (!cur) return fail(`Topic not found: ${args.topic_id}`)
+      const nextTitle = String(args.title || '').trim()
+      if (!nextTitle) return fail('rename_topic 需要非空 title')
+      if (cur.isUserNamed && !args.force) {
+        return fail('该话题已由用户手动命名，默认不可覆盖（如用户明确要求改名请传 force=true）')
+      }
+      const topic = orchestrator.db.updateTopic(args.topic_id, {
+        title: nextTitle,
+        isUserNamed: Boolean(args.force && cur.isUserNamed),
+      })
+      orchestrator.emit?.('core.topic.updated', { topicId: topic.id, title: topic.title })
+      return ok({ topic })
+    },
+  })
+
+  // 21. update_topic_brief
+  register({
+    name: 'update_topic_brief',
+    description: `更新话题的阶段摘要（目标、进展、下一步、阻塞项与待拍板信息）。建议保持简短：goal ≤${BRIEF_SOFT_LIMITS.goal} 字、progress ≤${BRIEF_SOFT_LIMITS.progress} 字、next ≤${BRIEF_SOFT_LIMITS.next} 字；长内容用 save_document 另存。`,
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id'],
+      properties: {
+        topic_id: { type: 'string' },
+        goal: { type: 'string' },
+        progress: { type: 'string' },
+        next: { type: 'string' },
+        waiting_title: { type: 'string' },
+        waiting_on_you: { type: 'string' },
+        waiting_recommendation: { type: 'string' },
+        waiting_options: { type: 'array', items: { type: 'string' } },
+        blocked: { type: 'string' },
+      },
+    },
+    execute: async args => {
+      const cur = orchestrator.db.getTopic(args.topic_id)
+      if (!cur) return fail(`Topic not found: ${args.topic_id}`)
+      const brief = {
+        ...(cur.brief || {}),
+        ...(args.goal !== undefined ? { goal: args.goal } : {}),
+        ...(args.progress !== undefined ? { progress: args.progress } : {}),
+        ...(args.next !== undefined ? { next: args.next } : {}),
+        ...(args.waiting_title !== undefined ? { waitingTitle: args.waiting_title } : {}),
+        ...(args.waiting_on_you !== undefined ? { waitingOnYou: args.waiting_on_you } : {}),
+        ...(args.waiting_recommendation !== undefined ? { waitingRecommendation: args.waiting_recommendation } : {}),
+        ...(args.waiting_options !== undefined ? { waitingOptions: args.waiting_options } : {}),
+        ...(args.blocked !== undefined ? { blocked: args.blocked } : {}),
+      }
+      const oversized = findOversizedBriefFields(brief)
+      const topic = orchestrator.db.updateTopic(args.topic_id, { brief })
+      return ok({ topic, oversized })
+    },
+  })
+
+  // 22. set_topic_project
+  register({
+    name: 'set_topic_project',
+    description: '绑定或切换话题所属项目归属。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id', 'project_id'],
+      properties: {
+        topic_id: { type: 'string' },
+        project_id: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+    execute: async args => {
+      if (args.project_id && !orchestrator.db.getProject(args.project_id)) {
+        return fail(`Project not found: ${args.project_id}`)
+      }
+      const topic = orchestrator.db.updateTopic(args.topic_id, { projectId: args.project_id || '' })
+      return ok({ topic, reason: args.reason || '' })
+    },
+  })
+
+  // 23. get_system_config
+  register({
+    name: 'get_system_config',
+    description: '读取 WishRun 原生工作台全局配置、可用 harness 列表、合入安全阀/看门狗设置与团队技能账本（teamSkills）。',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => ok(await orchestrator.getSystemConfig()),
+  })
+
+  // 24. configure_chief
+  register({
+    name: 'configure_chief',
+    description: '配置工作台总管角色（原生 harness/authMode/profile/model/effort/sandbox/modelConfigs、全局章程与并发数；合入安全阀与看门狗仅可由用户在工作台设置修改）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chief_agent_id: { type: 'string' },
+        harness: { type: 'string' },
+        auth_mode: { type: 'string', enum: ['isolated', 'native', 'custom'] },
+        profile: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        sandbox: { type: 'string' },
+        base_url: { type: 'string' },
+        custom_model: { type: 'boolean' },
+        model_configs: { type: 'array', items: { type: 'object' } },
+        auto_fallback: { type: 'boolean' },
+        model_cooldown_minutes: { type: 'number' },
+        quota_cooldown_minutes: { type: 'number' },
+        memory_enabled: { type: 'boolean' },
+        charter: { type: 'string' },
+        system_prompt: { type: 'string' },
+        max_concurrent_builds: { type: 'number' },
+        default_clone_root: { type: 'string' },
+      },
+    },
+    execute: async args => {
+      const {
+        confirm_unreviewed_merge: _a,
+        confirmUnreviewedMerge: _b,
+        build_stall_watchdog: _c,
+        buildStallWatchdog: _d,
+        build_stall_warn_ms: _e,
+        buildStallWarnMs: _f,
+        build_stall_heal_ms: _g,
+        buildStallHealMs: _h,
+        build_stall_cooldown_ms: _i,
+        buildStallCooldownMs: _j,
+        ...safeArgs
+      } = args || {}
+      return ok(await orchestrator.configureChief(safeArgs, { caller: 'chief' }))
+    },
+  })
+
+  // 25. configure_agent
+  register({
+    name: 'configure_agent',
+    description: '新增或更新工作台 Agent（直接配置 harness、authMode、profile、model、effort、sandbox 与备选链）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent_id: { type: 'string' },
+        name: { type: 'string' },
+        role: { type: 'string' },
+        role_label: { type: 'string' },
+        avatar: { type: 'string' },
+        description: { type: 'string' },
+        harness: { type: 'string' },
+        auth_mode: { type: 'string', enum: ['isolated', 'native', 'custom'] },
+        profile: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        sandbox: { type: 'string' },
+        approval_policy: { type: 'string' },
+        base_url: { type: 'string' },
+        custom_model: { type: 'boolean' },
+        system_prompt: { type: 'string' },
+        model_configs: { type: 'array', items: { type: 'object' } },
+        auto_fallback: { type: 'boolean' },
+        model_cooldown_minutes: { type: 'number' },
+        quota_cooldown_minutes: { type: 'number' },
+      },
+    },
+    execute: async args => {
+      const agent = orchestrator.db.saveAgent({
+        id: args.agent_id,
+        name: args.name,
+        role: args.role,
+        roleLabel: args.role_label,
+        avatar: args.avatar,
+        description: args.description,
+        harness: args.harness,
+        authMode: args.auth_mode,
+        profile: args.profile,
+        provider: args.provider,
+        model: args.model,
+        effort: args.effort,
+        sandbox: args.sandbox,
+        approvalPolicy: args.approval_policy,
+        baseUrl: args.base_url,
+        customModel: args.custom_model,
+        systemPrompt: args.system_prompt,
+        modelConfigs: args.model_configs,
+        autoFallback: args.auto_fallback,
+        modelCooldownMinutes: args.model_cooldown_minutes,
+        quotaCooldownMinutes: args.quota_cooldown_minutes,
+      })
+      return ok({ agent })
+    },
+  })
+
+  // 26. delete_agent
+  register({
+    name: 'delete_agent',
+    description: '删除指定非内置总管 Agent。',
+    inputSchema: {
+      type: 'object',
+      required: ['agent_id'],
+      properties: { agent_id: { type: 'string' } },
+    },
+    execute: async args => ok(orchestrator.db.deleteAgent(args.agent_id)),
+  })
+
+  // 27. release_agent_cooldown
+  register({
+    name: 'release_agent_cooldown',
+    description: '手动解除 Agent 全部或指定 modelConfig 的故障/配额冷却期，并在暂停解除后自动恢复排队派发。',
+    inputSchema: {
+      type: 'object',
+      required: ['agent'],
+      properties: {
+        agent: { type: 'string', description: 'Agent ID 或名称' },
+        config_id: { type: 'string', description: '可选，只解除单个配置冷却' },
+      },
+    },
+    execute: async args => {
+      const ag = orchestrator.db.findAgentByRef(args.agent)
+      if (!ag) return fail(`Agent not found: ${args.agent}`)
+      if (typeof orchestrator.releaseAgentCooldown === 'function') {
+        const res = await orchestrator.releaseAgentCooldown({ agentId: ag.id, configId: args.config_id || '', by: 'chief' })
+        return ok(res)
+      }
+      const cooldowns = orchestrator.db.clearConfigCooldowns(ag.id, args.config_id || '')
+      return ok({ agentId: ag.id, cooldowns })
+    },
+  })
+
+  // 28. configure_project
+  register({
+    name: 'configure_project',
+    description: '更新项目配置（仓库路径、默认分支、测试门禁命令、未绑定项目的首次主程指定与审查官、自动派工与自动合入开关；已绑定的专属主程与部署红线仅可由用户在工作台设置修改）。',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'string' },
+        name: { type: 'string' },
+        display_name: { type: 'string' },
+        accent: { type: 'string' },
+        repo_path: { type: 'string' },
+        github_repo: { type: 'string' },
+        default_branch: { type: 'string' },
+        test_command: { type: 'string' },
+        test_timeout_sec: { type: 'number', description: '本项目测试门禁超时上限（秒，30-3600；0 表示继承全局默认）' },
+        owner_agent_id: { type: 'string' },
+        reviewer_agent_id: { type: 'string' },
+        auto_dispatch: { type: 'boolean' },
+        auto_answer_routine: { type: 'boolean' },
+        auto_merge_after_review: { type: 'boolean' },
+      },
+    },
+    execute: async args => {
+      const curProj = orchestrator.db.getProject(args.project_id)
+      if (!curProj) return fail(`Project not found: ${args.project_id}`)
+      const checkedAgents = orchestrator.validateChiefProjectAgents({
+        project: curProj,
+        ownerAgentId: args.owner_agent_id,
+        reviewerAgentId: args.reviewer_agent_id,
+        caller: 'chief',
+      })
+      const project = orchestrator.db.updateProject(args.project_id, {
+        ...(args.name !== undefined ? { name: args.name } : {}),
+        ...(args.display_name !== undefined ? { displayName: args.display_name } : {}),
+        ...(args.accent !== undefined ? { accent: args.accent } : {}),
+        ...(args.repo_path !== undefined ? { repoPath: args.repo_path } : {}),
+        ...(args.github_repo !== undefined ? { githubRepo: args.github_repo } : {}),
+        ...(args.default_branch !== undefined ? { defaultBranch: args.default_branch } : {}),
+        ...(args.test_command !== undefined ? { testCommand: args.test_command } : {}),
+        ...(args.test_timeout_sec !== undefined ? { testTimeoutSec: args.test_timeout_sec } : {}),
+        ...(checkedAgents.ownerAgentId !== undefined ? { ownerAgentId: checkedAgents.ownerAgentId } : {}),
+        ...(checkedAgents.reviewerAgentId !== undefined ? { reviewerAgentId: checkedAgents.reviewerAgentId } : {}),
+        ...(args.auto_dispatch !== undefined ? { autoDispatch: args.auto_dispatch } : {}),
+        ...(args.auto_answer_routine !== undefined ? { autoAnswerRoutine: args.auto_answer_routine } : {}),
+        ...(args.auto_merge_after_review !== undefined ? { autoMergeAfterReview: args.auto_merge_after_review } : {}),
+      })
+      return ok({ project })
+    },
+  })
+
+  // 29. import_github_project (#60: same parameters as the import-github-project RPC, incl. workspace mode)
+  register({
+    name: 'import_github_project',
+    description: '新建项目：clone 克隆 GitHub 仓库（已存在同仓克隆则直接绑定）、local 绑定本地 Git 仓库、workspace 建纯文件夹项目（不使用 git，不存在则创建）。名称、默认分支、测试命令留空时自动推导。',
+    inputSchema: {
+      type: 'object',
+      required: ['mode'],
+      properties: {
+        mode: { type: 'string', enum: ['local', 'clone', 'workspace'] },
+        github_repo: { type: 'string', description: 'owner/repo 或 URL；clone 必填，local/workspace 可选' },
+        repo_path: { type: 'string', description: 'local：仓库路径；workspace：文件夹路径（留空则建在 workspace_parent_dir 或 <数据目录>/workspaces 下）' },
+        clone_parent_dir: { type: 'string' },
+        workspace_parent_dir: { type: 'string' },
+        name: { type: 'string' },
+        display_name: { type: 'string' },
+        default_branch: { type: 'string' },
+        test_command: { type: 'string' },
+        test_timeout_sec: { type: 'number', description: '项目测试门禁超时上限（秒，30-3600；0 表示继承全局默认）' },
+        detect_test_command: { type: 'boolean', description: '测试命令留空时是否按目录内容自动探测（默认 true）' },
+        description: { type: 'string' },
+        owner_agent_id: { type: 'string' },
+        reviewer_agent_id: { type: 'string' },
+      },
+    },
+    execute: async args => {
+      const checkedAgents = orchestrator.validateChiefProjectAgents({
+        project: null,
+        ownerAgentId: args.owner_agent_id !== undefined ? args.owner_agent_id : undefined,
+        reviewerAgentId: args.reviewer_agent_id !== undefined ? args.reviewer_agent_id : undefined,
+        caller: 'chief',
+      })
+      return ok(await orchestrator.importGithubProject({
+        githubRepo: args.github_repo || '',
+        mode: args.mode,
+        repoPath: args.repo_path || '',
+        cloneParentDir: args.clone_parent_dir || '',
+        workspaceParentDir: args.workspace_parent_dir || '',
+        name: args.name || '',
+        displayName: args.display_name || '',
+        defaultBranch: args.default_branch || '',
+        testCommand: args.test_command || '',
+        ...(args.test_timeout_sec !== undefined ? { testTimeoutSec: args.test_timeout_sec } : {}),
+        ...(args.detect_test_command !== undefined ? { detectTestCommand: Boolean(args.detect_test_command) } : {}),
+        description: args.description || '',
+        ownerAgentId: checkedAgents.ownerAgentId || '',
+        reviewerAgentId: checkedAgents.reviewerAgentId || '',
+      }))
+    },
+  })
+
+  const categories = ['general', 'convention', 'pitfall', 'decision', 'preference', 'architecture']
+  function memoryCaller(run) {
+    const sid = callerSessionId(run)
+    const card = callerTodoOf(run)
+    if (card) {
+      const review = card.reviewSessionId === sid
+      return {
+        role: review ? 'reviewer' : 'builder', agentId: review ? card.reviewerAgentId : card.agentId,
+        projectId: card.projectId, todoId: card.id, topicId: card.topicId,
+      }
+    }
+    const topic = sid && orchestrator.db.getTopicBySessionId(sid)
+    if (topic) return { role: 'chief', agentId: topic.chiefAgentId, projectId: topic.projectId, topicId: topic.id }
+    const ctx = sid && orchestrator.sessionContext?.(sid)
+    if (ctx?.agentId && ctx.projectId && ctx.role && ctx.role !== 'chief') {
+      return { ...ctx, role: ['builder', 'reviewer'].includes(ctx.role) ? ctx.role : 'custom' }
+    }
+    return null
+  }
+
+  // Acknowledge only this chief's own edits. Other topics and unrelated changes
+  // still receive their usual deltas. Keep an uninitialized index cold.
+  function syncCallerKnownMemory(topicId, memories, archivedIds = []) {
+    if (!topicId) return
+    const topic = orchestrator.db.getTopic(topicId)
+    if (!topic?.knownMemory || typeof topic.knownMemory !== 'object') return
+    const knownMemory = { ...topic.knownMemory }
+    const agentId = topic.chiefAgentId || orchestrator.db.getSettings?.()?.chiefAgentId
+    const remove = new Set(archivedIds)
+    let changed = false
+    for (const mem of memories) {
+      if (!mem?.id) continue
+      const visible = mem.status === 'approved' && !mem.archivedAt && (
+        mem.scope === 'global'
+        || (mem.scope === 'project' && topic.projectId && mem.scopeId === topic.projectId)
+        || (mem.scope === 'agent' && agentId && mem.scopeId === agentId)
+      )
+      if (visible) {
+        knownMemory[mem.id] = memoryContentHash(mem)
+        changed = true
+      } else remove.add(mem.id)
+    }
+    for (const id of remove) {
+      if (!Object.hasOwn(knownMemory, id)) continue
+      delete knownMemory[id]
+      changed = true
+    }
+    if (changed) orchestrator.db.updateTopic(topicId, { knownMemory })
+  }
+
+  // 30. list_memories
+  register({
+    name: 'list_memories',
+    description: '列出全局、项目或 Agent 维度的记忆条目。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['global', 'project', 'agent'] },
+        scope_id: { type: 'string' },
+        category: { type: 'string' },
+        status: { type: 'string', enum: ['approved', 'active', 'pending', 'rejected', 'archived'] },
+        query: { type: 'string' },
+      },
+    },
+    execute: async args => ok({
+      memories: orchestrator.db.listMemories({
+        scope: args.scope || '',
+        scopeId: args.scope_id || '',
+        category: args.category || '',
+        status: args.status === 'archived' ? '' : args.status || '',
+        archived: args.status === 'archived' ? 'only' : 'exclude',
+        query: args.query || '',
+      }),
+    }),
+  })
+
+  // 31. get_memory
+  register({
+    name: 'get_memory',
+    description: '按 memory_id 读取完整记忆正文。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['memory_id'],
+      properties: { memory_id: { type: 'string' } },
+    },
+    execute: async args => {
+      const mem = orchestrator.db.getMemory(args.memory_id)
+      return mem ? ok({ memory: mem }) : fail(`Memory not found: ${args.memory_id}`)
+    },
+  })
+
+  // 32. manage_memory
+  register({
+    name: 'manage_memory',
+    description: '新增、编辑、审批（approve/reject）、归档/恢复（archive/restore）、合并（merge）、查看历史（history）、撤销（undo）或软删除（delete 等同归档）；持本轮 memory_token 的主程写入限定本卡 project/agent 作用域并自动标为 pending。',
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'update', 'approve', 'reject', 'archive', 'restore', 'merge', 'history', 'undo', 'delete'] },
+        memory_id: { type: 'string' },
+        memory_token: { type: 'string' },
+        reason: { type: 'string' },
+        scope: { type: 'string', enum: ['global', 'project', 'agent'] },
+        scope_id: { type: 'string' },
+        category: { type: 'string' },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        source_ids: { type: 'array', items: { type: 'string' } },
+        keep_id: { type: 'string' },
+        history_id: { type: 'string' },
+        limit: { type: 'number' },
+        force: { type: 'boolean' },
+      },
+    },
+    execute: async (args, run) => {
+      const action = String(args.action || (args.memory_id ? 'update' : 'create')).toLowerCase()
+      const rawMemoryToken = String(args.memory_token || '').trim()
+      const tokenCtx = rawMemoryToken ? orchestrator.db.resolveMemoryToken(rawMemoryToken) : null
+      if (rawMemoryToken && !tokenCtx) {
+        return fail('记忆令牌无效或已过期，操作被拒绝')
+      }
+      const bound = memoryCaller(run)
+      if (!bound && (!tokenCtx || callerSessionId(run))) return fail('权限不足：未绑定的会话不可管理记忆')
+      if (bound && tokenCtx && (bound.todoId !== tokenCtx.todoId || bound.agentId !== tokenCtx.agentId
+          || bound.projectId !== tokenCtx.projectId)) return fail('权限不足：记忆令牌与会话不匹配')
+      const caller = bound || { ...tokenCtx, role: 'builder' }
+      const isWorkerWrite = caller.role !== 'chief'
+      const callerTopic = isWorkerWrite ? null : orchestrator.db.getTopic(caller.topicId)
+      const audit = {
+        actor: caller.agentId || caller.role,
+        actorKind: isWorkerWrite ? 'worker' : 'chief',
+        authorRole: caller.role,
+        source: caller.todoId || caller.topicId || '',
+        reason: String(args.reason || ''),
+      }
+      if (isWorkerWrite && action === 'create' && (!categories.includes(args.category || 'general') || args.type !== undefined || args.memory_id)) {
+        return fail('权限不足：不能写入提示词或未知类型记忆')
+      }
+      if (isWorkerWrite && action !== 'create') {
+        return fail(`权限不足：任务卡会话/记忆令牌仅允许 create 待审记忆，禁止执行 ${action}`)
+      }
+      if (action === 'history') {
+        return ok({
+          history: orchestrator.db.listMemoryHistory({
+            memoryId: args.memory_id || '',
+            limit: args.limit || 30,
+          }),
+          revision: orchestrator.db.getMemoryRevision(),
+        })
+      }
+      if (action === 'undo') {
+        if (!args.history_id) return fail('undo 操作需要 history_id')
+        return ok(orchestrator.db.undoMemoryHistory(args.history_id, audit))
+      }
+      if (action === 'archive' || action === 'delete' || action === 'restore') {
+        if (!args.memory_id) return fail(`${action} 操作需要 memory_id`)
+        const mem = orchestrator.db.setMemoryArchived(args.memory_id, action !== 'restore', audit)
+        syncCallerKnownMemory(callerTopic?.id, [mem])
+        return ok({ memory: mem })
+      }
+      if (action === 'merge') {
+        const sourceIds = Array.isArray(args.source_ids) ? args.source_ids : []
+        const result = orchestrator.db.mergeMemories({
+          sourceIds,
+          keepId: args.keep_id || '',
+          title: args.title || '',
+          content: args.content || '',
+          category: args.category || '',
+          ...audit,
+          reason: audit.reason || 'chief-merge',
+        })
+        syncCallerKnownMemory(callerTopic?.id, [result.kept], result.archivedIds)
+        return ok(result)
+      }
+      if (action === 'approve' || action === 'reject') {
+        if (!args.memory_id) return fail(`${action} 操作需要 memory_id`)
+        const mem = orchestrator.db.saveMemory({
+          id: args.memory_id,
+          status: action === 'approve' ? 'approved' : 'rejected',
+          reviewNote: args.reason || '',
+        }, audit)
+        syncCallerKnownMemory(callerTopic?.id, [mem])
+        return ok({ memory: mem })
+      }
+      if (action === 'update') {
+        if (!args.memory_id) return fail('update 操作需要 memory_id')
+        if (!orchestrator.db.getMemory(args.memory_id)) {
+          return fail(`Memory not found: ${args.memory_id}`)
+        }
+      }
+      let scope = String(args.scope || '').trim()
+      let scopeId = String(args.scope_id || '').trim()
+      if (isWorkerWrite) {
+        const boundProjectId = String(caller.projectId || '').trim()
+        const boundAgentId = String(caller.agentId || '').trim()
+        if (!scope) scope = boundProjectId ? 'project' : 'agent'
+        if (scope === 'global') {
+          return fail('权限不足：任务卡主程只能写入本项目（project）或自身角色（agent）记忆，禁止写入 global')
+        }
+        if (scope === 'project') {
+          if (!boundProjectId) return fail('权限不足：当前任务卡未绑定项目，无法写入 project 记忆')
+          if (scopeId && scopeId !== boundProjectId) {
+            return fail(`权限不足：任务卡主程只能写入所属项目 ${boundProjectId} 的记忆`)
+          }
+          scopeId = boundProjectId
+        } else if (scope === 'agent') {
+          if (!boundAgentId) return fail('权限不足：当前任务卡未绑定 Agent，无法写入 agent 记忆')
+          if (scopeId && scopeId !== boundAgentId) {
+            return fail(`权限不足：任务卡主程只能写入自身角色 ${boundAgentId} 的记忆`)
+          }
+          scopeId = boundAgentId
+        } else {
+          return fail(`不支持的记忆作用域：${scope}`)
+        }
+      } else {
+        const existing = action === 'update' && args.memory_id ? orchestrator.db.getMemory(args.memory_id) : null
+        scope = scope || existing?.scope || (callerTopic?.projectId ? 'project' : 'global')
+        scopeId = scopeId || (scope === existing?.scope ? existing?.scopeId : '') || (scope === 'project' ? (callerTopic?.projectId || '') : '')
+      }
+      if (action === 'create' && (isWorkerWrite || !args.force)) {
+        let userTurnText = ''
+        if (callerTopic?.id) {
+          const recent = orchestrator.db.topicHistory(callerTopic.id, '', 30)
+          for (let i = recent.length - 1; i >= 0; i--) {
+            if (recent[i].role === 'user' && !recent[i].meta?.automatedWake) {
+              userTurnText = String(recent[i].content || '')
+              break
+            }
+          }
+        }
+        const guard = orchestrator.db.checkMemoryReaddGuard({
+          scope,
+          scopeId,
+          title: args.title || '',
+          content: args.content || '',
+          userTurnText,
+        })
+        if (guard.blocked) {
+          return fail(guard.reason)
+        }
+      }
+      const existing = action === 'update' && args.memory_id ? orchestrator.db.getMemory(args.memory_id) : null
+      const result = orchestrator.db.saveMemoryWithFeedback({
+        id: action === 'update' ? args.memory_id : undefined,
+        scope,
+        scopeId,
+        category: args.category || existing?.category || 'general',
+        title: args.title,
+        content: args.content,
+        status: isWorkerWrite ? 'pending' : (existing ? existing.status : 'approved'),
+        sourceTodoId: caller.todoId || '',
+        sourceTopicId: caller.topicId || '',
+        authorAgentId: caller.agentId || '',
+        reviewNote: existing ? existing.reviewNote : (args.reason || ''),
+      }, audit)
+      syncCallerKnownMemory(callerTopic?.id, [result.memory])
+      return ok(result)
+    },
+  })
+
+  // 33. propose_memory
+  register({
+    name: 'propose_memory',
+    description: '新增经验。本项目直接生效，全局一律待审。所属项目和作者从当前会话确定。不可修改、审核或提交提示词。',
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object', required: ['title', 'content'], additionalProperties: false,
+      properties: {
+        scope: { type: 'string', enum: ['project', 'global'] }, scope_id: { type: 'string' },
+        category: { type: 'string', enum: categories }, title: { type: 'string' }, content: { type: 'string' },
+      },
+    },
+    execute: async (args, run) => {
+      const caller = memoryCaller(run)
+      if (!caller?.agentId || caller.role === 'chief') return fail('仅限已绑定的执行会话提议记忆')
+      if (Object.keys(args).some(k => !['scope', 'scope_id', 'category', 'title', 'content'].includes(k))) {
+        return fail('权限不足：仅允许新增，不可指定作者、状态、提示词或修改已有记忆')
+      }
+      const scope = args.scope || 'project'
+      const scopeId = scope === 'project' ? caller.projectId : ''
+      const category = args.category || 'general'
+      if (!categories.includes(category)) return fail('禁止提议提示词或未知类型记忆')
+      if (!['project', 'global'].includes(scope) || (args.scope_id && args.scope_id !== scopeId)
+          || (scope === 'project' && !orchestrator.db.getProject(scopeId))) return fail('权限不足：禁止跨项目写入记忆')
+      const input = { scope, scopeId, category, title: args.title, content: args.content }
+      const guard = orchestrator.db.checkMemoryReaddGuard(input)
+      if (guard.blocked) return fail(guard.reason)
+      return ok(orchestrator.db.saveMemoryWithFeedback({
+        ...input, status: scope === 'global' ? 'pending' : 'approved',
+        authorAgentId: caller.agentId, sourceTodoId: caller.todoId || '', sourceTopicId: caller.topicId || '',
+      }, { actor: caller.agentId, actorKind: caller.role, source: caller.todoId || caller.sessionId }))
+    },
+  })
+
+  // 34. curate_memories
+  register({
+    name: 'curate_memories',
+    description: '仅总管。批量合并同作用域生效记忆并归档来源，可单独归档。先执行指定合并，再按 exact 合并完全相同的条目，最后执行指定归档。返回新增、合并、归档统计与 ID，三项均为零时 digest 为 null。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        exact: { type: 'boolean' },
+        archive_ids: { type: 'array', items: { type: 'string' } },
+        merges: { type: 'array', items: {
+          type: 'object', required: ['source_ids'],
+          properties: {
+            source_ids: { type: 'array', items: { type: 'string' } },
+            keep_id: { type: 'string', description: '原样保留的条目 ID，省略时须提供合并后的标题和正文' },
+            title: { type: 'string' }, content: { type: 'string' }, category: { type: 'string' },
+          },
+        } },
+      },
+    },
+    execute: async (args, run) => {
+      const caller = memoryCaller(run)
+      if (caller?.role !== 'chief') return fail('仅总管会话可以整理记忆')
+      const { digest } = orchestrator.db.curateMemories({
+        exact: args.exact === true, archiveIds: args.archive_ids,
+        merges: (args.merges || []).map(m => ({
+          sourceIds: m.source_ids, keepId: m.keep_id, title: m.title, content: m.content, category: m.category,
+        })),
+      }, { actor: caller.agentId || 'chief', actorKind: 'chief', source: caller.topicId })
+      if (digest) {
+        const kept = [...new Set(digest.merged.ids)].map(id => orchestrator.db.getMemory(id))
+        syncCallerKnownMemory(caller.topicId, kept, digest.archived.ids)
+      }
+      return ok({ digest })
+    },
+  })
+
+  // 35. list_schedules
+  register({
+    name: 'list_schedules',
+    description: '列出定时调度规则，可按 project_id 或 todo_id 过滤。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        todo_id: { type: 'string' },
+      },
+    },
+    execute: async args => ok({
+      schedules: orchestrator.db.listSchedules({
+        projectId: args.project_id || '',
+        todoId: args.todo_id || '',
+      }),
+    }),
+  })
+
+  // 36. create_schedule
+  register({
+    name: 'create_schedule',
+    description: '为指定任务卡创建定时调度规则（hourly/daily/weekly/once，支持 IANA 时区）。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id', 'frequency'],
+      properties: {
+        todo_id: { type: 'string' },
+        frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
+        hour: { type: 'number' },
+        minute: { type: 'number' },
+        weekday: { type: 'number' },
+        run_at: { type: 'string' },
+        timezone: { type: 'string' },
+        agent_id: { type: 'string', description: '可选，留空自动使用任务卡/项目专属主程；遵守项目专属归属约束' },
+        allow_agent_override: { type: 'boolean' },
+        override_reason: { type: 'string' },
+        note: { type: 'string' },
+      },
+    },
+    execute: async args => ok({
+      schedule: orchestrator.saveSchedule({
+        todoId: args.todo_id,
+        frequency: args.frequency,
+        hour: args.hour,
+        minute: args.minute,
+        weekday: args.weekday,
+        runAtIso: args.run_at || '',
+        timezone: args.timezone,
+        agentId: args.agent_id || '',
+        allowAgentOverride: Boolean(args.allow_agent_override),
+        overrideReason: String(args.override_reason || ''),
+        note: args.note || '',
+      }, { caller: 'chief' }),
+    }),
+  })
+
+  // 37. update_schedule
+  register({
+    name: 'update_schedule',
+    description: '更新或启停已存在的定时调度规则。',
+    inputSchema: {
+      type: 'object',
+      required: ['schedule_id'],
+      properties: {
+        schedule_id: { type: 'string' },
+        frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
+        hour: { type: 'number' },
+        minute: { type: 'number' },
+        weekday: { type: 'number' },
+        run_at: { type: 'string' },
+        timezone: { type: 'string' },
+        agent_id: { type: 'string' },
+        allow_agent_override: { type: 'boolean' },
+        override_reason: { type: 'string' },
+        enabled: { type: 'boolean' },
+        note: { type: 'string' },
+      },
+    },
+    execute: async args => ok({
+      schedule: orchestrator.saveSchedule({
+        id: args.schedule_id,
+        frequency: args.frequency,
+        hour: args.hour,
+        minute: args.minute,
+        weekday: args.weekday,
+        runAtIso: args.run_at,
+        timezone: args.timezone,
+        agentId: args.agent_id,
+        allowAgentOverride: Boolean(args.allow_agent_override),
+        overrideReason: String(args.override_reason || ''),
+        enabled: args.enabled,
+        note: args.note,
+      }, { caller: 'chief' }),
+    }),
+  })
+
+  // 38. delete_schedule
+  register({
+    name: 'delete_schedule',
+    description: '删除指定定时调度规则。',
+    inputSchema: {
+      type: 'object',
+      required: ['schedule_id'],
+      properties: { schedule_id: { type: 'string' } },
+    },
+    execute: async args => ok(orchestrator.db.deleteSchedule(args.schedule_id)),
+  })
+
+  // 39. save_document (#73): long content goes into a Markdown document; the reply only cites it.
+  register({
+    name: 'save_document',
+    description: `将长报告、逐行证据、完整测试输出或方案保存为 Markdown 文档。话题执行会话只传 title 和 content，自动保存为当前话题的 kind=artifact；其他会话新建时固定 kind=report。正文上限 ${MAX_DOCUMENT_CONTENT_CHARS} 字符。建议关联 todo_id（收口报告必传），默认从任务卡带出 project_id 和 topic_id。同卡标题以「${COMPLETION_REPORT_SUFFIX}」结尾的报告无需传 document_id，自动更新最近修改的交付报告，避免重复新建。成功后把返回的 reference 原样贴进回复。`,
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      required: ['title', 'content'],
+      properties: {
+        title: { type: 'string', description: '文档标题' },
+        content: { type: 'string', description: 'Markdown 正文' },
+        document_id: { type: 'string', description: '可选，更新已有文档时传入' },
+        project_id: { type: 'string', description: '可选，传 todo_id 时默认取该卡所属项目' },
+        topic_id: { type: 'string', description: '可选，传 todo_id 时默认取该卡所属话题' },
+        todo_id: { type: 'string', description: '可选，默认取调用方所在任务卡' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    execute: async (args, run) => {
+      let title = String(args.title ?? '').trim()
+      const content = String(args.content ?? '')
+      if (!title) return fail('save_document 需要非空 title')
+      if (!content.trim()) return fail('save_document 需要非空 content')
+      if (content.length > MAX_DOCUMENT_CONTENT_CHARS) {
+        return fail(`文档正文 ${content.length} 字符超过上限 ${MAX_DOCUMENT_CONTENT_CHARS}，请拆成多篇`)
+      }
+      const db = orchestrator.db
+      let existing = args.document_id ? db.getDocument(args.document_id) : null
+      if (args.document_id && !existing) return fail(`Document not found: ${args.document_id}`)
+      const sid = callerSessionId(run)
+      const executor = sid && orchestrator.sessionContext?.(sid)?.role === 'executor'
+      const callerTopic = executor ? db.getExecutorTopic(sid) : sid ? db.getTopicBySessionId(sid) : null
+      const callerTodo = sid ? db.getTodoBySessionId(sid) : null
+      if (callerTodo && existing && existing.meta?.authorSessionId !== sid && existing.todoId !== callerTodo.id) {
+        return fail('权限不足：任务卡会话只能更新本卡或本会话创建的文档')
+      }
+      const projectId = String(args.project_id || '').trim()
+      const topicId = String(args.topic_id || '').trim()
+      const todoId = String(args.todo_id || '').trim()
+      if (executor && (!callerTopic || projectId || todoId || (topicId && topicId !== callerTopic.id)
+        || (existing && (existing.kind !== 'artifact' || existing.meta?.authorSessionId !== sid
+          || existing.topicId !== callerTopic.id || existing.todoId || existing.projectId)))) {
+        return fail('权限不足：只能保存本执行会话的产物')
+      }
+      if (callerTodo) {
+        if (todoId && todoId !== callerTodo.id) {
+          return fail('权限不足：任务卡会话不能将文档关联到其他任务卡')
+        }
+        if (topicId && topicId !== String(callerTodo.topicId || '')) {
+          return fail('权限不足：任务卡会话不能将文档关联到其他话题')
+        }
+        if (projectId && projectId !== String(callerTodo.projectId || '')) {
+          return fail('权限不足：任务卡会话不能将文档关联到其他项目')
+        }
+      }
+      if (projectId && !db.getProject(projectId)) return fail(`Project not found: ${projectId}`)
+      if (topicId && !db.getTopic(topicId)) return fail(`Topic not found: ${topicId}`)
+      const linkedTodo = todoId ? db.getTodo(todoId) : null
+      if (todoId && !linkedTodo) return fail(`Todo not found: ${todoId}`)
+      // Match both titles so an ordinary document on this card never replaces its report.
+      if (todoId && title.endsWith(COMPLETION_REPORT_SUFFIX)) {
+        existing ??= db.getLatestTodoReport(todoId, COMPLETION_REPORT_SUFFIX)
+        // Preserve the lookup suffix when the card title already fills the document title budget.
+        if (title.length > MAX_TITLE_CHARS) {
+          title = clampText(title, MAX_TITLE_CHARS - COMPLETION_REPORT_SUFFIX.length) + COMPLETION_REPORT_SUFFIX
+        }
+      }
+      const tags = Array.isArray(args.tags)
+        ? [...new Set(args.tags.map(t => clampText(String(t || '').trim(), MAX_TAG_CHARS)).filter(Boolean))].slice(0, MAX_TAGS)
+        : undefined
+      // A Chief can report on a card outside the calling topic. Keep an unbound card's topic empty.
+      const defaults = linkedTodo || existing || {
+        projectId: executor ? '' : callerTopic?.projectId || callerTodo?.projectId || '',
+        topicId: callerTopic?.id || '',
+      }
+      const scope = {
+        projectId: projectId || defaults.projectId,
+        topicId: topicId || defaults.topicId,
+        todoId: todoId || (existing?.todoId ?? callerTodo?.id ?? ''),
+      }
+      const storedContent = orchestrator.materializeMarkdown
+        ? orchestrator.materializeMarkdown(content, scope.projectId || '', 'document', scope.todoId, executor ? scope.topicId : '')
+        : content
+      const doc = db.saveDocument({
+        id: existing?.id,
+        title,
+        content: storedContent,
+        kind: existing?.kind || (executor ? 'artifact' : 'report'),
+        ...scope,
+        meta: {
+          ...(existing?.meta || {}),
+          ...(tags ? { tags } : {}),
+          source: 'save_document',
+          ...(existing ? {} : { authorSessionId: sid }),
+        },
+      })
+      const charCount = countReplyChars(doc.content)
+      const url = documentUrl(doc.id)
+      return ok({
+        id: doc.id,
+        title: doc.title,
+        url,
+        charCount,
+        updated: Boolean(existing),
+        projectId: doc.projectId,
+        topicId: doc.topicId,
+        todoId: doc.todoId,
+        reference: documentReference({ id: doc.id, title: doc.title, charCount }),
+      })
+    },
+  })
+
+  return tools
+}

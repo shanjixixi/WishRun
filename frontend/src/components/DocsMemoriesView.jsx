@@ -1,0 +1,1329 @@
+import { kernelText } from '../lib/i18n/kernel.js'
+import { localeTag, t as translate } from '../lib/i18n/index.js'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wand2, X } from 'lucide-react'
+import {
+  MAX_ATTACHMENT_BYTES,
+  copyText,
+  formatFileSize,
+  formatShanghaiTime,
+  rpc,
+  uploadAttachment,
+} from '../lib/api.js'
+import { ATTACHMENT_ACCEPT, attachmentKind, formatAttachmentLimit, isSupportedAttachmentFile } from '../lib/attachments.js'
+import { imeGuardProps } from '../lib/ime.js'
+import {
+  KB_SORTS,
+  MEMORY_CATEGORY_LABEL,
+  MEMORY_SCOPE_FILTERS,
+  filterDocuments,
+  sortByUpdated,
+  filterMemories,
+  memoryCategoryOptions,
+  memoryWarning,
+  workerMemory,
+  summarize,
+} from '../lib/knowledge-view.js'
+import {
+  DEFAULT_PAGE_SIZE,
+  memoryOwnerKey,
+  memoryOwnerOptions,
+  normalizePageSize,
+  paginate,
+  resolveMemoryOwner,
+} from '../lib/kb-governance.js'
+import {
+  resolveMemoryHomeBudget,
+  MAX_MEMORY_CONTENT_CHARS as MAX_MEMORY_CONTENT,
+  draftMergedMemory,
+  summarizeMemoryOverview,
+} from '../../../src/shared/memory-budget.mjs'
+import { NoMemoriesIllustration } from './BrandIllustrations.jsx'
+import KbPager from './KbPager.jsx'
+import RichContent from './RichContent.jsx'
+import FilePreviewDrawer from './FilePreviewDrawer.jsx'
+import { buildLocalFileUrl, classifyLocalFile } from '../../../src/shared/local-file-kinds.mjs'
+
+const MEMORY_CATEGORIES = [
+  { value: 'general', get label() { return translate('knowledge.guidelines') } },
+  { value: 'architecture', get label() { return translate('knowledge.architecture') } },
+  { value: 'pitfall', get label() { return translate('knowledge.lessonsLearned') } },
+  { value: 'decision', get label() { return MEMORY_CATEGORY_LABEL.decision } },
+  { value: 'preference', get label() { return MEMORY_CATEGORY_LABEL.preference } },
+  { value: 'convention', get label() { return translate('knowledge.codingConventions') } },
+]
+
+const CATEGORY_LABEL = MEMORY_CATEGORY_LABEL
+
+const STATUS_META = {
+  approved: { get label() { return translate('knowledge.active') }, tone: 'success' },
+  pending: { get label() { return translate('knowledge.pending') }, tone: 'warn' },
+  rejected: { get label() { return translate('knowledge.rejected') }, tone: 'danger' },
+}
+
+const STATUS_FILTERS = [
+  { value: '', get label() { return translate('common.all') } },
+  { value: 'approved', get label() { return translate('knowledge.active') } },
+  { value: 'pending', get label() { return translate('knowledge.pending') } },
+  { value: 'rejected', get label() { return translate('knowledge.rejected') } },
+  { value: 'archived', get label() { return translate('common.archived') } },
+]
+
+const DOC_KIND_LABEL = { get artifact() { return translate('knowledge.artifact') }, get note() { return translate('knowledge.note') }, get spec() { return translate('knowledge.spec') }, get report() { return translate('knowledge.report') }, get plan() { return translate('knowledge.plan') }, get design() { return translate('knowledge.design') } }
+
+const isArchived = m => Number(m?.archivedAt) > 0
+
+function OwnerBadge({ owner, testId = 'kb-owner-badge' }) {
+  return (
+    <span className={`ic-badge ic-kb-owner ${owner.warn ? 'warn' : ''}`} title={owner.title} data-testid={testId} data-owner-kind={owner.kind}>
+      {owner.label}
+    </span>
+  )
+}
+
+function artifactFile(file, baseDir) {
+  const { kind, label } = classifyLocalFile(file.path)
+  const url = options => buildLocalFileUrl(`./${file.path}`, { base: baseDir, literal: true, ...options })
+  return {
+    name: file.path, fileKind: kind, fileLabel: label, updatedAt: file.mtimeMs, size: file.size,
+    url: url(), metaUrl: url({ meta: true }), downloadUrl: url({ download: true }),
+  }
+}
+
+function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
+  const [target, setTarget] = useState(null)
+  const q = query.trim().toLowerCase()
+  const sections = groups.map(group => {
+    const rows = [
+      ...group.files.map(file => artifactFile(file, group.baseDir)),
+      ...group.documents.map(doc => ({
+        id: doc.id, name: doc.title, updatedAt: doc.updatedAt, fileLabel: translate('knowledge.artifact'),
+        downloadUrl: `/api/documents/${encodeURIComponent(doc.id)}?download=1`,
+      })),
+    ].filter(row => !q || [group.title, group.topicId, row.name].some(s => s?.toLowerCase().includes(q)))
+    const items = sortByUpdated(rows, sortOrder)
+    return { ...group, items, updatedAt: items[0]?.updatedAt }
+  }).filter(group => group.items.length)
+  return (
+    <div data-testid="artifact-center">
+      {!sections.length && <p className="ic-hint">{translate('knowledge.noArtifacts')}</p>}
+      {sortByUpdated(sections, sortOrder).map(group => (
+        <section key={group.topicId} className="ic-artifact-section">
+          <h2 className="ic-kb-row-head">
+            <FolderOpen size={17} />
+            <span>{group.title || translate('knowledge.unassignedArtifacts')}</span>
+            <span className="ic-badge">{group.items.length}</span>
+          </h2>
+          {group.truncated && <p className="ic-hint">{translate('knowledge.partialArtifacts')}</p>}
+          {group.items.map(item => (
+            <div key={item.downloadUrl} className="ic-artifact-row">
+              <button type="button" className="ic-artifact-open"
+                onClick={() => item.id ? openDetail('document', item.id) : setTarget(item)}>
+                {item.id ? <BookOpen size={16} /> : <FileText size={16} />}
+                <span>
+                  <span className="ic-kb-row-title">{item.name}</span>
+                  <span className="ic-kb-row-meta">
+                    <span>{item.fileLabel}</span>
+                    {item.size != null && <span>{formatFileSize(item.size)}</span>}
+                    {item.fileKind === 'binary' && <span>{translate('knowledge.noPreview')}</span>}
+                    <span>{formatShanghaiTime(item.updatedAt)}</span>
+                  </span>
+                </span>
+              </button>
+              <a className="ic-btn sm ghost" href={item.downloadUrl} download
+                aria-label={translate('knowledge.downloadArtifact', { name: item.name })}>
+                <Download size={14} />{translate('knowledge.download')}
+              </a>
+            </div>
+          ))}
+        </section>
+      ))}
+      {target && <FilePreviewDrawer target={target} onClose={() => setTarget(null)} notify={notify}
+        renderMarkdown={props => <RichContent {...props} notify={notify} />} />}
+    </div>
+  )
+}
+
+// Row summaries live in lib/knowledge-view.js (unit-tested); re-exported for existing importers.
+export { summarize }
+
+export default function DocsMemoriesView({ state, activeProject, initialTab = 'memories', initialFocus = null, notify }) {
+  const [tab, setTab] = useState(initialTab)
+  const [memories, setMemories] = useState([])
+  const [homeBudget, setHomeBudget] = useState(resolveMemoryHomeBudget)
+  const [documents, setDocuments] = useState([])
+  const [artifacts, setArtifacts] = useState([])
+  const showArtifacts = tab === 'artifacts'
+  const [memFilterStatus, setMemFilterStatus] = useState('')
+  const [memFilterCategory, setMemFilterCategory] = useState('')
+  const [memFilterScope, setMemFilterScope] = useState('')
+  const [sortOrder, setSortOrder] = useState('updated-desc')
+  const [query, setQuery] = useState('')
+  const [loading, setLoading] = useState(false)
+  // Detail drawer: { type: 'memory' | 'document', id }
+  const [selected, setSelected] = useState(null)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  // #62 governance: owner filter, pagination, multi-select (batch archive / merge), merge draft
+  const [memFilterOwner, setMemFilterOwner] = useState('')
+  const [memPage, setMemPage] = useState(1)
+  const [docPage, setDocPage] = useState(1)
+  const [tidyBusy, setTidyBusy] = useState(false)
+  const [tidyPreview, setTidyPreview] = useState(null)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyRows, setHistoryRows] = useState([])
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
+  const [picked, setPicked] = useState(() => new Set())
+  const [mergeDraft, setMergeDraft] = useState(null)
+  const [mergeSourceAction, setMergeSourceAction] = useState('keep')
+  const [busy, setBusy] = useState(false)
+
+  // New/Edit Memory modal
+  const [memModal, setMemModal] = useState(false)
+  const [memForm, setMemForm] = useState({ id: '', scope: '', scopeId: '', category: 'general', title: '', content: '' })
+
+  // New/Edit Document modal
+  const [docModal, setDocModal] = useState(false)
+  const [docForm, setDocForm] = useState({ id: '', projectId: '', title: '', kind: 'note', content: '' })
+  const [docPreviewMode, setDocPreviewMode] = useState(false)
+  const [docUploading, setDocUploading] = useState(false)
+  const docFileInputRef = useRef(null)
+
+  const insertDocImages = async rawFiles => {
+    const files = Array.from(rawFiles || []).filter(Boolean)
+    if (!files.length) return
+    setDocUploading(true)
+    try {
+      for (const file of files) {
+        const name = file.name || `doc-image-${Date.now()}.png`
+        if (file.size === 0) {
+          notify?.(translate('knowledge.isEmpty', { name }), 'error')
+          continue
+        }
+        if (!isSupportedAttachmentFile(file)) {
+          notify?.(translate('common.attachmentBlocked', { name }), 'error')
+          continue
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          notify?.(translate('common.attachmentTooLarge', { name, second: formatFileSize(file.size), size: formatAttachmentLimit() }), 'error')
+          continue
+        }
+        try {
+          const res = await uploadAttachment(file, { scope: 'document', filename: name }).promise
+          const alt = (res.attachment.originalName || name).replace(/[\[\]]/g, '')
+          // #75: only images are embedded; documents / other files become a link that renders as a file card.
+          const md = attachmentKind(res.attachment) === 'image'
+            ? `\n![${alt}](attachment://${res.attachment.id})\n`
+            : `\n[${alt}](attachment://${res.attachment.id})\n`
+          setDocForm(f => ({ ...f, content: `${f.content || ''}${md}` }))
+          notify?.(res.deduplicated ? translate('knowledge.reusedAndInserted', { alt }) : translate('knowledge.uploadedAndInserted', { alt }), 'success')
+        } catch (err) {
+          notify?.(String(err?.message || translate('knowledge.failedToUpload', { name })), 'error')
+        }
+      }
+    } finally {
+      setDocUploading(false)
+    }
+  }
+
+  const projects = state?.projects || []
+  const agents = state?.agents || []
+  const projectName = id => {
+    const p = projects.find(x => x.id === id)
+    return p ? (p.displayName || p.name) : ''
+  }
+
+  const loadData = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [mRes, dRes, aRes] = await Promise.all([
+        rpc('list-memories', { archived: 'include' }),
+        rpc('list-documents', { includeContent: true }),
+        showArtifacts ? rpc('list-artifacts') : null,
+      ])
+      setMemories(mRes.memories || [])
+      if (mRes.homeBudget) setHomeBudget(mRes.homeBudget)
+      setDocuments(dRes.documents || [])
+      if (aRes) setArtifacts(aRes.groups)
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    } finally {
+      setLoading(false)
+    }
+  }, [notify, showArtifacts])
+
+  useEffect(() => {
+    loadData()
+  }, [loadData])
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab)
+  }, [initialTab])
+
+  // Deep-link from ⌘K search hits (`opts: { tab, id }`): switch tab and open the matching detail drawer.
+  useEffect(() => {
+    if (!initialFocus?.id) return
+    if (initialFocus.tab) setTab(initialFocus.tab)
+    const type = initialFocus.tab === 'documents' ? 'document' : 'memory'
+    setConfirmDelete(false)
+    setSelected({ type, id: initialFocus.id })
+  }, [initialFocus])
+
+  const closeDetail = () => {
+    setSelected(null)
+    setConfirmDelete(false)
+  }
+
+  useEffect(() => {
+    if (!selected || memModal || docModal || mergeDraft) return undefined
+    const onKey = e => { if (e.key === 'Escape') closeDetail() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selected, memModal, docModal, mergeDraft])
+
+  const openDetail = (type, id) => {
+    setConfirmDelete(false)
+    setSelected({ type, id })
+  }
+
+  const openNewMemory = () => {
+    setMemForm({
+      id: '',
+      scope: activeProject ? 'project' : '',
+      scopeId: activeProject?.id || '',
+      category: 'architecture',
+      title: '',
+      content: '',
+    })
+    setMemModal(true)
+  }
+
+  const openEditMemory = m => {
+    setMemForm({
+      id: m.id,
+      scope: m.scope === 'project' || m.scope === 'agent' ? m.scope : '',
+      scopeId: m.scopeId || '',
+      category: m.category || 'general',
+      title: m.title || '',
+      content: m.content || '',
+    })
+    setMemModal(true)
+  }
+
+  const saveMemory = async e => {
+    e.preventDefault()
+    const editing = Boolean(memForm.id)
+    try {
+      const res = await rpc('save-memory', {
+        ...(editing ? { id: memForm.id, scope: memForm.scope || 'global' } : {}),
+        ...(!editing && memForm.scope ? { scope: memForm.scope } : {}),
+        scopeId: memForm.scope ? memForm.scopeId : '',
+        category: memForm.category,
+        title: memForm.title.trim(),
+        content: memForm.content.trim(),
+        // Editing keeps the current review status; only new entries are created approved.
+        ...(editing ? {} : { status: 'approved' }),
+      })
+      notify?.(memoryWarning(res.warnings) || translate('knowledge.memorySaved'), res.warnings?.length ? 'warn' : 'success')
+      setMemModal(false)
+      if (res?.memory?.id) {
+        setMemories(list => [res.memory, ...list.filter(x => x.id !== res.memory.id)])
+        if (editing) setSelected({ type: 'memory', id: res.memory.id })
+      }
+      await loadData()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    }
+  }
+
+  const reviewMemory = async (mem, nextStatus) => {
+    try {
+      await rpc('save-memory', { id: mem.id, status: nextStatus })
+      notify?.(nextStatus === 'approved' ? translate('knowledge.memoryApproved') : translate('knowledge.memoryRejected'), 'success')
+      await loadData()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    }
+  }
+
+  // #62 archive / restore through the existing save-memory RPC ({ id, archived } only: updated_at is kept).
+  const setArchived = async (ids, archived) => {
+    const list = memories.filter(m => ids.includes(m.id))
+    const eligible = archived ? list.filter(m => m.status !== 'pending' && !isArchived(m)) : list.filter(isArchived)
+    const skipped = list.length - eligible.length
+    if (!eligible.length) {
+      notify?.(archived ? translate('knowledge.noneToArchiveApproveOrReject') : translate('knowledge.noArchivedMemoriesSelected'), 'error')
+      return
+    }
+    setBusy(true)
+    try {
+      for (const m of eligible) await rpc('save-memory', { id: m.id, archived })
+      notify?.(translate('knowledge.memories', { first: archived ? translate('common.archived') : translate('knowledge.restored'), count: eligible.length, third: skipped ? translate('knowledge.skipped', { skipped }) : '', fourth: archived ? translate('knowledge.excludedFromContextRecoverableUnderArchived') : '' }), 'success')
+      setPicked(new Set())
+      await loadData()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+      await loadData()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const togglePick = id => setPicked(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
+
+  const openMerge = () => {
+    const draft = draftMergedMemory(memories.filter(m => picked.has(m.id)))
+    if (!draft) {
+      notify?.(translate('knowledge.selectAtLeastTwoMemoriesTo'), 'error')
+      return
+    }
+    setMergeSourceAction('keep')
+    setMergeDraft(draft)
+  }
+
+  const confirmMerge = async e => {
+    e.preventDefault()
+    if (!mergeDraft) return
+    setBusy(true)
+    try {
+      const res = await rpc('save-memory', {
+        scope: mergeDraft.scope || 'global',
+        scopeId: mergeDraft.scope === 'project' || mergeDraft.scope === 'agent' ? mergeDraft.scopeId : '',
+        category: mergeDraft.category,
+        title: mergeDraft.title.trim(),
+        content: mergeDraft.content.trim(),
+        status: 'approved',
+        mergedFrom: mergeDraft.mergedFrom,
+      })
+      const sources = memories.filter(m => mergeDraft.mergedFrom.includes(m.id))
+      let handled = 0
+      if (mergeSourceAction === 'archive') {
+        for (const m of sources) {
+          if (m.status === 'pending' || isArchived(m)) continue
+          await rpc('save-memory', { id: m.id, archived: true })
+          handled += 1
+        }
+      }
+      const tail = mergeSourceAction === 'archive' ? translate('knowledge.archivedOriginals', { handled }) : translate('knowledge.keptOriginals')
+      notify?.(translate('knowledge.savedMergedMemory', { tail }), 'success')
+      setMergeDraft(null)
+      setPicked(new Set())
+      await loadData()
+      if (res?.memory?.id) setSelected({ type: 'memory', id: res.memory.id })
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const govMountedRef = useRef(true)
+  const historyReqRef = useRef(0)
+  const tidyReqRef = useRef(0)
+  useEffect(() => {
+    govMountedRef.current = true
+    return () => { govMountedRef.current = false }
+  }, [])
+  useEffect(() => {
+    tidyReqRef.current += 1
+    setTidyPreview(null)
+    setTidyBusy(false)
+  }, [activeProject?.id])
+
+  const loadHistory = useCallback(async () => {
+    const reqId = ++historyReqRef.current
+    setHistoryLoading(true)
+    try {
+      const res = await rpc('list-memory-history', { limit: 25 })
+      if (!govMountedRef.current || reqId !== historyReqRef.current) return
+      setHistoryRows(Array.isArray(res?.history) ? res.history : [])
+    } catch (err) {
+      if (!govMountedRef.current || reqId !== historyReqRef.current) return
+      notify?.(String(err?.message || err), 'error')
+    } finally {
+      if (govMountedRef.current && reqId === historyReqRef.current) setHistoryLoading(false)
+    }
+  }, [notify])
+
+  const toggleHistory = () => {
+    const next = !historyOpen
+    setHistoryOpen(next)
+    if (next) void loadHistory()
+  }
+
+  const runUndoHistory = async historyId => {
+    setBusy(true)
+    try {
+      await rpc('undo-memory-history', { historyId })
+      if (!govMountedRef.current) return
+      notify?.(translate('knowledge.memoryChangeUndone'), 'success')
+      await Promise.all([loadData(), loadHistory()])
+    } catch (err) {
+      if (govMountedRef.current) notify?.(String(err?.message || err), 'error')
+    } finally {
+      if (govMountedRef.current) setBusy(false)
+    }
+  }
+
+  const runTidyPreview = async (dryRun = true) => {
+    const projectId = activeProject?.id || ''
+    if (!dryRun && !tidyPreview?.planId) {
+      notify?.(translate('knowledge.scanAndPreviewBeforeArchiving'), 'warn')
+      return
+    }
+    const reqId = ++tidyReqRef.current
+    setTidyBusy(true)
+    try {
+      const payload = dryRun
+        ? { projectId, dryRun: true }
+        : { projectId, dryRun: false, planId: tidyPreview.planId }
+      const res = await rpc('tidy-memories', payload)
+      if (!govMountedRef.current || reqId !== tidyReqRef.current) return
+      if (!res?.ok) {
+        notify?.(kernelText(res?.message) || translate('knowledge.cleanupIncomplete'), 'warn')
+        setTidyPreview(null)
+        return
+      }
+      if (dryRun) {
+        if (!res.accepted?.length) {
+          notify?.(kernelText(res.message) || translate('knowledge.nothingToArchive'), 'info')
+          setTidyPreview(null)
+        } else {
+          setTidyPreview(res)
+        }
+      } else {
+        notify?.(kernelText(res.message) || translate('knowledge.safelyArchivedMemories', { archivedCount: res.archivedCount || 0 }), 'success')
+        setTidyPreview(null)
+        await loadData()
+        if (govMountedRef.current && historyOpen) await loadHistory()
+      }
+    } catch (err) {
+      if (govMountedRef.current && reqId === tidyReqRef.current) notify?.(String(err?.message || err), 'error')
+    } finally {
+      if (govMountedRef.current && reqId === tidyReqRef.current) setTidyBusy(false)
+    }
+  }
+
+  const openNewDoc = () => {
+    setDocForm({ id: '', projectId: activeProject?.id || '', title: '', kind: 'note', content: '' })
+    setDocPreviewMode(false)
+    setDocModal(true)
+  }
+
+  const openEditDoc = doc => {
+    setDocForm({
+      id: doc.id,
+      baseDir: doc.baseDir || '',
+      projectId: doc.projectId || '',
+      title: doc.title || '',
+      kind: doc.kind || 'note',
+      content: doc.content || '',
+    })
+    setDocPreviewMode(false)
+    setDocModal(true)
+  }
+
+  const saveDoc = async e => {
+    e.preventDefault()
+    const editing = Boolean(docForm.id)
+    try {
+      const res = await rpc('save-document', {
+        ...(editing ? { id: docForm.id } : {}),
+        projectId: docForm.projectId,
+        title: docForm.title.trim(),
+        kind: docForm.kind,
+        content: docForm.content,
+      })
+      notify?.(translate('knowledge.documentSaved'), 'success')
+      setDocModal(false)
+      if (res?.document?.id) {
+        setDocuments(list => [res.document, ...list.filter(x => x.id !== res.document.id)])
+        if (editing) setSelected({ type: 'document', id: res.document.id })
+      }
+      await loadData()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    }
+  }
+
+  const removeDoc = async id => {
+    try {
+      await rpc('delete-document', { id })
+      notify?.(translate('knowledge.documentDeleted'), 'success')
+      setDocuments(list => list.filter(x => x.id !== id))
+      closeDetail()
+      await loadData()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    }
+  }
+
+  // #62: archived rows only appear under「已归档」; every other tab counts and lists live rows.
+  const liveMemories = useMemo(() => memories.filter(m => !isArchived(m)), [memories])
+  const archivedMemories = useMemo(() => memories.filter(isArchived), [memories])
+  const statusCounts = useMemo(() => {
+    const c = { '': liveMemories.length, approved: 0, pending: 0, rejected: 0, archived: archivedMemories.length }
+    for (const m of liveMemories) if (c[m.status] !== undefined) c[m.status] += 1
+    return c
+  }, [liveMemories, archivedMemories])
+  const overview = useMemo(() => summarizeMemoryOverview(memories), [memories])
+  const viewingArchived = memFilterStatus === 'archived'
+  const visibleMemories = filterMemories(viewingArchived ? archivedMemories : liveMemories, {
+    status: viewingArchived ? '' : memFilterStatus,
+    category: memFilterCategory,
+    scope: memFilterScope,
+    query,
+    sort: sortOrder,
+  }).filter(m => !memFilterOwner || memoryOwnerKey(m) === memFilterOwner)
+  const visibleDocuments = filterDocuments(documents, { query, sort: sortOrder })
+  const categoryOptions = useMemo(() => memoryCategoryOptions(memories), [localeTag(), memories])
+  const ownerOptions = useMemo(() => memoryOwnerOptions(memories, projects, agents), [localeTag(), memories, projects, agents])
+  const extraFilters = Boolean(memFilterCategory || memFilterScope || memFilterOwner)
+  const memPaged = paginate(visibleMemories, memPage, pageSize)
+  const docPaged = paginate(visibleDocuments, docPage, pageSize)
+  const ownerOf = m => resolveMemoryOwner(m, projects, agents)
+  const pickedList = memories.filter(m => picked.has(m.id))
+  const pickedArchivable = pickedList.filter(m => m.status !== 'pending' && !isArchived(m)).length
+  const pickedRestorable = pickedList.filter(isArchived).length
+
+  // Any filter / search / sort change starts from page 1; paginate() also clamps when the list shrinks.
+  useEffect(() => { setMemPage(1) }, [query, memFilterStatus, memFilterCategory, memFilterScope, memFilterOwner, sortOrder])
+  useEffect(() => { setDocPage(1) }, [query, sortOrder])
+  // Selection never survives a tab switch (a hidden pick would be acted on by the batch bar).
+  useEffect(() => { setPicked(new Set()) }, [tab, memFilterStatus])
+
+  const selectedItem = selected
+    ? (selected.type === 'memory' ? memories : documents).find(x => x.id === selected.id) || null
+    : null
+
+  const copyBody = async (content, label) => {
+    const ok = await copyText(content || '')
+    if (ok) notify?.(translate('knowledge.copied', { label }), 'success')
+    else notify?.(translate('docRefCard.copyFailedSelectTheTextAnd'), 'error')
+  }
+
+  const renderEmpty = (title, desc, onCreate, createLabel, primary = true) => (
+    <div className="ic-dashed-card">
+      <NoMemoriesIllustration size={72} />
+      <div className="ic-dashed-title">{title}</div>
+      {desc && <p className="ic-dashed-desc">{desc}</p>}
+      {onCreate && (
+        <button type="button" className={`ic-btn sm ${primary ? 'primary' : ''}`} onClick={onCreate}>
+          {primary && <Plus size={14} />}
+          {createLabel}
+        </button>
+      )}
+    </div>
+  )
+
+  return (
+    <div className="ic-page-scroll">
+      <div className="ic-page-inner">
+        <div className="ic-between">
+          <div>
+            <div className="ic-eyebrow">KNOWLEDGE BASE</div>
+            <h1 className="ic-page-title">{translate('nav.knowledge')}</h1>
+            <div className="ic-hint">{showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}</div>
+          </div>
+          <div className="ic-row">
+            <div className="ic-tab-group">
+              <button type="button" className={`ic-tab-btn ${tab === 'memories' ? 'active' : ''}`} onClick={() => setTab('memories')}>
+                <Sparkles size={14} />
+                {translate('knowledge.memories2')} {liveMemories.length}
+              </button>
+              <button type="button" className={`ic-tab-btn ${tab === 'documents' ? 'active' : ''}`} onClick={() => setTab('documents')}>
+                <BookOpen size={14} />
+                {translate('diagnostics.documents')} {documents.length}
+              </button>
+              <button type="button" className={`ic-tab-btn ${showArtifacts ? 'active' : ''}`} onClick={() => setTab('artifacts')} data-testid="kb-artifacts">
+                <FolderOpen size={14} />{translate('knowledge.artifacts')}
+              </button>
+            </div>
+            <button type="button" className="ic-btn icon" onClick={loadData} disabled={loading} title={translate('agents.refresh')} aria-label={translate('agents.refresh')}>
+              <RefreshCw size={14} />
+            </button>
+            {tab === 'memories' ? (
+              <>
+                <button
+                  type="button"
+                  className="ic-btn ghost"
+                  onClick={toggleHistory}
+                  title={translate('knowledge.viewAndUndoMemoryRevisions')}
+                  data-testid="btn-memory-history"
+                >
+                  <History size={14} />
+                  {translate('knowledge.history')}
+                </button>
+                <button
+                  type="button"
+                  className="ic-btn secondary"
+                  onClick={() => runTidyPreview(true)}
+                  disabled={tidyBusy || liveMemories.length < 2}
+                  title={translate('knowledge.findDuplicateOrOutdatedMemoriesWithout')}
+                  data-testid="btn-tidy-memories"
+                >
+                  <Wand2 size={14} />
+                  {tidyBusy ? translate('knowledge.scanning') : translate('knowledge.cleanUp')}
+                </button>
+                <button type="button" className="ic-btn primary" onClick={openNewMemory}>
+                  <Plus size={14} />
+                  {translate('knowledge.addMemory')}
+                </button>
+              </>
+            ) : !showArtifacts && (
+              <button type="button" className="ic-btn primary" onClick={openNewDoc}>
+                <Plus size={14} />
+                {translate('knowledge.newDocument')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {tab === 'memories' && tidyPreview && (
+          <div className="ic-kb-gov-panel" data-testid="tidy-preview-panel">
+            <div className="ic-kb-gov-head">
+              <strong>{kernelText(tidyPreview.message)}</strong>
+              <div className="ic-kb-gov-actions">
+                <button type="button" className="ic-btn primary sm" disabled={tidyBusy} onClick={() => runTidyPreview(false)}>
+                  {translate('knowledge.confirmArchive')}
+                </button>
+                <button type="button" className="ic-btn ghost sm" disabled={tidyBusy} onClick={() => setTidyPreview(null)}>
+                  {translate('common.cancel')}
+                </button>
+              </div>
+            </div>
+            <div className="ic-kb-gov-list">
+              {tidyPreview.accepted.map((op, idx) => (
+                <div key={idx} className="ic-kb-gov-row">
+                  <span className="ic-badge">{op.op === 'merge' ? translate('knowledge.mergeArchive') : translate('knowledge.retire')}</span>
+                  <span className="ic-mono">
+                    {op.op === 'merge' ? translate('knowledge.keepArchive', { keepId: op.keepId, second: (op.archiveIds || []).join(', ') }) : translate('common.withDetail', { label: op.id, detail: op.reason })}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tab === 'memories' && historyOpen && (
+          <div className="ic-kb-gov-panel" data-testid="memory-history-panel">
+            <div className="ic-kb-gov-head">
+              <strong>{translate('knowledge.recentRevisionsWithConflictChecksOn')}</strong>
+              <button type="button" className="ic-btn icon sm" onClick={() => setHistoryOpen(false)} aria-label={translate('knowledge.closeHistory')}>
+                <X size={13} />
+              </button>
+            </div>
+            {historyLoading ? (
+              <div className="ic-muted">{translate('common.loading')}</div>
+            ) : historyRows.length === 0 ? (
+              <div className="ic-muted">{translate('knowledge.noRevisionsYet')}</div>
+            ) : (
+              <div className="ic-kb-gov-list">
+                {historyRows.map(h => (
+                  <div key={h.id} className="ic-kb-gov-row">
+                    <span className="ic-mono ic-muted">#{h.revision}</span>
+                    <span className="ic-badge">{h.action}</span>
+                    <span className="ic-kb-gov-title">{h.next?.title || h.prev?.title || h.memoryId}</span>
+                    <span className="ic-muted ic-kb-gov-time">{formatShanghaiTime(h.createdAt)}</span>
+                    {h.undoable && !h.undoneByRevision && (
+                      <button type="button" className="ic-btn ghost sm" disabled={busy} onClick={() => runUndoHistory(h.id)}>
+                        <RotateCcw size={12} />
+                        {translate('knowledge.undo')}
+                      </button>
+                    )}
+                    {h.undoneByRevision > 0 && <span className="ic-muted">{translate('knowledge.undone')}</span>}
+                    {h.redacted && <span className="ic-muted">{translate('knowledge.redacted')}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="ic-kb-toolbar">
+          <label className="ic-kb-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              type="search"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder={showArtifacts ? translate('knowledge.searchArtifacts') : tab === 'memories' ? translate('knowledge.searchMemoryTitlesOrContent') : translate('knowledge.searchDocumentTitlesOrContent')}
+              aria-label={translate('knowledge.searchKnowledge')}
+              {...imeGuardProps()}
+            />
+          </label>
+          {tab === 'memories' && (
+            <div className="ic-tab-group" role="tablist" aria-label={translate('knowledge.filterByStatus')}>
+              {STATUS_FILTERS.map(f => (
+                <button
+                  key={f.value || 'all'}
+                  type="button"
+                  role="tab"
+                  aria-selected={memFilterStatus === f.value}
+                  title={f.value === '' ? translate('knowledge.allUnarchivedMemoriesSeeArchivedFor') : undefined}
+                  className={`ic-tab-btn ${memFilterStatus === f.value ? 'active' : ''}`}
+                  onClick={() => setMemFilterStatus(f.value)}
+                >
+                  {f.label}
+                  <span className="ic-kb-count">{statusCounts[f.value]}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="ic-kb-filters" data-testid="kb-filters">
+            {tab === 'memories' && (
+              <>
+                <select
+                  className={`ic-select sm ic-kb-filter ${memFilterCategory ? 'is-set' : ''}`}
+                  value={memFilterCategory}
+                  onChange={e => setMemFilterCategory(e.target.value)}
+                  aria-label={translate('knowledge.filterByCategory')}
+                  data-testid="kb-filter-category"
+                >
+                  {categoryOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
+                </select>
+                <select
+                  className={`ic-select sm ic-kb-filter ${memFilterScope ? 'is-set' : ''}`}
+                  value={memFilterScope}
+                  onChange={e => setMemFilterScope(e.target.value)}
+                  aria-label={translate('knowledge.filterByScope')}
+                  data-testid="kb-filter-scope"
+                >
+                  {MEMORY_SCOPE_FILTERS.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
+                </select>
+                <select
+                  className={`ic-select sm ic-kb-filter ${memFilterOwner ? 'is-set' : ''}`}
+                  value={memFilterOwner}
+                  onChange={e => setMemFilterOwner(e.target.value)}
+                  aria-label={translate('knowledge.filterByOwner')}
+                  data-testid="kb-filter-owner"
+                >
+                  {ownerOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.warn ? `⚠ ${o.label}` : o.label}</option>)}
+                </select>
+              </>
+            )}
+            <select
+              className="ic-select sm ic-kb-filter"
+              value={sortOrder}
+              onChange={e => setSortOrder(e.target.value)}
+              aria-label={translate('knowledge.sort')}
+              data-testid="kb-sort"
+            >
+              {KB_SORTS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+          </div>
+        </div>
+
+        {tab === 'memories' && memories.length > 0 && (
+          <div className="ic-kb-overview" data-testid="kb-memory-overview">
+            <span className="ic-kb-overview-item"><strong>{overview.total}</strong> {translate('knowledge.memories3')}</span>
+            <span className="ic-kb-overview-item">{translate('common.global')} {overview.byScope.global}</span>
+            <span className="ic-kb-overview-item">{translate('common.project')} {overview.byScope.project}</span>
+            <span className="ic-kb-overview-item">Agent {overview.byScope.agent}</span>
+            {overview.byScope.other > 0 && (
+              <span className="ic-kb-overview-item warn" title={translate('knowledge.legacyScopesSuchAsChiefAre')}>{translate('knowledge.legacyScope')} {overview.byScope.other}</span>
+            )}
+            <span className="ic-kb-overview-item">{translate('common.archived')} {overview.archived}</span>
+            <span
+              className="ic-kb-overview-item"
+              data-testid="kb-memory-overview-chars"
+              title={translate('knowledge.totalActiveMemoryIndexEachSession', { maxItems: homeBudget.maxItems, second: homeBudget.maxChars.toLocaleString(localeTag()) })}
+            >
+              {translate('knowledge.available')} {overview.injectable} {translate('knowledge.entries')} {overview.injectableChars.toLocaleString(localeTag())} {translate('agents.characters')}
+            </span>
+            <span className="ic-kb-overview-item ic-kb-overview-budget">
+              {translate('knowledge.sessionLimit')} {homeBudget.maxItems} {translate('knowledge.entries2')} {homeBudget.maxChars.toLocaleString(localeTag())} {translate('agents.characters')}
+            </span>
+          </div>
+        )}
+
+        {tab === 'memories' && picked.size > 0 && (
+          <div className="ic-kb-batch" role="toolbar" aria-label={translate('knowledge.bulkActions')} data-testid="kb-batch-bar">
+            <span className="ic-kb-batch-count">{translate('common.selected')} {picked.size} {translate('diagnostics.entries')}</span>
+            {pickedArchivable > 0 && (
+              <button type="button" className="ic-btn sm" disabled={busy} onClick={() => setArchived([...picked], true)} data-testid="kb-batch-archive">
+                <Archive size={13} />
+                {translate('common.archive')} {pickedArchivable}
+              </button>
+            )}
+            {pickedRestorable > 0 && (
+              <button type="button" className="ic-btn sm" disabled={busy} onClick={() => setArchived([...picked], false)} data-testid="kb-batch-restore">
+                <ArchiveRestore size={13} />
+                {translate('common.restore')} {pickedRestorable}
+              </button>
+            )}
+            <button type="button" className="ic-btn sm" disabled={busy || picked.size < 2} onClick={openMerge} title={picked.size < 2 ? translate('knowledge.selectAtLeastTwo') : translate('knowledge.previewTheMergedDraftBeforeSaving')} data-testid="kb-batch-merge">
+              <Combine size={13} />
+              {translate('knowledge.merge')}
+            </button>
+            <button type="button" className="ic-btn sm ghost" onClick={() => setPicked(new Set())}>{translate('knowledge.deselect')}</button>
+          </div>
+        )}
+
+        {tab === 'memories' && (
+          visibleMemories.length === 0 ? (
+            memories.length === 0
+              ? renderEmpty(translate('knowledge.noMemoriesYet'), translate('knowledge.recordArchitectureDecisionsConventionsAndLessons'), openNewMemory, translate('knowledge.addFirstMemory'))
+              : renderEmpty(
+                viewingArchived ? translate('knowledge.noArchivedMemories') : translate('knowledge.noMatchingMemories'),
+                viewingArchived ? translate('knowledge.archivedMemoriesStayOutOfContext') : translate('knowledge.tryAnotherKeywordOrFilter'),
+                extraFilters || memFilterStatus || query ? () => {
+                  setMemFilterStatus('')
+                  setMemFilterCategory('')
+                  setMemFilterScope('')
+                  setMemFilterOwner('')
+                  setQuery('')
+                } : null,
+                translate('common.clearFilters'),
+                false,
+              )
+          ) : (
+            <>
+              <div className="ic-kb-list" data-testid="kb-memory-list">
+                {memPaged.items.map(m => {
+                  const st = STATUS_META[m.status] || { label: m.status, tone: '' }
+                  const owner = ownerOf(m)
+                  return (
+                    <div key={m.id} className={`ic-kb-item ${picked.has(m.id) ? 'is-picked' : ''} ${isArchived(m) ? 'is-archived' : ''}`} data-memory-id={m.id}>
+                      <label className="ic-kb-pick" title={translate('knowledge.selectForArchiveOrMerge')}>
+                        <input
+                          type="checkbox"
+                          checked={picked.has(m.id)}
+                          onChange={() => togglePick(m.id)}
+                          aria-label={translate('knowledge.selectMemory', { title: m.title })}
+                        />
+                      </label>
+                      <button type="button" className="ic-kb-row" onClick={() => openDetail('memory', m.id)}>
+                        <span className="ic-kb-row-head">
+                          <span className="ic-kb-row-title">{m.title}</span>
+                          <OwnerBadge owner={owner} />
+                          {isArchived(m)
+                            ? <span className="ic-badge" data-testid="kb-archived-badge">{translate('common.archived')}</span>
+                            : <span className={`ic-badge ${st.tone}`}>{st.label}</span>}
+                        </span>
+                        <span className="ic-kb-row-summary">{summarize(m.content, 200, { title: m.title }) || translate('knowledge.noContent')}</span>
+                        <span className="ic-kb-row-meta">
+                          <span>{CATEGORY_LABEL[m.category] || m.category}</span>
+                          {m.mergedFrom?.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{translate('knowledge.mergedFrom')} {m.mergedFrom.length} {translate('diagnostics.entries')}</span>
+                            </>
+                          )}
+                          <span className="ic-kb-row-time">{formatShanghaiTime(m.updatedAt)}</span>
+                        </span>
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+              <KbPager
+                paged={memPaged}
+                onPage={setMemPage}
+                onPageSize={n => { setPageSize(normalizePageSize(n)); setMemPage(1); setDocPage(1) }}
+                testId="kb-memory-pager"
+              />
+            </>
+          )
+        )}
+
+        {showArtifacts && !loading && (
+          <ArtifactCenter groups={artifacts} query={query} sortOrder={sortOrder} openDetail={openDetail} notify={notify} />
+        )}
+        {tab === 'documents' && (
+          visibleDocuments.length === 0 ? (
+            documents.length === 0
+              ? renderEmpty(translate('knowledge.noDocumentsYet'), '', openNewDoc, translate('knowledge.newDocument'))
+              : renderEmpty(translate('knowledge.noMatchingDocuments'), translate('knowledge.tryAnotherKeyword'))
+          ) : (
+            <>
+            <div className="ic-kb-list" data-testid="kb-document-list">
+              {docPaged.items.map(doc => (
+                <button key={doc.id} type="button" className="ic-kb-row" onClick={() => openDetail('document', doc.id)}>
+                  <span className="ic-kb-row-head">
+                    <span className="ic-kb-row-title">{doc.title}</span>
+                    <span className="ic-badge">{DOC_KIND_LABEL[doc.kind] || doc.kind || translate('knowledge.document')}</span>
+                  </span>
+                  <span className="ic-kb-row-summary">{summarize(doc.content, 200, { title: doc.title }) || translate('knowledge.emptyDocument')}</span>
+                  <span className="ic-kb-row-meta">
+                    <span>{projectName(doc.projectId) || translate('knowledge.workspaceWide')}</span>
+                    <span className="ic-kb-row-time">{formatShanghaiTime(doc.updatedAt)}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <KbPager
+              paged={docPaged}
+              onPage={setDocPage}
+              onPageSize={n => { setPageSize(normalizePageSize(n)); setMemPage(1); setDocPage(1) }}
+              label={translate('knowledge.docs')}
+              testId="kb-document-pager"
+            />
+            </>
+          )
+        )}
+      </div>
+
+      {/* Detail drawer (read-only; edit opens the separate form) */}
+      {selectedItem && (
+        <div className="ic-drawer-backdrop" onClick={closeDetail}>
+          <aside
+            className="ic-drawer ic-kb-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selected.type === 'memory' ? translate('knowledge.memoryDetails') : translate('knowledge.documentDetails')}
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="ic-modal-head">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="ic-row" style={{ marginBottom: '6px', gap: '6px' }}>
+                  {selected.type === 'memory' ? (
+                    <>
+                      <span className={`ic-badge ${(STATUS_META[selectedItem.status] || {}).tone || ''}`}>
+                        {(STATUS_META[selectedItem.status] || {}).label || selectedItem.status}
+                      </span>
+                      <span className="ic-badge">{CATEGORY_LABEL[selectedItem.category] || selectedItem.category}</span>
+                      <OwnerBadge owner={ownerOf(selectedItem)} testId="kb-drawer-owner" />
+                      {isArchived(selectedItem) && <span className="ic-badge">{translate('knowledge.archivedExcluded')}</span>}
+                    </>
+                  ) : (
+                    <>
+                      <span className="ic-badge">{DOC_KIND_LABEL[selectedItem.kind] || selectedItem.kind || translate('knowledge.document')}</span>
+                      <span className="ic-badge">{projectName(selectedItem.projectId) || translate('knowledge.workspaceWide')}</span>
+                    </>
+                  )}
+                </div>
+                <h2 className="ic-doc-title">{selectedItem.title}</h2>
+                <div className="ic-hint">{translate('docRefCard.updated')} {formatShanghaiTime(selectedItem.updatedAt)}</div>
+              </div>
+              <button type="button" className="ic-btn icon ghost" onClick={closeDetail} aria-label={translate('knowledge.closeDetails')}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="ic-kb-actions">
+              {selected.type === 'memory' && selectedItem.status === 'pending' && (
+                <>
+                  <button type="button" className="ic-btn primary sm" onClick={() => reviewMemory(selectedItem, 'approved')}>
+                    <Check size={13} />
+                    {translate('knowledge.approve')}
+                  </button>
+                  <button type="button" className="ic-btn sm" onClick={() => reviewMemory(selectedItem, 'rejected')}>
+                    {translate('knowledge.reject')}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="ic-btn sm"
+                onClick={() => copyBody(selectedItem.content, selected.type === 'memory' ? translate('knowledge.memoryText') : translate('knowledge.documentText'))}
+              >
+                <Copy size={13} />
+                {translate('common.copy')}
+              </button>
+              <button
+                type="button"
+                className="ic-btn sm"
+                disabled={selected.type === 'memory' && workerMemory(selectedItem)}
+                title={selected.type === 'memory' && workerMemory(selectedItem) ? translate('memory.readOnly') : undefined}
+                onClick={() => (selected.type === 'memory' ? openEditMemory(selectedItem) : openEditDoc(selectedItem))}
+              >
+                <Pencil size={13} />
+                {translate('common.edit')}
+              </button>
+              {selected.type === 'memory' && isArchived(selectedItem) && (
+                <button type="button" className="ic-btn sm" disabled={busy} onClick={() => setArchived([selectedItem.id], false)} data-testid="kb-drawer-restore">
+                  <ArchiveRestore size={13} />
+                  {translate('common.restore')}
+                </button>
+              )}
+              {selected.type === 'memory' && !isArchived(selectedItem) && selectedItem.status !== 'pending' && (
+                <button type="button" className="ic-btn sm" disabled={busy} onClick={() => setArchived([selectedItem.id], true)} title={translate('knowledge.excludeFromAllSessionsUntilRestored')} data-testid="kb-drawer-archive">
+                  <Archive size={13} />
+                  {translate('common.archive')}
+                </button>
+              )}
+              <span style={{ flex: 1 }} />
+              {selected.type === 'document' && (confirmDelete ? (
+                <>
+                  <button
+                    type="button"
+                    className="ic-btn sm danger"
+                    onClick={() => removeDoc(selectedItem.id)}
+                  >
+                    <Trash2 size={13} />
+                    {translate('common.confirmDelete')}
+                  </button>
+                  <button type="button" className="ic-btn sm ghost" onClick={() => setConfirmDelete(false)}>{translate('common.cancel')}</button>
+                </>
+              ) : (
+                <button type="button" className="ic-btn sm ghost" onClick={() => setConfirmDelete(true)}>
+                  <Trash2 size={13} style={{ color: 'var(--ic-danger)' }} />
+                  {translate('common.delete')}
+                </button>
+              ))}
+            </div>
+
+            <div className="ic-modal-body">
+              {selected.type === 'memory' && selectedItem.mergedFrom?.length > 0 && (
+                <div className="ic-hint ic-kb-merged-from" data-testid="kb-merged-from">
+                  {translate('knowledge.mergedFrom2')}{selectedItem.mergedFrom.map(id => {
+                    const src = memories.find(x => x.id === id)
+                    return (
+                      <button key={id} type="button" className="ic-kb-merged-link" disabled={!src} onClick={() => src && openDetail('memory', id)} title={src ? src.title : translate('knowledge.originalDeleted')}>
+                        {src ? src.title : translate('knowledge.deleted', { id })}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <div className="ic-kb-reader">
+                {selectedItem.content ? (
+                  <RichContent
+                    content={selectedItem.content}
+                    baseDir={selected.type === 'memory' ? '' : selectedItem.baseDir || ''}
+                    projectId={
+                      selected.type === 'memory'
+                        ? (selectedItem.scope === 'project' ? selectedItem.scopeId : (activeProject?.id || ''))
+                        : (selectedItem.projectId || activeProject?.id || '')
+                    }
+                    notify={notify}
+                  />
+                ) : (
+                  <div className="ic-hint">{translate('knowledge.empty')}</div>
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Memory Modal */}
+      {memModal && (
+        <div className="ic-backdrop" onClick={() => setMemModal(false)}>
+          <div className="ic-modal" role="dialog" aria-modal="true" aria-label={translate('knowledge.saveMemory')} onClick={e => e.stopPropagation()}>
+            <div className="ic-modal-head">
+              <div className="ic-modal-title"><Sparkles size={16} /><span>{memForm.id ? translate('knowledge.editMemory') : translate('knowledge.addMemory')}</span></div>
+              <button type="button" className="ic-btn icon ghost" onClick={() => setMemModal(false)}><X size={16} /></button>
+            </div>
+            <form onSubmit={saveMemory}>
+              <div className="ic-modal-body">
+                <div className="ic-grid-2">
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('knowledge.scope')}</label>
+                    <select className="ic-select" value={memForm.scope} onChange={e => setMemForm(f => ({ ...f, scope: e.target.value, scopeId: '' }))}>
+                      <option value="">{translate('knowledge.entireWorkspace')}</option>
+                      <option value="project">{translate('knowledge.specificProject')}</option>
+                      <option value="agent">{translate('knowledge.specificAgent')}</option>
+                    </select>
+                  </div>
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('knowledge.category')}</label>
+                    <select className="ic-select" value={memForm.category} onChange={e => setMemForm(f => ({ ...f, category: e.target.value }))}>
+                      {MEMORY_CATEGORIES.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+                      {!MEMORY_CATEGORIES.some(c => c.value === memForm.category) && (
+                        <option value={memForm.category}>{CATEGORY_LABEL[memForm.category] || memForm.category}</option>
+                      )}
+                    </select>
+                  </div>
+                </div>
+                {memForm.scope === 'project' && (
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('knowledge.projectOwner')}</label>
+                    <select className="ic-select" value={memForm.scopeId} onChange={e => setMemForm(f => ({ ...f, scopeId: e.target.value }))}>
+                      <option value="">{translate('knowledge.selectProject')}</option>
+                      {projects.map(p => <option key={p.id} value={p.id}>{p.displayName || p.name}</option>)}
+                    </select>
+                  </div>
+                )}
+                {memForm.scope === 'agent' && (
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('knowledge.agentOwner')}</label>
+                    <select className="ic-select" value={memForm.scopeId} onChange={e => setMemForm(f => ({ ...f, scopeId: e.target.value }))}>
+                      <option value="">{translate('knowledge.selectAgent')}</option>
+                      {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    </select>
+                  </div>
+                )}
+                <div className="ic-field">
+                  <label className="ic-label">{translate('knowledge.title')}</label>
+                  <input className="ic-input" value={memForm.title} onChange={e => setMemForm(f => ({ ...f, title: e.target.value }))} required {...imeGuardProps()} />
+                </div>
+                <div className="ic-field">
+                  <label className="ic-label">{translate('knowledge.content')}</label>
+                  <textarea className="ic-textarea" rows={8} value={memForm.content} onChange={e => setMemForm(f => ({ ...f, content: e.target.value }))} required {...imeGuardProps()} />
+                </div>
+              </div>
+              <div className="ic-modal-foot">
+                <button type="button" className="ic-btn" onClick={() => setMemModal(false)}>{translate('common.cancel')}</button>
+                <button type="submit" className="ic-btn primary">{translate('knowledge.saveMemory')}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* #62 Merge draft: nothing is written until the person confirms; sources are kept unless chosen otherwise */}
+      {mergeDraft && (
+        <div className="ic-backdrop" onClick={() => !busy && setMergeDraft(null)}>
+          <div className="ic-modal wide" role="dialog" aria-modal="true" aria-label={translate('knowledge.mergeMemories')} data-testid="kb-merge-modal" onClick={e => e.stopPropagation()}>
+            <div className="ic-modal-head">
+              <div className="ic-modal-title"><Combine size={16} /><span>{translate('knowledge.merge2')} {mergeDraft.mergedFrom.length} {translate('knowledge.memories3')}</span></div>
+              <button type="button" className="ic-btn icon ghost" onClick={() => setMergeDraft(null)} disabled={busy} aria-label={translate('common.close')}><X size={16} /></button>
+            </div>
+            <form onSubmit={confirmMerge}>
+              <div className="ic-modal-body">
+                <div className="ic-hint">
+                  {translate('knowledge.draftCombinesEntriesByUpdateTime')}<OwnerBadge owner={ownerOf(mergeDraft)} testId="kb-merge-owner" />
+                </div>
+                {mergeDraft.mixedScope && (
+                  <div className="ic-hint ic-kb-warn-text">{translate('knowledge.ownersDifferTheLatestEntrySets')}</div>
+                )}
+                <div className="ic-field">
+                  <label className="ic-label">{translate('knowledge.title')}</label>
+                  <input className="ic-input" value={mergeDraft.title} onChange={e => setMergeDraft(d => ({ ...d, title: e.target.value }))} required {...imeGuardProps()} />
+                </div>
+                <div className="ic-field">
+                  <div className="ic-between">
+                    <label className="ic-label">{translate('knowledge.mergedContent')}</label>
+                    <span className={`ic-hint ${mergeDraft.content.trim().length > MAX_MEMORY_CONTENT ? 'ic-kb-warn-text' : ''}`} data-testid="kb-merge-length">
+                      {mergeDraft.content.trim().length} / {MAX_MEMORY_CONTENT} {translate('chat.chars')}
+                    </span>
+                  </div>
+                  <textarea className="ic-textarea" rows={12} value={mergeDraft.content} onChange={e => setMergeDraft(d => ({ ...d, content: e.target.value }))} required {...imeGuardProps()} />
+                </div>
+                <fieldset className="ic-kb-merge-sources">
+                  <legend className="ic-label">{translate('knowledge.originals')}{mergeDraft.mergedFrom.join(translate('punctuation.list'))}{translate('punctuation.close')}</legend>
+                  <label><input type="radio" name="merge-src" checked={mergeSourceAction === 'keep'} onChange={() => setMergeSourceAction('keep')} /> {translate('knowledge.keepOriginalsDefault')}</label>
+                  <label><input type="radio" name="merge-src" checked={mergeSourceAction === 'archive'} onChange={() => setMergeSourceAction('archive')} /> {translate('knowledge.archiveOriginalsExcludedRecoverable')}</label>
+                </fieldset>
+              </div>
+              <div className="ic-modal-foot">
+                <button type="button" className="ic-btn" onClick={() => setMergeDraft(null)} disabled={busy}>{translate('common.cancel')}</button>
+                <button
+                  type="submit"
+                  className="ic-btn primary"
+                  disabled={busy || !mergeDraft.title.trim() || !mergeDraft.content.trim() || mergeDraft.content.trim().length > MAX_MEMORY_CONTENT}
+                  data-testid="kb-merge-confirm"
+                >
+                  {translate('knowledge.saveMergedMemory')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Document Modal */}
+      {docModal && (
+        <div className="ic-backdrop" onClick={() => setDocModal(false)}>
+          <div className="ic-modal wide" role="dialog" aria-modal="true" aria-label={translate('knowledge.editDocument')} onClick={e => e.stopPropagation()}>
+            <div className="ic-modal-head">
+              <div className="ic-modal-title"><BookOpen size={16} /><span>{docForm.id ? translate('knowledge.editDocument') : translate('knowledge.newDocument')}</span></div>
+              <button type="button" className="ic-btn icon ghost" onClick={() => setDocModal(false)}><X size={16} /></button>
+            </div>
+            <form onSubmit={saveDoc}>
+              <div className="ic-modal-body">
+                <div className="ic-grid-2">
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('knowledge.title')}</label>
+                    <input className="ic-input" value={docForm.title} onChange={e => setDocForm(f => ({ ...f, title: e.target.value }))} required {...imeGuardProps()} />
+                  </div>
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('common.projectOwner')}</label>
+                    <select className="ic-select" value={docForm.projectId} onChange={e => setDocForm(f => ({ ...f, projectId: e.target.value }))}>
+                      <option value="">{translate('knowledge.workspaceWide')}</option>
+                      {projects.map(p => <option key={p.id} value={p.id}>{p.displayName || p.name}</option>)}
+                    </select>
+                  </div>
+                </div>
+                <div className="ic-field">
+                  <div className="ic-between">
+                    <label className="ic-label">{translate('knowledge.markdownBodyPasteOrDropFiles', { size: formatAttachmentLimit() })}</label>
+                    <div className="ic-row" style={{ gap: '6px' }}>
+                      <input
+                        ref={docFileInputRef}
+                        type="file"
+                        accept={ATTACHMENT_ACCEPT}
+                        multiple
+                        style={{ display: 'none' }}
+                        onChange={e => {
+                          if (e.target.files?.length) insertDocImages(e.target.files)
+                          e.target.value = ''
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ic-btn sm"
+                        disabled={docUploading}
+                        onClick={() => docFileInputRef.current?.click()}
+                      >
+                        <ImagePlus size={13} />
+                        {docUploading ? translate('knowledge.uploading') : translate('knowledge.insertAttachment')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ic-btn sm ${docPreviewMode ? 'primary' : ''}`}
+                        onClick={() => setDocPreviewMode(v => !v)}
+                      >
+                        <Eye size={13} />
+                        {docPreviewMode ? translate('knowledge.backToEditor') : translate('knowledge.previewLayout')}
+                      </button>
+                    </div>
+                  </div>
+                  {docPreviewMode ? (
+                    <div className="ic-card" style={{ minHeight: '220px', maxHeight: '360px', overflowY: 'auto' }}>
+                      {docForm.content ? (
+                        <RichContent
+                          content={docForm.content}
+                          baseDir={docForm.baseDir || ''}
+                          projectId={docForm.projectId || activeProject?.id || ''}
+                          notify={notify}
+                        />
+                      ) : (
+                        <div className="ic-hint">{translate('knowledge.emptyPreview')}</div>
+                      )}
+                    </div>
+                  ) : (
+                    <textarea
+                      className="ic-textarea ic-mono"
+                      rows={10}
+                      value={docForm.content}
+                      onChange={e => setDocForm(f => ({ ...f, content: e.target.value }))}
+                      {...imeGuardProps()}
+                      onPaste={e => {
+                        const files = Array.from(e.clipboardData?.files || [])
+                        if (files.length > 0) {
+                          e.preventDefault()
+                          insertDocImages(files)
+                        }
+                      }}
+                      onDragOver={e => {
+                        if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault()
+                      }}
+                      onDrop={e => {
+                        if (e.dataTransfer?.files?.length) {
+                          e.preventDefault()
+                          insertDocImages(e.dataTransfer.files)
+                        }
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+              <div className="ic-modal-foot">
+                <button type="button" className="ic-btn" onClick={() => setDocModal(false)}>{translate('common.cancel')}</button>
+                <button type="submit" className="ic-btn primary">{translate('knowledge.saveDocument')}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,56 @@
+{
+  "id": "devin-acp",
+  "name": "Devin",
+  "version": "3000.17.16",
+  "description": "Cognition Devin CLI ACP server over stdio (devin acp)",
+  "repository": "https://docs.devin.ai/cli",
+  "license": "proprietary",
+  "license_url": "https://cognition.ai/terms-of-service",
+  "launch": {
+    "command": "devin",
+    "args": [
+      "acp"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "devin",
+      "vendor": "cognition",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": false
+      },
+      "permission": "allow",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": true
+      },
+      "setup": {
+        "install": "curl -fsSL https://cli.devin.ai/install.sh | bash",
+        "login": "devin login",
+        "note": "也可 brew install --cask devin-cli；devin 会自更新，launch 条目无法 pin 版本",
+        "docs": "https://docs.devin.ai/cli"
+      }
+    }
+  }
+}

@@ -1,0 +1,856 @@
+import { gateSummary, kernelText } from '../lib/i18n/kernel.js'
+import { localeTag, t as translate, useI18n } from '../lib/i18n/index.js'
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, ListFilter, Loader2, MessageSquare, Plus, Search, Wrench, X } from 'lucide-react'
+import { AgentAvatar } from './AgentAvatar.jsx'
+import ProjectAvatar from './ProjectAvatar.jsx'
+import { imeGuardProps } from '../lib/ime.js'
+import {
+  KANBAN_COLUMNS,
+  PHASE_META,
+  TODO_KIND_META,
+  formatActiveModelLabel,
+  isCodeKind,
+} from '../lib/api.js'
+import {
+  DEFAULT_BOARD_FILTERS,
+  DONE_LANE_PAGE_SIZE,
+  STAGE_FILTER_OPTIONS,
+  activeFilterChips,
+  agentFilterOptions,
+  doneLaneWindow,
+  formatCardLiveActivity,
+  formatCardModelName,
+  kindFilterOptions,
+  laneEmptyText,
+  laneGridTemplate,
+  readDoneWindow,
+  readLaneFolds,
+  resolveLaneModes,
+  sortLaneCards,
+  writeDoneWindow,
+  writeLaneFolds,
+} from '../lib/board-view.js'
+import { CARD_DRAG_MIME, serializeDraggedCard } from '../lib/composer-draft.js'
+import { resolveCardTopic } from '../lib/topic-scope.js'
+import {
+  FADE_MS, FLIP_MS, advanceSeen, completionKey, detectCompletions, pickFxCards, planLaneMove,
+} from '../lib/card-motion.js'
+import { CONFETTI_MAX_PARTICLES, burstAt, prefersReducedMotion, shouldCelebrate } from '../lib/confetti.js'
+
+const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
+
+/**
+ * #55 Run effect, top-right of a running card: ring progress when a real fraction is known (0–1), otherwise an
+ * indeterminate rotating arc + pulsing core. Cards carry no progress field today, so it is the pulse.
+ */
+function ProgressOrb({ progress = null }) {
+  const known = typeof progress === 'number' && Number.isFinite(progress)
+  const pct = known ? Math.max(0, Math.min(100, Math.round(progress * 100))) : 28
+  return (
+    <span className={`ic-card-orb ${known ? 'is-known' : 'is-pulse'}`} role="img" aria-label={known ? translate('board.running', { pct }) : translate('common.running')} title={known ? translate('board.running', { pct }) : translate('common.running')} data-testid="card-orb">
+      <svg className="ic-card-orb-ring" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+        <circle className="ic-card-orb-track" cx="10" cy="10" r="7.5" />
+        <circle className="ic-card-orb-arc" cx="10" cy="10" r="7.5" pathLength="100" strokeDasharray={`${pct} 100`} transform="rotate(-90 10 10)" />
+      </svg>
+      <span className="ic-card-orb-core" aria-hidden="true" />
+    </span>
+  )
+}
+
+/** Intersect the lane scroller with the grid, the phone's scrolling board pane and the viewport. */
+function visiblePart(rect, grid, body) {
+  let left = 0, top = 0, right = window.innerWidth, bottom = window.innerHeight
+  for (const el of [grid, grid.closest('.ic-board-pane'), body]) {
+    if (!el) continue
+    const r = el.getBoundingClientRect()
+    left = Math.max(left, r.left)
+    top = Math.max(top, r.top)
+    right = Math.min(right, r.right)
+    bottom = Math.min(bottom, r.bottom)
+  }
+  left = Math.max(left, rect.left)
+  top = Math.max(top, rect.top)
+  right = Math.min(right, rect.right)
+  bottom = Math.min(bottom, rect.bottom)
+  return right > left && bottom > top ? { left, top, width: right - left, height: bottom - top } : null
+}
+
+function makeGhost(el, to) {
+  const ghost = el.cloneNode(true)
+  ghost.removeAttribute('data-testid')
+  ghost.removeAttribute('data-flip-id')
+  ghost.dataset.ghostOf = el.dataset.flipId
+  for (const n of ghost.querySelectorAll('[data-testid]')) n.removeAttribute('data-testid')
+  ghost.classList.add('ic-flip-ghost')
+  ghost.setAttribute('aria-hidden', 'true')
+  ghost.inert = true
+  // The body is outside @container lanes. Preserve its compact card layout on the detached copy.
+  const { padding, gap } = getComputedStyle(el)
+  Object.assign(ghost.style, {
+    left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px`, padding, gap,
+  })
+  for (const [selector, prop] of [['.ic-todo-card-title', 'fontSize'], ['.ic-todo-card-phase', 'padding']]) {
+    ghost.querySelector(selector).style[prop] = getComputedStyle(el.querySelector(selector))[prop]
+  }
+  return ghost
+}
+
+function flyCard(el, ghost, from, to, { dx, dy }) {
+  document.body.appendChild(ghost)
+  const scale = from ? `scale(${from.width / to.width}, ${from.height / to.height})` : 'scale(1)'
+  const anim = ghost.animate([
+    { transform: `translate(${dx}px, ${dy}px) ${scale}` },
+    { transform: 'translate(0px, 0px) scale(1)' },
+  ], { duration: FLIP_MS, easing: 'cubic-bezier(0.4, 0, 0.2, 1)' })
+  el.style.visibility = 'hidden'
+  return anim
+}
+
+/**
+ * React's pre-mutation snapshot sees the actual scrolled source, even when this commit swaps two
+ * rails. Only read geometry for moving cards. componentDidUpdate runs before the board's layout
+ * effect so a completion can wait on the same animation.
+ */
+class LaneMotion extends React.Component {
+  flights = new Map()
+
+  getSnapshotBeforeUpdate(prev) {
+    const { signature, gridRef, lanes } = this.props
+    if (signature === prev.signature) return null
+    if (document.documentElement.dataset.cardDragging) return []
+    const grid = gridRef.current
+    const old = new Map(prev.todos.map(c => [c.id, c.phase]))
+    const moves = []
+    for (const { col, visible } of lanes) {
+      for (const { id } of visible) {
+        const phase = old.get(id)
+        if (!phase || col.phases.includes(phase)) continue
+        const lane = KANBAN_COLUMNS.find(c => c.phases.includes(phase))?.id
+        if (!lane) continue
+        const selector = `[data-flip-id="${CSS.escape(id)}"]`
+        const el = grid.querySelector(selector)
+        const ghost = this.flights.get(id)?.ghost
+        let from = (ghost || el)?.getBoundingClientRect()
+        let laneRect
+        if (!ghost && (!from || !visiblePart(from, grid, el.parentElement))) {
+          from = null
+          const anchor = grid.querySelector(`[data-testid="lane-rail-${lane}"], [data-testid="lane-${lane}"] .ic-kanban-col-head`)
+          if (anchor) laneRect = visiblePart(anchor.getBoundingClientRect(), grid)
+        }
+        moves.push({ id, selector, from, laneRect })
+      }
+    }
+    return moves
+  }
+
+  componentDidUpdate(prev, state, moves) {
+    if (!moves) return
+    const grid = this.props.gridRef.current
+    const viewport = { width: window.innerWidth, height: window.innerHeight }
+    const reduced = prefersReducedMotion()
+    const plans = []
+    for (const { id, selector, from, laneRect } of moves) {
+      const el = grid.querySelector(selector)
+      if (!el) continue
+      const to = el.getBoundingClientRect()
+      if (!visiblePart(to, grid, el.parentElement)) continue
+      const plan = planLaneMove(from, to, { laneRect, viewport })
+      if (plan.mode === 'none' && !reduced) continue
+      const ghost = !reduced && plan.mode === 'flip' ? makeGhost(el, to) : null
+      plans.push({ id, el, from, to, plan, ghost })
+    }
+    this.followTargets()
+    for (const { id, el, from, to, plan, ghost } of plans) {
+      const anim = ghost
+        ? flyCard(el, ghost, from, to, plan)
+        : el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: reduced ? 160 : FADE_MS, easing: 'ease-out' })
+      const done = () => {
+        if (this.flights.get(id)?.anim !== anim) return
+        if (ghost) {
+          ghost.remove()
+          el.style.visibility = ''
+        }
+        this.flights.delete(id)
+      }
+      this.flights.set(id, { el, ghost, anim, to, cancel: () => { anim.cancel(); done() } })
+      anim.finished.then(done, done)
+    }
+  }
+
+  // A fixed ghost lives outside all scrollers. Follow a scrolling destination, or release it
+  // synchronously if the target was folded, filtered out, moved again or scrolled out of view.
+  followTargets = () => {
+    if (!this.flights.size) return
+    const updates = []
+    for (const flight of this.flights.values()) {
+      const { el, ghost, to, cancel } = flight
+      if (!el.isConnected) { updates.push(cancel); continue }
+      if (!ghost) continue
+      const rect = el.getBoundingClientRect()
+      if (!visiblePart(rect, this.props.gridRef.current, el.parentElement)) updates.push(cancel)
+      else updates.push(() => { ghost.style.translate = `${rect.left - to.left}px ${rect.top - to.top}px` })
+    }
+    for (const update of updates) update()
+  }
+
+  componentDidMount() {
+    window.addEventListener('scroll', this.followTargets, true)
+    window.addEventListener('resize', this.followTargets)
+  }
+
+  componentWillUnmount() {
+    window.removeEventListener('scroll', this.followTargets, true)
+    window.removeEventListener('resize', this.followTargets)
+    for (const flight of this.flights.values()) flight.cancel()
+  }
+
+  render() { return null }
+}
+
+/** Small done/total ring shown next to the board tab (the legacy plugin board head). */
+export function ProgressRing({ done, total, size = 16 }) {
+  const pct = total > 0 ? done / total : 0
+  const r = (size - 3) / 2
+  const c = size / 2
+  const circ = 2 * Math.PI * r
+  return (
+    <svg className="ic-progress-ring" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
+      <circle cx={c} cy={c} r={r} fill="none" className="ic-progress-ring-track" strokeWidth="2" />
+      <circle
+        cx={c}
+        cy={c}
+        r={r}
+        fill="none"
+        className="ic-progress-ring-fill"
+        strokeWidth="2"
+        strokeDasharray={circ}
+        strokeDashoffset={circ * (1 - pct)}
+        strokeLinecap="round"
+        transform={`rotate(-90 ${c} ${c})`}
+      />
+    </svg>
+  )
+}
+
+/** 筛选 button + popover: keyword, stage, kind and Agent. Values apply immediately. */
+export function BoardFilterButton({ filters, onChange, todos, agents, compact = false }) {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef(null)
+  const searchRef = useRef(null)
+  const chips = activeFilterChips(filters, { todos, agents })
+  const kindOpts = useMemo(() => kindFilterOptions(todos), [localeTag(), todos])
+  const agentOpts = useMemo(() => agentFilterOptions(todos, agents), [localeTag(), todos, agents])
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onDown = e => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
+    }
+    const onKey = e => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    const t = setTimeout(() => searchRef.current?.focus(), 0)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+      clearTimeout(t)
+    }
+  }, [open])
+
+  const set = (key, value) => onChange?.({ ...filters, [key]: value })
+
+  return (
+    <div className="ic-filter-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`ic-btn sm ${chips.length > 0 ? 'ic-btn-soft-active' : ''} ${compact ? 'icon' : ''}`}
+        onClick={() => setOpen(v => !v)}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={translate('board.searchAndFilterCards')}
+        aria-label={translate('board.searchFilter')}
+        data-testid="btn-board-filter"
+      >
+        <ListFilter size={14} />
+        {!compact && <span>{translate('board.filter')}</span>}
+        {chips.length > 0 && <span className="ic-filter-count" data-testid="board-filter-count">{chips.length}</span>}
+      </button>
+      {open && (
+        <div className="ic-filter-pop" role="dialog" aria-label={translate('board.searchFilter')} data-testid="board-filter-pop">
+          <label className="ic-filter-search">
+            <Search size={14} />
+            <input
+              ref={searchRef}
+              type="search"
+              className="ic-filter-search-input"
+              placeholder={translate('board.searchIdTitleOrOwner')}
+              value={filters.search}
+              onChange={e => set('search', e.target.value)}
+              data-testid="input-board-search"
+              {...imeGuardProps()}
+            />
+          </label>
+          <div className="ic-filter-row">
+            <span className="ic-filter-label">{translate('board.stage')}</span>
+            <select className="ic-select sm" value={filters.stage} onChange={e => set('stage', e.target.value)} data-testid="select-filter-stage">
+              {STAGE_FILTER_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+          </div>
+          <div className="ic-filter-row">
+            <span className="ic-filter-label">{translate('board.type')}</span>
+            <select className="ic-select sm" value={filters.kind} onChange={e => set('kind', e.target.value)} data-testid="select-filter-kind">
+              {kindOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+          </div>
+          <div className="ic-filter-row">
+            <span className="ic-filter-label">Agent</span>
+            <select className="ic-select sm" value={filters.agentId} onChange={e => set('agentId', e.target.value)} data-testid="select-filter-agent">
+              {agentOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+          </div>
+          <div className="ic-filter-foot">
+            <span className="ic-hint">{chips.length > 0 ? translate('board.filtersActive', { count: chips.length }) : translate('board.noFilters')}</span>
+            <button
+              type="button"
+              className="ic-btn ghost sm"
+              disabled={chips.length === 0}
+              onClick={() => onChange?.({ ...DEFAULT_BOARD_FILTERS })}
+              data-testid="btn-board-filter-reset"
+            >
+              {translate('common.clearFilters')}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Active filter chips under the board head; each chip clears its own filter. */
+export function BoardFilterChips({ filters, onChange, todos, agents }) {
+  const chips = activeFilterChips(filters, { todos, agents })
+  if (chips.length === 0) return null
+  return (
+    <div className="ic-board-chips" data-testid="board-filter-chips">
+      {chips.map(ch => (
+        <button
+          key={ch.key}
+          type="button"
+          className="ic-board-chip"
+          onClick={() => onChange?.({ ...filters, [ch.key]: DEFAULT_BOARD_FILTERS[ch.key] })}
+          title={translate('board.clearFilter', { label: ch.label })}
+        >
+          <span>{ch.label}</span>
+          <X size={11} />
+        </button>
+      ))}
+      <button type="button" className="ic-board-chip is-reset" onClick={() => onChange?.({ ...DEFAULT_BOARD_FILTERS })}>
+        {translate('board.clearAll')}
+      </button>
+    </div>
+  )
+}
+
+function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, agents, modelWindows, contextWarnPercent, onSelectTodo, topicsById, activeTopicId, onSelectTopic }) {
+  const project = projectsById?.get(card.projectId)
+  const projectLabel = project?.displayName || project?.name || card.projectName || card.projectId || translate('board.noProject')
+  const pm = PHASE_META[card.phase] || { label: card.phase, tone: 'neutral' }
+  const km = TODO_KIND_META[card.kind] || null
+  const isReviewing = card.phase === 'reviewing'
+  const builderAg = agents.find(a => a.id === card.agentId)
+  const reviewerAg = agents.find(a => a.id === card.reviewerAgentId)
+  const ag = isReviewing ? (reviewerAg || builderAg) : builderAg
+  const activeModelState = isReviewing ? (card.reviewModelState || null) : card.modelState
+  const activeConfigId = isReviewing ? (card.reviewActiveConfigId || '') : card.activeConfigId
+  const cardModel = formatActiveModelLabel(activeModelState, ag, activeConfigId, { modelWindows, warnPercent: contextWarnPercent })
+  const modelShort = cardModel?.fullModel ? formatCardModelName(cardModel.fullModel) : ''
+  const modelTitle = [
+    isReviewing ? translate('board.reviewModel') : translate('board.buildModel'),
+    cardModel?.fullModel,
+    cardModel ? translate('board.reasoning', { effort: cardModel.effortLabel }) : '',
+    kernelText(cardModel?.reason) || '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const running = ['building', 'reviewing', 'merging'].includes(card.phase)
+  const liveTelemetry = running ? formatCardLiveActivity(card, liveNow) : null
+  // #80 Which topic the card came from (todoCardStub carries topicId). Own line at the bottom of the card so it
+  // never takes width from avatar > owner > model (#54 order); a missing / archived topic says so instead of
+  // rendering blank.
+  const topicRef = resolveCardTopic(card, topicsById)
+  const jumpTopic = e => {
+    e.stopPropagation()
+    e.preventDefault()
+    if (topicRef?.ok) onSelectTopic?.(topicRef.topicId)
+  }
+
+  const draggingSelfRef = useRef(false)
+  useEffect(() => () => {
+    if (draggingSelfRef.current && typeof document !== 'undefined') {
+      delete document.documentElement.dataset.cardDragging
+    }
+    draggingSelfRef.current = false
+  }, [])
+
+  const handleDragStart = e => {
+    const serialized = serializeDraggedCard(card)
+    if (!serialized || !e.dataTransfer) return
+    e.dataTransfer.setData(CARD_DRAG_MIME, serialized)
+    e.dataTransfer.effectAllowed = 'copy'
+    draggingSelfRef.current = true
+    if (typeof document !== 'undefined') document.documentElement.dataset.cardDragging = 'true'
+  }
+  const handleDragEnd = () => {
+    draggingSelfRef.current = false
+    if (typeof document !== 'undefined') delete document.documentElement.dataset.cardDragging
+  }
+
+  const alerts = []
+  if (card.kind === 'deploy' && card.gateOwner === 'human' && !card.deployApprovedAt) alerts.push({ key: 'deploy', tone: 'warn', label: translate('board.approvalRequired') })
+  if (card.stall?.suspicious) alerts.push({ key: 'stall', tone: 'danger', label: translate('board.possibleStall') })
+  if (card.deliverable && card.deliverable.delivered === false) alerts.push({ key: 'deliv', tone: 'warn', label: translate('board.deliveryCheckFailed') })
+  if (card.hasQuestion) alerts.push({ key: 'q', tone: 'warn', label: translate('board.awaitingReply') })
+
+  const facts = []
+  if (card.diffCount > 0) facts.push({ key: 'diff', tone: '', label: translate('board.files', { diffCount: card.diffCount }), title: translate('board.filesChanged', { diffCount: card.diffCount }) })
+  if (card.review?.verdict || card.review?.stale) {
+    const isStale = Boolean(card.review.stale)
+    const isInconclusive = card.review.verdict === 'INCONCLUSIVE'
+    const ok = !isStale && card.review.verdict === 'APPROVED'
+    const reviewTitle = isStale
+      ? translate('board.reviewExpired', { value: card.review.staleReason ? translate('common.detail', { detail: kernelText(card.review.staleReason) }) : '' })
+      : isInconclusive
+        ? translate('board.reviewPendingNoVerdict', { value: card.review.summary ? translate('common.detail', { detail: card.review.summary }) : '' })
+        : `${ok ? translate('board.approved') : translate('board.changesRequested')}${card.review.summary ? translate('common.detail', { detail: card.review.summary }) : ''}`
+    facts.push({
+      key: 'review',
+      tone: isStale ? 'danger' : (ok ? 'success' : 'warn'),
+      ok: isStale ? false : (isInconclusive ? undefined : ok),
+      srText: isStale ? translate('board.expired') : (isInconclusive ? translate('phase.confirm') : undefined),
+      label: isStale ? translate('board.reviewExpired2') : (isInconclusive ? translate('board.reviewPending') : translate('board.review')),
+      title: reviewTitle,
+    })
+  }
+  if (card.testGate?.executed) {
+    const ok = card.testGate.exitCode === 0
+    facts.push({ key: 'gate', tone: ok ? 'success' : 'danger', ok, label: translate('board.checks'), title: `${ok ? translate('board.checksPassed') : translate('board.checksFailed')}${card.testGate.summary ? translate('common.detail', { detail: gateSummary(card.testGate.summary) }) : ''}` })
+  }
+
+  return (
+    <button
+      type="button"
+      draggable
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      className={`ic-todo-card ${running ? 'is-running' : ''} ${running && fx ? 'has-fx' : ''}`}
+      onClick={() => onSelectTodo?.(card.id)}
+      title={translate('board.openDetailsOrDragIntoChat')}
+      data-testid={`todo-card-${card.id}`}
+      data-flip-id={card.id}
+      data-lane={laneId}
+    >
+      {running && fx && <span className="ic-card-beam" aria-hidden="true" data-testid="card-beam" />}
+      <div className="ic-todo-card-head">
+        <span className="ic-todo-card-num">#{card.number}</span>
+        {km && card.kind !== 'code' && (
+          <span className={`ic-badge ${km.tone} ic-todo-card-kind`} title={isCodeKind(card.kind) ? translate('board.codeTask') : translate('board.nonCodeTask')}>
+            {km.label}
+          </span>
+        )}
+        <span className={`ic-badge ${pm.tone} ic-todo-card-phase`}>{pm.label}</span>
+        {running && fx && <ProgressOrb />}
+      </div>
+      <div className="ic-todo-card-title" title={card.title}>{card.title}</div>
+      {projectsById && (
+        <span className="ic-badge ic-todo-card-project" title={projectLabel} data-testid="card-project">
+          <ProjectAvatar project={project} size={15} />
+          <span>{projectLabel}</span>
+        </span>
+      )}
+      {liveTelemetry && (
+        <div className="ic-card-live-strip" title={liveTelemetry.title} data-testid={`todo-card-live-${card.id}`}>
+          <span className="ic-card-live-icon" aria-hidden="true">
+            {liveTelemetry.icon === 'thinking'
+              ? <Brain size={11} strokeWidth={2} />
+              : liveTelemetry.icon === 'tool'
+                ? <Wrench size={11} strokeWidth={2} />
+                : <Loader2 size={11} strokeWidth={2} className="ic-spin" />}
+          </span>
+          <span className="ic-card-live-text">{liveTelemetry.label}</span>
+          {liveTelemetry.toolCountText && (
+            <span className="ic-card-live-meta ic-mono">{liveTelemetry.toolCountText}</span>
+          )}
+          {liveTelemetry.elapsedText && (
+            <span className="ic-card-live-elapsed ic-mono">
+              <Clock size={10} aria-hidden="true" />
+              {liveTelemetry.elapsedText}
+            </span>
+          )}
+        </div>
+      )}
+      {alerts.length > 0 && (
+        <div className="ic-todo-card-alerts">
+          {alerts.map(a => <span key={a.key} className={`ic-badge ${a.tone}`} title={a.title || a.label}>{a.label}</span>)}
+        </div>
+      )}
+      {card.phase === 'failed' && card.lastErrorRemedy && (
+        <div className="ic-todo-card-remedy" title={kernelText(card.lastErrorRemedy)}>
+          <span className="ic-todo-card-remedy-text">{translate('board.suggestedAction')}{kernelText(card.lastErrorRemedy)}</span>
+        </div>
+      )}
+      {(ag || modelShort || facts.length > 0 || topicRef) && (
+        <div className="ic-todo-card-foot">
+          {(ag || modelShort) && (
+            <div className="ic-todo-card-foot-row">
+              {ag && (
+                <span
+                  className="ic-todo-card-owner"
+                  data-testid={`todo-card-assignee-${card.id}`}
+                  data-assignee-role={isReviewing ? 'reviewer' : 'builder'}
+                  title={translate('common.labelValue', { label: isReviewing ? translate('board.reviewer') : translate('board.owner'), value: ag.name })}
+                >
+                  <AgentAvatar agent={ag} role={isReviewing ? 'reviewer' : 'builder'} size={18} testId={`card-avatar-${card.id}`} />
+                  <span className="ic-todo-card-owner-name">{ag.name}</span>
+                </span>
+              )}
+              {modelShort && (
+                <span className="ic-todo-card-model" title={modelTitle} data-testid={`todo-card-model-${card.id}`}>{modelShort}</span>
+              )}
+            </div>
+          )}
+          {facts.length > 0 && (
+            <div className="ic-todo-card-facts">
+              {facts.map(f => (
+                <span key={f.key} className={`ic-fact ${f.tone}`} title={f.title || f.label}>
+                  {f.ok === true && <Check size={11} strokeWidth={2.4} aria-hidden="true" />}
+                  {f.ok === false && <X size={11} strokeWidth={2.4} aria-hidden="true" />}
+                  <span>{f.label}</span>
+                  {f.ok !== undefined && <span className="ic-sr-only">{f.srText || (f.ok ? translate('common.passed') : (f.key === 'review' ? translate('board.returned') : translate('common.failed')))}</span>}
+                </span>
+              ))}
+            </div>
+          )}
+          {topicRef && (
+            <span
+              className={`ic-todo-card-topic ${topicRef.ok ? '' : 'is-missing'} ${topicRef.ok && topicRef.topicId === activeTopicId ? 'is-current' : ''}`}
+              role={topicRef.ok ? 'button' : undefined}
+              tabIndex={topicRef.ok ? 0 : undefined}
+              aria-disabled={topicRef.ok ? undefined : 'true'}
+              title={topicRef.ok ? translate('board.goToTopic', { title: topicRef.title }) : topicRef.title}
+              aria-label={topicRef.ok ? translate('board.goToTopic2', { title: topicRef.title }) : topicRef.title}
+              data-testid={`todo-card-topic-${card.id}`}
+              data-topic-id={topicRef.topicId}
+              data-topic-ok={topicRef.ok ? 'true' : 'false'}
+              onClick={topicRef.ok ? jumpTopic : e => e.stopPropagation()}
+              onKeyDown={e => {
+                if (topicRef.ok && (e.key === 'Enter' || e.key === ' ')) jumpTopic(e)
+              }}
+            >
+              <MessageSquare size={11} strokeWidth={1.8} aria-hidden="true" />
+              <span className="ic-todo-card-topic-text">{topicRef.label}</span>
+            </span>
+          )}
+        </div>
+      )}
+    </button>
+  )
+}
+
+/**
+ * Four-lane board: each lane folds into a 44px rail (persisted), empty lanes fold automatically when the
+ * pane is too narrow, and the done lane shows the last 7 days by default with a 「全部」 switch.
+ */
+const KanbanBoard = memo(function KanbanBoard({
+  todos,
+  boardScope,
+  activeProjectId = '',
+  filters = DEFAULT_BOARD_FILTERS,
+  projects = [],
+  filtered = false,
+  agents = [],
+  modelWindows = {},
+  contextWarnPercent = 80,
+  boardWidth = 0,
+  phone = false,
+  onSelectTodo,
+  onOpenCreateTodo,
+  onClearFilters,
+  topicsById = null,
+  activeTopicId = '',
+  onSelectTopic,
+  doneMore = null,
+  onLoadMoreDone,
+}) {
+  useI18n()
+  const [userFolds, setUserFolds] = useState(() => readLaneFolds(LANE_IDS))
+  const [doneWindow, setDoneWindowState] = useState(() => readDoneWindow())
+  // Reset before rendering a different view, even when switching back. Live snapshots keep the same limit.
+  const doneView = JSON.stringify([doneWindow, boardScope, activeProjectId, filters])
+  const [donePage, setDonePage] = useState(null)
+  const doneLimit = donePage?.view === doneView ? donePage.limit : DONE_LANE_PAGE_SIZE
+  if (donePage && donePage.view !== doneView) setDonePage(null)
+  const [now, setNow] = useState(() => Date.now())
+  const [liveNow, setLiveNow] = useState(() => Date.now())
+  const prevModesRef = useRef(null)
+  const gridRef = useRef(null)
+  const [edges, setEdges] = useState({ left: false, right: false })
+
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60 * 1000)
+    return () => clearInterval(t)
+  }, [])
+
+  const projectsById = useMemo(() => boardScope === 'all' ? new Map(projects.map(p => [p.id, p])) : null, [boardScope, projects])
+  const windows = useMemo(() => KANBAN_COLUMNS.map(col => {
+    const all = sortLaneCards(todos.filter(t => col.phases.includes(t.phase)), col.id)
+    if (col.id !== 'done') return { col, cards: all, total: all.length, olderCount: 0 }
+    const win = doneLaneWindow(all, now, doneWindow)
+    return { col, cards: win.shown, total: all.length, olderCount: win.older.length }
+  }), [todos, now, doneWindow])
+
+  // Keep the full window for counts and lane membership. Only visible cards enter JSX and FLIP measurements.
+  const lanes = useMemo(() => windows.map(lane => ({
+    ...lane,
+    visible: lane.col.id === 'done' ? lane.cards.slice(0, doneLimit) : lane.cards,
+  })), [windows, doneLimit])
+
+  const hasRunningCards = useMemo(() => (lanes.find(l => l.col.id === 'active')?.cards?.length || 0) > 0, [lanes])
+  useEffect(() => {
+    if (!hasRunningCards) return undefined
+    setLiveNow(Date.now())
+    const t = setInterval(() => setLiveNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [hasRunningCards])
+
+  // Clear global card-drag attribute defensively if drag ends outside the card.
+  useEffect(() => {
+    const clear = () => { if (typeof document !== 'undefined') delete document.documentElement.dataset.cardDragging }
+    window.addEventListener('dragend', clear)
+    window.addEventListener('drop', clear)
+    return () => {
+      window.removeEventListener('dragend', clear)
+      window.removeEventListener('drop', clear)
+      clear()
+    }
+  }, [])
+
+  const fxIds = pickFxCards(lanes.find(l => l.col.id === 'active')?.cards) // #55 ≤6 animated run effects
+
+  const counts = Object.fromEntries(lanes.map(l => [l.col.id, l.cards.length]))
+  const modes = resolveLaneModes({ laneIds: LANE_IDS, counts, userFolds, boardWidth, phone, prevModes: prevModesRef.current })
+  prevModesRef.current = modes
+
+  // Deterministic structural key so FLIP layout measurements NEVER fire on unrelated parent renders or 1s ticks.
+  const lanesSignature = useMemo(() => {
+    const modeSig = LANE_IDS.map(id => `${id}:${modes[id]}`).join(',')
+    const cardSig = lanes.map(l => `${l.col.id}[${l.visible.map(c => `${c.id}@${c.phase}:${c.updatedAt || 0}`).join('|')}]`).join(';')
+    return `${modeSig}::${cardSig}`
+  }, [lanes, modes])
+
+  // #55 Burst once per observed completion, after its cross-lane flight.
+  const motionRef = useRef(null)
+  const seenRef = useRef(null)
+  useLayoutEffect(() => {
+    const grid = gridRef.current
+    if (!grid || typeof window === 'undefined') return
+    const reduced = prefersReducedMotion()
+    const prevSeen = seenRef.current
+    const finished = detectCompletions(prevSeen, todos).filter(card => shouldCelebrate(completionKey(card)))
+    // Several cards finishing in one snapshot share the global particle budget, each still gets its burst.
+    const share = Math.max(12, Math.floor(CONFETTI_MAX_PARTICLES / Math.max(1, finished.length)))
+    for (const card of finished) {
+      const fire = () => requestAnimationFrame(() => {
+        const el = grid.querySelector(`[data-flip-id="${CSS.escape(card.id)}"]`)
+        if (!grid.isConnected || (el && el.dataset.lane !== 'done')) return
+        const target = el || grid.querySelector('[data-testid="lane-rail-done"]')
+        if (target) burstAt(target.getBoundingClientRect(), { el, reduced, count: share })
+      })
+      const anim = motionRef.current.flights.get(card.id)?.anim
+      if (anim) anim.finished.then(fire, fire)
+      else fire()
+    }
+    seenRef.current = advanceSeen(prevSeen, todos)
+  }, [lanesSignature]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Lanes that do not fit scroll sideways inside the grid; fade the edge that still hides lanes.
+  const updateEdges = () => {
+    const el = gridRef.current
+    if (!el || phone) return
+    const left = el.scrollLeft > 2
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2
+    setEdges(prev => (prev.left === left && prev.right === right ? prev : { left, right }))
+  }
+  useEffect(() => {
+    updateEdges()
+  }, [lanesSignature, boardWidth, phone])
+
+  const toggleLane = id => {
+    setUserFolds(prev => writeLaneFolds({ ...prev, [id]: modes[id] !== 'rail' }))
+  }
+  const setDoneWindow = mode => setDoneWindowState(writeDoneWindow(mode))
+
+  return (
+    <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}`}>
+    <div
+      ref={gridRef}
+      className="ic-kanban-grid"
+      style={!phone && LANE_IDS.some(id => modes[id] === 'rail')
+        ? { gridTemplateColumns: laneGridTemplate(LANE_IDS, modes) }
+        : undefined}
+      onScroll={updateEdges}
+      data-testid="kanban-grid"
+    >
+      <LaneMotion ref={motionRef} gridRef={gridRef} signature={lanesSignature} todos={todos} lanes={lanes} />
+      {lanes.map(({ col, cards, visible, total, olderCount }) => {
+        const localRemaining = cards.length - visible.length
+        const isActiveCol = col.id === 'active'
+        const hasRunning = isActiveCol && cards.length > 0
+        if (modes[col.id] === 'rail') {
+          const label = col.id === 'done' && doneWindow === '7d'
+            ? translate('board.in7DaysTotal', { title: col.title, count: cards.length, total })
+            : translate('board.cards', { title: col.title, count: cards.length })
+          return (
+            <button
+              key={col.id}
+              type="button"
+              className={`ic-kanban-rail ${hasRunning ? 'col-active' : ''}`}
+              onClick={() => toggleLane(col.id)}
+              title={translate('board.expand', { title: col.title, label })}
+              aria-label={translate('board.expand2', { title: col.title, label })}
+              data-testid={`lane-rail-${col.id}`}
+            >
+              <ChevronRight size={13} className="ic-kanban-rail-chevron" />
+              <span className={`ic-lane-dot lane-${col.id} ${hasRunning ? 'is-pulsing' : ''}`} aria-hidden="true" />
+              <span className="ic-kanban-rail-title" aria-hidden="true">{col.title}</span>
+              <span className={`ic-count-pill ${hasRunning ? 'accent-pill' : ''}`} aria-hidden="true">{cards.length}</span>
+            </button>
+          )
+        }
+        return (
+          <div key={col.id} className={`ic-kanban-col ${hasRunning ? 'col-active' : ''}`} data-testid={`lane-${col.id}`}>
+            <div className="ic-kanban-col-head">
+              <span className="ic-kanban-col-title" title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}>
+                <span className={`ic-lane-dot lane-${col.id} ${hasRunning ? 'is-pulsing' : ''}`} aria-hidden="true" />
+                <span className="ic-kanban-col-title-text">{col.title}</span>
+                <span className={`ic-count-pill ${hasRunning ? 'accent-pill' : ''}`} data-testid={`lane-count-${col.id}`}>{cards.length}</span>
+              </span>
+              <span className="ic-kanban-col-actions">
+                {col.id === 'done' && (total > 0 || doneMore?.hasMore) && (
+                  <button
+                    type="button"
+                    className={`ic-lane-window-btn ${doneWindow === 'all' ? 'is-all' : ''}`}
+                    onClick={() => setDoneWindow(doneWindow === 'all' ? '7d' : 'all')}
+                    aria-pressed={doneWindow === 'all'}
+                    title={doneWindow === 'all'
+                      ? translate('board.showingAllCardsClickForThe', { total })
+                      : (olderCount > 0 ? translate('board.showing7DaysClickToInclude', { olderCount }) : translate('board.showing7DaysClickForAll'))}
+                    data-testid="lane-done-window-toggle"
+                  >
+                    {doneWindow === 'all' ? translate('common.all') : translate('board.lastWeek')}
+                  </button>
+                )}
+                {!phone && (
+                  <button
+                    type="button"
+                    className="ic-lane-fold-btn"
+                    onClick={() => toggleLane(col.id)}
+                    aria-label={translate('board.collapse', { title: col.title })}
+                    title={translate('board.collapse', { title: col.title })}
+                    data-testid={`lane-fold-${col.id}`}
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                )}
+              </span>
+            </div>
+            <div className="ic-kanban-col-body">
+              {cards.length === 0 ? (
+                <div className="ic-kanban-empty-slot" data-testid={`lane-empty-${col.id}`}>
+                  <span>
+                    {translate('board.emptyScoped', {
+                      scope: boardScope === 'all' ? translate('board.allProjects') : translate('board.scope.project'),
+                      message: laneEmptyText(col.id, { filtered, olderCount: doneWindow === '7d' ? olderCount : 0 }),
+                    })}
+                  </span>
+                  {filtered ? (
+                    <span className="ic-kanban-empty-actions">
+                      {col.id === 'done' && olderCount > 0 && doneWindow === '7d' && (
+                        <button
+                          type="button"
+                          className="ic-btn ghost sm"
+                          onClick={() => setDoneWindow('all')}
+                          title={translate('board.showAllCompletedCardsWithCurrent')}
+                          data-testid="lane-done-show-all"
+                        >
+                          {translate('board.viewAllCards', { count: olderCount })}
+                        </button>
+                      )}
+                      <button type="button" className="ic-btn ghost sm" onClick={onClearFilters} data-testid="lane-clear-filters">{translate('common.clearFilters')}</button>
+                    </span>
+                  ) : col.id === 'todo' ? (
+                    <button type="button" className="ic-btn ghost sm" onClick={onOpenCreateTodo}>
+                      <Plus size={12} />
+                      <span>{translate('board.newCard')}</span>
+                    </button>
+                  ) : col.id === 'done' && olderCount > 0 && doneWindow === '7d' ? (
+                    <button type="button" className="ic-btn ghost sm" onClick={() => setDoneWindow('all')}>
+                      {translate('board.showAllCards', { count: olderCount })}
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                visible.map(card => (
+                  <TodoCard
+                    key={card.id}
+                    card={card}
+                    projectsById={projectsById}
+                    laneId={col.id}
+                    fx={fxIds.has(card.id)}
+                    liveNow={liveNow}
+                    agents={agents}
+                    modelWindows={modelWindows}
+                    contextWarnPercent={contextWarnPercent}
+                    onSelectTodo={onSelectTodo}
+                    topicsById={topicsById}
+                    activeTopicId={activeTopicId}
+                    onSelectTopic={onSelectTopic}
+                  />
+                ))
+              )}
+              {col.id === 'done' && localRemaining > 0 && (
+                <button
+                  type="button"
+                  className="ic-btn sm ic-lane-show-more"
+                  onClick={() => setDonePage({ view: doneView, limit: doneLimit + DONE_LANE_PAGE_SIZE })}
+                  data-testid="lane-done-show-more"
+                >
+                  <ChevronDown size={14} aria-hidden="true" />
+                  {translate('board.showMoreLeft', { remaining: localRemaining })}
+                </button>
+              )}
+              {/* #59 Keep the kernel's remaining count separate and exhaust local cards first. */}
+              {col.id === 'done' && doneWindow === 'all' && doneMore?.hasMore && (
+                <button
+                  type="button"
+                  className="ic-btn ghost sm ic-lane-load-more"
+                  disabled={localRemaining > 0}
+                  onClick={onLoadMoreDone}
+                  data-testid="lane-done-load-more"
+                  title={localRemaining > 0 ? translate('board.showLocalFirst') : translate('board.loadTheNextPageNewestFirst')}
+                >
+                  {doneMore.remaining > 0 ? translate('board.loadMoreLeft', { remaining: doneMore.remaining }) : translate('common.loadMore')}
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+    </div>
+  )
+})
+
+export default KanbanBoard

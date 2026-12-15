@@ -1,0 +1,29 @@
+# Only source files used by the two stages belong in the build context.
+**
+!main.mjs
+!package.json
+!scripts/ensure-web-dist.mjs
+!src/**/*.mjs
+!harnesses/*/harness.json
+!web/*.svg
+!frontend/build.mjs
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/src/**/*.js
+!frontend/src/**/*.jsx
+!frontend/src/**/*.css
+
+# Keep local state and generated files out even inside allowed paths.
+.git
+evidence/
+test/
+docs/
+**/node_modules
+web/dist/
+**/.*
+# Explicitly exclude descendants re-included by the recursive source globs.
+**/node_modules/**
+**/.*/**
+**/evidence/**
+**/test/**
+**/docs/**

@@ -1,0 +1,69 @@
+{
+  "id": "amp-cli",
+  "name": "Amp",
+  "version": "0.0.1796918443-g16645f",
+  "description": "Amp's agent in execute mode with Claude Code-compatible stream JSON (amp -x --stream-json)",
+  "license": "proprietary",
+  "license_url": "https://ampcode.com/terms",
+  "launch": {
+    "command": "amp",
+    "args": [
+      "--dangerously-allow-all",
+      "--no-notifications",
+      "-x",
+      "{{prompt}}",
+      "--stream-json"
+    ]
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "amp",
+      "vendor": "amp",
+      "protocol": "stream-json",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "AMP_API_KEY"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 90000,
+        "idleMs": 1800000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": false,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": "restart",
+        "compaction": false
+      },
+      "streamJson": {
+        "dialect": "claude",
+        "prompt": "arg",
+        "mcpArgs": [
+          "--mcp-config",
+          "{{mcpServersJson}}"
+        ]
+      },
+      "setup": {
+        "install": "npm install -g @ampcode/cli@0.0.1796918443-g16645f",
+        "login": "amp login",
+        "note": "未登录时 amp -x 会停在设备码登录等待，内核按 initializeMs 超时杀进程并报 HARNESS_STREAM_TIMEOUT。每会话 MCP 经 --mcp-config 注入（未登录，未实测，tools/list 自检兜底）",
+        "docs": "https://ampcode.com/manual"
+      }
+    }
+  }
+}

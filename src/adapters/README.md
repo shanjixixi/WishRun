@@ -1,0 +1,134 @@
+# harness 适配器
+
+内核只认一份适配器接口，业务层只认 `host.sessions`——换 harness 不改一行业务代码。接口在 K6-1 按**代码现状**冻结（G9），
+类型定义是 [`../harness/types.d.ts`](../harness/types.d.ts)，本文是它的说明。
+
+## 目录
+
+| 路径 | 作用 |
+| --- | --- |
+| `src/acp/client.mjs` | ACP 传输：JSON-RPC 2.0 over stdio，一行一帧；帧日志与 stderr 先脱敏再落盘（G17/G27）；进程退出时 reject 全部待决请求并回调 `onExit` |
+| `src/harness/acp/adapter.mjs` | 通用 ACP 适配器 `createAcpAdapter({ manifest, … })`。所有 harness 差异都从 manifest 读 |
+| `src/harness/acp/map-update.mjs` | `session/update` → HarnessEvent，ACP schema-v1.36.1 的 19 种 kind 逐一决定映射或忽略 |
+| `src/harness/types.d.ts` | 冻结的接口类型 |
+| `src/adapters/hermes-acp.mjs` | Hermes 薄封装：`HERMES_ACP_MANIFEST`（直接使用当前默认 Hermes profile，继承进程 `HERMES_HOME` / `~/.hermes`） |
+
+## 接口（冻结）
+
+```ts
+type HarnessEvent = (
+  | { type: 'text.delta'; text: string }
+  | { type: 'reasoning.delta'; text: string }
+  | { type: 'status'; phase: 'planning' | 'working' | 'compressing'; message?: string }
+  | { type: 'tool.started'; callId: string; name: string; input: unknown }
+  | { type: 'tool.completed'; callId: string; result: { text: string } | null }
+  | { type: 'tool.failed'; callId: string; error: string }
+  | { type: 'usage'; usage: { contextUsed: number; contextSize: number; cost?: { amount: number; currency: string } } }
+) & { sessionId: string; acpSessionId?: string }
+
+interface HarnessAdapter {
+  id: string
+  readonly agentInfo, agentCapabilities, models, pid
+  detect(): Promise<{ installed: boolean; version: string }>
+  start(): Promise<{ name: string; version: string }>
+  createSession(o: { sessionId: string; cwd: string; mcpServers: McpServerRef[] }): Promise<{ sessionId: string; models: unknown[] }>
+  prompt(sessionId: string, text: string): Promise<{ stopReason: string; usage: object | null }>
+  compact?(sessionId: string, opts?: { instruction?: string }): Promise<{ command: string; stopReason: string; usage: object | null }>
+  cancel(sessionId: string): Promise<void>
+  onUpdate(fn: (e: HarnessEvent) => void): () => void
+  dispose(): Promise<void>
+}
+```
+
+与早期草案的差别（以代码为准）：订阅叫 `onUpdate(fn)`，不是 `on('update', fn)`；`createSession` 要传内核的 `sessionId`，
+新建/恢复时返回 ACP 原生 id，复用已有会话时返回内核 id（K4 原样保留，运行时不读返回值）。`sessionId` 一律是内核 id。
+`usage` 事件来自 ACP `usage_update`，是上下文窗口占用，不是本轮 token 数；本轮用量仍取 `session/prompt` 结果里的 `usage`。
+
+## manifest 字段（适配器实际读取的部分）
+
+形状同 `harnesses/<id>/harness.json`（`docs/archive/04-oss-alignment.md` §4.2），校验失败抛 `HARNESS_MANIFEST_INVALID`。
+
+| 字段 | 用途 | Hermes 取值 |
+| --- | --- | --- |
+| `launch.command` / `args` / `env` | 子进程命令行与额外环境变量 | `hermes` / `acp --accept-hooks` / — |
+| `_meta["infinite-code"].envAllowlist` | 有值时只把这些变量传给子进程；缺省继承 `process.env` | 缺省（继承） |
+| `….mcp.transport` | 每会话 MCP 注入方式。`stdio` 时遇到 HTTP 条目直接拒绝（stdio 代理未实现），不静默丢弃 | `http` |
+| `….mcp.ignoreAdvertisedCapability` | `true` = agent 不宣告 `mcpCapabilities.http` 也发 HTTP 条目；`false` 时未宣告就抛 `HARNESS_MCP_UNSUPPORTED` | `true` |
+| `….mcp.verifyListed` | 工具清单自证开关（默认 `true`），需适配器参数 `mcpListed` 才生效，见下文 | `true` |
+| `….permission` | `session/request_permission` 的默认策略，可被适配器参数 `permission`（`INFINITE_CODE_PERMISSION`）覆盖 | `allow` |
+| `….mode` | 权限的另一条控制面：每次开会话后发 `session/set_mode{modeId}`；`null` = 不设，用 agent 默认模式。可被参数 `mode`（`INFINITE_CODE_ACP_MODE`）覆盖 | `null`（Hermes 提供 `default/accept_edits/dont_ask`；tds 用 `dont_ask`） |
+| `….timeouts` | `initializeMs` / `sessionNewMs`（也用于 `set_mode` 与 `/model`）/ `loadMs`（`session/load` 与 `session/resume` 含历史回放等待）/ `compactMs`（`compact()` 与 `/compact`·`/compress` 全上下文摘要）/ `exitGraceMs`（关 `stdin` 后自退出宽限，超时升级 `SIGTERM`→`SIGKILL`）/ `mcpListedMs`（开会话后等 `tools/list` 宽限）/ `reattachRetries` / `reattachRetryMs`，默认 `60000 / 120000 / 300000 / 300000 / 10000 / 10000 / 5 / 1000`；普通 `session/prompt` 不设超时；各引擎取值与依据见 `harnesses/README.md` | `60000 / 120000 / 300000 / 300000 / 15000 / 10000`（`reattach*` 走默认） |
+| `….capabilities` | 声明值。`resumeSession` / `loadSession` 与 agent 的 `initialize` 宣告**同时为真**才使用；`usage:false` 时丢弃 usage；`http_mcp` 与宣告不符时记警告 | `loadSession/resumeSession/usage: true`，`http_mcp: false` |
+
+## 运行期行为
+
+- **事件映射（G8）**：以 ACP schema-v1.36.1 的 19 种 `sessionUpdate` 为全集。映射 10 种：`agent_message_chunk`、
+  `agent_thought_chunk`、`tool_call`、`tool_call_update`（仅 `completed`/`failed`）、`plan`、`plan_update`、
+  `current_mode_update`、`notice`、`compaction_update`、`usage_update`；忽略 9 种，原因写在 `IGNORED_SESSION_UPDATES`，
+  清单由 `test/harness-acp.test.mjs` 锁定。v1 以外的 kind（如 `agent_message_delta`）不映射，首次出现记一条警告。
+- **进程退出（G13）**：`client.mjs` 回调 `onExit` → 适配器清空会话表、`client = null`，正在跑的 `session/prompt` 以
+  `ACP_EXIT` 失败（该 run 恰好一次 `run.failed`）。下一次调用重新 spawn；之前的会话按 `session/resume` → `session/load`
+  的顺序恢复，并重带 `mcpServers`；恢复期间的历史回放（`load` 按规范回放，Hermes 的 `resume` 实测也回放）不进当前 run。
+  进程死时该会话若有回合在跑，恢复前先发 `session/cancel`，遇到 `busy` 按 1 秒间隔最多重试 5 次（Hermes 网关会让旧回合活过
+  `hermes acp` 进程，实测见 `evidence/k6/20261209-k6-1-g13/`）。都不支持或都失败才 `session/new`。恢复结果发一条 `status`。
+  启动或 `initialize` 失败时同样丢弃该进程，下一次重试。
+- **权限（G14）**：`allow` 选 `allow_once`（其次 `allow_always`），`reject` 选 `reject_once`（其次 `reject_always`）；
+  对应一侧没有选项就答 `cancelled`，不跨到另一侧。每次决定记一条 `info` 日志，并对该会话发
+  `status{phase:'working', message:'permission allowed|rejected|cancelled …: <工具标题>'}`（connect 流上是 `status.update`）。
+
+- **权限的第二条控制面（mode）**：manifest 的 `mode` 非空时，每次 new/resume/load 之后发 `session/set_mode`。agent 在
+  `modes.availableModes` 里没给这个 id 就不发，记警告并发 `status`；`set_mode` 报错同样只记警告，不影响开会话。
+  `mode` 放宽的是 agent 自己是否发权限请求；仍发出的请求照旧按 `permission` 策略作答。
+- **mcpServers 形状**：发给 agent 前按 ACP schema-v1.36.1 的 `McpServer` 规整。HTTP/SSE 为 `{type, name, url, headers}`，stdio 为
+  `{name, command, args, env}`；`headers`/`env` 是 `[{name, value}]` 对象数组（`HttpHeader` / `EnvVariable`），传入对象映射时转换，
+  传入 `[[k, v]]` 元组等其他形状一律拒绝。stdio 的 `command` 必须是绝对路径：裸命令名按 `PATH` 解析成绝对路径，解析不到或给的是
+  相对路径就抛 `HARNESS_MCP_INVALID`，消息含 `mcpServers[i].command must be an absolute path`。
+- **工具清单自证与边界保护**：适配器拿到 `mcpListed({sessionId, since})`（`main.mjs` 接的是 `bridge.toolsListedSince`）且 manifest
+  `mcp.verifyListed` 为真、会话有 mcpServers 时，开会话后在 `timeouts.mcpListedMs` 内轮询：`session/new` 之后要看到新的
+  `tools/list`，resume/load 之后该会话此前取过即可（Hermes 网关跨进程保留 MCP 客户端，resume 不再取，实测见
+  `evidence/k6/20261209-k6-1-g13/mcp-listed.json`）。没看到就记警告：
+  - 当时没有别的会话在执行 prompt 或正在开会话（`opening > 1`）时重启 agent：若本次原本来自 `reattach`（存在 `prev`），重启后
+    **先再次尝试 `reattach`** 保留上下文，仅在再次 `reattach` 失败或仍未取到工具清单时才取消旧 ACP 会话并退回 `session/new`（发
+    `status` 说明）；
+  - 当时有其他会话在跑或正在开会话则不重启，先对弃用的旧 ACP 会话发 `session/cancel` 防孤立，再在同进程 `session/new`；
+  - 仍没有取到工具清单则取消该次 ACP 会话并抛 `HARNESS_MCP_NOT_LISTED`，该 run 以 `run.failed` 结束，不在没有工具的情况下运行。
+- **阶段超时与进程不泄漏（#32）**：
+  - `session/new` 会先拉起 MCP server 再应答，使用 `timeouts.sessionNewMs`；`session/load` / `session/resume` 会把整段历史当 `session/update` 通知回放完才应答（期间 `muted` 屏蔽历史帧），使用 `timeouts.loadMs`；`compact()` 与显式 `/compact`（Codex/Claude）或 `/compress`（Hermes）是一次全上下文模型摘要调用，使用 `timeouts.compactMs`；普通 `session/prompt` 仍不设超时。
+  - 上述任一阶段触达超时均抛 `ACP_TIMEOUT`；若同一子进程上没有其他会话正在执行 prompt，适配器会立即通过 `exitGraceMs` 清理挂死进程（先关 `stdin` 等自退出，超时依次升级 `SIGTERM` → `SIGKILL`），不泄漏子进程。各引擎实测与取值依据见 `harnesses/README.md` 与 `docs/archive/04-oss-alignment.md` §4.2。
+- **进程退出与窄竞态保护**：`onClientExit` 会清空 `agentInfo` / `agentCapabilities`（保证进程死后 `detect()` 真重探）并保留各会话
+  的 `mcpServers` 移入 `detached`；若某会话在 `createSession` 与 `prompt` 之间因 `restartClient` 或进程退出进入 `detached`，`prompt()`
+  会透明地以保存的 `cwd` 与 `mcpServers` 重建/恢复会话，不再误抛 `ACP session not created`。
+
+## Hermes 已实测的硬事实
+
+细节见 `../docs/archive/02-kernel-minimal.md`、`evidence/k4-final/acp-frames.jsonl`：
+
+1. `session/new` 支持每会话 `mcpServers`（stdio 与 HTTP 都通，HTTP 可带自定义 header）。
+2. **`initialize` 不宣告 `mcpCapabilities.http`，但实际接受 HTTP 条目** → 手写 JSON-RPC 帧，manifest 设 `ignoreAdvertisedCapability: true`。
+3. `initialize` 宣告 `loadSession` 与 `sessionCapabilities.resume`；恢复/加载会话必须**重新带** `mcpServers`。
+4. 权限请求给的是 `allow_once` / `reject_once`，所以 `allow` 策略下的选择与 K4 相同；`session/set_mode dont_ask` 返回 `{}`。
+5. `session/new` 返回前就取了 `tools/list`；kill 后 `session/resume` 不再取，但工具照常可用。
+6. `hermes acp` 直接使用当前默认 Hermes profile（继承进程 `HERMES_HOME`，未设置时为 `~/.hermes`），会继承该默认 profile 配置的全局 `mcp_servers`，同时由内核按会话注入 `infinite-code` HTTP MCP 端点。（早期专用 profile 隔离方案已于 Todo #25 移除，历史调研见已归档文档 `docs/archive/04-mcp-isolation.md`。）
+
+## 注册表（K6-2）
+
+- 文件：`harnesses/<id>/harness.json`。Hermes 的 manifest 已从代码常量搬到 `harnesses/hermes-acp/harness.json`；
+  `HERMES_ACP_MANIFEST` 仍从本目录导出，但它读的就是这个文件（单一来源），K6-1 的字段与取值一项未改（含 `mode: null`、
+  `verifyListed: true`、不写 `envAllowlist`），只补了注册表要求的 `version` / `description` / `repository` / `license` /
+  `license_url`，适配器不读这些字段（`resolveAcpManifest` 前后结果相同，见 `test/harness-registry.test.mjs`）。
+  `hermesManifest({command, args})` 覆盖照旧。
+- 校验：`src/harness/manifest.mjs`（§4.2 全量，`HARNESS_MANIFEST_INVALID`，错误带 id 与字段路径）；适配器自己的
+  `resolveAcpManifest` 只查它消费的字段，两层分开。与 §4.2 表的差异写在 `docs/archive/04-oss-alignment.md` §4.2 表后。
+- 注册表：`src/harness/registry.mjs`，`list()` / `get(id)` / `byEngine(engine)` / `skipped()` / `reload()` 与 `createHarnessAdapters()`；
+  扫描时校验目录名等于 `manifest.id`（不符进 `skipped()`）；多适配器懒启动与按会话路由口径见 `docs/ARCHITECTURE.md`「按会话路由（K6-3）」。
+- `usage` 事件目前没有下游消费：`session-runtime` 的 `onUpdate`（`src/session-runtime.mjs` 运行回合内的分支）只处理
+  `text.delta` / `reasoning.delta` / `tool.*` / `status`，插件看到的用量仍只来自 `session/prompt` 结果里的 `usage`。
+
+## 加一个新 harness
+
+- **支持 ACP** → 写一份 `harnesses/<id>/harness.json`（§4.2 全量校验见下节），`createAcpAdapter({ manifest })`，0 代码。
+  只有需要自定义命令覆盖或启动前准备钩子（`prepareEnv`）时才写一个薄封装。
+- **只有 CLI JSONL** → 写适配器（约 500–800 行），实现上面的接口。
+- **只有 HTTP/SSE** → 通用适配器 + 字段映射配置（50–200 行配置）。
+
+新增适配器后跑同一套合约测试；用例结果自动生成能力实测值并与 manifest 比对，不一致就拒绝注册（K6-4）。

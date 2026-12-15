@@ -1,0 +1,46 @@
+# gitleaks config for this repo (auto-loaded from the scan root by `gitleaks dir .` / `gitleaks git .`).
+# Default rules stay on. Every allowlist below needs BOTH the exact file AND the exact value shape (condition AND),
+# so a real secret in the same file, or the same shape in another file, is still reported.
+# scripts/verify-public-tree.sh plants a canary key in an allowlisted file and requires gitleaks to fail on it.
+# All values below are non-secrets: i18n key names, recorded message ids, model names, and test fakes.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "i18n key names (namespace.key) in the recorded shared-key fixture"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)test/fixtures/recorded/k36-i18n-shared-keys\.json$''']
+regexes = ['''^[a-z][A-Za-z]*\.[A-Za-z0-9]+$''']
+
+[[allowlists]]
+description = "Anthropic api_message_id values recorded from a real claude stream-json turn (ids, not credentials)"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)test/fixtures/stream-json/claude-2\.1\.304-tool-turn\.jsonl$''']
+regexes = ['''^msg_[0-9a-f]{24}$''']
+
+[[allowlists]]
+description = "model names in recorded ACP wire frames"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)test/fixtures/recorded/k91-wire-frames\.jsonl$''']
+regexes = ['''^grok-[0-9.]+-[0-9]{4}-(?:non-)?reasoning$''']
+
+[[allowlists]]
+description = "fake credentials asserted by redaction / quota / webhook tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''(^|/)test/harness-contract\.test\.mjs$''',
+  '''(^|/)test/k38-webhook-notify\.test\.mjs$''',
+  '''(^|/)test/overhaul-phase3\.test\.mjs$''',
+  '''(^|/)test/audit-fixes\.test\.mjs$''',
+]
+regexes = [
+  '''^0123456789abcdef$''',
+  '''^sctp123tabcdef$''',
+  '''^sk-kimi-hidden-1234$''',
+  '''^mcp_0123456789abcdef0123456789abcdef0123$''',
+]

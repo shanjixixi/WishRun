@@ -1,0 +1,73 @@
+{
+  "id": "codex-acp",
+  "name": "Codex",
+  "version": "2.14.1",
+  "description": "ACP adapter for OpenAI's coding assistant",
+  "repository": "https://github.com/agentclientprotocol/codex-acp",
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/agentclientprotocol/codex-acp/blob/main/LICENSE",
+  "distribution": {
+    "npx": {
+      "package": "@agentclientprotocol/codex-acp@2.14.1"
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "codex",
+      "vendor": "openai",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": ["global"],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "NPM_CONFIG_REGISTRY",
+        "npm_config_cache",
+        "LANG"
+      ],
+      "permission": "allow",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": true
+      },
+      "setup": { "login": "codex login" },
+      "redact": [
+        "\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\\b"
+      ]
+    }
+  }
+}

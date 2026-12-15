@@ -1,0 +1,58 @@
+{
+  "id": "auggie-acp",
+  "name": "Auggie",
+  "version": "1.2.3",
+  "description": "Augment Code Auggie CLI in ACP mode (auggie --acp)",
+  "repository": "https://github.com/augmentcode/auggie",
+  "license": "proprietary",
+  "license_url": "https://www.augmentcode.com/terms-of-service",
+  "distribution": {
+    "npx": {
+      "package": "@augmentcode/auggie@1.2.3",
+      "args": [
+        "--acp"
+      ]
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "auggie",
+      "vendor": "augment",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "permission": "reject",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": false,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": false
+      },
+      "setup": {
+        "install": "npm install -g @augmentcode/auggie@1.2.3",
+        "login": "auggie auth login",
+        "note": "Auggie 未宣告 HTTP MCP 能力，内核每会话 MCP 需 stdio 代理（未实现），登录后仍不可用",
+        "docs": "https://docs.augmentcode.com/cli/overview"
+      }
+    }
+  }
+}

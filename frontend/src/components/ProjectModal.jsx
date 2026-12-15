@@ -1,0 +1,603 @@
+import { kernelText } from '../lib/i18n/kernel.js'
+import { localeTag, t as translate } from '../lib/i18n/index.js'
+import React, { useEffect, useRef, useState } from 'react'
+import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, Plus, RefreshCw, X } from 'lucide-react'
+import { PROJECT_ACCENTS, rpc } from '../lib/api.js'
+import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+
+// #60 New-project wizard: four sources in one dialog, defaults derived, Enter all the way.
+//   github-list — repos of the local `gh` login (list-github-repos); falls back to typing a repo in place
+//   github      — type owner/repo or URL, cloned under the default clone root
+//   local       — bind an existing Git repository
+//   workspace   — plain folder project (no git, created if missing)
+const SOURCES = [
+  { id: 'github-list', get label() { return translate('project.githubList') }, icon: Github },
+  { id: 'github', get label() { return translate('project.enterRepo') }, icon: GitBranch },
+  { id: 'local', get label() { return translate('project.localRepo') }, icon: FolderGit2 },
+  { id: 'workspace', get label() { return translate('project.folderWorkspace') }, icon: Folder },
+]
+
+const baseName = p => String(p || '').split(/[\\/]/).filter(Boolean).pop() || ''
+const repoNameOf = raw => {
+  const text = String(raw || '').trim().replace(/\.git$/i, '').replace(/\/+$/, '')
+  const m = text.match(/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/)
+  return m ? m[2] : ''
+}
+const fmtUpdated = iso => {
+  const t = Date.parse(iso || '')
+  if (!Number.isFinite(t)) return ''
+  return new Date(t).toLocaleDateString(localeTag(), { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+}
+
+export default function ProjectModal({
+  open,
+  project = null,
+  agents = [],
+  defaultCloneRoot = '',
+  onSaved,
+  onClose,
+  notify,
+}) {
+  const isEdit = Boolean(project?.id)
+  const isWorkspaceEdit = isEdit && project?.mode === 'workspace'
+  const [sourceMode, setSourceMode] = useState('github-list')
+  const [name, setName] = useState('')
+  const [nameTouched, setNameTouched] = useState(false)
+  const [displayName, setDisplayName] = useState('')
+  const [accent, setAccent] = useState(PROJECT_ACCENTS[0])
+  const [repoPath, setRepoPath] = useState('')
+  const [githubRepo, setGithubRepo] = useState('')
+  const [cloneParentDir, setCloneParentDir] = useState(defaultCloneRoot || '')
+  const [defaultBranch, setDefaultBranch] = useState('')
+  const [testCommand, setTestCommand] = useState('')
+  const [testTimeoutSec, setTestTimeoutSec] = useState('')
+  const [description, setDescription] = useState('')
+  const [ownerAgentId, setOwnerAgentId] = useState('')
+  const [reviewerAgentId, setReviewerAgentId] = useState('')
+  const [autoDispatch, setAutoDispatch] = useState(true)
+  const [autoAnswerRoutine, setAutoAnswerRoutine] = useState(false)
+  const [autoMergeAfterReview, setAutoMergeAfterReview] = useState(false)
+  const [requireHumanForDeploy, setRequireHumanForDeploy] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [pickerTarget, setPickerTarget] = useState(null)
+  // GitHub list state
+  const [query, setQuery] = useState('')
+  const [gh, setGh] = useState({ loading: false, ok: null, repos: [], total: 0, hasMore: false, code: '', remedy: '', loginCommand: 'gh auth login' })
+  const [highlight, setHighlight] = useState(0)
+  const [selectedRepo, setSelectedRepo] = useState('')
+  const ghSeq = useRef(0)
+  const wasOpenRef = useRef(false)
+  const initProjectIdRef = useRef('')
+  const backdropArmedAtRef = useRef(0)
+
+  // Reset form strictly on `open: false -> true` or switching target project; SSE updates to `agents`
+  // or `defaultCloneRoot` while typing must NEVER wipe the form.
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false
+      initProjectIdRef.current = ''
+      backdropArmedAtRef.current = 0
+      return
+    }
+    const projKey = String(project?.id || '')
+    if (wasOpenRef.current && initProjectIdRef.current === projKey) return
+    wasOpenRef.current = true
+    initProjectIdRef.current = projKey
+    backdropArmedAtRef.current = 0
+    setNameTouched(isEdit)
+    setPickerTarget(null)
+    setQuery('')
+    setSelectedRepo('')
+    setHighlight(0)
+    if (project) {
+      setSourceMode(project.mode === 'workspace' ? 'workspace' : 'local')
+      setName(project.name || '')
+      setDisplayName(project.displayName || project.name || '')
+      setAccent(project.accent || PROJECT_ACCENTS[0])
+      setRepoPath(project.repoPath || '')
+      setGithubRepo(project.githubRepo || '')
+      setCloneParentDir(defaultCloneRoot || '')
+      setDefaultBranch(project.defaultBranch || 'main')
+      setTestCommand(project.testCommand || '')
+      setTestTimeoutSec(project.testTimeoutSec ? String(project.testTimeoutSec) : '')
+      setDescription(project.description || '')
+      setOwnerAgentId(project.ownerAgentId || '')
+      setReviewerAgentId(project.reviewerAgentId || '')
+      setAutoDispatch(project.autoDispatch !== false)
+      setAutoAnswerRoutine(Boolean(project.autoAnswerRoutine))
+      setAutoMergeAfterReview(Boolean(project.autoMergeAfterReview))
+      setRequireHumanForDeploy(project.requireHumanForDeploy !== false)
+    } else {
+      setSourceMode('github-list')
+      setName('')
+      setDisplayName('')
+      setAccent(PROJECT_ACCENTS[0])
+      setRepoPath('')
+      setGithubRepo('')
+      setCloneParentDir(defaultCloneRoot || '')
+      setDefaultBranch('')
+      setTestCommand('')
+      setTestTimeoutSec('')
+      setDescription('')
+      setOwnerAgentId(agents.find(a => a.role === 'builder')?.id || '')
+      setReviewerAgentId(agents.find(a => a.role === 'reviewer')?.id || '')
+      setAutoDispatch(true)
+      setAutoAnswerRoutine(false)
+      setAutoMergeAfterReview(false)
+      setRequireHumanForDeploy(true)
+    }
+  }, [open, project, defaultCloneRoot, agents])
+
+  const loadRepos = async ({ refresh = false, append = false } = {}) => {
+    const seq = ++ghSeq.current
+    setGh(prev => ({ ...prev, loading: true }))
+    try {
+      const res = await rpc('list-github-repos', { query, limit: 50, offset: append ? gh.repos.length : 0, refresh })
+      if (seq !== ghSeq.current) return
+      if (res?.ok) {
+        setGh({ loading: false, ok: true, repos: append ? [...gh.repos, ...res.repos] : res.repos, total: res.total, hasMore: res.hasMore, code: '', remedy: '', loginCommand: res.loginCommand || 'gh auth login' })
+        if (!append) setHighlight(0)
+      } else {
+        setGh({ loading: false, ok: false, repos: [], total: 0, hasMore: false, code: res?.code || 'GH_FAILED', remedy: res?.remedy || '', loginCommand: res?.loginCommand || 'gh auth login' })
+      }
+    } catch (err) {
+      if (seq !== ghSeq.current) return
+      setGh({ loading: false, ok: false, repos: [], total: 0, hasMore: false, code: 'GH_FAILED', remedy: String(err?.message || err), loginCommand: 'gh auth login' })
+    }
+  }
+
+  useEffect(() => {
+    if (!open || isEdit || sourceMode !== 'github-list') return undefined
+    const timer = setTimeout(() => loadRepos(), query ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [open, isEdit, sourceMode, query])
+
+  // Name / display name follow the chosen source until the user edits them.
+  const derivedName = sourceMode === 'github-list'
+    ? (gh.ok === false ? repoNameOf(githubRepo) : repoNameOf(selectedRepo))
+    : sourceMode === 'github' ? repoNameOf(githubRepo) : baseName(repoPath)
+  const effectiveName = isEdit || nameTouched ? name : (derivedName || name)
+
+  if (!open) return null
+
+  const ghFallback = sourceMode === 'github-list' && gh.ok === false
+  const visibleRepos = gh.repos
+  const isWorkspace = isEdit ? isWorkspaceEdit : sourceMode === 'workspace'
+
+  const commonPayload = () => ({
+    name: effectiveName.trim(),
+    displayName: displayName.trim() || effectiveName.trim(),
+    accent,
+    defaultBranch: defaultBranch.trim(),
+    testCommand: testCommand.trim(),
+    testTimeoutSec: testTimeoutSec.trim() ? Number(testTimeoutSec) : 0,
+    description: description.trim(),
+    ownerAgentId,
+    reviewerAgentId,
+    autoDispatch,
+    autoAnswerRoutine,
+    autoMergeAfterReview,
+    requireHumanForDeploy,
+  })
+
+  const handleSubmit = async e => {
+    e.preventDefault()
+    if (saving) return
+    // Enter on the GitHub list with nothing picked yet = pick the highlighted repo (second Enter creates).
+    if (!isEdit && sourceMode === 'github-list' && !ghFallback && !selectedRepo) {
+      const target = visibleRepos[highlight] || visibleRepos[0]
+      if (target) setSelectedRepo(target.nameWithOwner)
+      else notify?.(gh.loading ? translate('project.loadingGithubRepositories') : translate('project.noMatchesTryAnotherKeywordOr'), 'error')
+      return
+    }
+    setSaving(true)
+    try {
+      let result
+      if (isEdit) {
+        result = await rpc('update-project', {
+          id: project.id,
+          ...commonPayload(),
+          repoPath: repoPath.trim(),
+          githubRepo: githubRepo.trim(),
+          defaultBranch: defaultBranch.trim() || 'main',
+        })
+        notify?.(translate('project.projectUpdated'), 'success')
+      } else if (sourceMode === 'github-list' || sourceMode === 'github') {
+        const repo = sourceMode === 'github-list' && !ghFallback ? selectedRepo : githubRepo.trim()
+        if (!repo) throw new Error(translate('project.enterAGithubRepositoryOwnerRepo'))
+        result = await rpc('import-github-project', { ...commonPayload(), githubRepo: repo, mode: 'clone', cloneParentDir: cloneParentDir.trim() })
+        notify?.(translate('project.andCreatedProject', { first: result.bound ? translate('project.linkedExistingClone') : translate('project.cloned'), displayName: result.project?.displayName || '' }), 'success')
+      } else if (sourceMode === 'local') {
+        if (!repoPath.trim()) throw new Error(translate('project.chooseALocalGitRepository'))
+        result = await rpc('import-github-project', { ...commonPayload(), mode: 'local', repoPath: repoPath.trim() })
+        notify?.(translate('project.createdProject', { displayName: result.project?.displayName || '' }), 'success')
+      } else {
+        if (!repoPath.trim() && !effectiveName.trim()) throw new Error(translate('project.chooseAFolderOrEnterA'))
+        result = await rpc('import-github-project', { ...commonPayload(), mode: 'workspace', repoPath: repoPath.trim() })
+        notify?.(translate('project.createdFolderWorkspace', { displayName: result.project?.displayName || '', second: result.repo?.created ? translate('project.newDirectory') : '' }), 'success')
+      }
+      onSaved?.(result)
+      onClose?.()
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const onSearchKey = e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setHighlight(h => Math.min(visibleRepos.length - 1, h + 1))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setHighlight(h => Math.max(0, h - 1))
+    } else if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+      const target = visibleRepos[highlight]
+      if (target && target.nameWithOwner !== selectedRepo) {
+        e.preventDefault()
+        setSelectedRepo(target.nameWithOwner)
+      }
+    }
+  }
+
+  const renderGithubList = () => (
+    <>
+      <div className="ic-field">
+        <div className="ic-between">
+          <label className="ic-label" htmlFor="ic-gh-search">{translate('project.chooseFromRepositoriesAvailableToYour')}</label>
+          <button type="button" className="ic-btn ghost sm" disabled={gh.loading} onClick={() => loadRepos({ refresh: true })} data-testid="gh-refresh">
+            <RefreshCw size={13} />
+            {translate('agents.refresh')}
+          </button>
+        </div>
+        {ghFallback ? (
+          <>
+            <div className="ic-repo-notice" data-testid="gh-fallback">
+              <div>{kernelText(gh.remedy) || translate('project.cannotLoadGithubRepositories')}</div>
+              <div className="ic-hint">{translate('project.loginCommand')}<code className="ic-md-inline-code">{gh.loginCommand}</code>{translate('punctuation.open')}{gh.code}{translate('project.youCanAlsoEnterARepository')}</div>
+            </div>
+            <input
+              className="ic-input ic-mono"
+              value={githubRepo}
+              onChange={e => setGithubRepo(e.target.value)}
+              placeholder={translate('project.ownerRepoOrHttpsGithubCom')}
+              autoFocus
+              data-testid="gh-manual-input"
+            />
+          </>
+        ) : (
+          <>
+            <input
+              id="ic-gh-search"
+              className="ic-input"
+              value={query}
+              onChange={e => { setQuery(e.target.value); setSelectedRepo('') }}
+              onKeyDown={onSearchKey}
+              placeholder={translate('project.searchNameOrDescriptionToBrowse')}
+              autoFocus
+              autoComplete="off"
+              data-testid="gh-search"
+            />
+            <div className="ic-dir-list ic-repo-list" role="listbox" aria-label={translate('project.githubRepository')}>
+              {gh.loading && !visibleRepos.length ? (
+                <div className="ic-empty">{translate('project.loadingGithubRepositories')}</div>
+              ) : !visibleRepos.length ? (
+                <div className="ic-empty">{gh.ok ? translate('project.noMatchingRepositories') : '—'}</div>
+              ) : (
+                visibleRepos.map((r, idx) => (
+                  <button
+                    type="button"
+                    key={r.nameWithOwner}
+                    role="option"
+                    aria-selected={selectedRepo === r.nameWithOwner}
+                    className={`ic-repo-row ${idx === highlight ? 'is-hl' : ''} ${selectedRepo === r.nameWithOwner ? 'is-picked' : ''}`}
+                    onMouseEnter={() => setHighlight(idx)}
+                    onClick={() => setSelectedRepo(r.nameWithOwner)}
+                    data-testid="gh-repo-row"
+                  >
+                    <span className="ic-repo-name ic-mono">{r.nameWithOwner}</span>
+                    {r.isPrivate && <span className="ic-badge warn"><Lock size={11} />{translate('project.private')}</span>}
+                    <span className="ic-repo-desc">{r.description || translate('project.noDescription')}</span>
+                    <span className="ic-hint">{fmtUpdated(r.updatedAt)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="ic-between">
+              <div className="ic-hint" data-testid="gh-summary">
+                {gh.ok ? translate('project.matchesShowing', { total: gh.total, count: visibleRepos.length }) : ''}
+                {selectedRepo ? translate('project.selected', { selectedRepo }) : ''}
+              </div>
+              {gh.hasMore && (
+                <button type="button" className="ic-btn ghost sm" disabled={gh.loading} onClick={() => loadRepos({ append: true })}>{translate('common.loadMore')}</button>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      {renderCloneParent()}
+    </>
+  )
+
+  const renderCloneParent = () => (
+    <div className="ic-field">
+      <label className="ic-label">{translate('project.cloneIntoParentDirectory')}</label>
+      <div className="ic-input-row">
+        <input
+          className="ic-input ic-mono"
+          value={cloneParentDir}
+          onChange={e => setCloneParentDir(e.target.value)}
+          placeholder={translate('project.leaveBlankForTheDefaultClone')}
+        />
+        <button type="button" className="ic-btn" onClick={() => setPickerTarget('clone')}>
+          <FolderOpen size={14} />
+          {translate('project.browse')}
+        </button>
+      </div>
+    </div>
+  )
+
+  const renderPathField = (label, placeholder) => (
+    <div className="ic-field">
+      <label className="ic-label">{label}</label>
+      <div className="ic-input-row">
+        <input
+          className="ic-input ic-mono"
+          value={repoPath}
+          onChange={e => setRepoPath(e.target.value)}
+          placeholder={placeholder}
+          autoFocus={!isEdit}
+          data-testid="project-path-input"
+        />
+        <button type="button" className="ic-btn" onClick={() => setPickerTarget('repo')}>
+          <FolderOpen size={14} />
+          {translate('project.chooseDirectory')}
+        </button>
+      </div>
+    </div>
+  )
+
+  const submitLabel = saving
+    ? (sourceMode === 'github-list' || sourceMode === 'github' ? translate('project.cloning') : translate('common.saving'))
+    : isEdit ? translate('project.saveChanges')
+      : (sourceMode === 'github-list' && !ghFallback && !selectedRepo) ? translate('project.selectHighlightedRepository') : translate('project.confirmCreation')
+
+  const isDirty = !isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo)
+  const handleBackdropClose = () => {
+    if (!isDirty) { onClose?.(); return }
+    const now = Date.now()
+    if (now - backdropArmedAtRef.current < 4000) {
+      backdropArmedAtRef.current = 0
+      onClose?.()
+      return
+    }
+    backdropArmedAtRef.current = now
+    notify?.(translate('project.unsavedProjectClickOutsideAgainOr'), 'info')
+  }
+
+  return (
+    <>
+      <div className="ic-backdrop" onClick={handleBackdropClose}>
+        <div className="ic-modal" role="dialog" aria-modal="true" aria-label={isEdit ? translate('project.editProject') : translate('project.create')} onClick={e => e.stopPropagation()}>
+          <div className="ic-modal-head">
+            <div className="ic-modal-title">
+              <Plus size={17} />
+              <span>{isEdit ? translate('project.editProjectSettings') : translate('project.create')}</span>
+              {isEdit && (
+                <span className={`ic-badge ${isWorkspaceEdit ? 'info' : 'accent'}`} data-testid="project-mode-badge" title={isWorkspaceEdit ? translate('project.folderWorkspaceWithoutGitWorktreesBranches') : translate('project.gitRepositoryWithIsolatedWorktreeChecks')}>
+                  {isWorkspaceEdit ? translate('project.folderWorkspace') : translate('project.gitRepository')}
+                </span>
+              )}
+            </div>
+            <button type="button" className="ic-btn icon ghost" onClick={onClose} aria-label={translate('common.close')}>
+              <X size={16} />
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
+            <div className="ic-modal-body">
+              {!isEdit && (
+                <div className="ic-tab-group" role="tablist" aria-label={translate('project.projectSource')}>
+                  {SOURCES.map(s => {
+                    const Icon = s.icon
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={sourceMode === s.id}
+                        className={`ic-tab-btn ${sourceMode === s.id ? 'active' : ''}`}
+                        onClick={() => setSourceMode(s.id)}
+                        data-testid={`source-${s.id}`}
+                      >
+                        <Icon size={14} />
+                        {s.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
+              {!isEdit && sourceMode === 'github-list' && renderGithubList()}
+              {!isEdit && sourceMode === 'github' && (
+                <>
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('project.githubUrlOrOwnerRepo')}</label>
+                    <input
+                      className="ic-input ic-mono"
+                      value={githubRepo}
+                      onChange={e => setGithubRepo(e.target.value)}
+                      placeholder={translate('project.ownerRepoOrHttpsGithubCom')}
+                      autoFocus
+                      data-testid="gh-manual-input"
+                    />
+                  </div>
+                  {renderCloneParent()}
+                </>
+              )}
+              {(isEdit ? !isWorkspaceEdit : sourceMode === 'local') && renderPathField(translate('guide.localGitRepositoryPath'), '/Users/example/projects/my-repo')}
+              {isWorkspace && (
+                <>
+                  {renderPathField(translate('project.workingFolder'), isEdit ? '' : translate('project.leaveBlankToCreateUnderData'))}
+                  <div className="ic-hint" data-testid="workspace-hint">
+                    {translate('project.agentsWorkDirectlyInThisFolder')}
+                  </div>
+                </>
+              )}
+
+              <div className="ic-grid-2">
+                <div className="ic-field">
+                  <label className="ic-label">{translate('project.projectIdentifier')}</label>
+                  <input
+                    className="ic-input"
+                    value={effectiveName}
+                    onChange={e => { setNameTouched(true); setName(e.target.value) }}
+                    placeholder={isWorkspace ? translate('project.eGQuarterlyReport') : translate('project.useRepositoryName')}
+                    data-testid="project-name-input"
+                  />
+                </div>
+                <div className="ic-field">
+                  <label className="ic-label">{translate('project.displayName')}</label>
+                  <input
+                    className="ic-input"
+                    value={displayName}
+                    onChange={e => setDisplayName(e.target.value)}
+                    placeholder={effectiveName || translate('project.defaultsToIdentifier')}
+                  />
+                </div>
+              </div>
+
+              <div className="ic-grid-2">
+                {!isWorkspace && (
+                  <div className="ic-field">
+                    <label className="ic-label">{translate('project.mainBranch')}</label>
+                    <div className="ic-input-row">
+                      <GitBranch size={14} style={{ color: 'var(--ic-text-muted)' }} />
+                      <input
+                        className="ic-input ic-mono"
+                        value={defaultBranch}
+                        onChange={e => setDefaultBranch(e.target.value)}
+                        placeholder={translate('project.leaveBlankToAutoDetect')}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="ic-field">
+                  <label className="ic-label">{translate('guide.testCommand')}</label>
+                  <input
+                    className="ic-input ic-mono"
+                    value={testCommand}
+                    onChange={e => setTestCommand(e.target.value)}
+                    placeholder={isEdit ? translate('project.blankDisablesChecks') : (isWorkspace ? translate('project.optionalLeaveBlankForNoChecks') : translate('project.autoDetectIfBlankEG'))}
+                  />
+                </div>
+                <div className="ic-field">
+                  <label className="ic-label">{translate('project.testTimeoutSecondsBlankForGlobal')}</label>
+                  <input
+                    type="number"
+                    min={30}
+                    max={3600}
+                    className="ic-input ic-mono"
+                    value={testTimeoutSec}
+                    onChange={e => setTestTimeoutSec(e.target.value)}
+                    placeholder={translate('project.default300S600ForLarge')}
+                    data-testid="project-test-timeout-input"
+                  />
+                </div>
+              </div>
+
+              <div className="ic-grid-2">
+                <div className="ic-field">
+                  <label className="ic-label">{translate('project.defaultDeveloper')}</label>
+                  <select className="ic-select" value={ownerAgentId} onChange={e => setOwnerAgentId(e.target.value)}>
+                    <option value="">{translate('project.chooseByRole')}</option>
+                    {agents.map(a => (
+                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="ic-field">
+                  <label className="ic-label">{translate('project.defaultIndependentReviewer')}</label>
+                  <select className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
+                    <option value="">{translate('project.chooseByRole')}</option>
+                    {agents.map(a => (
+                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="ic-field">
+                <label className="ic-label">{translate('project.accentColor')}</label>
+                <div className="ic-row">
+                  {PROJECT_ACCENTS.map(color => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => setAccent(color)}
+                      aria-label={translate('project.chooseColor', { color })}
+                      className={`ic-swatch-btn ${accent === color ? 'selected' : ''}`}
+                      style={{ background: color }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="ic-field">
+                <label className="ic-label">{translate('project.projectDescription')}</label>
+                <textarea
+                  className="ic-textarea"
+                  rows={2}
+                  value={description}
+                  onChange={e => setDescription(e.target.value)}
+                  placeholder={isWorkspace ? translate('project.optionalFolderPurposeEGSlides') : translate('project.optionalPurposeArchitectureConstraintsOrBuild')}
+                />
+              </div>
+
+              <div className="ic-row" style={{ gap: '16px' }}>
+                <label className="ic-switch">
+                  <input type="checkbox" checked={autoDispatch} onChange={e => setAutoDispatch(e.target.checked)} />
+                  {translate('project.allowAutomaticDispatch')}
+                </label>
+                <label className="ic-switch">
+                  <input type="checkbox" checked={autoAnswerRoutine} onChange={e => setAutoAnswerRoutine(e.target.checked)} />
+                  {translate('project.autoAnswerRoutineQuestions')}
+                </label>
+                {!isWorkspace && (
+                  <label className="ic-switch">
+                    <input type="checkbox" checked={autoMergeAfterReview} onChange={e => setAutoMergeAfterReview(e.target.checked)} />
+                    {translate('project.mergeAutomaticallyAfterApproval')}
+                  </label>
+                )}
+                <label className="ic-switch">
+                  <input type="checkbox" checked={requireHumanForDeploy} onChange={e => setRequireHumanForDeploy(e.target.checked)} />
+                  {translate('project.requireManualApprovalForDeployments')}
+                </label>
+              </div>
+            </div>
+
+            <div className="ic-modal-foot">
+              <button type="button" className="ic-btn" onClick={onClose}>{translate('common.cancel')}</button>
+              <button type="submit" className="ic-btn primary" disabled={saving} data-testid="project-submit">
+                {submitLabel}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <DirectoryPickerModal
+        open={Boolean(pickerTarget)}
+        title={pickerTarget === 'clone' ? translate('project.chooseDefaultCloneDirectory') : (isWorkspace ? translate('project.chooseWorkingFolder') : translate('project.chooseLocalGitRepository'))}
+        initialPath={pickerTarget === 'clone' ? cloneParentDir : repoPath}
+        requireGitRepo={pickerTarget === 'repo' && !isWorkspace}
+        onSelect={selectedPath => {
+          if (pickerTarget === 'clone') setCloneParentDir(selectedPath)
+          else setRepoPath(selectedPath)
+        }}
+        onClose={() => setPickerTarget(null)}
+      />
+    </>
+  )
+}

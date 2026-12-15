@@ -1,0 +1,58 @@
+{
+  "id": "qwen-acp",
+  "name": "Qwen Code",
+  "version": "0.29.8",
+  "description": "Qwen Code CLI in ACP mode (qwen --acp)",
+  "repository": "https://github.com/QwenLM/qwen-code",
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/QwenLM/qwen-code/blob/main/LICENSE",
+  "distribution": {
+    "npx": {
+      "package": "@qwen-code/qwen-code@0.29.8",
+      "args": [
+        "--acp"
+      ]
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "qwen",
+      "vendor": "qwen",
+      "protocol": "acp",
+      "acpProtocolVersion": 1,
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "permission": "reject",
+      "mode": null,
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": false
+      },
+      "setup": {
+        "install": "npm install -g @qwen-code/qwen-code@0.29.8",
+        "login": "qwen",
+        "note": "交互运行后在 /auth 中登录或配置模型（也可 --auth-type=openai 配合 OPENAI_API_KEY）",
+        "docs": "https://github.com/QwenLM/qwen-code"
+      }
+    }
+  }
+}
