@@ -17,6 +17,7 @@ import { probeHarnessCatalog } from '../src/harness/model-discovery.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { localRequestPath, resolveSafeLocalFile } from '../src/local-files.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { listsWorktree } from './helpers/git-worktree.mjs'
 
 const platform = 'win32'
 function scratch(t) {
@@ -139,6 +140,15 @@ test('Windows local paths accept drive letters and reject namespaces, streams an
     assert.equal(doc.kind, 'text')
     assert.equal(doc.realPath, path)
   } finally { closeSync(doc.fd) }
+})
+
+test('Git for Windows registration matches an exact worktree field across separators and drive case', () => {
+  const target = 'D:\\temp dir\\card-1'
+  const other = 'worktree D:/temp dir/card-10\0HEAD abc\0branch refs/heads/card-1\0\0'
+  assert.equal(listsWorktree(other, target, win32.relative), false)
+  const listed = other + 'worktree d:/temp dir/card-1\0HEAD def\0prunable stale\0\0'
+  assert.equal(listsWorktree(listed, target, win32.relative), true)
+  assert.equal(listsWorktree(listed, 'E:\\temp dir\\card-1', win32.relative), false)
 })
 
 test('Windows fixture teardown drains handles before removing files and propagates lock failures', async () => {

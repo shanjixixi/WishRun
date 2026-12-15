@@ -19,6 +19,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { isAllowedHost, isAllowedOrigin, normalizeAllowedHostsInput, parseAllowedHosts } from '../src/http.mjs'
 import { attachmentKind, attachmentHref } from '../src/shared/attachment-types.mjs'
+import { tempDir as managedTempDir } from './helpers/temp-dir.mjs'
 import {
   attachmentCopyLine,
   isSupportedAttachmentFile,
@@ -249,8 +250,8 @@ test('#71 real main.mjs: settings allowlist reaches the guard at start; /api/rpc
   }
 })
 
-test('#71 document attachments: accepted types, validation, download headers; images unchanged', async () => {
-  const dataDir = tempDir('ic-k71-docs-')
+test('#71 document attachments: accepted types, validation, download headers; images unchanged', async t => {
+  const { root: dataDir, defer } = managedTempDir(t, 'ic-k71-docs-')
   const promptsSeen = []
   const listeners = new Set()
   const fakeAdapter = {
@@ -275,10 +276,12 @@ test('#71 document attachments: accepted types, validation, download headers; im
     log: quietLog(),
     emitPluginEvent: (type, data) => { core?.handleRuntimeEvent?.({ type, data }) },
   })
+  defer(() => runtime.close())
   core = createCoreEngine({ dataDir, runtime, defaultHarness: 'fake', log: quietLog() })
+  defer(() => core.dispose())
   const srv = createStandaloneServer({ core, runtime, log: quietLog() })
-  const { port } = await srv.listen(0)
   try {
+    const { port } = await srv.listen(0)
     const md = await upload(port, { filename: '方案 说明.md', mime: 'text/markdown', data: Buffer.from('# 标题\n\n- 一\n- 二\n') })
     assert.equal(md.status, 201)
     assert.equal(md.json.attachment.mime, 'text/markdown')
@@ -349,8 +352,6 @@ test('#71 document attachments: accepted types, validation, download headers; im
     assert.deepEqual(pick(hist.meta.attachments), pick(echo), 'echo and history render from identical attachment data')
   } finally {
     await srv.close()
-    core.dispose()
-    rmSync(dataDir, { recursive: true, force: true })
   }
 })
 

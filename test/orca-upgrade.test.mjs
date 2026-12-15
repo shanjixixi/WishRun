@@ -288,9 +288,15 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     assert.equal(orch.db.listTopicQueue(topic.id).length, 1)
 
     // 4. Topic stall watchdog heals wedged Chief turn and drains queue
-    fakeNow += 5000
+    // The runtime uses wall time. Slow SQLite setup must not consume the simulated silence.
+    const lastActivity = rt.getSession(runQueue[0].sid).last_activity_at
+    assert.ok(lastActivity > 0)
+    fakeNow = lastActivity + 1999
+    assert.deepEqual((await orch.tickWatchdog(fakeNow)).topicsHealed, [])
+    fakeNow = lastActivity + 5000
     const wd = await orch.tickWatchdog(fakeNow)
     assert.ok(wd.topicsHealed.includes(topic.id))
+    assert.equal(events.find(e => e.type === 'core.topic.stall.healed' && e.payload.topicId === topic.id).payload.silentMs, 5000)
     const drainDeadline = Date.now() + 2000
     while (Date.now() < drainDeadline) {
       if (runQueue.length) runQueue.shift().finish('已收到合并唤醒')

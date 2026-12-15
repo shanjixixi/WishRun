@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "4b352dfbfb48192110f38a0b4bae5021410e6684",
-    "tree": "b84fe53deb05e233c776fec181ffa98716576acb"
+    "commit": "c961a083f1f8343803f8e7950540d2def917815b",
+    "tree": "bccb592932f993f88343e7d7b3f64344ddf88b56"
   },
   "counts": {
-    "sourceBlobs": 3699,
-    "exportedBlobs": 444,
-    "excludedBlobs": 3255,
+    "sourceBlobs": 3702,
+    "exportedBlobs": 445,
+    "excludedBlobs": 3257,
     "transformedFiles": 6
   },
-  "filesSha256": "e64561e52a57a59c432ae72633d2e53b3a97b688e366509f06e6f6b1782abe54",
+  "filesSha256": "a0c13d3ca38e901e29062d22898387c7861eb3d8dd8eb0b5dca33dafac5a2907",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 3252,
-      "pathsSha256": "db626a4b9c477c700ce21c449a6dcdffc1608125ca2fe902e517e3be9e5727cb"
+      "count": 3254,
+      "pathsSha256": "a807b8b18ed3943e437f2fd5a8d861414df2a613d05415fb9d2dedbb3cc18295"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -60,12 +60,12 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "0ead32b5ff273c4e482a1db945298c1905226db1",
+      "sourceBlob": "7f06d819cd1cb8a610106087880be651d366a0bd",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "d51f6bbf1e981f8aaf8decbbc9fd1960d4a56be3"
+      "exportedBlob": "e95a205f2a576fa4e09753bcfd5a5002656d1dd9"
     },
     {
       "path": "README.en.md",
@@ -186,7 +186,7 @@
     {
       "path": ".agents/skills/verify-windows-ci/SKILL.md",
       "mode": "100644",
-      "blob": "ca35c359af7dd21b0068802aa6c6ea490de52ace"
+      "blob": "e4c0507838ef5fc0d3812d2404c78136a20536cc"
     },
     {
       "path": ".agents/skills/webhook-verification/SKILL.md",
@@ -221,7 +221,7 @@
     {
       "path": ".github/workflows/ci.yml",
       "mode": "100644",
-      "blob": "6d8db53431dbb41164ef06ecb2743191b0d3f5ee"
+      "blob": "dfa18ed9e8e5bb7ff61b403e62252dcb9f0953c8"
     },
     {
       "path": ".gitignore",
@@ -241,7 +241,7 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "d51f6bbf1e981f8aaf8decbbc9fd1960d4a56be3"
+      "blob": "e95a205f2a576fa4e09753bcfd5a5002656d1dd9"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -406,12 +406,12 @@
     {
       "path": "frontend/package-lock.json",
       "mode": "100644",
-      "blob": "4345d18abfa27fd1d5b3640f38eb5fcb366ee3fb"
+      "blob": "0fc8e6c7788174468b45c7f6caf01974d3651dd8"
     },
     {
       "path": "frontend/package.json",
       "mode": "100644",
-      "blob": "10abb43615d515e1ea0ebb3da30ff68b29f570b5"
+      "blob": "e67a4aef4a02bd6941664a92329f9a8a5a30d6e9"
     },
     {
       "path": "frontend/src/App.jsx",
@@ -976,7 +976,7 @@
     {
       "path": "package.json",
       "mode": "100644",
-      "blob": "e8aa48e008d9d08739518599d5a5697e9bd2be98"
+      "blob": "70d4860b38391990810dc6a20d124590f45b4d42"
     },
     {
       "path": "scripts/a3-screenshot.py",
@@ -1794,6 +1794,11 @@
       "blob": "2af485c89dfbba5690e1abc63716ba9f827c2dea"
     },
     {
+      "path": "test/helpers/git-worktree.mjs",
+      "mode": "100644",
+      "blob": "5bcfd0619c71184bc92c32b3af0ea18b507086d8"
+    },
+    {
       "path": "test/helpers/i18n-scan.mjs",
       "mode": "100644",
       "blob": "b94a1501e2fef8db695cbbe68a6e062fa45c5fef"
@@ -1931,7 +1936,7 @@
     {
       "path": "test/k45-todo-delete-cascade.test.mjs",
       "mode": "100644",
-      "blob": "38e278649a848923703fc30909297556de1a8673"
+      "blob": "4bb223a7f0e4fb3ee1d735d424558466bb6c7445"
     },
     {
       "path": "test/k48-runtime-event-faults.test.mjs",
@@ -1951,7 +1956,7 @@
     {
       "path": "test/k50-discard-boundary-numbering.test.mjs",
       "mode": "100644",
-      "blob": "ef916eaa12bba51d47ad1f2d9976a4320e8bb4c3"
+      "blob": "4f4e4b1b4f5a6adac24f435d0499c552cca959f2"
     },
     {
       "path": "test/k51-complete-gate.test.mjs",
@@ -2066,7 +2071,7 @@
     {
       "path": "test/k69-topic-brief.test.mjs",
       "mode": "100644",
-      "blob": "6bf4111ad23a86132c1cbcc5891c59fe4bbdf3ee"
+      "blob": "c6739bc892c37d0e7f9d72f25bbaaae8eeb10346"
     },
     {
       "path": "test/k70-live-snapshot.test.mjs",
@@ -2076,7 +2081,7 @@
     {
       "path": "test/k71-attachments-hosts.test.mjs",
       "mode": "100644",
-      "blob": "f290e85d840d9bb07c27eae55d53359042a9882a"
+      "blob": "2fd7e2405b7b3bc6900f0ca66204268e28cf93b2"
     },
     {
       "path": "test/k72-auth.test.mjs",
@@ -2166,7 +2171,7 @@
     {
       "path": "test/k92-web-dist-untracked.test.mjs",
       "mode": "100644",
-      "blob": "843e5ba369ed44c6bb4efce27f5ac5b9d8984426"
+      "blob": "06106aba28d2db4f0c86ff1559ab342466e65996"
     },
     {
       "path": "test/k93-cli-stdout-flush.test.mjs",
@@ -2236,7 +2241,7 @@
     {
       "path": "test/orca-upgrade.test.mjs",
       "mode": "100644",
-      "blob": "d88b067741843aff735bd7dc0629be42ba0abcd7"
+      "blob": "69c48f131f4d95f58a72009f7ea7f65c7969ff74"
     },
     {
       "path": "test/overhaul-phase1.test.mjs",
@@ -2276,7 +2281,7 @@
     {
       "path": "test/quota-antigravity-notice.test.mjs",
       "mode": "100644",
-      "blob": "34f33efd5dc0906ad35c13ce7864a8ffdeb61cd8"
+      "blob": "496b0a6acee2e62164c85dec3512c6178e06a20b"
     },
     {
       "path": "test/quota-detect.test.mjs",
@@ -2341,7 +2346,7 @@
     {
       "path": "test/windows-compat.test.mjs",
       "mode": "100644",
-      "blob": "6cbdc5422f0eef446567716dc980d97898965342"
+      "blob": "2a5b0205aa4aaa1dfce66d3ac62473587b3b7ad2"
     },
     {
       "path": "test/worker-prompts.test.mjs",

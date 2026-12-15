@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-15
+
+### Fixed
+
+- **#92 修复 Windows CI 中 8 条跨平台测试失败**　按平台处理路径和环境变量分隔符，等待 Git 退出后再替换临时目录。
+  看板触屏测试在布局稳定且目标无遮挡后再点按，避免误触侧栏。
+- **#93 修复 Windows CI 中剩余 6 条测试失败**　修正 Git 工作树和构建日志的路径断言，看门狗测试从会话最后活动时间起算。
+  测试先关闭 HTTP 服务并释放 SQLite 连接，再删除临时目录，避免 `EBUSY` 和进程挂起。仅将 Windows 作业的超时上限从 15 分钟调至 20 分钟。
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed
@@ -215,6 +224,7 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.2
 [0.2.1]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.1
 [0.2.0]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.0

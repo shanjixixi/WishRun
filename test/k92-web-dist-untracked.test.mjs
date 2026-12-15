@@ -173,7 +173,7 @@ test('#92 ensure: stale → spawns process.execPath frontend/build.mjs once and 
     assert.equal(r.action, 'built')
     assert.equal(r.spawned, 1)
     assert.deepEqual(seen, [{ cmd: process.execPath, args: [join(repo.root, 'frontend', 'build.mjs')], cwd: repo.root }])
-    assert.match(lines.info.join('\n'), /stale: older than frontend\/src\/App\.jsx/)
+    assert.ok(lines.info[0].startsWith(`[web-dist] stale: older than ${join('frontend', 'src', 'App.jsx')} (check `), lines.info[0])
     assert.match(lines.info.join('\n'), /rebuilt in [\d.]+ ms/)
   } finally { repo.cleanup() }
 })

@@ -3,10 +3,9 @@
 // 渲染几何（折叠一行、限高内部滚动、滚到底不带动外层）由 evidence/k69/render-probe.py 守护。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { tempDir } from './helpers/temp-dir.mjs'
 import { parseBlocks } from '../frontend/src/lib/markdown.js'
 import {
   BRIEF_EXPANDED_KEY,
@@ -162,13 +161,9 @@ test('#69 前端接线：WorkbenchView 用同一状态驱动 /brief、按钮与�
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b/, 'no hard-coded hex in #69 block')
 })
 
-test('#69 MCP 工具数仍为 39', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-k69-'))
-  const engine = createCoreEngine({ dataDir: dir })
-  try {
-    assert.equal(engine.tools.size, 39)
-  } finally {
-    engine.close?.()
-    rmSync(dir, { recursive: true, force: true })
-  }
+test('#69 MCP 工具数仍为 39', t => {
+  const { root, defer } = tempDir(t, 'ic-k69-')
+  const engine = createCoreEngine({ dataDir: root })
+  defer(() => engine.dispose())
+  assert.equal(engine.tools.size, 39)
 })

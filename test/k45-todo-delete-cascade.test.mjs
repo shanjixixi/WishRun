@@ -3,12 +3,13 @@
 // Must fail on the old single-table implementation (`case 'delete': db.deleteTodo(todoId)`).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
+import { isWorktreeRegistered } from './helpers/git-worktree.mjs'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../frontend/src/lib/todo-delete.js'
 
 // Every table carrying the card id (`memories` keys it as source_todo_id).
@@ -112,7 +113,7 @@ function seedTodoRows(db, { projectId, todoId, topicId }) {
 }
 
 test('#45 deleting a running card stops it, removes its worktree + merged branch and leaves no row with its id', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k45-'))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k45-')))
   const dataDir = join(root, 'data')
   const repoDir = await initRepo(join(root, 'repo'))
   const codex = createHangingAdapter('codex', { hang: true })
@@ -202,7 +203,7 @@ test('#45 deleting a running card stops it, removes its worktree + merged branch
     assert.equal(report.worktrees.removed[0].branchDeleted, true)
     assert.deepEqual(report.worktrees.failed, [])
     assert.deepEqual(report.worktrees.skipped, [])
-    assert.ok(!(await gitExec(['worktree', 'list', '--porcelain'], { cwd: repoDir })).stdout.includes(live.worktreePath))
+    assert.equal(await isWorktreeRegistered(repoDir, live.worktreePath), false)
     assert.equal((await gitExec(['branch', '--list', live.branchName], { cwd: repoDir })).stdout.trim(), '', 'branch deleted')
     assert.ok(existsSync(join(repoDir, 'index.mjs')), 'repo on disk kept')
 
@@ -249,7 +250,7 @@ test('#45 deleting a running card stops it, removes its worktree + merged branch
 })
 
 test('#45 a worktree outside worktreesRoot is skipped: directory, uncommitted file and branch are kept', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k45-ext-'))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k45-ext-')))
   const dataDir = join(root, 'data')
   let engine = null
   try {
@@ -270,7 +271,7 @@ test('#45 a worktree outside worktreesRoot is skipped: directory, uncommitted fi
     assert.deepEqual(report.stopped, [], 'a done card has nothing to stop')
     assert.ok(existsSync(join(foreignWt, 'uncommitted.txt')), 'foreign worktree and its uncommitted file kept')
     assert.ok((await gitExec(['branch', '--list', 'other-tool/card-9'], { cwd: repoDir })).stdout.includes('other-tool/card-9'), 'branch not deleted')
-    assert.ok((await gitExec(['worktree', 'list', '--porcelain'], { cwd: repoDir })).stdout.includes(foreignWt), 'still registered in git')
+    assert.equal(await isWorktreeRegistered(repoDir, foreignWt), true, 'still registered in git')
     assert.deepEqual(report.worktrees.skipped, [{ todoId: todo.id, path: foreignWt, reason: 'outside-allowed-root' }])
     assert.deepEqual(report.worktrees.keptBranches, ['other-tool/card-9'])
     assert.deepEqual(report.worktrees.removed, [])

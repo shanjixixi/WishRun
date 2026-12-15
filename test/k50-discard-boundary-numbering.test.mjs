@@ -7,12 +7,13 @@
 // Every test below fails on the pre-#50 code.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
+import { isWorktreeRegistered } from './helpers/git-worktree.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
 
@@ -42,12 +43,12 @@ async function snapshot(repoDir, wtPath, branch) {
     dir: existsSync(wtPath),
     file: existsSync(join(wtPath, 'uncommitted.txt')),
     branch: (await gitExec(['branch', '--list', branch], { cwd: repoDir })).stdout.includes(branch),
-    registered: (await gitExec(['worktree', 'list', '--porcelain'], { cwd: repoDir })).stdout.includes(wtPath),
+    registered: await isWorktreeRegistered(repoDir, wtPath),
   }
 }
 
 async function withMcp(fn) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k50-'))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k50-')))
   const dataDir = join(root, 'data')
   let engine = null
   let bridge = null
@@ -121,6 +122,7 @@ test('#50 discard on a cancellable card stays inside worktreesRoot: outside path
     const { todo: ext } = await engine.orchestrator.createTodo({ projectId: project.id, title: 'migrated failed' })
     db.updateTodo(ext.id, { phase: 'failed', worktreePath: extWt, branchName: extBranch })
     const extBefore = await snapshot(repoDir, extWt, extBranch)
+    assert.equal(extBefore.registered, true)
     const r1 = await cancelBuild({ todo_id: ext.id, discard: true })
     console.log('k50.discard.outside', JSON.stringify({ before: extBefore, after: await snapshot(repoDir, extWt, extBranch) }))
     assert.equal(r1.isError, false)
@@ -148,6 +150,7 @@ test('#50 discard on a cancellable card stays inside worktreesRoot: outside path
     assert.deepEqual(d2.keptBranches, [ownBranch])
     const own2 = await snapshot(repoDir, ownWt, ownBranch)
     assert.equal(own2.dir, false, 'own worktree removed')
+    assert.equal(own2.registered, false, 'own worktree no longer registered')
     assert.equal(own2.branch, true, 'unmerged branch kept (git branch -d refuses it)')
     const ownAfter = db.getTodo(own.id)
     assert.equal(ownAfter.worktreePath, '')

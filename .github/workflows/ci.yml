@@ -17,9 +17,9 @@ jobs:
   test:
     name: test (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    # #96: the suite itself takes ~2 min on a 2-core runner; the old 10-min cancels were a hung real-render
-    # test (see test/helpers/real-render.mjs), not slowness. 15 leaves headroom without hiding a hang.
-    timeout-minutes: 15
+    # Run 49466261079 reached test 1089/1200 after 13m45s on Windows.
+    # Allow for the remaining 111 top-level tests (including four renders) and runner variance.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
     strategy:
       fail-fast: false
       matrix:

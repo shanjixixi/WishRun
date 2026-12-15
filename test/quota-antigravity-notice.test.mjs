@@ -2,9 +2,9 @@
 // the source is still listed, addable and checkable. Detection stays offline and never runs `agy`.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
-import { tmpdir } from 'node:os'
+import { tempDir } from './helpers/temp-dir.mjs'
 import { join } from 'node:path'
 import {
   automaticQuotaProviders, createCoreEngine, DEFAULT_QUOTA_PROVIDERS, listDetectedQuotaSources,
@@ -19,19 +19,17 @@ const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
 const ext = process.platform === 'win32' ? '.cmd' : ''
 const NOTICE = { level: 'warning', risk: 'policy', textKey: 'quota.antigravityPolicyWarning' }
 const KEYS = ['quota.antigravityPolicyWarning', 'quota.antigravityPolicyDetail', 'quota.antigravityProbeWarning', 'quota.policyNoticeMore', 'quota.policyNoticeLess']
-const clean = dir => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 
 /** Temp home with a fake `agy` (records if it ever runs) and an Antigravity/Gemini OAuth file. */
 function fixtureHome(t, { gemini = false } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'ic-quota-74-'))
-  t.after?.(() => clean(home))
+  const { root: home, defer } = tempDir(t, 'ic-quota-74-')
   const bin = join(home, 'bin')
   mkdirSync(bin)
   mkdirSync(join(home, '.gemini'))
   const names = gemini ? ['agy', 'gemini'] : ['agy']
   for (const name of names) stubCli(bin, name, join(home, 'ran-' + name))
   writeFileSync(join(home, '.gemini', 'oauth_creds.json'), JSON.stringify({ access_token: 'fixture-only-token' }))
-  return { home, bin, ran: name => existsSync(join(home, 'ran-' + name)) }
+  return { home, bin, defer, ran: name => existsSync(join(home, 'ran-' + name)) }
 }
 
 test('#74 检测命中 Antigravity 时带结构化警示，零出网、不执行 agy、不回显凭据', t => {
@@ -105,6 +103,7 @@ test('#74 默认预设与手动源不变：预设仍含启用的 Antigravity，�
 
 async function workspace(fixture) {
   const core = createCoreEngine({ dataDir: join(fixture.home, 'data'), workspaceDir: fixture.home, log: null })
+  fixture.defer(() => core.dispose())
   const server = createStandaloneServer({ core, quotaDetection: { home: fixture.home, env: { PATH: fixture.bin } }, log: null })
   const { port } = await server.listen(0)
   const base = 'http://127.0.0.1:' + port
@@ -114,7 +113,6 @@ async function workspace(fixture) {
     close: async () => {
       server.server.closeAllConnections()
       await server.close()
-      core.dispose()
     },
   }
 }
@@ -122,7 +120,8 @@ async function workspace(fixture) {
 test('#74 检测 RPC 透出警示；添加不探测、enabled 默认开、不影响其他源；显式探测仍可执行', async t => {
   const fixture = fixtureHome(t)
   const ws = await workspace(fixture)
-  t.after(ws.close)
+  // A separate t.after would run after home removal. EBUSY would leave the listener alive.
+  fixture.defer(ws.close)
   const realFetch = globalThis.fetch
   const outgoing = []
   t.mock.method(globalThis, 'fetch', (url, opts) => {
@@ -161,8 +160,8 @@ const shotsDir = process.env.IC_K74_SHOTS || ''
 
 renderTest('#74 Chromium 真渲染：检测行、已添加卡片与立即探测旁都显示警示，可展开全文且不阻断操作', {
   skip: !chromium && 'Chromium unavailable', timeout: 90000,
-}, async signal => {
-  const fixture = fixtureHome({})
+}, async (signal, t) => {
+  const fixture = fixtureHome(t)
   const ws = await workspace(fixture)
   let browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -276,9 +275,6 @@ renderTest('#74 Chromium 真渲染：检测行、已添加卡片与立即探测�
   } finally {
     unwatch()
     page?.close()
-    try { await stop(browser?.proc) } finally {
-      await ws.close()
-      clean(fixture.home)
-    }
+    try { await stop(browser?.proc) } finally { await ws.close() }
   }
 })
