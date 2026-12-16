@@ -15,6 +15,22 @@
 
 四个引擎都接入每会话 HTTP MCP，沿用内核的角色权限和独立审查流程。切换模型走 `session/set_config_option`，不在聊天里发送斜杠命令。安装缺失时，DSH 可通过清单锁定的 npx 包启动。登录配置由各 CLI 维护。
 
+### 后台模型发现
+
+内核每 20 秒检查命令和认证文件。每个引擎首次探测无需等待，之后从上次实际探测开始计时，默认至少间隔 300 秒。启动队列、轮询、排队重探和各页面的推理档位补查共用这个间隔。探测期间或间隔内的变化合并到期再查一次，恢复原状则取消。并发请求共享正在执行的探测。
+
+`INFINITE_CODE_MIN_REPROBE_INTERVAL_MS` 可调整间隔，单位为毫秒。`createHarnessDiscoveryService` 的 `minReprobeIntervalMs` 参数优先，两者只接受正整数，无效值回退到 `300000`。自动补查通过 `get-model-catalog` 请求更新，`refresh: true` 仅跳过目录缓存。用户点击刷新走 `refresh-harnesses`，可立即执行，同一指纹下 1 秒内的重复点击合并。
+
+Hermes 和 Codex 的认证文件与本地模型目录采用 SHA-256 内容摘要。JSON 指纹忽略运行计数、使用时间和缓存刷新时间。普通文件最大读取 8 MiB，超限时仅记录超限标记与大小，可识别新建、大小变化和删除，同大小改写需缩小文件后才能识别。凭据内容不写入日志或缓存。
+
+Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接指向 `profiles/<name>` 的 `HERMES_HOME`。若指定根目录或使用默认目录，则跟随其中的 `active_profile`，未选择或选择 `default` 时使用根目录。默认目录支持 `HERMES_DATA_DIR_SUFFIX`。无效、已删除或越界的命名 profile 不提供目录。如果进程无法检查 `profiles/.deleted` 中的删除标记（例如目录权限为 `000`），该根目录下所有命名 profile 都会暂停提供模型目录，包括仍有效的 profile。
+
+刷新 Hermes 模型目录时，从 `provider_models_cache.json` 读取常规供应商，通过所选 profile 的 `hermes config get` 读取 `custom_providers` 和 `providers`。对开启发现的命名端点只请求 `GET /models`，按需尝试添加或去掉 `/v1`。结果使用 `custom:<name>:<model>`。地址唯一对应一个供应商和一条缓存记录时，合并该记录中的已知模型。请求失败时保留已知模型。目录默认 10 分钟过期，之后的轮询即使未发现文件变化，也会按上述间隔重探命名端点。
+
+目录刷新不启动 `hermes acp` 或发送 `session/new`，登录状态为 `unknown`。实际会话可补充模型和推理档位。单独点击「检测」仍会发起真实会话验证连通性。
+
+常规供应商缓存没有可用模型时，使用所选 profile 的 `config.yaml` 快照补充默认模型。通过 `hermes --print-runtime-command` 调用安装自带的 `hermes_yaml.safe_load` 和模型归一化函数。发现过程不展开锚点、引用、合并键、显式标签、显式键或文档标记，模型与供应商字段含集合时也不提取。运行时不支持、解析失败或超过 5 秒时，仍使用已有的缓存与供应商发现结果。
+
 ## 一、已知 ACP 协议事实（K6-0 / 实测）
 
 阶段超时不能用同一个拍脑袋数值，因为不同 ACP 阶段在引擎内部执行的开销完全不同：
@@ -35,6 +51,7 @@
 | `sessionNewMs` | `120000` | `120000` | `60000` | `60000` | `session/new` 先拉起 MCP server 再应答。`hermes-acp` 需构建 Python agent 并连接 MCP，实测 `k6-6` 达 `20.8–22.9 s`（空 MCP 亦需 `11.8 s`），维持 K4 现值 `120 s`（对标 `@todos-dev/cli` `hermesRpc: 120s`）；`codex-acp` 实测 `49–53 ms`、`claude-acp` 实测 `167–615 ms`，取 `60 s`（对标 `@todos-dev/cli` `codexRpc: 60s`），保留约 100× 余量且 MCP 挂死时能更快暴露。 |
 | `loadMs` | `300000` | `300000` | `300000` | `300000` | `session/load` / `session/resume` 需回放整段历史通知后才应答。短会话实测 `208–506 ms`（`k6-1-g13`），长会话回放可达数分钟；三引擎统一取 `300 s`（对标 `@todos-dev/cli` `hermesLoad` / `codexResume: 300s`）。 |
 | `compactMs` | `300000` | `300000` | `300000` | `300000` | 压缩是一次全上下文 LLM 摘要调用；三引擎统一取 `300 s`（对标 `@todos-dev/cli` `codexCompact` / `devinCompact: 300s`）。 |
+| `cancelMs` | `3000` | `20000` | 缺省(`3000`) | 缺省(`3000`) | 发出 `session/cancel` 后等待原 prompt 返回，期间继续接收更新。Hermes 还需等待网关异步取消。超时先结束本轮等待，再观察一个宽限期。仅当进程持续无响应且无其他会话正在运行或打开时，补发取消并重启。关停时并行取消所有活动回合，最多等一个宽限期。 |
 | `exitGraceMs` | `10000` | `15000` | `10000` | `10000` | 关闭 `stdin` 后等进程写盘自退出。本机实测空会话 stdin EOF 自退出：`hermes-acp` `197 ms`（且关闭会话与 SQLite `state.db` WAL/缓存刷盘需更大余量，对标 `@todos-dev/cli` `hermesExit: 15s` 取 `15 s`）；`codex-acp` 实测 **`2021 ms`**（2 秒级收尾，对标 `codexExit: 10s` 取 `10 s`）；`claude-acp` 实测 `19 ms`（活跃回合转录刷盘留足余量取 `10 s`）。 |
 | `mcpListedMs` | `10000` | `10000` | `10000` | `10000` | 保留 K6-1 默认值。开会话后等待引擎向每会话 MCP 桥拉取 `tools/list` 的宽限（实测 `claude-agent-acp` 约 `28 ms`）。 |
 | `reattachRetries` | `5` | 缺省(`5`) | 缺省(`5`) | 缺省(`5`) | 进程重启后恢复命中 `session_busy` 的重试上限（`k6-1-g13` 实测 Hermes 网关会在刚被杀的回合收尾期间返回 `session_busy`）。 |

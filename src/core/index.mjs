@@ -1,5 +1,6 @@
 // Entry point for infinite-code native multi-agent core engine.
 import { createOrchestrator, MCP_SERVER_NAME } from './orchestrator.mjs'
+import { createUpdateChecker } from './update-check.mjs'
 
 export { MCP_SERVER_NAME, createOrchestrator } from './orchestrator.mjs'
 export * from './state-machine.mjs'
@@ -41,6 +42,7 @@ export function createCoreEngine({
   logRotateBytes = undefined,
   harnessAutoProbe = false,
   discoverHarnessFn = undefined,
+  updateFetch = undefined,
 } = {}) {
   const orchestrator = createOrchestrator({
     dataDir,
@@ -70,18 +72,40 @@ export function createCoreEngine({
     discoverHarnessFn,
   })
 
+  const updateChecker = createUpdateChecker({
+    dataDir, getEnabled: () => orchestrator.db.getSettings().updateCheckEnabled, fetchImpl: updateFetch, now: clock,
+  })
   return {
     mcpServerName: MCP_SERVER_NAME,
     dataDir: orchestrator.dataDir,
     db: orchestrator.db,
     tools: orchestrator.tools,
     orchestrator,
-    dispatchRpc: orchestrator.dispatchRpc,
+    updateChecker,
+    async dispatchRpc(name, ...args) {
+      if (name !== 'save-settings') return orchestrator.dispatchRpc(name, ...args)
+      const before = orchestrator.db.getSettings().updateCheckEnabled
+      try {
+        return await orchestrator.dispatchRpc(name, ...args)
+      } finally {
+        // The write can commit even when building the caller's paginated snapshot fails.
+        const { updateCheckEnabled, updatedAt } = orchestrator.db.getSettings()
+        updateChecker.setEnabled(updateCheckEnabled)
+        if (updateCheckEnabled !== before) {
+          try { emitEvent('core.settings.updated', { updateCheckEnabled, updatedAt }) }
+          catch { log?.warn?.('[core] settings broadcast failed') }
+        }
+      }
+    },
     handleRuntimeEvent: orchestrator.handleRuntimeEvent,
     tickSchedules: orchestrator.tickSchedules,
     tickWatchdog: orchestrator.tickWatchdog,
     tickQuotaGate: orchestrator.tickQuotaGate,
-    dispose: orchestrator.dispose,
+    beginShutdown: orchestrator.beginShutdown,
+    dispose() {
+      updateChecker.stop()
+      return orchestrator.dispose()
+    },
     // #52: settled report of the one-time startup reconciliation + queue drain (never rejects).
     startupRecovery: orchestrator.startupRecovery,
   }

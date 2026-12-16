@@ -668,7 +668,7 @@ export function createStandaloneServer({
           'x-accel-buffering': 'no',
         })
         res.flushHeaders?.()
-        res.write(': connected\n\n')
+        res.write(initialWorkbenchFrame(core))
 
         let closed = false
         const heartbeat = setInterval(() => {
@@ -839,6 +839,14 @@ export function createStandaloneServer({
         return sendJson(res, 200, { ok: true, ...await core.dispatchRpc('get-notifications') })
       }
 
+      const refreshUpdate = req.method === 'POST' && path === '/api/update-check/refresh'
+      if (refreshUpdate || (req.method === 'GET' && path === '/api/update-check')) {
+        const status = refreshUpdate ? await core.updateChecker.checkNow({ force: true }) : core.updateChecker.getStatus()
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('X-Settings-Updated-At', core.db.getSettings().updatedAt)
+        return sendJson(res, 200, { ok: true, ...status })
+      }
+
       sendJson(res, 404, { ok: false, error: 'not found' })
     } catch (err) {
       if (res.headersSent) { try { res.end() } catch {} return }
@@ -869,6 +877,16 @@ export function createStandaloneServer({
       return new Promise(ok => server.close(() => ok()))
     },
   }
+}
+
+// A save may have landed after the client's GET but before it subscribed.
+// Send only this switch and its revision, synchronously with client registration.
+function initialWorkbenchFrame(core) {
+  const hello = ': connected\n\n'
+  const { updateCheckEnabled, updatedAt } = core.db?.getSettings?.() ?? {}
+  if (typeof updateCheckEnabled !== 'boolean') return hello
+  const event = { type: 'core.settings.updated', data: { updateCheckEnabled, updatedAt } }
+  return hello + `data: ${JSON.stringify(event)}\n\n`
 }
 
 import { listDetectedQuotaSources, refreshQuotaMonitors, saveQuotaMonitor } from './core/quota-engine.mjs'

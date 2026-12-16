@@ -264,7 +264,6 @@ export function todoGateKind(td) {
     return ''
   }
   if (td.phase === 'review') {
-    if (td.hasQuestion) return 'question'
     if (td.deliverable?.delivered) return 'deliverable'
     if (td.branchName || td.reviewSha) return 'merge'
     return 'review'
@@ -431,7 +430,7 @@ export function executeNotificationPlan(plan, { notify, chime = playNotification
   const done = { popup: 0, sound: false, desktop: 0 }
   if (!plan) return done
   for (const ev of plan.popup || []) {
-    notify?.(toastMessage(ev), TOAST_TONE[ev.tone] || 'info')
+    notify?.(toastMessage(ev), TOAST_TONE[ev.tone] || 'info', ev)
     done.popup++
   }
   if (plan.sound) done.sound = Boolean(chime(plan.sound))

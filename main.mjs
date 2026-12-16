@@ -10,6 +10,7 @@
 //                 [--rpc <name> [--input '<json>']] [--no-engine] [--no-build-web]
 //   node main.mjs --init [--json] [--home <dir>] [--data-dir <dir>] [--workspace <dir>]
 //   node main.mjs --doctor [--json] [--data-dir <dir>] [--workspace <dir>] [--harness <id|engine>]
+//   node main.mjs --check-update [--json] [--data-dir <dir>]
 //   node main.mjs --set-password [--username <name>] [--enable-auth] [--data-dir <dir>]   (password: IC_PASSWORD or stdin)
 //   node main.mjs --disable-auth [--data-dir <dir>]                                       (lock-out recovery)
 //
@@ -85,6 +86,38 @@ if (major < 22 || (major === 22 && minor < 13)) {
   await flushAndExit(2)
 }
 
+const {
+  DEFAULT_HOST, DEFAULT_PORT, DEFAULT_DATA_DIR, KERNEL_HOME, STUDIO_PLUGINS_ROOT, isInsideStudioPlugins,
+} = await import('./src/config.mjs')
+const dataDir = resolve(String(args['data-dir'] || process.env.INFINITE_CODE_DATA_DIR || DEFAULT_DATA_DIR))
+if (isInsideStudioPlugins(dataDir)) {
+  console.error(`refusing --data-dir inside the protected Studio plugin tree (${STUDIO_PLUGINS_ROOT}); use an isolated directory elsewhere`)
+  await flushAndExit(2)
+}
+
+if (args['check-update'] === true) {
+  const { createUpdateChecker } = await import('./src/core/update-check.mjs')
+  const { readUpdateCheckEnabled } = await import('./src/core/db.mjs')
+  const { BRAND_NAME } = await import('./src/shared/brand.mjs')
+  let settingsError = false
+  const checker = createUpdateChecker({
+    dataDir,
+    getEnabled() {
+      try { return readUpdateCheckEnabled(dataDir) } catch { settingsError = true; return false }
+    },
+  })
+  const report = await checker.checkNow({ force: true })
+  if (settingsError) report.lastError = 'Cannot read update settings'
+  const status = report.lastError ? `检查失败（${report.lastError}）`
+    : !report.enabled ? '版本检查已关闭'
+    : !report.latestVersion ? '暂无正式版'
+    : report.updateAvailable ? `新版本 v${report.latestVersion}\n${report.releaseUrl}`
+    : `已是最新（最新正式版 v${report.latestVersion}）`
+  const output = args.json === true ? JSON.stringify(report, null, 2) : `${BRAND_NAME} v${report.currentVersion} · ${status}`
+  process.stdout.write(output + '\n')
+  await flushAndExit(report.lastError ? 1 : 0)
+}
+
 const [
   { createLogger },
   { RUN_TIMEOUT_MS },
@@ -105,14 +138,6 @@ const [
   { createHarnessAdapters, createHarnessRegistry, createProtocolAdapterBuilder, engineOf, protocolOf },
   { acquireDataDirLock },
   { createFaultLog, guardAsync, installProcessFaultHandlers },
-  {
-    DEFAULT_HOST,
-    DEFAULT_PORT,
-    DEFAULT_DATA_DIR,
-    KERNEL_HOME,
-    STUDIO_PLUGINS_ROOT,
-    isInsideStudioPlugins,
-  },
 ] = await Promise.all([
   import('./src/shared/logger.mjs'),
   import('./src/shared/limits.mjs'),
@@ -128,7 +153,6 @@ const [
   import('./src/harness/registry.mjs'),
   import('./src/lock.mjs'),
   import('./src/shared/runtime-faults.mjs'),
-  import('./src/config.mjs'),
 ])
 
 const isRpcMode = typeof args.rpc === 'string' && args.rpc.trim().length > 0
@@ -142,7 +166,6 @@ const mcpPort = Number(
   strArg(process.env.INFINITE_CODE_MCP_PORT) ??
   (port === 0 ? 0 : port + 1),
 )
-const dataDir = resolve(String(args['data-dir'] || process.env.INFINITE_CODE_DATA_DIR || DEFAULT_DATA_DIR))
 const workspace = resolve(String(args.workspace || process.env.INFINITE_CODE_WORKSPACE || join(KERNEL_HOME, 'workspace')))
 const harness = String(strArg(args.harness) || process.env.INFINITE_CODE_HARNESS || 'hermes-acp')
 const noEngine = args['no-engine'] === true
@@ -152,11 +175,6 @@ const log = createLogger({
     ? line => process.stderr.write(line + '\n')
     : line => process.stdout.write(line + '\n'),
 })
-
-if (isInsideStudioPlugins(dataDir)) {
-  console.error(`refusing --data-dir inside the protected Studio plugin tree (${STUDIO_PLUGINS_ROOT}); use an isolated directory elsewhere`)
-  await flushAndExit(2)
-}
 
 const hasExplicitHome = Boolean(strArg(process.env.INFINITE_CODE_HOME))
 const logsDir = dataDir !== resolve(DEFAULT_DATA_DIR) && !hasExplicitHome
@@ -198,7 +216,7 @@ process.once('exit', () => { try { dataLock?.release() } catch {} })
 
 // #92: web/dist/ is not committed. Before anything listens, make sure the artifacts exist and are not older than
 // frontend sources; rebuild synchronously when they are. A failed build exits non-zero (no listener with a
-// missing/stale UI). One-shot commands (--init/--doctor/--rpc/--set-password) never build: doctor must be able to
+// missing/stale UI). One-shot commands (--init/--doctor/--rpc/--check-update/--set-password) never build: doctor must be able to
 // report a missing bundle as it is.
 if (!isRpcMode) {
   const { ensureWebDist, shouldSkip } = await import('./scripts/ensure-web-dist.mjs')
@@ -215,6 +233,7 @@ const defaultAgent = defaultManifest ? engineOf(defaultManifest) : harness
 
 let core = null
 let http = null
+let stopping = false
 
 const bridge = createMcpBridge({
   getTools: () => core?.tools || new Map(),
@@ -333,12 +352,16 @@ log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} 
 // is pending here and must not delay signal handlers / the HTTP listener. The promise never rejects.
 core.startupRecovery.then(r => log.info(`[workbench] startup recovery: interrupted=${r.interrupted.length} requeued=${r.requeued.length} topicsReset=${r.topicsReset?.length || 0} drained=${r.drained}${r.errors?.length ? ` errors=${r.errors.length}` : ''}`))
 
-let stopping = false
 async function stop(code = 0) {
   if (stopping) return
   stopping = true
   log.info('[workbench] shutting down')
+  core.beginShutdown()
+  // An open HTTP request can itself be waiting for a prompt. Stop intake and cancel
+  // concurrently, keeping SQLite and the MCP bridge available for the final updates.
+  const draining = runtime.shutdown().catch(err => log.warn('[workbench] session shutdown failed', { error: String(err) }))
   try { await http?.close() } catch {}
+  await draining
   try { await core?.dispose() } catch {}
   try { runtime?.close() } catch {}
   try { await bridge?.close() } catch {}
@@ -381,6 +404,8 @@ if (isRpcMode) {
     trustProxy: args['trust-proxy'] === true || process.env.INFINITE_CODE_TRUST_PROXY === '1',
   })
   const addr = await http.listen(port, host)
+  // Child kernels launched by node --test must stay offline. The checker has its own injected-clock tests.
+  if (!process.env.NODE_TEST_CONTEXT) core.updateChecker.start()
   log.info(`[workbench] listening on http://${formatHostForUrl(addr.address)}:${addr.port}`)
   if (allowLan) {
     const lanUrls = listLanUrls({ address: addr.address, port: addr.port })

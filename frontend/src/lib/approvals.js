@@ -68,7 +68,7 @@ export function collectPendingApprovals(state = {}) {
         at,
       })
     }
-    if (todo.hasQuestion) {
+    if (todo.phase === 'confirm' && todo.hasQuestion) {
       items.push({
         key: `todo-question:${todo.id}`,
         kind: 'todo-question',

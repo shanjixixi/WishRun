@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
+import { DEFAULT_TIMEOUTS, modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
 import {
   collectModelWindowsMap,
   parseContextUsed,
@@ -42,6 +42,22 @@ export const PLUGIN_EVENTS = Object.freeze({
 })
 export const TERMINAL_PLUGIN_EVENTS = Object.freeze([PLUGIN_EVENTS.completed, PLUGIN_EVENTS.failed, PLUGIN_EVENTS.stopped])
 export const TERMINAL_CONNECT_EVENTS = Object.freeze([CONNECT_EVENTS.completed, CONNECT_EVENTS.failed, CONNECT_EVENTS.stopped])
+
+// These are prompt outcomes, not provider outages. Keep them out of model fallback and quota retries.
+const STOP_FAILURES = new Map([
+  ['refusal', { message: '模型拒绝回答，本次提示及其后内容不会进入下一轮上下文', remedy: '请检查并修改请求，重新提供必要的上下文' }],
+  ['max_tokens', { message: '已达到输出 token 上限，回复被截断', remedy: '请检查已完成的部分，拆分任务后继续' }],
+  ['max_turn_requests', { message: '已达到本轮模型请求次数上限，任务未完成', remedy: '请检查本轮进度并缩小下一轮任务范围' }],
+])
+
+export function acpStopFailure(reason) {
+  const failure = STOP_FAILURES.get(reason)
+  if (!failure) return null
+  return {
+    code: `acp_${reason}`, stopReason: reason, matchedRuleId: 'acp_stop_reason',
+    message: `${failure.message}（${reason}）`, remedy: failure.remedy,
+  }
+}
 
 /** Normalize harness usage (inputTokens/outputTokens/isEstimated required). Never invents counts. */
 export function normalizeUsage(u) {
@@ -281,6 +297,7 @@ function openStore(dataDir) {
   ensureSessionColumn(db, 'project_id', "TEXT NOT NULL DEFAULT ''")
   ensureSessionColumn(db, 'agent_id', "TEXT NOT NULL DEFAULT ''")
   ensureSessionColumn(db, 'session_role', "TEXT NOT NULL DEFAULT ''")
+  ensureSessionColumn(db, 'pending_acp_stop', 'TEXT')
   return db
 }
 
@@ -338,8 +355,13 @@ export function createSessionRuntime({
     log?.info?.(`[session-runtime] startup reconciliation: interrupted=${bootInterrupted} abandoned=${bootAbandoned}`)
   }
   const listeners = new Map() // sessionId -> Set<fn>
+  let shuttingDown = false
   const active = new Map() // sessionId -> { runId, startedAt, lastActivityAt, openTools, cancelled, adapter }
-  const hydratedSessions = new Set() // sessionIds whose live adapter session has been created in this process
+  // A session/new response transfers ownership even if this turn never sends its first prompt.
+  const ownedSessions = new Map() // sessionId -> adapter responsible for discard
+  const restoredStops = new Map(db.prepare('SELECT id, pending_acp_stop FROM sessions WHERE pending_acp_stop IS NOT NULL')
+    .all().map(row => [row.id, { acpId: row.pending_acp_stop, confirmed: Promise.withResolvers() }]))
+  const hydratedSessions = new Set() // role, memory and history injected
   const toolsByRun = new Map() // runId -> [{ id, name, input, result, error }]
   const toolStatus = new WeakMap() // tool entry -> 'running' | 'done' | 'failed' (live snapshot only, never persisted)
   const assistantByRun = new Map() // runId -> string[]
@@ -573,9 +595,12 @@ export function createSessionRuntime({
   }
 
   async function ensureAdapterSession(row, target, cfgForRun = null) {
+    if (restoredStops.has(row.id) && !(await waitForStop(row.id))) throw new Error('上一回合尚未确认停止')
     const mcpServers = mcpServersFor(row.id, cfgForRun)
     const sessionRole = String(row?.session_role || '').trim() || 'chief'
     const created = await target.createSession({ sessionId: row.id, cwd: row.cwd, mcpServers, sessionRole, modelConfig: cfgForRun })
+    if (shuttingDown) discardAdapterSession(target, row.id)
+    else ownedSessions.set(row.id, target)
     return { row, created: created && typeof created === 'object' ? created : null }
   }
 
@@ -584,7 +609,10 @@ export function createSessionRuntime({
     if (!run || run.status !== RUN_STATUS.queued) return
     const sessionId = run.session_id
     const startedAt = now()
-    const state = { runId: run.id, startedAt, lastActivityAt: startedAt, openTools: 0, cancelled: false, adapter: null }
+    const state = {
+      runId: run.id, startedAt, lastActivityAt: startedAt, openTools: 0, cancelled: false, adapter: null,
+      interrupt: Promise.withResolvers(), finished: Promise.withResolvers(),
+    }
     active.set(sessionId, state)
     setRunStatus(run.id, RUN_STATUS.running, { startedAt })
     toolsByRun.set(run.id, [])
@@ -694,9 +722,9 @@ export function createSessionRuntime({
         ? runModelConfigs.get(run.id)
         : safeParseModelConfig(row.model_config_json)
       runModelConfigs.delete(run.id)
-      const { created } = await ensureAdapterSession(row, target, cfgForRun)
-      if (state.removed) throw new Error('session removed during initialization')
-      hydratedSessions.add(sessionId)
+      const hadContext = hasLiveSession(sessionId)
+      const { created } = await Promise.race([ensureAdapterSession(row, target, cfgForRun), state.interrupt.promise])
+      if (state.cancelled || state.removed || shuttingDown) throw new Error('session closed during initialization')
       const sessionMeta = typeof target.getSessionModel === 'function' ? target.getSessionModel(sessionId) : null
       const sessionModels = Array.isArray(sessionMeta?.models) && sessionMeta.models.length
         ? sessionMeta.models
@@ -709,8 +737,8 @@ export function createSessionRuntime({
         ?? null
       if (cfgForRun) {
         const prevSessionMs = getSessionModelState(sessionId)
-        const modelRes = await applyModelConfig(target, sessionId, cfgForRun)
-        if (state.removed) throw new Error('session removed during model selection')
+        const modelRes = await Promise.race([applyModelConfig(target, sessionId, cfgForRun), state.interrupt.promise])
+        if (state.cancelled || state.removed || shuttingDown) throw new Error('session closed during model selection')
         const resolvedWindow = parseContextWindow(modelRes.contextWindow)
           ?? (modelRes.actualModelId ? resolveModelContextWindow(modelWindows, modelRes.actualModelId) : undefined)
           ?? (!modelRes.unsupported && !modelRes.rejected ? createdContextWindow : null)
@@ -776,10 +804,19 @@ export function createSessionRuntime({
       if (state.cancelled) {
         outcome = RUN_STATUS.stopped
       } else {
-        const result = await target.prompt(sessionId, text)
+        hydratedSessions.add(sessionId)
+        state.prompt = target.prompt(sessionId, text)
+        const result = await Promise.race([state.prompt, state.interrupt.promise])
         usage = normalizeUsage(result?.usage) || streamedUsage
-        if (state.cancelled) outcome = RUN_STATUS.stopped
-        else if (result?.stopReason === 'cancelled') outcome = RUN_STATUS.stopped
+        const reason = result?.stopReason
+        const failure = acpStopFailure(reason)
+        if (state.cancelled || reason === 'cancelled') outcome = RUN_STATUS.stopped
+        else if (failure) {
+          if (reason === 'refusal' && !hadContext) hydratedSessions.delete(sessionId)
+          outcome = RUN_STATUS.failed
+          errorText = failure.message
+          failureInfo = failure
+        }
       }
     } catch (err) {
       outcome = state.cancelled ? RUN_STATUS.stopped : RUN_STATUS.failed
@@ -792,6 +829,7 @@ export function createSessionRuntime({
       runModelConfigs.delete(run.id)
       try { off?.() } catch {}
       active.delete(sessionId)
+      state.finished.resolve()
       if (state.removed) discardAdapterSession(state.adapter, sessionId)
     }
     if (!usage && streamedUsage) usage = streamedUsage
@@ -867,9 +905,10 @@ export function createSessionRuntime({
     } else if (outcome === RUN_STATUS.stopped) {
       emitStopped(sessionId, run.id)
     } else {
-      const failureFields = failureInfo
-        ? { error_code: failureInfo.code, remedy: failureInfo.remedy, matched_rule_id: failureInfo.matchedRuleId }
-        : {}
+      const failureFields = {
+        error_code: failureInfo.code, remedy: failureInfo.remedy, matched_rule_id: failureInfo.matchedRuleId,
+        ...(failureInfo.stopReason ? { stop_reason: failureInfo.stopReason } : {}),
+      }
       emitConnect(sessionId, CONNECT_EVENTS.failed, { run_id: run.id, error: errorText, ...failureFields })
       emitPlugin(PLUGIN_EVENTS.failed, { session_id: sessionId, run_id: run.id, error: errorText, ...failureFields })
     }
@@ -885,13 +924,14 @@ export function createSessionRuntime({
   }
 
   async function pump(sessionId) {
-    if (active.has(String(sessionId))) return
+    if (shuttingDown || active.has(String(sessionId))) return
     const next = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 1").get(String(sessionId))
     if (!next) return
     await execute(next.id)
   }
 
   function run(sessionId, input, options = {}) {
+    if (shuttingDown) throw Object.assign(new Error('runtime shutting down'), { status: 503 })
     const sid = String(sessionId)
     const row = getSessionRow(sid)
     if (!row) { const err = new Error(`session not found: ${sid}`); err.status = 404; throw err }
@@ -923,10 +963,7 @@ export function createSessionRuntime({
     return { status: busy ? 'queued' : 'accepted', session_id: sid, run_id: runId, ...(busy ? { queue_id: runId } : {}) }
   }
 
-  async function stop(sessionId) {
-    const sid = String(sessionId)
-    const state = active.get(sid)
-    if (state) state.cancelled = true
+  function stopQueued(sid) {
     // G5: every queued run ends here with exactly one terminal event (it never reaches execute(), so this is
     // its only one). Done synchronously before awaiting the cancel, so pump() cannot pick one up in between.
     const queued = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC").all(sid)
@@ -935,20 +972,116 @@ export function createSessionRuntime({
       setRunStatus(r.id, RUN_STATUS.stopped, { endedAt: now() })
       emitStopped(sid, r.id)
     }
-    if (state) {
-      const target = state.adapter || resolveAdapter(getSessionRow(sid)?.agent)
+    return queued.length
+  }
+
+  async function stop(sessionId) {
+    const sid = String(sessionId)
+    const state = active.get(sid)
+    if (state) state.cancelled = true
+    const queued = stopQueued(sid)
+    const pending = pendingCancellation(sid)
+    if (state || pending) {
+      const target = state?.adapter || ownedSessions.get(sid) || resolveAdapter(getSessionRow(sid)?.agent)
       if (target) {
         try {
-          await target.cancel(sid)
+          if (restoredStops.has(sid)) await waitForStop(sid)
+          else await target.cancel(sid)
         } catch (err) {
-          state.cancelled = false
+          if (state) state.cancelled = false
           const message = String(err?.message || err)
           log.warn?.('[runtime] cancel failed', { error: message })
           return { ok: false, error: message, stopped: false }
         }
       }
     }
-    return { ok: true, stopped: Boolean(state) || queued.length > 0 }
+    return { ok: true, stopped: Boolean(state || pending) || queued > 0 }
+  }
+
+  // stop() acknowledges sending the cancellation. Card owners also wait for the
+  // adapter's bounded wire cleanup and for the local run to leave the active map.
+  async function waitForStop(sessionId) {
+    const sid = String(sessionId)
+    const state = active.get(sid)
+    const target = state?.adapter || ownedSessions.get(sid) || resolveAdapter(getSessionRow(sid)?.agent)
+    const previous = restoredStops.get(sid)
+    if (previous) {
+      const row = getSessionRow(sid)
+      if (!row || !target?.confirmGatewayStop) return false
+      const confirmed = await target.confirmGatewayStop({
+        sessionId: sid, acpSessionId: previous.acpId, cwd: row.cwd,
+        mcpServers: mcpServersFor(sid, safeParseModelConfig(row.model_config_json)),
+      })
+      if (!confirmed || shuttingDown) return false
+      db.prepare('UPDATE sessions SET pending_acp_stop = NULL WHERE id = ? AND pending_acp_stop = ?').run(sid, previous.acpId)
+      restoredStops.delete(sid)
+      previous.confirmed.resolve()
+      return true
+    }
+    // Older non-ACP adapters have no cancellation deadline. Keep their existing watchdog fallback.
+    if (!target?.waitForCancellation && !target?.manifest?.timeouts?.cancelMs) return null
+    if (await target?.waitForCancellation?.(sid) === 'abandoned') return false
+    if (!state || active.get(sid) !== state) return true
+    const graceMs = target?.manifest?.timeouts?.cancelMs ?? DEFAULT_TIMEOUTS.cancelMs
+    let timer
+    try {
+      await Promise.race([state.finished.promise, new Promise(resolve => { timer = setTimeout(resolve, graceMs) })])
+      return active.get(sid) !== state
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  // A local stopped event can precede the engine's acknowledgement by an arbitrary amount.
+  function pendingCancellation(sessionId) {
+    const sid = String(sessionId || '')
+    return restoredStops.get(sid)?.confirmed.promise || ownedSessions.get(sid)?.pendingCancellation?.(sid) || null
+  }
+
+  // ACP also owns prompts outside run() (manual compaction, model selection and probes).
+  // Cancel those together per adapter. Other adapters only expose per-session cancellation.
+  async function shutdown() {
+    shuttingDown = true
+    const targets = new Set(adapters instanceof Map ? adapters.values() : Object.values(adapters || {}))
+    if (adapter) targets.add(adapter)
+    const waits = []
+    for (const [sid, state] of active) {
+      state.cancelled = true
+      const target = state.adapter
+      if (target?.cancelActivePrompts) targets.add(target)
+      else if (target) waits.push(cancelRun(target, sid, state.prompt))
+    }
+    for (const target of targets) {
+      if (target?.cancelActivePrompts) waits.push(target.cancelActivePrompts())
+    }
+    for (const row of db.prepare("SELECT DISTINCT session_id FROM runs WHERE status = 'queued'").all()) {
+      stopQueued(row.session_id)
+    }
+    await Promise.allSettled(waits)
+    // Persist only the gateway identity. A new kernel issues its own MCP endpoint.
+    for (const target of targets) {
+      for (const { kernelId, acpId } of target?.unconfirmedGatewayStops?.() || []) {
+        db.prepare('UPDATE sessions SET pending_acp_stop = ? WHERE id = ?').run(acpId, kernelId)
+      }
+    }
+    // Opening a session or selecting a model may never complete. Unblock execute()
+    // itself so the database, terminal event and HTTP waiter share one settlement.
+    const remaining = [...active.values()]
+    for (const state of remaining) state.interrupt.resolve({})
+    await Promise.all(remaining.map(state => state.finished.promise))
+  }
+
+  async function cancelRun(target, sid, prompt) {
+    let timer
+    const graceMs = target.manifest?.timeouts?.cancelMs ?? DEFAULT_TIMEOUTS.cancelMs
+    try {
+      await Promise.race([
+        Promise.allSettled([target.cancel(sid), prompt]),
+        new Promise(resolve => { timer = setTimeout(resolve, graceMs) }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   function connect(sessionId, listener) {
@@ -984,6 +1117,7 @@ export function createSessionRuntime({
   }
 
   function discardAdapterSession(target, sid) {
+    ownedSessions.delete(sid)
     try {
       Promise.resolve(target?.discardSession?.(sid)).catch(err => log.warn?.('[runtime] discard failed', { sid, error: String(err) }))
     } catch (err) {
@@ -993,14 +1127,15 @@ export function createSessionRuntime({
 
   function remove(sessionId) {
     const sid = String(sessionId)
+    if (restoredStops.has(sid)) throw new Error('上一回合尚未确认停止，已保留会话')
     const state = active.get(sid)
     if (state) {
       state.cancelled = true
       state.removed = true
       // Wait for a racing session/new or a pending cancel to unwind before discarding.
       try { Promise.resolve(state.adapter?.cancel?.(sid)).catch(() => {}) } catch {}
-    } else if (hydratedSessions.has(sid)) {
-      discardAdapterSession(resolveAdapter(getSessionRow(sid)?.agent), sid)
+    } else if (ownedSessions.has(sid)) {
+      discardAdapterSession(ownedSessions.get(sid), sid)
     }
     const existingRuns = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status IN ('running','queued')").all(sid)
     for (const r of existingRuns) {
@@ -1057,13 +1192,13 @@ export function createSessionRuntime({
 
   return {
     db,
-    createSession, listSessions, getSession, liveSnapshot, messages, run, stop, connect,
+    createSession, listSessions, getSession, liveSnapshot, messages, run, stop, waitForStop, pendingCancellation, connect,
     remove, rename, archive, setWorkspace, setCategory,
     setSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
     setColdPromptProvider(fn) { coldPromptProvider = fn },
     isRunning: sessionId => active.has(String(sessionId)),
     reconciledOnBoot,
-    pump,
+    pump, shutdown,
     close() {
       for (const runId of waiters.keys()) settleWaiter(runId)
       try { db.close() } catch {}

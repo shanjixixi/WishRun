@@ -60,7 +60,7 @@ function probeAuthAfterStreamError() {
     .catch(() => {})
 }
 
-async function authFetch(path, { method = 'GET', body, signal } = {}) {
+async function authFetch(path, { method = 'GET', body, signal, withSettingsVersion = false } = {}) {
   const res = await fetch(path, {
     method,
     signal,
@@ -77,11 +77,19 @@ async function authFetch(path, { method = 'GET', body, signal } = {}) {
     err.retryAfterSec = data.retryAfterSec || 0
     throw err
   }
+  if (withSettingsVersion) {
+    const raw = res.headers.get('X-Settings-Updated-At')
+    const revision = raw && /^[1-9]\d*$/.test(raw) ? Number(raw) : null
+    data.settingsUpdatedAt = Number.isSafeInteger(revision) ? revision : null
+  }
   return data
 }
 
 /** `{enabled, authenticated, username, expiresAt, sessionDays, hasPassword}` — never a hash or secret. */
 export const fetchAuthState = () => authFetch('/api/auth/state')
+export const fetchUpdateCheck = (force, signal) => authFetch(force ? '/api/update-check/refresh' : '/api/update-check', {
+  method: force ? 'POST' : 'GET', signal, withSettingsVersion: true,
+})
 export const login = async (username, password) => {
   authMutationSeq += 1
   const res = await authFetch('/api/login', { method: 'POST', body: { username, password } })

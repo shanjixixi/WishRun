@@ -72,9 +72,15 @@ interface HarnessAdapter {
   进程死时该会话若有回合在跑，恢复前先发 `session/cancel`，遇到 `busy` 按 1 秒间隔最多重试 5 次（Hermes 网关会让旧回合活过
   `hermes acp` 进程，实测见 `evidence/k6/20261209-k6-1-g13/`）。都不支持或都失败才 `session/new`。恢复结果发一条 `status`。
   启动或 `initialize` 失败时同样丢弃该进程，下一次重试。
-- **权限（G14）**：`allow` 选 `allow_once`（其次 `allow_always`），`reject` 选 `reject_once`（其次 `reject_always`）；
-  对应一侧没有选项就答 `cancelled`，不跨到另一侧。每次决定记一条 `info` 日志，并对该会话发
+- 处理**权限请求（G14）** 时，适配器按 ACP 会话和 `toolCallId` 保存 `tool_call` 的权限判定字段，依次合并
+  `tool_call_update` 和 `session/request_permission.toolCall`，省略的字段沿用前值。调用完成、失败或回合结束后清理，
+  丢弃会话或重启进程时也不保留。无法关联到当前会话的请求答 `cancelled`。
+  `builder` 和 `reviewer` 禁止派生子 Agent。`reviewer` 还拒绝文件修改、命中写命令规则的操作、缺失或无法识别的
+  `kind`（含 `other`）以及没有明确命令的 `execute`。工具标题和选项名称不能作为自动放行的依据。
+  按选项的 `kind` 匹配策略，`allow` 优先选 `allow_once`（其次 `allow_always`），`reject` 优先选 `reject_once`（其次 `reject_always`）。
+  对应一侧没有选项就答 `cancelled`，不跨到另一侧。会话内的决定记一条 `info` 日志，并对该会话发
   `status{phase:'working', message:'permission allowed|rejected|cancelled …: <工具标题>'}`（connect 流上是 `status.update`）。
+  **只有 agent 主动发起 `session/request_permission` 时，这层护栏才生效。** agent 在自身模式下直接执行的写操作不会经过这里。
 
 - **权限的第二条控制面（mode）**：manifest 的 `mode` 非空时，每次 new/resume/load 之后发 `session/set_mode`。agent 在
   `modes.availableModes` 里没给这个 id 就不发，记警告并发 `status`；`set_mode` 报错同样只记警告，不影响开会话。

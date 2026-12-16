@@ -217,8 +217,7 @@ test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP c
   }
 
   // ACP adapter cancel grace unblocks wedged session/prompt when agent ignores session/cancel.
-  let notifySent = false
-  let disposed = false
+  const shutdown = []
   const fakeManifest = {
     id: 'fake-acp',
     name: 'Fake ACP',
@@ -238,17 +237,20 @@ test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP c
         if (method === 'session/prompt') return new Promise(() => {}) // hangs forever ignoring cancel
         return Promise.resolve({})
       },
-      notify(method) { if (method === 'session/cancel') notifySent = true },
-      async dispose() { disposed = true },
+      notify(method, params) { shutdown.push([method, params.sessionId]) },
+      async dispose() { shutdown.push(['dispose']) },
     }),
   })
   await adapter.createSession({ sessionId: 'k-1', cwd: tmpdir(), mcpServers: [] })
   const promptPromise = adapter.prompt('k-1', 'hello')
   await new Promise(r => setTimeout(r, 10))
   await adapter.cancel('k-1', { graceMs: 60 })
-  assert.equal(notifySent, true)
   await assert.rejects(() => promptPromise, /ACP cancel grace expired/)
-  assert.equal(disposed, true, 'wedged idle ACP process is recycled after unresponsive cancel')
+  assert.deepEqual(shutdown, [['session/cancel', 'acp-1']], 'first grace only releases the prompt')
+  await new Promise(r => setTimeout(r, 100))
+  assert.deepEqual(shutdown, [['session/cancel', 'acp-1'], ['session/cancel', 'acp-1'], ['dispose']],
+    'a second silent grace with no other runs retries cancel before recycling the wedged process')
+  await adapter.dispose()
 })
 
 test('#4 + #6 + #7 + #8: budgets, quota classifier, self-healing, reviewModelState, reasoning stream/snapshot', async () => {
@@ -495,7 +497,14 @@ test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, e
     assert.equal(engine.db.getTodo(revCard.id).review.verdict, 'APPROVED')
 
     // mergeBuild auto-cleans worktree & branch while keeping mergeCommitSha & diffs!
+    // #120: a pre-upgrade question must not follow a reviewed card through merge.
+    engine.db.db.prepare('UPDATE todos SET question_json = ? WHERE id = ?').run(JSON.stringify({ answeredAt: 0 }), revCard.id)
     const merged = await engine.orchestrator.mergeBuild({ todoId: revCard.id })
+    assert.equal(merged.todo.phase, 'done')
+    assert.equal(merged.todo.question, null)
+    assert.equal(engine.db.db.prepare('SELECT question_json FROM todos WHERE id = ?').get(revCard.id).question_json, null)
+    const snapshot = await engine.dispatchRpc('get-state', {})
+    assert.equal(snapshot.todos.find(card => card.id === revCard.id).hasQuestion, false)
     assert.equal(merged.ok, true)
     assert.equal(merged.merge.worktreeRemoved, true)
     assert.equal(merged.merge.branchDeleted, true)

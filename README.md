@@ -94,6 +94,8 @@ npm start
 
 浏览器打开 `http://127.0.0.1:47100`。启动时会按需构建 `web/dist/`。
 
+WishRun 启动后会自动检查 GitHub Releases，之后每 24 小时检查一次。有新版本时，点击侧栏提示即可打开 Release 页。在「设置 → 常规 → 版本更新」可立即检查或关闭检查。WishRun 只缓存检查结果，不会自动下载更新或改写源码。如需更新，请在源码目录执行 `git pull` 后重启 WishRun。
+
 只想体验界面时，安装前端依赖后直接用临时目录启动，避免改动已有任务和话题。
 
 ```bash
@@ -182,6 +184,7 @@ node main.mjs --no-engine --rpc get-diagnostics
 | `--rpc <name> [--input '<json>']` | 无 | 执行[启动恢复](#初始化与诊断)后调用一次工作台 RPC，输出 JSON 后退出，不监听 MCP 桥 |
 | `--init [--json]` | 关 | 幂等初始化目录 |
 | `--doctor [--json]` | 关 | 只读自检，检查 Node.js、构建产物、数据目录、注册表和 CLI |
+| `--check-update [--json]` | 关 | 单次检查正式版，遵循设置开关，不构建前端或启动服务。检查失败退出码为 1 |
 | `--set-password [--username <名>] [--enable-auth]` | 关 | 设置密码并使旧会话失效。只从标准输入或 `IC_PASSWORD` 读取密码，在终端中输入两次且不回显，命令行传密码会以退出码 2 拒绝 |
 | `--disable-auth` | 关 | 忘记密码时可在本机关闭登录，保留用户名和密码哈希 |
 | `--trust-proxy` / `INFINITE_CODE_TRUST_PROXY=1` | 关 | 信任代理的 `X-Forwarded-Proto` 和 `X-Forwarded-For`，仅在可信代理后开启 |

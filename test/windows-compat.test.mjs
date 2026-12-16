@@ -239,6 +239,7 @@ test('ACP, stream-json and discovery launch the simulator from a directory with 
     assert.equal((await client.initialize()).agentInfo.name, 'fake-acp')
   } finally { await client.dispose() }
   const catalog = await probeHarnessCatalog({ id: 'demo-acp', launch: acp }, {
+    manual: true,
     env: { ...env, FAKE_ACP_MODELS: JSON.stringify({ currentModelId: 'demo', availableModels: [{ modelId: 'demo' }] }) },
     cwd: dir, home: dir, timeoutMs: 5000,
   })

@@ -2,6 +2,8 @@
 //
 // Env:
 //   FAKE_ACP_LOG          append every frame received from the client (one JSON line each)
+//   FAKE_ACP_CANCEL_DELAY_MS  delay the original prompt's cancelled response, as with a remote gateway
+//   FAKE_ACP_IGNORE_CANCEL  owner = ignore in the prompt's process, always = gateway stays busy across restarts
 //   FAKE_ACP_CAPS         JSON agentCapabilities for initialize (default: resume supported, no load, no http MCP)
 //   FAKE_ACP_RESUME_FAIL  "1" → session/resume answers with an error
 //   FAKE_ACP_LIST         "1" → on session/new, POST tools/list to every HTTP mcpServers entry before answering
@@ -166,9 +168,19 @@ rl.on('line', line => {
       if (process.env.FAKE_ACP_HANG_LOAD === '1' || (process.env.FAKE_ACP_HANG_LOAD_FILE && existsSync(process.env.FAKE_ACP_HANG_LOAD_FILE))) return
       return reply({})
     case 'session/cancel': {
+      const ignore = process.env.FAKE_ACP_IGNORE_CANCEL
+      if (ignore === 'always' || (ignore === 'owner' && held.has(f.params.sessionId))) return
       if (isBusy(f.params.sessionId)) setTimeout(() => rmSync(busyFile, { force: true }), 300) // settles a moment later
       const id = held.get(f.params.sessionId)
-      if (id !== undefined) { held.delete(f.params.sessionId); send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }) }
+      if (id !== undefined) {
+        held.delete(f.params.sessionId)
+        const delay = Number(process.env.FAKE_ACP_CANCEL_DELAY_MS)
+        const answer = () => send({ jsonrpc: '2.0', id, result: {
+          stopReason: 'cancelled', ...(delay > 0 ? { usage: { inputTokens: 11, outputTokens: 3 } } : {}),
+        } })
+        if (delay > 0) setTimeout(() => { if (!rl.closed) answer() }, delay)
+        else answer()
+      }
       return
     }
     case 'session/prompt': {

@@ -336,6 +336,13 @@ code, pre, .ic-mono {
   flex: none;
 }
 
+.ic-sb-update {
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
 .ic-sb-row:hover {
   background: var(--surface-control-hover);
   color: var(--text-primary);
@@ -6470,7 +6477,7 @@ code, pre, .ic-mono {
     left: 0;
     top: 0;
     bottom: 0;
-    width: min(300px, calc(100vw - 40px));
+    width: min(320px, 86vw);
     min-width: 0;
     transform: translateX(-100%);
     transition: transform var(--motion-normal) var(--ease-standard);
@@ -6486,10 +6493,66 @@ code, pre, .ic-mono {
   .ic-sidebar .ic-sb-scroll {
     --sidebar-pad-left: 8px;
     width: 100%;
+    padding-block: 4px;
+    gap: 4px;
+    overflow-y: auto;
   }
 
   .ic-sb-head {
     padding-right: var(--space-2);
+  }
+
+  .ic-sb-top {
+    padding: 0 8px 4px;
+  }
+
+  .ic-sb-section--projects {
+    /* In landscape, leave room for the toggle and at least one project when open. */
+    flex-shrink: 0;
+    max-height: max(90px, 44%);
+    padding-bottom: 4px;
+  }
+
+  .ic-sb-project-toggle .ic-sb-label {
+    margin-left: auto;
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .ic-sb-project-toggle[aria-expanded="true"] svg:last-child {
+    transform: rotate(180deg);
+  }
+
+  .ic-sb-section-list[hidden],
+  .ic-sb-foot-divider {
+    display: none;
+  }
+
+  .ic-sb-foot {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 6px 8px;
+  }
+
+  .ic-sb-foot .ic-sb-row {
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 0;
+    font-size: 11px;
+  }
+
+  .ic-sb-foot .ic-sb-label {
+    max-width: 100%;
+  }
+
+  /* Keep the optional release link and Settings in the same two rows. */
+  .ic-sb-foot:has(.ic-sb-update) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .ic-sb-foot .ic-sb-update {
+    grid-column: span 2;
   }
 
   .ic-sb-extra {
@@ -8600,8 +8663,13 @@ code, pre, .ic-mono {
 /* Touch (<= 860px): scope switch, topic-row tail controls and card topic line get 40px tap boxes. */
 @media (max-width: 860px) {
   .ic-sidebar .ic-section-head.ic-topic-section-head {
-    min-height: 42px; /* 40px tap row + the head's 2px bottom padding */
-    margin-bottom: 4px;
+    min-height: 48px; /* 40px archive button, chip border and padding, head padding */
+  }
+
+  .ic-topic-section-head > :first-child {
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .ic-topic-scope-btn {
@@ -13423,6 +13491,10 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
 }
 
 @media (max-width: 860px) {
+  html:lang(en) .ic-sidebar .ic-section-head.ic-topic-section-head {
+    flex-wrap: nowrap;
+  }
+
   .ic-topbar-right .ic-btn.icon,
   .ic-topbar-right .ic-search-pill {
     width: 40px;

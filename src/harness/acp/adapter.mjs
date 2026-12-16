@@ -18,12 +18,13 @@ import { mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
-import { effortFailure, formatEffortLabel, modelEfforts } from '../../shared/reasoning-effort.mjs'
+import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
 import { detectSpecFor, resolveNativeBinary, windowsLaunchCommand } from '../detect-specs.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions } from '../status.mjs'
 import { acpBaseModels, dshAccountDefault, splitAcpVariant } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
+import { releaseSession } from './session-cleanup.mjs'
 
 export const PERMISSION_POLICIES = Object.freeze(['allow', 'reject'])
 export const MCP_TRANSPORTS = Object.freeze(['http', 'stdio'])
@@ -32,6 +33,7 @@ export const MCP_TRANSPORTS = Object.freeze(['http', 'stdio'])
 //   • sessionNewMs   (120 s): session/new connects MCP servers before answering (unchanged K4 default)
 //   • loadMs         (300 s): session/load & session/resume replay full history as notifications before answering
 //   • compactMs      (300 s): /compact or /compress runs a full-context model summarization turn
+//   • cancelMs         (3 s): wait for the prompt result after session/cancel
 //   • exitGraceMs     (10 s): grace after closing stdin for the agent to flush session writes and exit on its own
 //   • mcpListedMs     (10 s): grace for tools/list after session/new returns (claude-agent-acp lists ~28 ms after;
 //                             evidence/k6/20261209-probe/claude-acp: frames 12.163Z vs mcp-requests 12.191Z)
@@ -41,6 +43,7 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   sessionNewMs: 120000,
   loadMs: 300000,
   compactMs: 300000,
+  cancelMs: 3000,
   exitGraceMs: 10000,
   mcpListedMs: 10000,
   reattachRetries: 5,
@@ -172,16 +175,17 @@ const REVIEWER_WRITE_KINDS = new Set(['edit', 'write', 'delete', 'move', 'patch'
 const REVIEWER_WRITE_RE = /\b(write_file|edit_file|replace_file|create_file|delete_file|apply_patch|str_replace|notebook_edit|multi_edit|patch_file)\b|\b(?:rm\s+-[a-z]*[rf]|git\s+(?:add|commit|push|reset|checkout\s+--|clean|merge|rebase|cherry-pick)|sed\s+-i|tee\s+)/i
 
 /**
- * Runtime hard-enforcement of session role boundaries:
+ * Role guards for tools the agent submits to session/request_permission:
  *  - `builder` / `reviewer`: hard-reject subagent spawning / delegation tools to prevent runaway nested agent trees.
- *  - `reviewer`: hard-reject file edits and destructive shell writes to guarantee genuine read-only review.
+ *  - `reviewer`: reject writes and calls with insufficient information for the read-only check.
  */
 export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {} } = {}) {
   const role = String(sessionRole || 'chief').trim().toLowerCase()
   const toolName = String(toolCall?.name || toolCall?.toolName || toolCall?.tool || toolCall?.rawInput?.tool || '').trim()
   const title = String(toolCall?.title || '').trim()
-  const kind = String(toolCall?.kind || '').trim().toLowerCase()
-  const cmd = String(toolCall?.rawInput?.command || toolCall?.input?.command || toolCall?.command || '').trim()
+  const kind = typeof toolCall?.kind === 'string' ? toolCall.kind.trim().toLowerCase() : ''
+  const command = toolCall?.rawInput?.command ?? toolCall?.input?.command ?? toolCall?.command
+  const cmd = typeof command === 'string' ? command.trim() : ''
   if (role === 'builder' || role === 'reviewer') {
     const checkTitleForSubagent = !FILE_OR_EXEC_KINDS.has(kind)
     if (
@@ -193,15 +197,14 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
       return { effectivePolicy: 'reject', reason: '任务卡执行/审查会话禁止再自主派生子 Agent' }
     }
   }
-  if (role === 'reviewer') {
-    if (REVIEWER_WRITE_KINDS.has(kind)) {
+  if (role === 'reviewer' && !READ_ONLY_KINDS.has(kind)) {
+    const hay = [toolName, title, cmd].filter(Boolean).join(' ')
+    if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay)) {
       return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
     }
-    if (!READ_ONLY_KINDS.has(kind)) {
-      const hay = [toolName, title, cmd].filter(Boolean).join(' ')
-      if (REVIEWER_WRITE_RE.test(hay)) {
-        return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
-      }
+    // A benign display title cannot establish the tool kind or the command to be executed.
+    if (kind !== 'execute' || !cmd) {
+      return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，无法确认工具类型或执行命令' }
     }
   }
   return { effectivePolicy: policy, reason: '' }
@@ -293,6 +296,10 @@ export function createAcpAdapter({
 
   const listeners = new Set()
   const sessions = new Map() // kernel sessionId -> { cwd, models, currentModelId, currentEffort, configOptions, availableCommands, mcpServers, acpSessionId }
+  const prompts = new Set() // In-flight wire requests, including compact and internal slash commands
+  const stops = new Set() // Cancellation deadlines are bounded. Ownership lasts until confirmed stop.
+  const epochs = new Map() // A cancel invalidates even operations still awaiting their first session lookup.
+  const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
   const byAcpId = new Map() // ACP sessionId -> kernel sessionId (updates arrive keyed by the ACP id)
   const detached = new Map() // kernel sessionId -> { acpSessionId, cwd, mcpServers, prompting } of sessions whose process died (G13)
   const muted = new Set() // ACP session ids whose history session/load is replaying; not part of any run
@@ -306,6 +313,9 @@ export function createAcpAdapter({
   let hasDshApiKey = false
   let starting = null
   let disposed = false
+  let draining = null
+  const pendingRpcs = new Set() // non-prompt requests on the current shared client
+  let activity = 0
   let generation = 0
   let opening = 0 // concurrent createSession calls in flight; guards restartClient against cutting another open
   let agentInfo = null
@@ -342,8 +352,11 @@ export function createAcpAdapter({
   // G13: the process is gone. Live ACP sessions died with it; remember their ids so the next createSession (or
   // prompt) can resume them, drop the client and clear agentInfo so detect() re-probes instead of reporting a dead
   // engine as installed.
-  function onClientExit(gen, err) {
+  function onClientExit(gen, err, restarting = false) {
+    if (!restarting) finishProcessStops(gen, 'exited')
     if (gen !== generation || !client) return
+    for (const turn of prompts) releasePrompt(turn, 'exiting')
+    pendingRpcs.clear()
     client = null
     agentInfo = null
     agentCapabilities = null
@@ -359,17 +372,16 @@ export function createAcpAdapter({
     log.warn?.(`[acp] ${m.id} process exited; ${n} session(s) detached, next call respawns`, { error: String(err?.message || err) })
   }
 
-  async function answerPermission(params) {
+  async function answerPermission(params, gen) {
     const acpSessionId = String(params?.sessionId || '')
-    const kid = acpSessionId ? byAcpId.get(acpSessionId) : null
-    const sess = kid ? sessions.get(kid) : null
-    const sessionRole = sess?.sessionRole || 'chief'
-    const title = String(params?.toolCall?.title || params?.toolCall?.kind || params?.toolCall?.toolCallId || 'tool').slice(0, 120)
-    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({
-      sessionRole,
-      policy,
-      toolCall: params?.toolCall || {},
-    })
+    const sess = sessions.get(byAcpId.get(acpSessionId))
+    if (!sess || gen !== generation || draining || [...stops].some(s => s.gen === gen && s.acpId === acpSessionId)) {
+      return { outcome: { outcome: 'cancelled' } }
+    }
+    const sessionRole = sess.sessionRole
+    const toolCall = mergePermissionToolCall(sess.toolCalls, params.toolCall || {})
+    const title = String(toolCall.title || toolCall.kind || toolCall.toolCallId || 'tool').slice(0, 120)
+    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({ sessionRole, policy, toolCall })
     const option = selectPermissionOption(params?.options, effectivePolicy)
     const decision = option
       ? `${effectivePolicy === 'allow' ? 'allowed' : 'rejected'} (${option.kind})${guardReason ? ` — ${guardReason}` : ''}`
@@ -392,13 +404,17 @@ export function createAcpAdapter({
       frameLog,
       onExit: err => onClientExit(gen, err),
       onNotification(method, params) {
-        if (method !== 'session/update') return
+        if (method !== 'session/update' || gen !== generation) return
+        activity++
         const acpSessionId = String(params.sessionId || '')
         if (!acpSessionId) return
         const update = params.update
         const kind = update?.sessionUpdate
         const kid = byAcpId.get(acpSessionId)
         const sess = kid ? sessions.get(kid) : null
+        if (sess && gen === generation && (kind === 'tool_call' || kind === 'tool_call_update')) {
+          mergePermissionToolCall(sess.toolCalls, update, kind === 'tool_call')
+        }
         const early = () => {
           if (!earlyState.has(acpSessionId)) earlyState.set(acpSessionId, { commands: new Set() })
           return earlyState.get(acpSessionId)
@@ -450,7 +466,8 @@ export function createAcpAdapter({
         for (const event of mapSessionUpdate(update)) emitFor(acpSessionId, event)
       },
       async onRequest(method, params) {
-        if (method === 'session/request_permission') return answerPermission(params)
+        if (gen === generation) activity++
+        if (method === 'session/request_permission') return answerPermission(params, gen)
         if (method === 'fs/read_text_file' || method === 'fs/write_text_file') {
           throw Object.assign(new Error('kernel does not grant fs capability'), { code: 'UNSUPPORTED' })
         }
@@ -512,7 +529,7 @@ export function createAcpAdapter({
   }
 
   async function start() {
-    if (disposed) throw new Error(`${m.id}: adapter disposed`)
+    if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
     // Process launch precedes the initialize reply. All callers need the negotiated MCP capabilities.
     if (starting) return starting
     if (client && client.running !== false) return agentInfo
@@ -538,6 +555,23 @@ export function createAcpAdapter({
   const canResume = () => m.capabilities.resumeSession && agentCapabilities?.sessionCapabilities?.resume != null
   const canLoad = () => m.capabilities.loadSession && agentCapabilities?.loadSession === true
 
+  const sessionBusy = err => /busy/i.test(`${err?.message} ${JSON.stringify(err?.data ?? '')}`)
+
+  async function restoreRpc(method, params, retryBusy, deadline = Infinity) {
+    const owner = client
+    for (let attempt = 0; ; attempt++) {
+      const remaining = deadline - Date.now()
+      if (owner !== client) throw new Error('ACP client changed during session restore')
+      if (remaining <= 0) throw new Error('Gateway stop confirmation deadline elapsed')
+      try {
+        return await requestRpc(method, params, { timeoutMs: Math.min(m.timeouts.loadMs, remaining) })
+      } catch (err) {
+        if (!retryBusy || attempt >= m.timeouts.reattachRetries || !sessionBusy(err)) throw err
+        await sleep(Math.min(m.timeouts.reattachRetryMs, Math.max(0, deadline - Date.now())))
+      }
+    }
+  }
+
   // G13: bring back a session whose process died: resume first, then load; any history either replays is muted. Both re-send mcpServers (docs/02 §1). null → caller opens a new session.
   async function reattach(kernelId, prev, sessionCwd, mcpServers) {
     // A turn that was running when the process died may live on in the agent's backend (Hermes: the host gateway
@@ -556,21 +590,17 @@ export function createAcpAdapter({
       muted.add(prev.acpSessionId)
       try {
         const params = { sessionId: prev.acpSessionId, cwd: sessionCwd, mcpServers }
-        let result
-        for (let attempt = 0; ; attempt++) {
-          // session/load and session/resume replay the entire conversation as notifications before answering.
-          try { result = await client.request(method, params, { timeoutMs: m.timeouts.loadMs }); break } catch (err) {
-            // Only an orphaned turn still winding down is worth waiting for; bounded to timeouts.reattachRetries × reattachRetryMs.
-            if (!prev.prompting || attempt >= m.timeouts.reattachRetries || !/busy/i.test(`${err?.message} ${JSON.stringify(err?.data ?? '')}`)) throw err
-            await sleep(m.timeouts.reattachRetryMs)
-          }
-        }
+        const result = await restoreRpc(method, params, prev.prompting)
         log.info?.(`[acp] ${m.id}: ${method} restored session ${kernelId} after process restart`)
         return { method, result: result || {} }
       } catch (err) {
         if (err?.code === 'ACP_TIMEOUT') {
           log.error?.(`[acp] ${m.id}: ${method} timed out after ${m.timeouts.loadMs} ms for ${kernelId}`, { error: String(err?.message || err) })
           await cleanupTimedOutClient(`${method} timed out`, prev.acpSessionId, { duringOpen: true })
+          detached.set(kernelId, prev)
+          throw err
+        }
+        if (gateway && prev.prompting && sessionBusy(err)) {
           detached.set(kernelId, prev)
           throw err
         }
@@ -593,26 +623,50 @@ export function createAcpAdapter({
     }
   }
 
+  // Prompts have their own cancellation lifecycle. Track every other RPC until its
+  // reply, including model/mode changes which do not mark a session as prompting.
+  async function requestRpc(method, params, options) {
+    if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
+    const rpc = client.request(method, params, options)
+    pendingRpcs.add(rpc)
+    try {
+      const result = await rpc
+      if (pendingRpcs.has(rpc)) activity++
+      return result
+    } catch (err) {
+      // JSON-RPC errors are engine replies too. Local timeouts, write failures and exits are not.
+      if (pendingRpcs.has(rpc) && Number.isInteger(err?.code)) activity++
+      throw err
+    } finally {
+      pendingRpcs.delete(rpc)
+      observeIdleStops()
+    }
+  }
+
+  function clientBusy({ duringOpen = false, exceptTurn = null } = {}) {
+    return opening > (duringOpen ? 1 : 0) || pendingRpcs.size > 0
+      || [...prompts].some(turn => turn !== exceptTurn)
+  }
+
   // Replace the process: every live session is detached (resumed on its next call), the exit of the old process
   // is ignored (generation moves on). Waits up to manifest `exitGraceMs` for clean self-exit before SIGTERM/SIGKILL.
   async function restartClient(reason) {
     const c = client
     if (!c) return
-    onClientExit(generation, new Error(reason))
+    notifyActiveCancellations()
+    const gen = generation
+    onClientExit(gen, new Error(reason), true)
     generation++
-    try { await c.dispose({ timeoutMs: m.timeouts.exitGraceMs }) } catch {}
+    let exited = false
+    try { exited = (await c.dispose({ timeoutMs: m.timeouts.exitGraceMs })) !== false } catch {}
+    finishProcessStops(gen, exited ? 'exited' : 'abandoned')
   }
 
   // Never leak a wedged agent process after ACP_TIMEOUT: if another session is prompting on this shared process,
   // cancel only the timed-out ACP session; otherwise dispose the wedged process using `exitGraceMs`.
   async function cleanupTimedOutClient(reason, acpSessionId = null, { duringOpen = false } = {}) {
-    // Also protect session/new and resume calls not yet visible in the sessions map.
-    const busyElsewhere = opening > (duringOpen ? 1 : 0)
-      || [...sessions.values()].some(e => e.prompting > 0 && e.acpSessionId !== acpSessionId)
-    if (busyElsewhere) {
-      if (acpSessionId) abandonAcpSession(acpSessionId)
-      return
-    }
+    if (acpSessionId) abandonAcpSession(acpSessionId)
+    if (clientBusy({ duringOpen }) || draining) return
     await restartClient(reason)
   }
 
@@ -620,7 +674,7 @@ export function createAcpAdapter({
     const since = Date.now()
     let result
     try {
-      result = await client.request('session/new', { cwd: workdir, mcpServers: servers }, { timeoutMs: m.timeouts.sessionNewMs })
+      result = await requestRpc('session/new', { cwd: workdir, mcpServers: servers }, { timeoutMs: m.timeouts.sessionNewMs })
     } catch (err) {
       failHealth(err, 'session/new')
       if (err?.code === 'ACP_TIMEOUT') {
@@ -646,7 +700,7 @@ export function createAcpAdapter({
       return
     }
     try {
-      await client.request('session/set_mode', { sessionId: acpSessionId, modeId }, { timeoutMs: m.timeouts.sessionNewMs })
+      await requestRpc('session/set_mode', { sessionId: acpSessionId, modeId }, { timeoutMs: m.timeouts.sessionNewMs })
       log.info?.(`[acp] ${m.id}: session mode set to ${modeId}`, { sessionId: acpSessionId })
       notes.push(`mode set: ${modeId}`)
     } catch (err) {
@@ -663,9 +717,29 @@ export function createAcpAdapter({
     }
   }
 
+  // A normal cancel keeps the session reusable. Only retire irrevocably discarded IDs.
+  async function retireAcpSession(id, probe = false, cancelled = false) {
+    if (!id || !client || byAcpId.has(id)) return
+    const owner = client
+    if (!cancelled) abandonAcpSession(id)
+    await releaseSession((method, params, options) => {
+      if (client !== owner || byAcpId.has(id)) throw new Error('ACP session owner changed')
+      return requestRpc(method, params, options)
+    }, agentCapabilities?.sessionCapabilities, id, { probe, log })
+  }
+
+  function notifyActiveCancellations() {
+    const ids = new Set([...prompts].map(turn => turn.entry.acpSessionId))
+    for (const s of stops) if (s.gen === generation || s.exited) ids.add(s.acpId)
+    for (const id of ids) abandonAcpSession(id)
+  }
+
   async function createSession({ sessionId, cwd: sessionCwd, mcpServers = [], sessionRole = '', modelConfig = null }) {
-    await start()
     const kernelId = String(sessionId)
+    // A locally abandoned turn can still be running at the gateway. Keep the same
+    // kernel session serial through the observation window, without blocking others.
+    if (stops.size && await waitForCancellation(kernelId) === 'abandoned') throw new Error('上一回合尚未确认停止')
+    await start()
     const existing = sessions.get(kernelId)
     // K4 shape kept as-is (G9 freezes the code as it is): a reused session answers with the kernel id, a new one
     // with the ACP id. The runtime does not read either.
@@ -690,13 +764,16 @@ export function createAcpAdapter({
         detached.delete(kernelId)
         const back = await reattach(kernelId, prev, workdir, servers)
         if (back) opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
+        else await retireAcpSession(prev.acpSessionId)
       }
       if (!opened) opened = await newSession(workdir, servers)
       // Tool-list self-check. session/new must be followed by a fresh tools/list; after resume/load an earlier
       // listing counts, because Hermes' gateway keeps the session's MCP client across `hermes acp` restarts and
       // does not list again, yet the tools work (measured: resume → no tools/list, then tools/call succeeds).
       if (mcpListed && m.mcp.verifyListed && servers.length && !(await waitListed(kernelId, opened.how === 'new' ? opened.since : 0))) {
-        const busy = opening > 1 || [...sessions.values()].some(e => e.prompting > 0)
+        // Closing a new attempt can yield to another run. Check shared-client activity afterwards.
+        if (opened.how === 'new') await retireAcpSession(opened.acpSessionId)
+        const busy = clientBusy({ duringOpen: true })
         log.warn?.(`[acp] ${m.id}: agent listed no MCP tools for session ${kernelId} within ${m.timeouts.mcpListedMs} ms after ${opened.how}; ${busy ? 'other runs active, retrying in the same process' : 'restarting the agent'} and opening it again`)
         const failNotListed = () => {
           log.error?.(`[acp] ${m.id}: agent still listed no MCP tools for session ${kernelId}; refusing to run it without tools`)
@@ -708,20 +785,18 @@ export function createAcpAdapter({
           let restored = false
           if (prev) {
             const back = await reattach(kernelId, { ...prev, prompting: false }, workdir, servers)
-            if (back) {
-              if (await waitListed(kernelId, 0)) {
-                opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
-                notes.push('MCP tools were not listed; agent restarted and session restored')
-                restored = true
-              } else {
-                abandonAcpSession(prev.acpSessionId)
-              }
+            if (back && await waitListed(kernelId, 0)) {
+              opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
+              notes.push('MCP tools were not listed; agent restarted and session restored')
+              restored = true
+            } else {
+              await retireAcpSession(prev.acpSessionId)
             }
           }
           if (!restored) {
             opened = await newSession(workdir, servers)
             if (!(await waitListed(kernelId, opened.since))) {
-              abandonAcpSession(opened.acpSessionId)
+              await retireAcpSession(opened.acpSessionId)
               failNotListed()
             }
             notes.push(prev
@@ -729,11 +804,10 @@ export function createAcpAdapter({
               : 'MCP tools were not listed; agent restarted and session reopened')
           }
         } else {
-          // Same process stays alive: cancel the first unused ACP session before opening a fresh one.
-          abandonAcpSession(opened.acpSessionId)
+          if (opened.how !== 'new') await retireAcpSession(opened.acpSessionId)
           opened = await newSession(workdir, servers)
           if (!(await waitListed(kernelId, opened.since))) {
-            abandonAcpSession(opened.acpSessionId)
+            await retireAcpSession(opened.acpSessionId)
             failNotListed()
           }
           notes.push(prev
@@ -762,6 +836,7 @@ export function createAcpAdapter({
         availableCommands: new Set(early?.commands || []),
         mcpServers: servers,
         sessionRole: String(sessionRole || prev?.sessionRole || 'chief'),
+        toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         acpSessionId,
       }
       if (early?.configOptions) applyConfigOptions(entry, early.configOptions)
@@ -770,20 +845,21 @@ export function createAcpAdapter({
         const value = dshAccountDefault(opt, hasDshApiKey)
         if (value) {
           try {
-            const res = await ownerClient.request('session/set_config_option', {
+            const res = await requestRpc('session/set_config_option', {
               sessionId: acpSessionId, configId: opt.id, value,
             }, { timeoutMs: m.timeouts.sessionNewMs })
             if (Array.isArray(res?.configOptions)) applyConfigOptions(entry, res.configOptions)
             if (entry.currentModelId !== value) throw new Error('ModelRejected: dsh 未确认账号线路，请手动选择模型')
             notes.push('dsh 已选择本机登录的 DeepSeek 账号')
           } catch (err) {
-            if (client === ownerClient) abandonAcpSession(acpSessionId)
+            if (client === ownerClient) await retireAcpSession(acpSessionId)
             throw err
           }
         }
       }
       const currentContextWindow = entry.contextWindow
       sessions.set(kernelId, entry)
+      activity++
       byAcpId.set(acpSessionId, kernelId)
       if (prev) {
         emitFor(acpSessionId, { type: 'status', phase: 'working', message: acpSessionId === prev.acpSessionId ? 'harness restarted; session restored' : 'harness restarted; previous session could not be restored, started a new one' })
@@ -803,6 +879,7 @@ export function createAcpAdapter({
       throw err
     } finally {
       opening--
+      observeIdleStops()
     }
   }
 
@@ -820,16 +897,243 @@ export function createAcpAdapter({
     return entry
   }
 
+  function cancellationGuard(sessionId) {
+    const id = String(sessionId)
+    if (!epochs.has(id)) epochs.set(id, Symbol())
+    const epoch = epochs.get(id)
+    return entry => draining || disposed || epochs.get(id) !== epoch || sessions.get(id) !== entry || sessionStops(id).length > 0
+  }
+
+  async function finishStop(stop, outcome) {
+    if (!stop || !stops.has(stop) || stop.cleaning) return
+    if (outcome === 'abandoned') return stop.settled.resolve(outcome)
+    clearTimeout(stop.observer)
+    // Claim the old wire ID before calling the transport. Duplicate replies and
+    // client exits must not complete this stop while retirement is still pending.
+    if (outcome === 'replied' && stop.gen === generation && (stop.expired || stop.discarded)) {
+      stop.cleaning = true
+      try {
+        await retireAcpSession(stop.acpId, stop.deleteProbe, true)
+      } catch (err) {
+        log.warn?.('[acp] stop cleanup failed', { code: err?.code })
+      }
+    }
+    stops.delete(stop)
+    stop.settled.resolve(outcome)
+    stop.confirmed.resolve(outcome)
+  }
+
+  function finishProcessStops(gen, outcome) {
+    for (const stop of stops) {
+      if (stop.gen !== gen || stop.exited || stop.cleaning) continue
+      if (gateway && outcome === 'exited') {
+        stop.exited = true
+        verifyGatewayStop(stop)
+      } else finishStop(stop, outcome)
+    }
+  }
+
+  // G13: Hermes owns the turn in the gateway. Only a successful resume of this exact
+  // session proves it is no longer busy. Never fall through to load or session/new.
+  function verifyGatewayStop(stop) {
+    if (stop.probe) return stop.probe
+    const { entry, kernelId, acpId } = stop
+    const budget = Math.min(10000, Math.max(1000, m.timeouts.cancelMs))
+    const deadline = Date.now() + budget
+    let timer, owner
+    opening++
+    // Defer until onClientExit has detached the old generation. Repeated stop attempts
+    // can retry a failed probe without ever releasing the original confirmation.
+    const probe = Promise.resolve().then(async () => {
+      if (draining || disposed) return 'abandoned'
+      await start()
+      if (draining || disposed || !stops.has(stop) || stop.probe !== confirmation) return 'abandoned'
+      owner = client
+      abandonAcpSession(acpId)
+      if (!canResume()) return 'abandoned'
+      muted.add(acpId)
+      await restoreRpc('session/resume', {
+        sessionId: acpId, cwd: entry.cwd || cwd || process.cwd(), mcpServers: entry.mcpServers,
+      }, true, deadline)
+      return 'verified'
+    })
+    // One budget covers reconnect, busy retries and the reply. Only the winner may
+    // restore ownership, even if a transport delivers its response after the deadline.
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('abandoned'), budget) })
+    const confirmation = Promise.race([probe, timeout]).catch(err => {
+      log.warn?.('[acp] gateway stop unconfirmed', { sessionId: kernelId, error: String(err?.message || err) })
+      return 'abandoned'
+    }).then(outcome => {
+      clearTimeout(timer)
+      opening--
+      observeIdleStops()
+      if (owner === client) muted.delete(acpId)
+      stop.probe = null
+      if (owner !== client || disposed || !stops.has(stop)) outcome = 'abandoned'
+      if (outcome === 'verified') {
+        detached.delete(kernelId)
+        if (!stop.discarded) {
+          sessions.set(kernelId, entry)
+          byAcpId.set(acpId, kernelId)
+        }
+      }
+      finishStop(stop, outcome)
+      return outcome
+    })
+    stop.probe = confirmation
+    return confirmation
+  }
+
+  function sessionStops(sessionId) {
+    return [...stops].filter(s => s.kernelId === String(sessionId))
+  }
+
+  async function waitForCancellation(sessionId) {
+    const outcomes = await Promise.all(sessionStops(sessionId).map(s => {
+      // The second grace may already have resolved settled as abandoned.
+      if (s.cleaning) return s.confirmed.promise
+      return s.exited ? verifyGatewayStop(s) : s.settled.promise
+    }))
+    if (outcomes.includes('abandoned')) return 'abandoned'
+    if (outcomes.includes('verified')) return 'verified'
+    return outcomes.includes('exited') ? 'exited' : 'replied'
+  }
+
+  function releasePrompt(turn, outcome) {
+    if (!prompts.delete(turn)) {
+      // A transport without abandonPrompt can still settle its original promise later.
+      if (outcome === 'replied') finishStop(turn.stop, outcome)
+      return
+    }
+    clearTimeout(turn.timer)
+    if (outcome === 'replied') activity++
+    if (outcome !== 'exiting') finishStop(turn.stop, outcome)
+    if (outcome !== 'exiting') observeIdleStops()
+  }
+
+  // Keep watching the wire after the caller has stopped waiting. A late reply cancels the
+  // second timer and must never be delivered to a replacement session.
+  async function requestPrompt(entry, text, opts) {
+    if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
+    const request = Promise.resolve(client.request('session/prompt', {
+      sessionId: entry.acpSessionId, prompt: [{ type: 'text', text: String(text) }],
+    }, opts))
+    const abort = Promise.withResolvers()
+    const turn = { entry, kernelId: byAcpId.get(entry.acpSessionId), request, reject: abort.reject, timer: null }
+    prompts.add(turn)
+    request.then(
+      () => releasePrompt(turn, 'replied'),
+      err => releasePrompt(turn, Number.isInteger(err?.code) ? 'replied' : 'abandoned'),
+    )
+    entry.prompting = (entry.prompting || 0) + 1
+    try {
+      return await Promise.race([request, abort.promise])
+    } finally {
+      entry.prompting--
+      if (!entry.prompting) entry.toolCalls.clear()
+    }
+  }
+
+  function expirePrompt(turn) {
+    const { entry, kernelId } = turn
+    if (turn.stop) turn.stop.expired = true
+    if (sessions.get(kernelId) === entry) {
+      sessions.delete(kernelId)
+      byAcpId.delete(entry.acpSessionId)
+    }
+    turn.reject(new Error('cancelled by user (ACP cancel grace expired)'))
+  }
+
+  // An abandoned prompt can outlive another session's RPC. Start a fresh quiet
+  // window once the shared client is idle, and recheck activity before recycling it.
+  function observeIdleStops(retry = null) {
+    if (!stops.size || draining || disposed || !client || clientBusy()) return
+    for (const stop of stops) {
+      if (!stop.graceMs || stop.gen !== generation || stop.exited || stop.cleaning) continue
+      if (stop.observer && stop !== retry) continue
+      clearTimeout(stop.observer)
+      const observed = activity
+      stop.observer = setTimeout(() => {
+        stop.observer = null
+        if (!stops.has(stop) || draining || disposed || stop.gen !== generation || clientBusy()) return
+        if (activity !== observed) return observeIdleStops()
+        void restartClient('abandoned session/cancel unresponsive')
+      }, stop.graceMs)
+      stop.observer.unref?.()
+    }
+  }
+
+  function trackStop(kernelId, entry) {
+    const stop = { kernelId, acpId: entry.acpSessionId, entry, gen: generation, settled: Promise.withResolvers(), confirmed: Promise.withResolvers() }
+    stops.add(stop)
+    return stop
+  }
+
+  function armCancel(turn, graceMs) {
+    if (turn.stop || draining) return
+    client?.disarmPromptTimeout?.(turn.request)
+    const { entry } = turn
+    const id = entry.acpSessionId
+    const stop = turn.stop = trackStop(turn.kernelId, entry)
+    turn.timer = setTimeout(() => {
+      expirePrompt(turn)
+      // Only a second full grace with no response or other activity suggests a wedged
+      // process. Never cut another turn or a session/new or resume in progress.
+      const observed = activity
+      turn.timer = setTimeout(() => {
+        if (draining || !prompts.has(turn)) return
+        if (activity === observed && !clientBusy({ exceptTurn: turn })) {
+          void restartClient('session/cancel unresponsive')
+          return
+        }
+        stop.graceMs = graceMs
+        releasePrompt(turn, 'abandoned')
+        abandonAcpSession(id)
+        client?.abandonPrompt?.(id, () => {
+          if (generation === stop.gen) activity++
+          finishStop(stop, 'replied')
+        })
+      }, graceMs)
+    }, graceMs)
+  }
+
+  function cancelActivePrompts() {
+    if (draining) return draining
+    // One shared deadline per adapter, even if a caller previously used a longer
+    // grace or a locally abandoned prompt is still awaiting its wire response.
+    const deadline = Promise.withResolvers()
+    for (const stop of stops) clearTimeout(stop.observer)
+    // A gateway turn needs an identity even when shutdown was its first cancel.
+    if (gateway) for (const turn of prompts) turn.stop ??= trackStop(turn.kernelId, turn.entry)
+    const timer = setTimeout(() => {
+      for (const turn of prompts) {
+        expirePrompt(turn)
+        releasePrompt(turn, 'abandoned')
+        client?.abandonPrompt?.(turn.entry.acpSessionId)
+      }
+      deadline.resolve()
+    }, m.timeouts.cancelMs)
+    const replies = Promise.allSettled([
+      ...[...prompts].map(turn => turn.request),
+      ...[...stops].map(stop => stop.confirmed.promise),
+    ])
+    draining = Promise.race([replies, deadline.promise]).then(() => clearTimeout(timer))
+    for (const turn of prompts) {
+      clearTimeout(turn.timer)
+      client?.disarmPromptTimeout?.(turn.request)
+    }
+    notifyActiveCancellations()
+    return draining
+  }
+
   async function runInternalSlashPrompt(entry, text) {
     const cap = { text: [], configUpdated: false, currentModelId: '', currentEffort: '' }
     internalCaptures.set(entry.acpSessionId, cap)
-    entry.prompting = (entry.prompting || 0) + 1
     try {
-      await client.request(
-        'session/prompt',
-        { sessionId: entry.acpSessionId, prompt: [{ type: 'text', text: String(text) }] },
-        { timeoutMs: m.timeouts.sessionNewMs },
-      )
+      const result = await requestPrompt(entry, text, { timeoutMs: m.timeouts.sessionNewMs })
+      if (result?.stopReason === 'cancelled') {
+        throw Object.assign(new Error('ACP model selection cancelled'), { stopReason: result.stopReason })
+      }
       return {
         replyText: cap.text.join('').trim(),
         configUpdated: cap.configUpdated,
@@ -837,7 +1141,6 @@ export function createAcpAdapter({
         currentEffort: cap.currentEffort,
       }
     } finally {
-      entry.prompting--
       if (internalCaptures.get(entry.acpSessionId) === cap) {
         internalCaptures.delete(entry.acpSessionId)
       }
@@ -897,7 +1200,12 @@ export function createAcpAdapter({
   }
 
   async function setModel(sessionId, { provider = '', model = '', effort = '' } = {}) {
+    const guard = cancellationGuard(sessionId)
     const entry = await ensureLiveSessionEntry(sessionId)
+    // One change may span multiple RPCs. A normal reply racing cancel must not start the next one.
+    const cancelled = () => guard(entry)
+    const stopped = { ok: false, rejected: true, reason: 'ACP model selection cancelled' }
+    if (cancelled()) return stopped
     const requested = String(model || '').trim()
     const modelOpt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
     const variant = splitAcpVariant(m.engine, requested, flattenAcpConfigOptions(modelOpt?.options), entry.models)
@@ -922,7 +1230,7 @@ export function createAcpAdapter({
       if (!useHermesSlashModel && modelOpt) {
         const chosenValue = resolveConfigOptionModelValue(modelOpt, rawModel, target)
         try {
-          const cfgRes = await client.request(
+          const cfgRes = await requestRpc(
             'session/set_config_option',
             { sessionId: entry.acpSessionId, configId: modelOpt.id, value: chosenValue },
             { timeoutMs: m.timeouts.sessionNewMs },
@@ -964,8 +1272,9 @@ export function createAcpAdapter({
           const isUnsupported = err?.code === -32601 || /(?:unknown|unsupported) method|method not found|set_config_option.*unsupported|unsupported (?:operation|request|config(?:uration)?(?: option)?)/i.test(String(err?.message || ''))
           // Fallback to legacy ACP `session/set_model` when `set_config_option` is unsupported.
           if (isUnsupported) {
+            if (cancelled()) return stopped
             try {
-              await client.request(
+              await requestRpc(
                 'session/set_model',
                 { sessionId: entry.acpSessionId, modelId: chosenValue },
                 { timeoutMs: m.timeouts.sessionNewMs },
@@ -1007,7 +1316,7 @@ export function createAcpAdapter({
         // No model configOption exposed — try ACP `session/set_model` before honestly reporting unsupported.
         const chosenValue = rawModel || target.displayId
         try {
-          await client.request(
+          await requestRpc(
             'session/set_model',
             { sessionId: entry.acpSessionId, modelId: chosenValue },
             { timeoutMs: m.timeouts.sessionNewMs },
@@ -1040,6 +1349,7 @@ export function createAcpAdapter({
           : `/model ${target.model}`
         try {
           const first = await runInternalSlashPrompt(entry, cmd)
+          if (cancelled()) return stopped
           const parsedFirst = parseModelReplyText(first.replyText)
           let readbackId = first.configUpdated && first.currentModelId ? first.currentModelId : ''
 
@@ -1053,7 +1363,8 @@ export function createAcpAdapter({
                 const parsedCheck = parseModelReplyText(check.replyText)
                 readbackId = parsedCheck.combined || parsedFirst.combined || entry.currentModelId || ''
               }
-            } catch {
+            } catch (err) {
+              if (err?.stopReason === 'cancelled' || cancelled()) throw err
               readbackId = parsedFirst.combined || entry.currentModelId || ''
             }
           }
@@ -1113,6 +1424,7 @@ export function createAcpAdapter({
     }
 
     if (reqEffort && !modelResult.rejected) {
+      if (cancelled()) return stopped
       const effortOpt = (entry.configOptions || []).find(
         o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'),
       )
@@ -1126,7 +1438,7 @@ export function createAcpAdapter({
         }
       } else {
         try {
-          const cfgRes = await client.request(
+          const cfgRes = await requestRpc(
             'session/set_config_option',
             { sessionId: entry.acpSessionId, configId: effortOpt.id, value: reqEffort },
             { timeoutMs: m.timeouts.sessionNewMs },
@@ -1175,6 +1487,7 @@ export function createAcpAdapter({
       }
     }
 
+    if (!modelResult.rejected && cancelled()) return stopped
     const currentModelId = entry.currentModelId || modelResult.currentModelId || ''
     const currentEffort = entry.currentEffort || effortResult.value || ''
     const modelPool = entry.models?.length ? entry.models : lastModels
@@ -1261,7 +1574,9 @@ export function createAcpAdapter({
     },
 
     async compact(sessionId, { instruction = '' } = {}) {
+      const cancelled = cancellationGuard(sessionId)
       const entry = await ensureLiveSessionEntry(sessionId)
+      if (cancelled(entry)) return { command: '', stopReason: 'cancelled', usage: null }
       // ACP v1 has no standalone session/compact RPC; compaction is triggered via slash command on session/prompt
       // (claude-acp & codex-acp advertise `compact`; hermes-acp advertises `compress`). It is a full-context model
       // summarization turn, bounded by manifest `timeouts.compactMs`.
@@ -1279,20 +1594,16 @@ export function createAcpAdapter({
             : '/compact')
       const extra = String(instruction || '').trim()
       const body = extra ? `${cmd} ${extra}` : cmd
-      entry.prompting = (entry.prompting || 0) + 1
       let result
       try {
-        result = await client.request('session/prompt', {
-          sessionId: entry.acpSessionId,
-          prompt: [{ type: 'text', text: body }],
-        }, { timeoutMs: m.timeouts.compactMs })
+        result = await requestPrompt(entry, body, { timeoutMs: m.timeouts.compactMs })
       } catch (err) {
         if (err?.code === 'ACP_TIMEOUT') {
           log.error?.(`[acp] ${m.id}: compact (${cmd}) timed out after ${m.timeouts.compactMs} ms for session ${sessionId}`)
           await cleanupTimedOutClient('compact timed out', entry.acpSessionId)
         }
         throw err
-      } finally { entry.prompting-- }
+      }
       return {
         command: cmd,
         stopReason: String(result?.stopReason || 'end_turn'),
@@ -1301,53 +1612,22 @@ export function createAcpAdapter({
     },
 
     async prompt(sessionId, text) {
+      const cancelled = cancellationGuard(sessionId)
       const entry = await ensureLiveSessionEntry(sessionId)
+      if (cancelled(entry)) return { stopReason: 'cancelled', usage: null }
       const body = String(text)
       // Normal turns have no timeout: ended by result or session/cancel (120 s budget is per MCP RPC, not per turn).
       // Explicit /compact or /compress slash commands run a full-context summarization turn bounded by `compactMs`.
       const isCompact = /^\/(?:compact|compress)(?:\s|$)/i.test(body.trim())
       const reqOpts = isCompact ? { timeoutMs: m.timeouts.compactMs } : undefined
-      entry.prompting = (entry.prompting || 0) + 1
       const turnTail = newTurnTail()
       entry.turnTail = turnTail
-      let abortReject = null
-      let cancelForceTimer = null
-      const abortPromise = new Promise((_, reject) => { abortReject = reject })
-      entry.forceAbortPrompt = () => {
-        if (abortReject) {
-          const reject = abortReject
-          abortReject = null
-          reject(new Error('cancelled by user (ACP cancel grace expired)'))
-        }
-      }
-      entry.clearCancelTimer = () => {
-        if (cancelForceTimer) {
-          clearTimeout(cancelForceTimer)
-          cancelForceTimer = null
-        }
-      }
-      entry.armCancelTimer = graceMs => {
-        if (cancelForceTimer || !abortReject) return
-        cancelForceTimer = setTimeout(() => {
-          cancelForceTimer = null
-          const acpId = entry.acpSessionId
-          sessions.delete(String(sessionId))
-          byAcpId.delete(acpId)
-          entry.forceAbortPrompt?.()
-          void cleanupTimedOutClient('session/cancel unresponsive', acpId).catch(() => {})
-        }, Math.max(50, Number(graceMs) || 3000))
-      }
       let result
       try {
-        const promptReq = client.request('session/prompt', {
-          sessionId: entry.acpSessionId,
-          prompt: [{ type: 'text', text: body }],
-        }, reqOpts)
-        promptReq.catch(() => {})
-        result = await Promise.race([promptReq, abortPromise])
+        result = await requestPrompt(entry, body, reqOpts)
         // codex-acp can end the turn normally after the provider rejects the selected model.
         // Only recognize the complete provider diagnostic, never a passage in a worker report.
-        if (m.id === 'codex-acp' && !isCompact && !turnTail.usedTool && result?.stopReason !== 'cancelled'
+        if (m.id === 'codex-acp' && !isCompact && !turnTail.usedTool && (!result?.stopReason || result.stopReason === 'end_turn')
           && isCodexModelRejection(turnTail.text)) {
           throw new Error('ModelRejected: 当前 ChatGPT 账号不支持所选 Codex 模型，请切换为账号可用的模型')
         }
@@ -1369,11 +1649,6 @@ export function createAcpAdapter({
         }
         throw err
       } finally {
-        entry.clearCancelTimer?.()
-        entry.forceAbortPrompt = null
-        entry.armCancelTimer = null
-        entry.clearCancelTimer = null
-        entry.prompting = Math.max(0, (entry.prompting || 1) - 1)
         if (entry.turnTail === turnTail) entry.turnTail = null
       }
       if (!isCompact) setHealth('available', `一次 session/prompt 完成（${[agentInfo?.name || m.id, agentInfo?.version].filter(Boolean).join(' ')}）`, 'session/prompt')
@@ -1397,44 +1672,101 @@ export function createAcpAdapter({
     /** #58 probe: record a failure the caller observed (probe prompt timeout, …) as the harness availability. */
     recordFailure(err, stage = 'probe') { failHealth(err, stage) },
 
-    /** #58 probe: drop a kernel session entry (and cancel its ACP session) that no run will use. */
-    discardSession(sessionId) {
+    async discardSession(sessionId, { probe = false } = {}) {
       const kernelId = String(sessionId)
-      const hadDetached = detached.delete(kernelId)
-      const entry = sessions.get(kernelId)
-      if (!entry) return hadDetached
+      epochs.delete(kernelId)
+      const pending = sessionStops(kernelId)
+      const firstDiscard = pending.some(stop => !stop.discarded)
+      for (const stop of pending) {
+        stop.discarded = true
+        stop.deleteProbe ||= probe
+      }
+      const entry = sessions.get(kernelId) || detached.get(kernelId)
+      if (!entry) return firstDiscard
+      detached.delete(kernelId)
       sessions.delete(kernelId)
-      byAcpId.delete(entry.acpSessionId)
-      abandonAcpSession(entry.acpSessionId)
+      if (byAcpId.get(entry.acpSessionId) === kernelId) byAcpId.delete(entry.acpSessionId)
+      if (!pending.some(stop => stop.acpId === entry.acpSessionId)) await retireAcpSession(entry.acpSessionId, probe)
       return true
     },
 
-    async cancel(sessionId, { graceMs = 3000 } = {}) {
+    async cancel(sessionId, { graceMs = m.timeouts.cancelMs } = {}) {
+      epochs.delete(String(sessionId))
       const entry = sessions.get(String(sessionId))
-      if (!entry) return
-      try { client?.notify('session/cancel', { sessionId: entry.acpSessionId }) } catch (err) { log.warn?.('[acp] cancel failed', { error: String(err?.message || err) }) }
-      if (entry.prompting > 0 && typeof entry.armCancelTimer === 'function') {
-        entry.armCancelTimer(graceMs)
+      if (!entry) {
+        for (const s of sessionStops(sessionId)) {
+          if (s.cleaning) continue
+          // The old process is gone, but its gateway turn may still be running.
+          if (s.exited) {
+            void verifyGatewayStop(s)
+            continue
+          }
+          if (s.gen !== generation) continue
+          abandonAcpSession(s.acpId)
+          observeIdleStops(s)
+        }
+        return
       }
+      for (const turn of prompts) {
+        if (turn.entry === entry) armCancel(turn, Number.isSafeInteger(graceMs) && graceMs > 0 ? graceMs : m.timeouts.cancelMs)
+      }
+      abandonAcpSession(entry.acpSessionId)
     },
 
+    waitForCancellation,
+    unconfirmedGatewayStops() {
+      return gateway ? [...stops].map(({ kernelId, acpId }) => ({ kernelId, acpId })) : []
+    },
+    async confirmGatewayStop({ sessionId, acpSessionId, cwd, mcpServers }) {
+      if (!gateway || !acpSessionId) return false
+      const stop = sessionStops(sessionId).find(s => s.acpId === acpSessionId)
+        || trackStop(sessionId, { acpSessionId, cwd, mcpServers })
+      // The previous kernel's prompt context and MCP bridge do not belong to a new run.
+      stop.exited = true
+      stop.discarded = true
+      return await verifyGatewayStop(stop) === 'verified'
+    },
+    pendingCancellation(sessionId) {
+      const pending = sessionStops(sessionId)
+      if (pending.length < 2) return pending[0]?.confirmed.promise || null
+      return Promise.all(pending.map(s => s.confirmed.promise))
+    },
+
+    cancelActivePrompts,
+
     async dispose() {
+      if (prompts.size || stops.size) await cancelActivePrompts()
       disposed = true
+      epochs.clear()
       earlyState.clear()
-      for (const entry of sessions.values()) entry.clearCancelTimer?.()
+      for (const turn of prompts) releasePrompt(turn, 'abandoned')
       sessions.clear()
       byAcpId.clear()
       detached.clear()
       muted.clear()
       internalCaptures.clear()
-      generation++
+      const gen = generation++
       const c = client
       client = null
       agentInfo = null
       agentCapabilities = null
-      await c?.dispose({ timeoutMs: m.timeouts.exitGraceMs })
+      if (c && await c.dispose({ timeoutMs: m.timeouts.exitGraceMs }) !== false) finishProcessStops(gen, 'exited')
     },
   }
+}
+
+// Both tool_call_update and request_permission.toolCall are sparse ToolCallUpdates.
+// Keep only policy inputs, never the potentially large tool output or content.
+function mergePermissionToolCall(calls, update, start = false) {
+  const id = update.toolCallId
+  if (typeof id !== 'string' || !id) return update
+  const call = (!start && calls.get(id)) || { toolCallId: id }
+  for (const key of ['kind', 'title', 'name', 'toolName', 'tool', 'rawInput', 'input', 'command']) {
+    if (Object.hasOwn(update, key)) call[key] = update[key]
+  }
+  if (update.status === 'completed' || update.status === 'failed') calls.delete(id)
+  else calls.set(id, call)
+  return call
 }
 
 function normalizeExtractedModel(x, { valueKey = 'modelId', preserveExtra = false } = {}) {
@@ -1534,6 +1866,19 @@ export function extractSessionModelMeta(result, engine = '') {
   }
   const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'))
   const currentEffort = effortOpt?.currentValue ? String(effortOpt.currentValue) : ''
+  // Variant-based catalogs already resolved their per-model choices in acpBaseModels.
+  if (effortOpt && !baseModels) {
+    const shared = normalizeEfforts(flattenAcpConfigOptions(effortOpt.options))
+    const byModel = new Map()
+    for (const option of flattenAcpConfigOptions(modelOpt?.options)) {
+      const levels = modelEfforts(option)
+      if (levels.length) byModel.set(option.value, levels)
+    }
+    for (const model of models) {
+      const levels = byModel.get(model.id) || shared
+      if (levels.length && !modelEfforts(model).length) model.reasoningEfforts = levels
+    }
+  }
   const currentContextWindow = resolveModelContextWindow(models, currentModelId)
   return { models, currentModelId, currentEffort, configOptions, currentContextWindow }
 }

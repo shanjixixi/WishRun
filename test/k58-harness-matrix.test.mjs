@@ -183,13 +183,14 @@ function fakeClientFactory(script) {
     running: true,
     pid: 1,
     async start() { if (script.start) throw script.start },
-    async initialize() { if (script.initialize) throw script.initialize; return { agentInfo: { name: 'fake', version: '9' }, agentCapabilities: { mcpCapabilities: { http: true } } } },
-    async request(method) {
+    async initialize() { if (script.initialize) throw script.initialize; return { agentInfo: { name: 'fake', version: '9' }, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: script.caps } } },
+    async request(method, params) {
+      script.calls?.push({ method, params })
       if (method === 'session/new') { if (script.sessionNew) throw script.sessionNew; return { sessionId: `acp-${Math.random()}` } }
       if (method === 'session/prompt') { script.prompts = (script.prompts || 0) + 1; if (script.prompt) throw script.prompt; return { stopReason: 'end_turn' } }
       return {}
     },
-    notify() {},
+    notify(method, params) { script.calls?.push({ method, params }) },
     async dispose() {},
   })
 }
@@ -286,8 +287,9 @@ test('k58 get-state.harnesses: every registered manifest with capability matrix 
     writeHarness(root, gem)
     const registry = createHarnessRegistry({ dir: root, log: silentLog() })
     const authScript = { sessionNew: Object.assign(new Error('Gemini API key is missing or not configured.'), { code: -32000 }) }
+    const probe = { caps: { close: {}, delete: {} }, calls: [] }
     const adapters = new Map([
-      ['dsh', createAcpAdapter({ manifest: registry.get('dsh-acp'), log: silentLog(), clientFactory: fakeClientFactory({}) })],
+      ['dsh', createAcpAdapter({ manifest: registry.get('dsh-acp'), log: silentLog(), clientFactory: fakeClientFactory(probe) })],
       ['gemini', createAcpAdapter({ manifest: registry.get('gemini-acp'), log: silentLog(), clientFactory: fakeClientFactory(authScript) })],
     ])
     const fakeBin = tempDir('ic-k58-bin-')
@@ -311,6 +313,9 @@ test('k58 get-state.harnesses: every registered manifest with capability matrix 
         assert.equal(byId['codex-acp'].status.state, 'unknown', 'no adapter for codex in this process')
         const p1 = await core.dispatchRpc('probe-harness', { id: 'dsh-acp' })
         assert.equal(p1.status.state, 'available')
+        assert.equal(probe.calls[0].params.cwd, join(dir, '.acp-probe'))
+        assert.deepEqual(probe.calls.map(c => c.method), ['session/new', 'session/prompt', 'session/cancel', 'session/close', 'session/delete'])
+        assert.equal(new Set(probe.calls.slice(1).map(c => c.params.sessionId)).size, 1)
         const p2 = await core.dispatchRpc('probe-harness', { id: 'gemini' }) // by engine works too
         assert.equal(p2.id, 'gemini-acp')
         assert.equal(p2.status.state, 'needs-auth')

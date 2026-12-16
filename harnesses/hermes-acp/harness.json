@@ -22,6 +22,7 @@
         "sessionNewMs": 120000,
         "loadMs": 300000,
         "compactMs": 300000,
+        "cancelMs": 20000,
         "exitGraceMs": 15000,
         "mcpListedMs": 10000
       },

@@ -25,6 +25,7 @@ import {
   applyThemePref,
   fetchAuthState,
   fetchSystemInfo,
+  fetchUpdateCheck,
   logout,
   openWorkbenchStream,
   readStoredThemePref,
@@ -172,6 +173,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const WORKBENCH_NAME = translate('brand.name')
   const WORKBENCH_SLOGAN = translate('brand.slogan')
   const [state, setState] = useState(null)
+  const updates = useUpdateCheck()
+  const { confirmSettings, load: loadUpdateStatus } = updates
   const [systemInfo, setSystemInfo] = useState(null)
   const [bootError, setBootError] = useState('')
   const [sseStatus, setSseStatus] = useState('connected')
@@ -190,6 +193,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [activeProjectId, setActiveProjectId] = useState('')
   const [activeTopicId, setActiveTopicId] = useState(() => new URLSearchParams(window.location.search).get('topic') || '')
   const [selectedTodoId, setSelectedTodoId] = useState(() => new URLSearchParams(window.location.search).get('todo') || '')
+  const closeRemovedTodo = useCallback(id => setSelectedTodoId(current => current === id ? '' : current), [])
   // #80 Topic list scope is the user's explicit choice ('all' by default, persisted); picking a project
   // never switches it, so the topic list does not move under the user.
   const [topicScope, setTopicScopeState] = useState(() => readTopicScope())
@@ -220,9 +224,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // #49 palette is independent of light/dark; index.html already set it before first paint, this keeps state in sync.
   const [palette, setPalette] = useState(() => applyPalette(readStoredPalette()))
 
-  const notify = useCallback((message, tone = 'info') => {
+  const notify = useCallback((message, tone = 'info', event) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    setToasts(prev => [...prev.slice(-4), { id, message, tone }])
+    const questionId = event?.gate === 'question' ? event.todoId : ''
+    setToasts(prev => [...prev.slice(-4), { id, message, tone, questionId }])
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id))
     }, 4200)
@@ -303,9 +308,17 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const latestSnapshotAt = useRef(0)
   const applySnapshot = useCallback(snap => {
     if (!snap) return
+    // Settings have their own committed revision, independent of the snapshot's wall time.
+    confirmSettings(snap.settings)
     // Slow RPCs can arrive after the next SSE refresh. Ignore them before diffing notifications, too.
     if (snap.updatedAt && snap.updatedAt < latestSnapshotAt.current) return
     if (snap.updatedAt) latestSnapshotAt.current = snap.updatedAt
+    // A decision can be resolved before the notification timer expires.
+    if (snap.todos) setToasts(prev => {
+      const stale = toast => toast.questionId && !snap.todos.some(card =>
+        card.id === toast.questionId && card.phase === 'confirm' && card.hasQuestion)
+      return prev.some(stale) ? prev.filter(toast => !stale(toast)) : prev
+    })
     executeNotificationPlan(notifyCenterRef.current.ingest(snap), { notify, onOpen: openNotificationTarget })
     // #59: a topic that arrives with only its newest message keeps the chat window seen earlier.
     setState(mergeTopicWindows(snap, windowCacheRef.current))
@@ -314,7 +327,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       return snap.projects?.[0]?.id || ''
     })
     setActiveTopicId(prev => nextActiveTopicId(prev, snap))
-  }, [notify, openNotificationTarget])
+  }, [notify, openNotificationTarget, confirmSettings])
 
   const refreshState = useCallback(async () => {
     try {
@@ -359,6 +372,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     const closeSse = openWorkbenchStream(
       evt => {
         const type = String(evt?.type || '')
+        if (type === 'core.todo.deleted') closeRemovedTodo(evt.data?.todoId)
+        if (type === 'core.settings.updated') {
+          confirmSettings(evt.data)
+          return
+        }
         if (type === 'core.harnesses.updated') setCatalogRevision(v => v + 1)
         // Patch live card execution telemetry in-memory (zero get-state round-trips).
         if (type === 'core.todo.activity') {
@@ -389,8 +407,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       status => {
         if (!active) return
         setSseStatus(status)
-        // /api/messages has no replay. A completed run may be the only event missed while offline.
-        if (status === 'connected' && reconnecting) refreshState()
+        if (status === 'connected') {
+          // The first settings frame can confirm the same switch value but miss a newer release.
+          loadUpdateStatus()
+          if (reconnecting) refreshState()
+        }
         reconnecting = status !== 'connected'
       },
     )
@@ -400,11 +421,15 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       if (debounceTimer) clearTimeout(debounceTimer)
       closeSse()
     }
-  }, [applySnapshot, refreshState])
+  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo])
 
   const projects = state?.projects || []
   const topics = state?.topics || []
   const todos = state?.todos || []
+  const selectedCard = selectedTodoId ? todos.find(card => card.id === selectedTodoId) : null
+  const todoPage = state?.page?.todos
+  const completeList = Array.isArray(state?.todos) && !todoPage?.hasMore && !todoPage?.liveTruncated
+    && !todoPage?.phase && state.todoCounts?.total === todos.length
 
   const activeProject = useMemo(
     () => projects.find(p => p.id === activeProjectId) || null,
@@ -754,6 +779,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
         {/* #38 Unified sidebar: 252px column / 68px icon rail (desktop), off-canvas drawer (mobile) */}
         <Sidebar
+          update={updates.enabled ? updates.status : null}
           navItems={PRIMARY_NAV}
           settingsItem={SETTINGS_NAV}
           view={view}
@@ -892,6 +918,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             ) : (
               <SettingsView
                 state={state}
+                updates={updates}
                 themePref={themePref}
                 activeTab={settingsTab}
                 onChangeTab={setSettingsTab}
@@ -958,7 +985,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       />
 
       <TodoDetailDrawer
+        key={selectedTodoId}
         todoId={selectedTodoId}
+        hasQuestion={selectedCard?.hasQuestion}
+        missingFromSnapshot={completeList && !selectedCard}
+        questionUpdatedAt={selectedCard?.hasQuestion ? selectedCard.updatedAt : undefined}
+        onRemoved={closeRemovedTodo}
         agents={state?.agents || []}
         modelWindows={state?.modelWindows || {}}
         contextWarnPercent={state?.settings?.contextWarnPercent ?? 80}
@@ -1028,4 +1060,94 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       )}
     </div>
   )
+}
+
+// A snapshot confirms only the switch. The update endpoint also supplies release details.
+function mergeUpdateStatus(prev, next) {
+  if (prev?.settingsUpdatedAt > next.settingsUpdatedAt) {
+    // A delayed manual result may still have changed the disk cache. Read the current copy.
+    return next.ok ? { ...prev, readFailures: (prev.readFailures || 0) + 1 } : prev
+  }
+  if (next.ok) return next
+  if (prev?.settingsUpdatedAt === next.settingsUpdatedAt) return prev
+  // A newer snapshot can overtake both off/on events and hide a release change.
+  if (prev?.enabled === next.enabled) return { ...prev, settingsUpdatedAt: next.settingsUpdatedAt, needsRead: true }
+  return { ...next, needsRead: true }
+}
+
+function useUpdateCheck() {
+  const [status, setStatus] = useState(null)
+  const [checking, setChecking] = useState(false)
+  const request = useRef(null)
+  const revision = useRef(0)
+  const apply = useCallback(next => {
+    if (next.settingsUpdatedAt > revision.current) revision.current = next.settingsUpdatedAt
+    setStatus(prev => mergeUpdateStatus(prev, next))
+  }, [])
+  const confirmSettings = useCallback(settings => {
+    if (typeof settings?.updateCheckEnabled !== 'boolean') return
+    apply({ enabled: settings.updateCheckEnabled, settingsUpdatedAt: settings.updatedAt })
+  }, [apply])
+  const load = useCallback(async ({ force = false, afterSave = false } = {}) => {
+    // Focus reads must not interrupt a manual refresh. A completed setting save supersedes both.
+    if (!force && !afterSave && request.current?.force) {
+      request.current.readAgain = true
+      return
+    }
+    request.current?.controller.abort()
+    const controller = new AbortController()
+    request.current = { controller, force }
+    setChecking(force)
+    const atStart = revision.current
+    try {
+      const result = await fetchUpdateCheck(force, controller.signal)
+      // Older kernels omit the header. Never let such a reply supersede a later confirmation.
+      if (!controller.signal.aborted) apply({ ...result, settingsUpdatedAt: result.settingsUpdatedAt ?? atStart })
+    } catch {
+      if (!controller.signal.aborted) setStatus(prev => ({
+        ...prev, lastError: true, updateAvailable: false, readFailures: (prev?.readFailures || 0) + 1,
+      }))
+    } finally {
+      if (request.current?.controller === controller) {
+        const { readAgain } = request.current
+        request.current = null
+        setChecking(false)
+        if (readAgain) load()
+      }
+    }
+  }, [apply])
+
+  useEffect(() => {
+    const read = () => load()
+    const onVisibility = () => { if (document.visibilityState === 'visible') read() }
+    read()
+    window.addEventListener('focus', read)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('focus', read)
+      document.removeEventListener('visibilitychange', onVisibility)
+      request.current?.controller.abort()
+      request.current = null
+    }
+  }, [load])
+
+  useEffect(() => {
+    if (!status) return
+    // Local GET retries are safe even when external checks are disabled.
+    let delay
+    if (status.readFailures) delay = Math.min(30_000, 1000 * 2 ** status.readFailures)
+    else if (status.needsRead) delay = 180
+    else if (status.enabled) {
+      const age = Date.now() - status.checkedAt
+      const due = status.checkedAt != null && age >= 0 ? 24 * 60 * 60_000 - age : 0
+      delay = Math.max(16_000, due + 6000)
+    } else return
+    const timer = setTimeout(() => load(), delay)
+    return () => clearTimeout(timer)
+  }, [status, load])
+  return {
+    status, enabled: status?.enabled, checking, confirmSettings, load,
+    refresh: () => load({ force: true }),
+    sync: () => load({ afterSave: true }),
+  }
 }

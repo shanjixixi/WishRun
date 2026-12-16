@@ -37,7 +37,9 @@ export function createAcpClient({
   let child = null
   let nextId = 1
   let closed = false
-  const pending = new Map() // id -> { resolve, reject, method }
+  const pending = new Map() // id -> { promise, resolve, reject, method, sessionId, timer }
+  // After local cancellation cleanup retain only the request id and its stop acknowledgement.
+  const lateReplies = new Map()
   const exitWaiters = []
   const compiledRedact = compileRedactPatterns(redactPatterns)
 
@@ -60,21 +62,16 @@ export function createAcpClient({
   function request(method, params, { timeoutMs = 0 } = {}) {
     const id = nextId++
     const frame = { jsonrpc: '2.0', id, method, params }
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, method })
-      let timer = null
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (!pending.has(id)) return
-          pending.delete(id)
-          reject(Object.assign(new Error(`ACP ${method} timed out after ${timeoutMs} ms`), { code: 'ACP_TIMEOUT' }))
-        }, timeoutMs)
-        timer.unref?.()
-      }
-      const entry = pending.get(id)
-      entry.timer = timer
-      try { write(frame) } catch (err) { pending.delete(id); clearTimeout(timer); reject(err) }
-    })
+    const entry = { ...Promise.withResolvers(), method, sessionId: params?.sessionId, timer: null }
+    pending.set(id, entry)
+    if (timeoutMs > 0) {
+      entry.timer = setTimeout(() => {
+        settle(id, req => req.reject(Object.assign(new Error(`ACP ${method} timed out after ${timeoutMs} ms`), { code: 'ACP_TIMEOUT' })))
+      }, timeoutMs)
+      entry.timer.unref?.()
+    }
+    try { write(frame) } catch (err) { settle(id, req => req.reject(err)) }
+    return entry.promise
   }
 
   function notify(method, params) {
@@ -96,6 +93,12 @@ export function createAcpClient({
     record('agent->client', frame)
     // Response to one of our requests
     if (frame.id !== undefined && frame.method === undefined) {
+      const acknowledge = lateReplies.get(frame.id)
+      if (acknowledge && (Object.hasOwn(frame, 'result') || Number.isInteger(frame.error?.code))) {
+        lateReplies.delete(frame.id)
+        acknowledge()
+        return
+      }
       settle(frame.id, entry => frame.error ? entry.reject(Object.assign(new Error(String(frame.error.message || 'ACP error')), { code: frame.error.code, data: frame.error.data })) : entry.resolve(frame.result))
       return
     }
@@ -131,6 +134,7 @@ export function createAcpClient({
     })
     child.on('exit', (code, signal) => {
       closed = true
+      lateReplies.clear()
       const err = Object.assign(new Error(`ACP process exited (code=${code} signal=${signal})`), { code: 'ACP_EXIT', exitCode: code, signal })
       for (const [id, entry] of pending) {
         pending.delete(id)
@@ -165,7 +169,7 @@ export function createAcpClient({
   }
 
   async function dispose({ timeoutMs = 10000 } = {}) {
-    if (!child) return
+    if (!child) return true
     const proc = child
     child = null
     const graceMs = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000
@@ -192,6 +196,7 @@ export function createAcpClient({
         if (isAlive()) await wait(500)
       }
     }
+    return !isAlive()
   }
 
   return {
@@ -199,6 +204,24 @@ export function createAcpClient({
     initialize,
     request,
     notify,
+    // Cancellation has its own deadline. Keep the original RPC pending for its real response.
+    disarmPromptTimeout(request) {
+      for (const entry of pending.values()) {
+        if (entry.method !== 'session/prompt' || entry.promise !== request) continue
+        clearTimeout(entry.timer)
+        entry.timer = null
+        return
+      }
+    },
+    // The shared process may remain healthy even if one cancelled prompt never replies.
+    abandonPrompt(sessionId, onReply) {
+      for (const [id, entry] of pending) {
+        if (entry.method === 'session/prompt' && entry.sessionId === sessionId) {
+          if (onReply) lateReplies.set(id, onReply)
+          settle(id, req => req.reject(new Error('ACP prompt abandoned after cancellation')))
+        }
+      }
+    },
     dispose,
     get pid() { return child?.pid || null },
     get running() { return Boolean(child) && !closed },

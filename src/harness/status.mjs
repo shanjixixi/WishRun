@@ -159,11 +159,13 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
   if (hHasState && (measuredPackage || !dHasState || noEngine || !adapter || hAt >= dAt)) {
     return { ...base, ...extra, state: h.state, reason: String(h.reason || ''), stage: String(h.stage || ''), checkedAt: hAt }
   }
+  // A local catalog records a completed read but cannot supersede measured session health.
+  const local = discovery?.state === 'unknown' && discovery.stage === 'local'
+  if (!noEngine && (local || (adapter && dHasState))) {
+    return { ...base, ...extra, state: discovery.state, reason: String(discovery.reason || ''), stage: String(discovery.stage || 'discovery'), checkedAt: dAt }
+  }
   if (noEngine || !adapter) {
     return { ...base, ...extra, state: 'unknown', reason: noEngine ? '内核以 --no-engine 启动，未挂载引擎' : '本进程未为该 harness 建立适配器', stage: 'static', checkedAt: 0 }
-  }
-  if (dHasState) {
-    return { ...base, ...extra, state: discovery.state, reason: String(discovery.reason || ''), stage: String(discovery.stage || 'discovery'), checkedAt: dAt }
   }
   return { ...base, ...extra, state: 'unknown', reason: String(h?.reason || '尚未检测：正在等待后台探测或手动刷新'), stage: String(h?.stage || ''), checkedAt: Number(h?.at) || 0 }
 }

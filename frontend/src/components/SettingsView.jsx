@@ -3,6 +3,7 @@ import { localeTag, t as translate } from '../lib/i18n/index.js'
 import MemorySettings from './MemorySettings.jsx'
 import NotificationSettings from './NotificationSettings.jsx'
 import LanguageSwitch from './LanguageSwitch.jsx'
+import { WORKBENCH_NAME } from '../lib/brand.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
@@ -1135,6 +1136,7 @@ function QuotaSummaryRow({ onOpen }) {
 
 export default function SettingsView({
   state,
+  updates,
   themePref,
   activeTab: controlledTab,
   onChangeTab,
@@ -1245,6 +1247,8 @@ export default function SettingsView({
       notify?.(String(err?.message || err), 'error')
     } finally {
       setSavingKey('')
+      // The database write can succeed even if the response snapshot fails.
+      if (key === 'updateCheckEnabled') await updates.sync()
     }
   }
 
@@ -1285,6 +1289,10 @@ export default function SettingsView({
     : (SETTINGS_TABS.find(t => t.id === activeTab) || SETTINGS_TABS[0])
   const prevPrimaryLabel = (SETTINGS_TABS.find(t => t.id === lastPrimaryTab) || SETTINGS_TABS[0]).label
   const hostsDefaultOpen = hostsNeedRestart || Boolean(String(drafts.allowedHosts || '').trim()) || !isLoopbackHost()
+  const updateSection = (
+    <UpdateSection updates={updates} version={state.version} saving={savingKey === 'updateCheckEnabled'}
+      onChange={value => saveNow({ updateCheckEnabled: value })} />
+  )
 
   return (
     <div className="ic-page-scroll">
@@ -1418,6 +1426,8 @@ export default function SettingsView({
                 </div>
               </Row>
             </Section>
+
+            {updateSection}
 
             <Section title={translate('settings.chatDefaults')}>
               <Row
@@ -1565,6 +1575,7 @@ export default function SettingsView({
 
         {activeTab === 'diagnostics' && (
           <>
+            {updateSection}
             <QuotaSummaryRow onOpen={() => onNavigate?.(QUOTA_VIEW_ID)} />
 
             <CollapsibleGroup
@@ -1683,5 +1694,52 @@ export default function SettingsView({
         onClose={() => setPickerOpen(false)}
       />
     </div>
+  )
+}
+
+function UpdateSection({ updates, version, saving, onChange }) {
+  const { status, enabled, checking, refresh } = updates
+  const available = enabled && status?.updateAvailable === true
+  const label = !enabled ? translate('updates.disabled')
+    : checking ? translate('settings.checking')
+    : status?.lastError ? translate('updates.failed')
+    : status?.checkedAt == null ? translate('updates.unchecked')
+    : !status.latestVersion ? translate('updates.noRelease')
+    : available ? translate('updates.available') : translate('updates.current')
+  const automatic = translate('updates.automatic')
+  return (
+    <Section
+      title={translate('updates.title')}
+      testId="settings-updates"
+      actions={
+        <button type="button" className="ic-btn sm" disabled={!enabled || saving || checking}
+          aria-busy={checking} onClick={refresh} data-testid="update-check-now">
+          <RefreshCw size={13} aria-hidden="true" />
+          {checking ? translate('settings.checking') : translate('updates.refresh')}
+        </button>
+      }
+    >
+      <Row
+        title={<span role="status" data-testid="update-status">{label}</span>}
+        desc={<>
+          {translate('updates.versions', {
+            current: status?.currentVersion || version,
+            latest: status?.latestVersion ? 'v' + status.latestVersion : '—',
+          })}
+          <br />
+          {translate('updates.lastChecked', { time: formatShanghaiTime(status?.checkedAt, { includeSeconds: true }) })}
+        </>}
+      >
+        {available && (
+          <a href={status.releaseUrl} target="_blank" rel="noopener noreferrer" data-testid="update-release">
+            {translate('updates.release')}
+          </a>
+        )}
+      </Row>
+      {available && <Row title={translate('updates.instructions', { brand: WORKBENCH_NAME })} />}
+      <Row title={automatic} desc={translate('updates.description')}>
+        <Switch checked={enabled} disabled={saving} onChange={onChange} label={automatic} testId="switch-update-check" />
+      </Row>
+    </Section>
   )
 }

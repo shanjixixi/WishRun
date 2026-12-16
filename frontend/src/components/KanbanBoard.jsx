@@ -412,7 +412,7 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
   if (card.kind === 'deploy' && card.gateOwner === 'human' && !card.deployApprovedAt) alerts.push({ key: 'deploy', tone: 'warn', label: translate('board.approvalRequired') })
   if (card.stall?.suspicious) alerts.push({ key: 'stall', tone: 'danger', label: translate('board.possibleStall') })
   if (card.deliverable && card.deliverable.delivered === false) alerts.push({ key: 'deliv', tone: 'warn', label: translate('board.deliveryCheckFailed') })
-  if (card.hasQuestion) alerts.push({ key: 'q', tone: 'warn', label: translate('board.awaitingReply') })
+  if (card.phase === 'confirm' && card.hasQuestion) alerts.push({ key: 'q', tone: 'warn', label: translate('board.awaitingReply') })
 
   const facts = []
   if (card.diffCount > 0) facts.push({ key: 'diff', tone: '', label: translate('board.files', { diffCount: card.diffCount }), title: translate('board.filesChanged', { diffCount: card.diffCount }) })

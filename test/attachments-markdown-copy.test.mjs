@@ -920,8 +920,8 @@ test('Schema-driven attachment reference scan protects every DB text column & dy
       },
       {
         label: 'todos.question_json',
-        write: id => core.db.updateTodo(todo.id, { question: { text: `追问截图 /api/attachments/${id}` } }),
-        clear: () => core.db.updateTodo(todo.id, { question: null }),
+        write: id => core.db.updateTodo(todo.id, { phase: 'confirm', question: { text: `追问截图 /api/attachments/${id}` } }),
+        clear: () => core.db.updateTodo(todo.id, { phase: todo.phase, question: null }),
       },
       {
         label: 'todos.test_gate_json',

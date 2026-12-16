@@ -183,6 +183,27 @@ test('#56 unsupported: manifest compaction=false, engine-reported unsupported, a
   } finally { d.close() }
 })
 
+test('#116 手动压缩取消或异常结束时不写成功消息，不覆盖旧用量', async () => {
+  for (const stopReason of ['cancelled', 'refusal', 'max_tokens', 'max_turn_requests']) {
+    const adapter = fakeAdapter(async (sessionId, _opts, self) => {
+      self.emit({ sessionId, type: 'usage', usage: { contextUsed: 1234, contextSize: 200000 } })
+      return { command: '/compress', stopReason }
+    })
+    const h = setup({ adapter })
+    try {
+      const before = h.withSession().modelState
+      const err = await rejects(h.engine.dispatchRpc('compact-topic-session', { topicId: h.topic.id }), 'COMPACT_FAILED')
+      assert.equal(err.stopReason, stopReason)
+      assert.deepEqual(h.engine.db.getTopic(h.topic.id).modelState, before)
+      assert.equal(h.engine.db.listTopicMessages(h.topic.id).total, 0)
+      assert.deepEqual(h.events.filter(e => e.type.startsWith('core.topic.compact')).map(e => e.type),
+        ['core.topic.compact.started', 'core.topic.compact.failed'])
+      assert.equal(h.events.find(e => e.type === 'core.topic.compact.failed').payload.stopReason, stopReason)
+      assert.equal(adapter.listeners.size, 0)
+    } finally { h.close() }
+  }
+})
+
 test('#56 timeout: ACP_TIMEOUT from adapter.compact → COMPACT_TIMEOUT (504) naming compactMs; the session guard is released', async () => {
   let mode = 'timeout'
   const adapter = fakeAdapter(async () => {
@@ -195,6 +216,7 @@ test('#56 timeout: ACP_TIMEOUT from adapter.compact → COMPACT_TIMEOUT (504) na
     const err = await rejects(h.engine.dispatchRpc('compact-topic-session', { topicId: h.topic.id }), 'COMPACT_TIMEOUT')
     assert.equal(err.status, 504)
     assert.match(err.message, /compactMs=300000/)
+    assert.doesNotMatch(err.message, /进程已被结束|重新拉起会话/)
     assert.equal(h.engine.db.getTopic(h.topic.id).modelState.contextUsed, 170000, 'a failed compaction is not reported as done')
     assert.equal(adapter.listeners.size, 0)
     mode = 'ok'

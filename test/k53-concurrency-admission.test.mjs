@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { todoCardStub } from '../src/core/diff-budget.mjs'
+import { collectPendingApprovals } from '../frontend/src/lib/approvals.js'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -47,13 +49,14 @@ function createFakeRuntime() {
   }
 }
 
-function setup() {
+function setup(emitEvent) {
   const root = mkdtempSync(join(tmpdir(), 'ic-k53-'))
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),
     workspaceDir: join(root, 'ws'),
     runtime,
+    emitEvent,
     adapters: new Map(),
     defaultHarness: 'hermes-acp',
     log: quiet,
@@ -61,6 +64,189 @@ function setup() {
   engine.db.updateSettings({ maxConcurrentBuilds: 1 })
   return { root, runtime, engine, db: engine.db, o: engine.orchestrator }
 }
+
+test('#120 askUser 后续跑、答复、取消、关闭和删除同步刷新待拍板', async t => {
+  for (const action of ['messageTodo', 'answerQuestion', 'confirmPlan', 'startBuild', 'cancelBuild', 'closeTodo', 'deleteTodoSafely']) {
+    await t.test(action, async t => {
+      const ctx = setup()
+      const { engine, db, o, root } = ctx
+      t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+      const { project } = await engine.dispatchRpc('add-project', { name: 'demo', ownerAgentId: 'agent-builder' })
+      const { id: todoId } = await parkedCard({ ...ctx, project }, {
+        title: '星图', phase: 'building', sessionId: 'sess-demo',
+      })
+      const snapshot = async expected => {
+        const state = await engine.dispatchRpc('get-state', {})
+        assert.equal(collectPendingApprovals(state).length, Number(expected))
+        const card = state.todos.find(row => row.id === todoId)
+        assert.equal(card?.hasQuestion ?? false, expected)
+        return card?.phase
+      }
+      await snapshot(false)
+      await o.askUser({ todoId, title: '继续？', options: ['继续'] })
+      assert.equal(await snapshot(true), 'confirm')
+      await o[action]({ todoId, note: '继续', optionId: 'opt-1' })
+      const phase = await snapshot(false)
+      const todo = db.getTodo(todoId)
+      if (action === 'deleteTodoSafely') return assert.ok(!todo && !phase)
+      assert.equal(phase, ({ cancelBuild: 'todo', closeTodo: 'closed' })[action] || 'building')
+      if (action === 'answerQuestion') {
+        assert.ok(todo.question.answeredAt)
+        assert.equal(todo.question.answeredOptionId, 'opt-1')
+      } else assert.equal(todo.question, null)
+      const row = db.db.prepare('SELECT question_json FROM todos WHERE id = ?').get(todoId)
+      assert.deepEqual(JSON.parse(row.question_json), todo.question)
+    })
+  }
+})
+
+test('#120 历史 building / done 问题不进审批箱，重新确认方案不复活，completeTodo 清理旧问题', async t => {
+  const { engine, db, o, root } = setup()
+  const sql = db.db
+  t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const project = db.createProject({ name: 'demo', autoDispatch: false })
+  const question = { title: '旧问题', answeredAt: 0 }
+  for (const phase of ['building', 'done', 'review']) {
+    const { id } = db.createTodo({ projectId: project.id, title: phase, kind: 'research', phase })
+    sql.prepare('UPDATE todos SET question_json = ? WHERE id = ?').run(JSON.stringify(question), id)
+    assert.equal(todoCardStub({ phase, question }).hasQuestion, false)
+    assert.deepEqual(collectPendingApprovals({ todos: [{ phase, hasQuestion: true }] }), [])
+    const state = await engine.dispatchRpc('get-state', {})
+    assert.equal(state.todos.find(card => card.id === id).hasQuestion, false)
+    assert.deepEqual(collectPendingApprovals(state), [])
+    if (phase === 'building') assert.equal(db.updateTodo(id, { phase: 'confirm' }).question, null)
+    if (phase === 'review') {
+      await o.completeTodo({ todoId: id })
+      assert.equal(db.getTodo(id).phase, 'done')
+      assert.equal(sql.prepare('SELECT question_json FROM todos WHERE id = ?').get(id).question_json, null)
+    }
+  }
+})
+
+async function assertQuestionClosed({ engine, db }, id, phase) {
+  const row = db.db.prepare('SELECT phase, question_json FROM todos WHERE id = ?').get(id)
+  assert.deepEqual([row.phase, row.question_json], [phase, null])
+  const state = await engine.dispatchRpc('get-state', {})
+  assert.equal(state.todos.find(card => card.id === id).hasQuestion, false)
+  assert.equal(collectPendingApprovals(state).some(item => item.todoId === id && item.kind === 'todo-question'), false)
+}
+
+async function chiefResume(engine, id) {
+  const res = await engine.tools.get('message_todo').execute({ todo_id: id, message: '继续观测' })
+  assert.equal(res.ok, true, res.content)
+  return res.data
+}
+
+test('#120 R1 无会话确认方案、答复后重新确认及关闭重开不带入上轮决定', async t => {
+  const ctx = setup()
+  const { db, o, root, engine } = ctx
+  t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
+  const { id } = db.createTodo({ projectId: project.id, title: '观测', kind: 'research' })
+  const ask = title => o.askUser({ todoId: id, title, options: ['继续'] })
+  await ask('第一轮')
+  await o.confirmPlan({ todoId: id })
+  await assertQuestionClosed(ctx, id, 'building')
+  await ask('第二轮')
+  await o.answerQuestion({ todoId: id, optionId: 'opt-1' })
+  const answered = db.getTodo(id).question
+  assert.ok(answered.answeredAt)
+  db.updateTodo(id, { phase: 'confirm', plan: { text: '新方案' } })
+  await assertQuestionClosed(ctx, id, 'confirm')
+  db.updateTodo(id, { question: answered })
+  await assertQuestionClosed(ctx, id, 'confirm')
+  await ask('第三轮')
+  assert.equal(db.getTodo(id).question.title, '第三轮')
+  await o.answerQuestion({ todoId: id, note: '决定' })
+  await o.closeTodo({ todoId: id })
+  await o.reopenTodo({ todoId: id })
+  await assertQuestionClosed(ctx, id, 'todo')
+  await ask('第四轮')
+  assert.equal(db.getTodo(id).question.title, '第四轮')
+  assert.equal(todoCardStub(db.getTodo(id)).hasQuestion, true)
+})
+
+for (const mode of ['startBuild', 'queued start', 'resume', 'existing resume', 'no session']) {
+  test(`#120 R1 满额时 ${mode} 在排队写入中关闭问题，释放后只派发一次`, async () => {
+    await withSlotTaken('星图', async ctx => {
+      const { engine, db, o, runtime, project, holder } = ctx
+      const { id } = await parkedCard(ctx, { title: '观测', phase: 'todo', sessionId: 'sess-sky' })
+      if (mode === 'queued start' || mode === 'no session') db.updateTodo(id, { sessionId: '' })
+      await o.askUser({ todoId: id, title: '继续？' })
+      if (mode === 'queued start') db.enqueueTodoBuild({ todoId: id, projectId: project.id, withPlan: true })
+      if (mode === 'existing resume') db.upsertTodoQueueResume({ todoId: id, projectId: project.id, resume: { prompt: '原要求', keepPhase: true } })
+      const result = mode === 'startBuild' ? await o.startBuild({ todoId: id }) : await chiefResume(engine, id)
+      assert.equal(result.queued, true)
+      await assertQuestionClosed(ctx, id, 'queued')
+      await releaseSlot(engine, db, runtime, holder.id)
+      await assertQuestionClosed(ctx, id, 'building')
+      assert.equal(runtime.runs.length, 2)
+      if (mode !== 'startBuild') assert.equal(runtime.runs.at(-1).prompt.split('继续观测').length, 2)
+      if (mode === 'existing resume') assert.match(runtime.runs.at(-1).prompt, /原要求/)
+      if (mode === 'queued start') assert.match(runtime.runs.at(-1).prompt, /输出实施方案/)
+    })
+  })
+}
+
+test('#120 R1 准备中 message_todo 在首轮启动前消除待答复，不重复启动', async t => {
+  const ctx = setup()
+  const { engine, db, o, runtime, root } = ctx
+  t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
+  const { id } = db.createTodo({ projectId: project.id, title: '观测', kind: 'research' })
+  await o.askUser({ todoId: id, title: '继续？' })
+  const launching = o.startBuild({ todoId: id })
+  assert.equal(db.getTodoQueueItem(id).status, 'preparing')
+  const note = o.messageTodo({ todoId: id, note: '继续观测', caller: 'chief' })
+  const before = db.db.prepare('SELECT phase, question_json FROM todos WHERE id = ?').get(id)
+  await Promise.all([launching, note])
+  assert.deepEqual([before.phase, before.question_json], ['queued', null])
+  await assertQuestionClosed(ctx, id, 'building')
+  assert.equal(runtime.runs.length, 1)
+  assert.match(runtime.runs[0].prompt, /继续观测/)
+})
+
+test('#120 R1 收尾仍忙时答复新问题，立刻排队，上一轮退出后仅续跑一次', async t => {
+  let reply, asked, pending
+  const ctx = setup((type, data) => {
+    if (type !== 'core.todo.plan.ready') return
+    const todoId = data.todo.id
+    asked = ctx.o.askUser({ todoId, title: '方案还需修改？' })
+    reply = ctx.o.messageTodo({ todoId, note: '继续观测', caller: 'chief' })
+    pending = assertQuestionClosed(ctx, todoId, 'queued')
+  })
+  const { engine, db, o, runtime, root } = ctx
+  t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
+  const { id } = db.createTodo({ projectId: project.id, title: '观测', kind: 'research' })
+  const { sessionId, runId } = await o.startBuild({ todoId: id, withPlan: true })
+  runtime.setReply(sessionId, '方案正文')
+  runtime.finish(sessionId)
+  await engine.handleRuntimeEvent({ type: 'run.completed', data: { sessionId, runId } })
+  assert.ok(asked && reply && pending)
+  await Promise.all([asked, reply, pending])
+  await assertQuestionClosed(ctx, id, 'building')
+  assert.equal(runtime.runs.length, 2)
+  assert.equal(runtime.runs[1].prompt, '继续观测')
+})
+
+test('#120 R1 旧会话仍运行时拒绝覆盖，确认停止后 MCP 续跑清空原始问题', async t => {
+  const ctx = setup()
+  const { engine, db, o, runtime, root } = ctx
+  t.after(() => { engine.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
+  const { id } = db.createTodo({ projectId: project.id, title: '观测', kind: 'research' })
+  const { sessionId } = await o.startBuild({ todoId: id })
+  await o.askUser({ todoId: id, title: '继续？' })
+  await assert.rejects(o.messageTodo({ todoId: id, note: '继续观测' }), /停止/)
+  assert.equal(db.getTodo(id).question.answeredAt, 0)
+  assert.equal(runtime.runs.length, 1)
+  runtime.finish(sessionId)
+  await chiefResume(engine, id)
+  await assertQuestionClosed(ctx, id, 'building')
+  assert.equal(runtime.runs.length, 2)
+  assert.equal(runtime.runs[1].sessionId, sessionId)
+})
 
 const activeCount = async o => (await o.getDiagnostics()).activeBuilds
 const lastRunFor = (runtime, sessionId) => [...runtime.runs].reverse().find(r => r.sessionId === sessionId)

@@ -134,6 +134,7 @@ test('manifest: the other §4.2 rules (private fields in _meta, protocol, launch
   assertInvalid(m => { meta(m).timeouts = { compactMs: 0 } }, '_meta.infinite-code.timeouts.compactMs')
   assertInvalid(m => { meta(m).timeouts = { compactMs: -1 } }, '_meta.infinite-code.timeouts.compactMs')
   assertInvalid(m => { meta(m).timeouts = { compactMs: 2.5 } }, '_meta.infinite-code.timeouts.compactMs')
+  assertInvalid(m => { meta(m).timeouts = { cancelMs: 0 } }, '_meta.infinite-code.timeouts.cancelMs')
   assertInvalid(m => { meta(m).timeouts = { exitGraceMs: 0 } }, '_meta.infinite-code.timeouts.exitGraceMs')
   assertInvalid(m => { meta(m).timeouts = { exitGraceMs: -10 } }, '_meta.infinite-code.timeouts.exitGraceMs')
   assertInvalid(m => { meta(m).timeouts = { exitGraceMs: null } }, '_meta.infinite-code.timeouts.exitGraceMs')
@@ -141,9 +142,9 @@ test('manifest: the other §4.2 rules (private fields in _meta, protocol, launch
   assertInvalid(m => { meta(m).timeouts = { reattachRetries: 1.5 } }, '_meta.infinite-code.timeouts.reattachRetries')
   assertInvalid(m => { meta(m).timeouts = { reattachRetryMs: -1 } }, '_meta.infinite-code.timeouts.reattachRetryMs')
   assertInvalid(m => { meta(m).timeouts = { promptMs: 1 } }, '_meta.infinite-code.timeouts.promptMs')
-  assert.deepEqual([...TIMEOUT_KEYS], ['initializeMs', 'sessionNewMs', 'loadMs', 'compactMs', 'exitGraceMs', 'mcpListedMs', 'reattachRetries', 'reattachRetryMs'])
+  assert.deepEqual([...TIMEOUT_KEYS], ['initializeMs', 'sessionNewMs', 'loadMs', 'compactMs', 'cancelMs', 'exitGraceMs', 'mcpListedMs', 'reattachRetries', 'reattachRetryMs'])
   const withAllTimeouts = codex()
-  meta(withAllTimeouts).timeouts = { initializeMs: 30000, sessionNewMs: 60000, loadMs: 240000, compactMs: 180000, exitGraceMs: 12000, mcpListedMs: 5000, reattachRetries: 3, reattachRetryMs: 250 }
+  meta(withAllTimeouts).timeouts = { initializeMs: 30000, sessionNewMs: 60000, loadMs: 240000, compactMs: 180000, cancelMs: 12500, exitGraceMs: 12000, mcpListedMs: 5000, reattachRetries: 3, reattachRetryMs: 250 }
   assert.deepEqual(validateHarnessManifest(withAllTimeouts)._meta['infinite-code'].timeouts, meta(withAllTimeouts).timeouts)
   assertInvalid(m => { meta(m).redact = ['('] }, '_meta.infinite-code.redact[0]')
   assertInvalid(m => { delete m.distribution; m.launch = { args: ['acp'] } }, 'launch.command')
@@ -156,7 +157,7 @@ test('manifest: the other §4.2 rules (private fields in _meta, protocol, launch
 
 test('hermes-acp (acceptance 4): harness.json keeps all K6-1 fields unchanged, adds #32 stage timeouts and registry metadata; override kept', () => {
   const { version, description, repository, license, license_url, ...rest } = HERMES_ACP_MANIFEST
-  const { loadMs, compactMs, exitGraceMs, ...k61Timeouts } = rest._meta['infinite-code'].timeouts
+  const { loadMs, compactMs, cancelMs, exitGraceMs, ...k61Timeouts } = rest._meta['infinite-code'].timeouts
   // #58 adds declarative metadata only (capability matrix + setup hints); everything K6-1 had stays as it was.
   const { setup, capabilities: allCaps, ...k61Meta } = rest._meta['infinite-code']
   const { interject, checkpoint, compaction, ...k61Caps } = allCaps
@@ -168,13 +169,16 @@ test('hermes-acp (acceptance 4): harness.json keeps all K6-1 fields unchanged, a
   }
   assert.deepEqual(restWithoutNewTimeouts, K61_HERMES_CONSTANT, 'every K6-1 field and value unchanged (mode null, verifyListed true, no envAllowlist, initializeMs/sessionNewMs/mcpListedMs)')
   assert.deepEqual({ loadMs, compactMs, exitGraceMs }, { loadMs: 300000, compactMs: 300000, exitGraceMs: 15000 })
+  assert.equal(cancelMs, 20000)
   assert.equal(version, '1.0.0')
   assert.ok(description && repository && license === 'MIT' && license_url)
-  // the adapter keeps K6-1 settings and overrides exitGraceMs=15000 for Hermes
+  // The Hermes overrides leave the other K6-1 settings unchanged.
   const resolved = resolveAcpManifest(HERMES_ACP_MANIFEST)
   const k61Resolved = resolveAcpManifest(K61_HERMES_CONSTANT)
-  assert.deepEqual({ ...resolved, matrix: k61Resolved.matrix, timeouts: { ...resolved.timeouts, exitGraceMs: k61Resolved.timeouts.exitGraceMs } }, k61Resolved)
+  assert.deepEqual({ ...resolved, matrix: k61Resolved.matrix, timeouts: { ...resolved.timeouts, cancelMs: k61Resolved.timeouts.cancelMs, exitGraceMs: k61Resolved.timeouts.exitGraceMs } }, k61Resolved)
   assert.deepEqual(k61Resolved.matrix, { interject: null, checkpoint: null, compaction: null }, 'a pre-#58 manifest resolves with an undeclared (null) matrix')
+  assert.equal(resolved.timeouts.cancelMs, cancelMs)
+  assert.equal(k61Resolved.timeouts.cancelMs, 3000)
   assert.equal(resolved.timeouts.exitGraceMs, 15000)
   // single source: the registry lists the same file
   assert.deepEqual(createHarnessRegistry({ log: silentLog() }).get('hermes-acp'), HERMES_ACP_MANIFEST)

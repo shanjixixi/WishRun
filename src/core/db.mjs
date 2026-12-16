@@ -691,6 +691,9 @@ function initSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_work_journal_pending_todo ON work_journal_pending(todo_id);
   `)
+  ensureColumn(db, 'settings', 'update_check_enabled', 'INTEGER NOT NULL DEFAULT 1')
+  ensureColumn(db, 'todos', 'build_intent_json', 'TEXT')
+  ensureColumn(db, 'todo_queue', 'dispatch_id', "TEXT NOT NULL DEFAULT ''")
 }
 
 export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp' } = {}) {
@@ -789,9 +792,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     quotaFailLimit: clampQuotaFailLimit(row.quota_fail_limit, DEFAULT_QUOTA_FAIL_LIMIT),
     quotaAutoResume: Boolean(row.quota_auto_resume),
     quotaProbeIntervalMs: clampQuotaProbeMs(row.quota_probe_interval_ms, DEFAULT_QUOTA_PROBE_INTERVAL_MS),
-    newTopicAutopilotDefault: row.new_topic_autopilot_default === undefined || row.new_topic_autopilot_default === null
-      ? true
-      : Boolean(row.new_topic_autopilot_default),
+    newTopicAutopilotDefault: Boolean(row.new_topic_autopilot_default ?? true),
+    updateCheckEnabled: Boolean(row.update_check_enabled ?? true),
     allowedHosts: typeof row.allowed_hosts === 'string' ? row.allowed_hosts : '',
     // #67 notification switches: popup + sound default on, desktop notification default off.
     notifyPopup: row.notify_popup === undefined || row.notify_popup === null ? true : Boolean(row.notify_popup),
@@ -994,7 +996,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     mergeCommitSha: row.merge_commit_sha || '',
     plan: safeParseJson(row.plan_json, null),
     acceptance: safeParseJson(row.acceptance_json, []),
-    question: safeParseJson(row.question_json, null),
+    question: questionForPhase(row.phase, safeParseJson(row.question_json, null)),
     diffs: safeParseJson(row.diffs_json, []),
     diffStat: safeParseJson(row.diff_stat_json, {}),
     testGate: safeParseJson(row.test_gate_json, null),
@@ -1032,6 +1034,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   const mapTodoQueueItem = row => row && ({
     id: row.id,
+    dispatchId: row.dispatch_id || '',
     todoId: row.todo_id,
     projectId: row.project_id,
     priority: Number(row.priority || 0),
@@ -1198,6 +1201,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       quotaAutoResume: patch.quotaAutoResume !== undefined ? Boolean(patch.quotaAutoResume) : cur.quotaAutoResume,
       quotaProbeIntervalMs: patch.quotaProbeIntervalMs !== undefined ? clampQuotaProbeMs(patch.quotaProbeIntervalMs, cur.quotaProbeIntervalMs) : cur.quotaProbeIntervalMs,
       newTopicAutopilotDefault: patch.newTopicAutopilotDefault !== undefined ? Boolean(patch.newTopicAutopilotDefault) : cur.newTopicAutopilotDefault,
+      updateCheckEnabled: patch.updateCheckEnabled !== undefined ? Boolean(patch.updateCheckEnabled) : cur.updateCheckEnabled,
       allowedHosts: patch.allowedHosts !== undefined ? normalizeAllowedHostsSetting(patch.allowedHosts) : cur.allowedHosts,
       notifyPopup: patch.notifyPopup !== undefined ? Boolean(patch.notifyPopup) : cur.notifyPopup,
       notifySound: patch.notifySound !== undefined ? Boolean(patch.notifySound) : cur.notifySound,
@@ -1210,14 +1214,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       testGateTimeoutSec: patch.testGateTimeoutSec !== undefined
         ? clampTestGateTimeoutSec(patch.testGateTimeoutSec, cur.testGateTimeoutSec || DEFAULT_TEST_GATE_TIMEOUT_SEC)
         : (cur.testGateTimeoutSec || DEFAULT_TEST_GATE_TIMEOUT_SEC),
-      updatedAt: nowMs(),
+      updatedAt: Math.max(nowMs(), cur.updatedAt + 1), // Order settings confirmations even across same-ms saves and clock rollback.
     }
     db.prepare(`
       UPDATE settings SET chief_agent_id = ?, max_concurrent_builds = ?, default_harness = ?,
         default_clone_root = ?, charter = ?, memory_enabled = ?, onboarding_completed = ?, retention_days = ?,
         confirm_unreviewed_merge = ?, build_stall_watchdog = ?, build_stall_warn_ms = ?,
         build_stall_heal_ms = ?, build_stall_cooldown_ms = ?, context_warn_percent = ?, chief_reply_max_chars = ?,
-        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, new_topic_autopilot_default = ?, allowed_hosts = ?,
+        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, new_topic_autopilot_default = ?, update_check_enabled = ?, allowed_hosts = ?,
         notify_popup = ?, notify_sound = ?, notify_browser = ?, topic_auto_archive = ?, topic_auto_archive_days = ?, max_auto_reworks = ?, test_gate_timeout_sec = ?, updated_at = ?
       WHERE id = 1
     `).run(
@@ -1228,13 +1232,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.buildStallWarnMs, next.buildStallHealMs, next.buildStallCooldownMs,
       next.contextWarnPercent, next.chiefReplyMaxChars,
       next.quotaFailLimit, next.quotaAutoResume ? 1 : 0, next.quotaProbeIntervalMs,
-      next.newTopicAutopilotDefault ? 1 : 0, next.allowedHosts,
+      next.newTopicAutopilotDefault ? 1 : 0, next.updateCheckEnabled ? 1 : 0, next.allowedHosts,
       next.notifyPopup ? 1 : 0, next.notifySound ? 1 : 0, next.notifyBrowser ? 1 : 0,
       next.topicAutoArchive ? 1 : 0, next.topicAutoArchiveDays, next.maxAutoReworks, next.testGateTimeoutSec, next.updatedAt,
     )
     return getSettings()
   }
-
   // #72: auth columns, kept out of mapSettings so they never reach get-state / the browser.
   function getAuthConfig() {
     const row = db.prepare(`
@@ -2841,10 +2844,17 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return mapTopicMessage(db.prepare('SELECT * FROM topic_messages WHERE id = ?').get(String(id)))
   }
 
-  // Filter before LIMIT so long conversations with another agent cannot evict this history.
+  function markTopicRefusal(topicId, messageId) {
+    return mapTopicMessage(db.prepare(`UPDATE topic_messages SET meta_json = json_set(meta_json, '$.stopReason', 'refusal')
+      WHERE topic_id = ? AND id = ? AND role = 'user' RETURNING *`).get(topicId, messageId))
+  }
+
+  // Keep refused turns visible in the transcript, but exclude them before the history limit.
   function topicHistory(topicId, agentId = '', limit = 10) {
     return db.prepare(`SELECT * FROM topic_messages WHERE topic_id = ? AND
-      CASE WHEN NOT json_valid(meta_json) THEN NULL WHEN json_extract(meta_json, '$.role') = 'executor'
+      CASE WHEN NOT json_valid(meta_json) THEN NULL
+        WHEN json_extract(meta_json, '$.stopReason') = 'refusal' THEN NULL
+        WHEN json_extract(meta_json, '$.role') = 'executor'
         THEN json_extract(meta_json, '$.agentId') ELSE '' END = ?
       ORDER BY seq DESC LIMIT ?`).all(topicId, agentId, limit).reverse().map(mapTopicMessage)
   }
@@ -3223,7 +3233,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       String(input.mergeCommitSha || ''),
       input.plan ? JSON.stringify(input.plan) : null,
       JSON.stringify(Array.isArray(input.acceptance) ? input.acceptance : []),
-      input.question ? JSON.stringify(clampQuestion(input.question)) : null,
+      serializeQuestion(phase, clampQuestion(input.question)),
       JSON.stringify(clampDiffs(input.diffs || [])),
       JSON.stringify(input.diffStat || {}),
       input.testGate ? JSON.stringify(input.testGate) : null,
@@ -3298,6 +3308,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     }
     db.prepare(`
       UPDATE todos SET
+        build_intent_json = CASE WHEN ? = 'building' THEN build_intent_json END,
         title = ?, spec = ?, kind = ?, phase = ?, topic_id = ?, agent_id = ?, reviewer_agent_id = ?,
         active_config_id = ?, review_active_config_id = ?, session_id = ?, review_session_id = ?, worktree_path = ?, branch_name = ?,
         base_branch = ?, base_sha = ?, review_sha = ?, merge_commit_sha = ?, plan_json = ?, acceptance_json = ?,
@@ -3307,12 +3318,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         quota_fail_count = ?, quota_blocked_at = ?, archived = ?, lane_entered_at = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      next.title, next.spec, next.kind, next.phase, next.topicId, next.agentId, next.reviewerAgentId,
+      next.phase, next.title, next.spec, next.kind, next.phase, next.topicId, next.agentId, next.reviewerAgentId,
       next.activeConfigId, next.reviewActiveConfigId, next.sessionId, next.reviewSessionId, next.worktreePath, next.branchName,
       next.baseBranch, next.baseSha, next.reviewSha, next.mergeCommitSha,
       next.plan ? JSON.stringify(next.plan) : null,
       JSON.stringify(next.acceptance),
-      next.question ? JSON.stringify(next.question) : null,
+      serializeQuestion(next.phase, next.question),
       JSON.stringify(next.diffs),
       JSON.stringify(next.diffStat),
       next.testGate ? JSON.stringify(next.testGate) : null,
@@ -3508,22 +3519,27 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
 
   // Todo build queue
-  function enqueueTodoBuild({ todoId, projectId, priority = 0, configId = '', withPlan = false, fresh = false }) {
+  function enqueueTodoBuild({ todoId, projectId, priority = 0, configId = '', withPlan = false, fresh = false,
+    status = 'queued', dispatchId = '', startNotes = null }) {
     const id = genId('tdq')
     const t = nowMs()
+    const notes = startNotes ?? getTodoQueueItem(todoId)?.startNotes ?? []
     db.prepare(`
-      INSERT INTO todo_queue (id, todo_id, project_id, priority, config_id, with_plan, fresh, status, created_at)
-      VALUES (?,?,?,?,?,?,?,'queued',?)
+      INSERT INTO todo_queue (id, todo_id, project_id, priority, config_id, with_plan, fresh, status, created_at, dispatch_id, start_notes_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(todo_id) DO UPDATE SET
-        priority = excluded.priority,
+        priority = CASE WHEN excluded.status = 'preparing' THEN todo_queue.priority ELSE excluded.priority END,
         config_id = excluded.config_id,
         with_plan = excluded.with_plan,
         fresh = excluded.fresh,
-        status = 'queued',
-        created_at = excluded.created_at,
+        status = excluded.status,
+        dispatch_id = excluded.dispatch_id,
+        start_notes_json = excluded.start_notes_json,
+        created_at = CASE WHEN excluded.status = 'preparing' OR todo_queue.status = 'preparing' THEN todo_queue.created_at ELSE excluded.created_at END,
         reason = '',
         resume_json = ''
-    `).run(id, String(todoId), String(projectId || ''), Number(priority || 0), String(configId || ''), withPlan ? 1 : 0, fresh ? 1 : 0, t)
+    `).run(id, String(todoId), String(projectId || ''), Number(priority || 0), String(configId || ''), withPlan ? 1 : 0, fresh ? 1 : 0,
+      status, t, dispatchId, JSON.stringify(notes))
     return mapTodoQueueItem(db.prepare('SELECT * FROM todo_queue WHERE todo_id = ?').get(String(todoId)))
   }
 
@@ -3546,29 +3562,36 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (!resume || !resume.prompt) throw new Error('upsertTodoQueueResume: resume.prompt is required')
     const t = nowMs()
     db.prepare(`
-      INSERT INTO todo_queue (id, todo_id, project_id, priority, status, reason, resume_json, created_at)
-      VALUES (?,?,?,?,'queued',?,?,?)
+      INSERT INTO todo_queue (id, todo_id, project_id, priority, status, reason, resume_json, created_at, dispatch_id)
+      VALUES (?,?,?,?,'queued',?,?,?,?)
       ON CONFLICT(todo_id) DO UPDATE SET
         priority = MAX(todo_queue.priority, excluded.priority),
         created_at = todo_queue.created_at,
         reason = excluded.reason,
         resume_json = excluded.resume_json,
+        dispatch_id = excluded.dispatch_id,
         status = 'queued'
-    `).run(genId('tdq'), String(todoId), String(projectId || ''), Number(priority || 0), clampText(String(reason || ''), 300), resume ? JSON.stringify(resume) : '', t)
+    `).run(genId('tdq'), String(todoId), String(projectId || ''), Number(priority || 0), clampText(String(reason || ''), 300),
+      JSON.stringify(resume), t, resume.queuedDuringDispatchId || '')
     return getTodoQueueItem(todoId)
   }
 
   // #53: a later instruction for a card waiting as a start row; the row stays a start row.
-  function appendTodoQueueStartNote(todoId, text) {
+  function appendTodoQueueStartNote(todoId, text, { dispatchId, reworkId } = {}) {
     const existing = getTodoQueueItem(todoId)
     if (!existing || existing.resume) return null
+    if (dispatchId && existing.dispatchId !== dispatchId) throw new Error('任务派发已变更，请重新发送指令')
     const notes = [...existing.startNotes, String(text || '')]
-    db.prepare("UPDATE todo_queue SET start_notes_json = ? WHERE todo_id = ? AND resume_json = ''").run(JSON.stringify(notes), String(todoId))
+    // Rework hands a held row to the next dispatch in the same write as its instruction.
+    const release = existing.status === 'held' && reworkId
+    db.prepare(`UPDATE todo_queue SET start_notes_json = ?, status = ?, dispatch_id = ?
+      WHERE todo_id = ? AND resume_json = '' AND dispatch_id = ?`).run(
+      JSON.stringify(notes), release ? 'queued' : existing.status, release || existing.dispatchId, String(todoId), existing.dispatchId)
     return getTodoQueueItem(todoId)
   }
 
-  function listTodoQueue() {
-    return db.prepare(`SELECT * FROM todo_queue WHERE status = 'queued' ORDER BY priority DESC, created_at ASC`).all().map(mapTodoQueueItem)
+  function listTodoQueue(status = 'queued') {
+    return db.prepare(`SELECT * FROM todo_queue WHERE status = ? ORDER BY priority DESC, created_at ASC`).all(status).map(mapTodoQueueItem)
   }
 
   function shiftTodoQueue() {
@@ -4524,6 +4547,39 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`).all().map(r => r.name)
   }
 
+  // A preparing row and its selected builder/configuration must survive the same restart.
+  function prepareTodoBuild(row, assignment) {
+    db.exec('SAVEPOINT prepare_build')
+    try {
+      enqueueTodoBuild({ ...row, status: 'preparing' })
+      const todo = updateTodo(row.todoId, { ...assignment, activeConfigId: row.configId })
+      db.exec('RELEASE prepare_build')
+      return todo
+    } catch (err) {
+      db.exec('ROLLBACK TO prepare_build; RELEASE prepare_build')
+      throw err
+    }
+  }
+
+  // Consume the queue row only after runtime admission. Keep just the execution constraints
+  // on the card, never the generated worker prompt, and leave the queue free for later notes.
+  function acceptTodoBuild(todoId, { withPlan, instructions, dispatchId }, sourceId = dispatchId) {
+    db.exec('SAVEPOINT accept_build')
+    try {
+      db.prepare('UPDATE todos SET build_intent_json = ? WHERE id = ?')
+        .run(JSON.stringify({ withPlan, instructions, dispatchId }), todoId)
+      db.prepare('DELETE FROM todo_queue WHERE todo_id = ? AND dispatch_id = ?').run(todoId, sourceId)
+      db.exec('RELEASE accept_build')
+    } catch (err) {
+      db.exec('ROLLBACK TO accept_build; RELEASE accept_build')
+      throw err
+    }
+  }
+
+  function getBuildIntent(todoId) {
+    return safeParseJson(db.prepare('SELECT build_intent_json FROM todos WHERE id = ?').get(todoId)?.build_intent_json, null)
+  }
+
   return {
     db,
     dbPath,
@@ -4579,6 +4635,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     setTopicExecutor,
     startExecutorTurn,
     topicHistory,
+    markTopicRefusal,
     createTopic,
     updateTopic,
     deleteTopic,
@@ -4616,6 +4673,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     setTodoWatch,
     removeTodoWatch,
     enqueueTodoBuild,
+    prepareTodoBuild,
+    acceptTodoBuild,
+    getBuildIntent,
     getTodoQueueItem,
     upsertTodoQueueResume,
     appendTodoQueueStartNote,
@@ -4686,4 +4746,29 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     searchWorkspace,
     close() { try { db.close() } catch {} },
   }
+}
+
+// One-shot CLI checks must respect opt-out without migrating, seeding or recovering a live kernel.
+export function readUpdateCheckEnabled(dataDir) {
+  const file = join(dataDir, DB_FILENAME)
+  if (!statSync(file, { throwIfNoEntry: false })) return true
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    if (!db.prepare('PRAGMA table_info(settings)').all().some(row => row.name === 'update_check_enabled')) return true
+    return db.prepare('SELECT update_check_enabled FROM settings WHERE id = 1').get()?.update_check_enabled !== 0
+  } finally {
+    db.close()
+  }
+}
+
+// A plan may later bring the card back to confirm. Never carry an old open question into that turn.
+function questionForPhase(phase, question) {
+  if (!question) return null
+  if (phase === 'confirm') return question.answeredAt ? null : question
+  return question.answeredAt ? question : null
+}
+
+function serializeQuestion(phase, question) {
+  const kept = questionForPhase(phase, question)
+  return kept ? JSON.stringify(kept) : null
 }

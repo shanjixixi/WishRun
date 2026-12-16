@@ -96,6 +96,8 @@ npm start
 
 Open `http://127.0.0.1:47100` in a browser. `web/dist/` is built on demand at startup.
 
+WishRun checks GitHub Releases after startup and every 24 hours thereafter. When a new version is available, click the sidebar notice to open the release page. Go to "Settings → General → Version updates" to check now or turn checks off. WishRun caches the result and never downloads updates or rewrites source files automatically. To update, run `git pull` in the source directory and restart WishRun.
+
 To just try the UI, install the frontend dependencies and start with a temporary directory, so your existing tasks and topics stay untouched.
 
 ```bash
@@ -184,6 +186,7 @@ The UI uses the [Moon palette](frontend/src/lib/theme.js) by default. The first 
 | `--rpc <name> [--input '<json>']` | none | Run [startup recovery](#initialization-and-diagnostics), call one workbench RPC, print JSON and exit, without listening on the MCP bridge |
 | `--init [--json]` | off | Idempotently initialize the directories |
 | `--doctor [--json]` | off | Read-only self-check of Node.js, the build output, the data directory, the registry and the CLIs |
+| `--check-update [--json]` | off | Check once for a stable release if checks are enabled. Skips the frontend build and service startup. Exits with 1 if the check fails |
 | `--set-password [--username <name>] [--enable-auth]` | off | Set the password and invalidate old sessions. The password is read only from stdin or `IC_PASSWORD`; in a terminal it is entered twice without echo. Passing a password on the command line is refused with exit code 2 |
 | `--disable-auth` | off | If you forget the password, turn off login locally; the username and password hash are kept |
 | `--trust-proxy` / `INFINITE_CODE_TRUST_PROXY=1` | off | Trust the proxy's `X-Forwarded-Proto` and `X-Forwarded-For`; enable only behind a trusted proxy |

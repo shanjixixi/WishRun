@@ -195,6 +195,7 @@ test('#67 gate kind derivation', () => {
   assert.equal(todoGateKind({ phase: 'review', deliverable: { delivered: true } }), 'deliverable')
   assert.equal(todoGateKind({ phase: 'review', branchName: 'x' }), 'merge')
   assert.equal(todoGateKind({ phase: 'review' }), 'review')
+  assert.equal(todoGateKind({ phase: 'review', hasQuestion: true }), 'review')
   assert.equal(todoGateKind({ phase: 'building', hasPlan: true }), '')
 })
 

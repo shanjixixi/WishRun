@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "23b860ae24fc3528385acca7c81e6bdfbcff47a9",
-    "tree": "231a28e9a87473c1e314efd3e854f1b50bf385fd"
+    "commit": "269eb3d3c31d225f2f24cf3ace45ad0bb68a09c8",
+    "tree": "d45a10a628c051adc9a696adb916a4d6b3e0fba9"
   },
   "counts": {
-    "sourceBlobs": 3699,
-    "exportedBlobs": 442,
-    "excludedBlobs": 3257,
+    "sourceBlobs": 3745,
+    "exportedBlobs": 464,
+    "excludedBlobs": 3281,
     "transformedFiles": 6
   },
-  "filesSha256": "083b23916ae3ba050e260766f0c4dcdbfcc1d605b27009909a2cc865c1308726",
+  "filesSha256": "bf31a5d220b3eb83388f3d7fdbf03e483881ba5b425142ebe365433d3a7d11d7",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 3254,
-      "pathsSha256": "a807b8b18ed3943e437f2fd5a8d861414df2a613d05415fb9d2dedbb3cc18295"
+      "count": 3278,
+      "pathsSha256": "7c7d3d6d998da464938d33dd47a6902e2554d4eefd2d15b8fa624543473a0862"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -60,36 +60,36 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "defa56e0d726d4f991d332296f925b042a0a9f6c",
+      "sourceBlob": "8873110fdd164d4ed24a025313e48a0b3f647af8",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "07ad8438520df97bb50353b7263d6df9dc4b06e9"
+      "exportedBlob": "b4dc07ffea542861fb1439ee720db7ffbd6b6dd7"
     },
     {
       "path": "README.en.md",
-      "sourceBlob": "f3715a56de17c40841de1abc529195d976c6f29a",
+      "sourceBlob": "3a9424fc915e2872656fa6cb3627587a7184fd77",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        239,
-        240
+        242,
+        243
       ],
-      "exportedBlob": "4e35db26ac4e30e873ab734e9f594b5b8b003c7f"
+      "exportedBlob": "4395e253b6d5b095424b27de2094ccce12fda7e9"
     },
     {
       "path": "README.md",
-      "sourceBlob": "dd37776f4c6a43e64bc8abdd550ff1374a63b3c7",
+      "sourceBlob": "ce798a53d27484c1dab31fa7d2551fddff8148dd",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        237,
-        238
+        240,
+        241
       ],
-      "exportedBlob": "f9ce55fd80d4238b708f657568c0ff7f3c4cf550"
+      "exportedBlob": "33d8774a9a8d7fb2c78a3b1e421d22713432d993"
     },
     {
       "path": "docs/ARCHITECTURE.md",
@@ -241,7 +241,7 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "07ad8438520df97bb50353b7263d6df9dc4b06e9"
+      "blob": "b4dc07ffea542861fb1439ee720db7ffbd6b6dd7"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -256,12 +256,12 @@
     {
       "path": "README.en.md",
       "mode": "100644",
-      "blob": "4e35db26ac4e30e873ab734e9f594b5b8b003c7f"
+      "blob": "4395e253b6d5b095424b27de2094ccce12fda7e9"
     },
     {
       "path": "README.md",
       "mode": "100644",
-      "blob": "f9ce55fd80d4238b708f657568c0ff7f3c4cf550"
+      "blob": "33d8774a9a8d7fb2c78a3b1e421d22713432d993"
     },
     {
       "path": "SECURITY.md",
@@ -356,7 +356,7 @@
     {
       "path": "docs/errors.md",
       "mode": "100644",
-      "blob": "5fa7f1b9d654870772eedc0851a3580fdf7061cd"
+      "blob": "347a0412623f7be9530f9eeaf3a6daf8af90dc6f"
     },
     {
       "path": "docs/known-limitations.md",
@@ -391,17 +391,17 @@
     {
       "path": "frontend/package-lock.json",
       "mode": "100644",
-      "blob": "97b3895bb19ff32e541089a98f37b7bb27eef19f"
+      "blob": "0b8f2263f9a18219c3e1093a8fae07c4e62676d5"
     },
     {
       "path": "frontend/package.json",
       "mode": "100644",
-      "blob": "81a61beea545cd259159584f42bafc678ceabb57"
+      "blob": "e0a3b0e27d23ef034cb069e8b41e801e2c537c61"
     },
     {
       "path": "frontend/src/App.jsx",
       "mode": "100644",
-      "blob": "aec96e7e72e144022855ba0a31cbd0487db2c53f"
+      "blob": "98a6cff564a584b1a93753e7131aaeb3bc9011ca"
     },
     {
       "path": "frontend/src/components/AgentAvatar.jsx",
@@ -486,7 +486,7 @@
     {
       "path": "frontend/src/components/KanbanBoard.jsx",
       "mode": "100644",
-      "blob": "54c63f66aa2a46d408ddca6102fe118ded5b9e66"
+      "blob": "7ddd27391ef61a57ee76f69f05e1dce3741cd431"
     },
     {
       "path": "frontend/src/components/KbPager.jsx",
@@ -586,7 +586,7 @@
     {
       "path": "frontend/src/components/SettingsView.jsx",
       "mode": "100644",
-      "blob": "c26d64193bdc4b42322b4074df871455eaf0e4c4"
+      "blob": "4ada7850c3e3e4f49c5a76e30ee75e1e4b835e38"
     },
     {
       "path": "frontend/src/components/ShortcutsDialog.jsx",
@@ -596,12 +596,12 @@
     {
       "path": "frontend/src/components/Sidebar.jsx",
       "mode": "100644",
-      "blob": "5a625221d94352292373c3cfc184be5f9f21d213"
+      "blob": "e8eba79d026adc259bdab6951022c8173e039c1d"
     },
     {
       "path": "frontend/src/components/TodoDetailDrawer.jsx",
       "mode": "100644",
-      "blob": "435f0eaae83796025f8b2d0f6f7d390e47f2fd4e"
+      "blob": "473a4fe3dece9fc6997b33798b8c0d109e18e513"
     },
     {
       "path": "frontend/src/components/TokenUsageDashboard.jsx",
@@ -626,12 +626,12 @@
     {
       "path": "frontend/src/lib/api.js",
       "mode": "100644",
-      "blob": "d3c58ca0f1dea75398d8511c3ffb51e960dac1d5"
+      "blob": "3c84e65c82a3a3f10e42d41082d1a43d83e4f885"
     },
     {
       "path": "frontend/src/lib/approvals.js",
       "mode": "100644",
-      "blob": "fc81b959c70687492b066fdbe506992af2ec82b5"
+      "blob": "3dd87ea961b21ad04995cc0f10e95ec8a0ef5883"
     },
     {
       "path": "frontend/src/lib/attachments.js",
@@ -706,7 +706,7 @@
     {
       "path": "frontend/src/lib/i18n/en.js",
       "mode": "100644",
-      "blob": "00cbf661360aabf2a4d0563089e364838a8495ee"
+      "blob": "a51f9f1f3f4f9516ab76fe56fe2d713d54dc08cd"
     },
     {
       "path": "frontend/src/lib/i18n/index.js",
@@ -721,7 +721,7 @@
     {
       "path": "frontend/src/lib/i18n/zh.js",
       "mode": "100644",
-      "blob": "ee4bd69d9f6d447e5ef5102ced50ac51ba61fb00"
+      "blob": "3d1252ab08f5050a46854c3169725c74c037e2e1"
     },
     {
       "path": "frontend/src/lib/ime.js",
@@ -761,7 +761,7 @@
     {
       "path": "frontend/src/lib/notifications.js",
       "mode": "100644",
-      "blob": "e1d50764d2d9005fadabd41e5edd97ddeaa27da5"
+      "blob": "e1037d9aabe657594350a56c622f4656af762888"
     },
     {
       "path": "frontend/src/lib/onboarding.js",
@@ -866,7 +866,7 @@
     {
       "path": "frontend/src/styles/app.css",
       "mode": "100644",
-      "blob": "8ff54e43e69575e057699cbc13399518598a9adf"
+      "blob": "392281816e556b08976cb3803e8bf75fdf4b10f7"
     },
     {
       "path": "frontend/src/styles/tokens.css",
@@ -876,7 +876,7 @@
     {
       "path": "harnesses/README.md",
       "mode": "100644",
-      "blob": "e6d04ab71dae74ccd3f4de784a70d88130da93ed"
+      "blob": "8af4f088a2d3ad2e89c539538847cde65f77dc26"
     },
     {
       "path": "harnesses/amp-cli/harness.json",
@@ -926,7 +926,7 @@
     {
       "path": "harnesses/hermes-acp/harness.json",
       "mode": "100644",
-      "blob": "51c8f75b6c898591b04da2910fd7cbbb8f8c06f0"
+      "blob": "66ed48c25f995f6cec05db72796f69956e4e2d03"
     },
     {
       "path": "harnesses/kimi-acp/harness.json",
@@ -956,12 +956,12 @@
     {
       "path": "main.mjs",
       "mode": "100644",
-      "blob": "8bd18971e9cb00e8a9fc398c5fef3079ef403d88"
+      "blob": "773b63cd5068da1769706bc9f4211eb0ba00bfd6"
     },
     {
       "path": "package.json",
       "mode": "100644",
-      "blob": "b8660e17f9ed74eb6dfd7e68b54e377d6def94b0"
+      "blob": "75b79e10275ff85527ab93814ab3b3bedaabd694"
     },
     {
       "path": "scripts/a3-screenshot.py",
@@ -1089,14 +1089,54 @@
       "blob": "edc0c115a48c8b1162cc37eb942161805020ae18"
     },
     {
+      "path": "site/app.js",
+      "mode": "100644",
+      "blob": "9e0a5bfcf3dcba07b0c53a0a1917247106716f1b"
+    },
+    {
+      "path": "site/assets/board-light.png",
+      "mode": "100644",
+      "blob": "e9c666b88ec159ce026d837eda9eec56ebeb7a49"
+    },
+    {
+      "path": "site/assets/card-detail.png",
+      "mode": "100644",
+      "blob": "b680faacc73c7bf59143162ae56130444a20df1c"
+    },
+    {
+      "path": "site/assets/card-diff.png",
+      "mode": "100644",
+      "blob": "6af81a673cda034ade322348d1eac5f4dba1bbef"
+    },
+    {
+      "path": "site/assets/logo.svg",
+      "mode": "100644",
+      "blob": "e1d73ac026b4ca23e73b183f15050cff56a25e3a"
+    },
+    {
+      "path": "site/assets/orbit.svg",
+      "mode": "100644",
+      "blob": "418e06aa7e2e72e48fb8d8e0ce441da2d00f63d2"
+    },
+    {
+      "path": "site/index.html",
+      "mode": "100644",
+      "blob": "ec2d032917d7dbfbda98b3aa07dbc5f95e90c83a"
+    },
+    {
+      "path": "site/styles.css",
+      "mode": "100644",
+      "blob": "eb45d3d2a2f0bd453a761b858411386052517868"
+    },
+    {
       "path": "src/acp/client.mjs",
       "mode": "100644",
-      "blob": "5996e4dff1b3c88175bf42a0a29afa1f2437bc47"
+      "blob": "e5c4466aace8da3c2db81dba4c8b66d8d836218d"
     },
     {
       "path": "src/adapters/README.md",
       "mode": "100644",
-      "blob": "4817af5187a07afbb7228be3f7bbe0f4a209970a"
+      "blob": "837adb24811468a9f9d93ac3f5ba9f091028dfeb"
     },
     {
       "path": "src/adapters/hermes-acp.mjs",
@@ -1136,12 +1176,12 @@
     {
       "path": "src/core/db.mjs",
       "mode": "100644",
-      "blob": "6be229bbccf195c121bbde389f21b1e34709d06a"
+      "blob": "398673ecc3d20cd218fec6d60fc64e942fdba6dd"
     },
     {
       "path": "src/core/diff-budget.mjs",
       "mode": "100644",
-      "blob": "a016cb333474b912b253dac0192e4c046294a99b"
+      "blob": "d5c4fd5bb6fbf035b4cc0cd704aac96e050c2c8a"
     },
     {
       "path": "src/core/failover.mjs",
@@ -1166,7 +1206,7 @@
     {
       "path": "src/core/index.mjs",
       "mode": "100644",
-      "blob": "7a701890774444b3f398e9c5d2f7bddaf5638330"
+      "blob": "d676dcb592266f5d9ce2c411b5e3daf38a6320f1"
     },
     {
       "path": "src/core/log-retention.mjs",
@@ -1196,7 +1236,7 @@
     {
       "path": "src/core/orchestrator.mjs",
       "mode": "100644",
-      "blob": "0da65cce66630dcce2ccc98760377e4416aa18eb"
+      "blob": "5f6cf62ff4b98cbfe2bb053cfe616682c27da1e5"
     },
     {
       "path": "src/core/project-setup.mjs",
@@ -1221,7 +1261,7 @@
     {
       "path": "src/core/schedule-engine.mjs",
       "mode": "100644",
-      "blob": "45f882c6cd68d40a09380f81bec7a8583b4ff7e7"
+      "blob": "b5e8ff5cbebd86a87598a951909b2419a1e9756c"
     },
     {
       "path": "src/core/skill-ledger.mjs",
@@ -1249,6 +1289,11 @@
       "blob": "d6b5503f377fc16d4bebde55b5ab566bd5c7b0de"
     },
     {
+      "path": "src/core/update-check.mjs",
+      "mode": "100644",
+      "blob": "3b4dcfbdd263bc307f1091beac9e12ea54e87f13"
+    },
+    {
       "path": "src/core/webhook-notify.mjs",
       "mode": "100644",
       "blob": "a21e376e52f0466ec930f9c2ed2df34011d24589"
@@ -1266,7 +1311,7 @@
     {
       "path": "src/harness/acp/adapter.mjs",
       "mode": "100644",
-      "blob": "82cac7334331f0c64b4967aa602f24c5aef60507"
+      "blob": "4e153327a644d5abe7044551d83fc07893f70f29"
     },
     {
       "path": "src/harness/acp/map-update.mjs",
@@ -1279,6 +1324,11 @@
       "blob": "a2a08fb48a51d80e670940bbf4dd935d331681a0"
     },
     {
+      "path": "src/harness/acp/session-cleanup.mjs",
+      "mode": "100644",
+      "blob": "c548c61c0b52fb2abe18597bd4d886d1849d206c"
+    },
+    {
       "path": "src/harness/cli-process.mjs",
       "mode": "100644",
       "blob": "5fc549bf24e60bb02b8198f1b42b95319129b94d"
@@ -1286,17 +1336,32 @@
     {
       "path": "src/harness/detect-specs.mjs",
       "mode": "100644",
-      "blob": "24a336b43272c5df0159e98c35f38043cad01bf2"
+      "blob": "943eb2c47f621570e84acff52a44b9792aa8b5d0"
+    },
+    {
+      "path": "src/harness/hermes-custom-models.mjs",
+      "mode": "100644",
+      "blob": "0f6ec67cfd03af6fd8897a7164e29fad4d3f6b99"
+    },
+    {
+      "path": "src/harness/hermes-default.mjs",
+      "mode": "100644",
+      "blob": "bfc0d70694cfa474638ab5cab3026ef55b42c2d3"
+    },
+    {
+      "path": "src/harness/hermes-default.py",
+      "mode": "100644",
+      "blob": "b68a115b70db1aa0418a760adb0f81c54fe2aa16"
     },
     {
       "path": "src/harness/manifest.mjs",
       "mode": "100644",
-      "blob": "8610f3350a5051af2f4beccbad68379ccdace7c1"
+      "blob": "997771e1e5dc4a687b40760001e9fade64cc603c"
     },
     {
       "path": "src/harness/model-discovery.mjs",
       "mode": "100644",
-      "blob": "afe400242eb92b67bcfe0ad007c62c19a806ced5"
+      "blob": "57c16b19168bca652a9c38691d354b3d7f36fd0c"
     },
     {
       "path": "src/harness/registry.mjs",
@@ -1306,7 +1371,7 @@
     {
       "path": "src/harness/status.mjs",
       "mode": "100644",
-      "blob": "911efaf81e5dd026350a444df836b26fe1f00bc6"
+      "blob": "793c39bff70a91d24dcecbfa6451816e3d974a3d"
     },
     {
       "path": "src/harness/stream-json/adapter.mjs",
@@ -1326,7 +1391,7 @@
     {
       "path": "src/harness/types.d.ts",
       "mode": "100644",
-      "blob": "bddb364ae351a8b66125f0e4ab543f6278920524"
+      "blob": "19cc628af88722e5ddd943da04e86c966a74a3d9"
     },
     {
       "path": "src/http.mjs",
@@ -1356,12 +1421,12 @@
     {
       "path": "src/server.mjs",
       "mode": "100644",
-      "blob": "ff640c3ceb686bf7090ca03aa924518e3cf78e0a"
+      "blob": "753af9d33347cdc52004b55e9ba09e2fec85cbdb"
     },
     {
       "path": "src/session-runtime.mjs",
       "mode": "100644",
-      "blob": "ebc3b5f73ad1be2b3c60a14f7d9984697ad25a1b"
+      "blob": "5c99ccf8b5e6792f4cd640192044f55559f6f3cf"
     },
     {
       "path": "src/shared/attachment-types.mjs",
@@ -1386,7 +1451,7 @@
     {
       "path": "src/shared/errors.mjs",
       "mode": "100644",
-      "blob": "0d118cf04042187a93917dc1e0472a109237ba11"
+      "blob": "70a86812a11b709c67ad8459954979e07bb7687c"
     },
     {
       "path": "src/shared/failure-classifier.mjs",
@@ -1444,6 +1509,21 @@
       "blob": "cd608e938bd43ef4918e43e500dd88356b820215"
     },
     {
+      "path": "test/acp-lifecycle.test.mjs",
+      "mode": "100644",
+      "blob": "cf6e8733a6f035626493ca92a1eda8115e31d007"
+    },
+    {
+      "path": "test/acp-permissions.test.mjs",
+      "mode": "100644",
+      "blob": "9159d23e1da462bbe88dd2c1ba7e912f916e2a76"
+    },
+    {
+      "path": "test/acp-probe-lifecycle.test.mjs",
+      "mode": "100644",
+      "blob": "12ff454d5979bee502821bcffd4b31ec2e178a4c"
+    },
+    {
       "path": "test/adhoc-preview.test.mjs",
       "mode": "100644",
       "blob": "604c202126464d72d47feca0de6c114813db06ad"
@@ -1471,7 +1551,7 @@
     {
       "path": "test/attachments-markdown-copy.test.mjs",
       "mode": "100644",
-      "blob": "dcad1e53952eb48222dd0a8ffe90dc2b66272879"
+      "blob": "2a0289e217deec6ad2c4ae44de81b0bbaea5b0f7"
     },
     {
       "path": "test/attachments-other-kind.test.mjs",
@@ -1606,7 +1686,7 @@
     {
       "path": "test/errors-registry.test.mjs",
       "mode": "100644",
-      "blob": "e06afaec89ab476270f3e9c7a894536bb1cee2d0"
+      "blob": "8e660df478ee948159cda5f9616d454af42d4594"
     },
     {
       "path": "test/evidence-redaction.test.mjs",
@@ -1641,7 +1721,7 @@
     {
       "path": "test/fixtures/fake-acp-agent.mjs",
       "mode": "100644",
-      "blob": "e744a52f233b4f91e12fdbc89c36585a3e4ae329"
+      "blob": "dd4142207dd19182463f076e2ff1e09d9ff03c1f"
     },
     {
       "path": "test/fixtures/k48-throwing-runtime-event.mjs",
@@ -1716,7 +1796,7 @@
     {
       "path": "test/fixtures/recorded/k36-i18n-shared-keys.json",
       "mode": "100644",
-      "blob": "c2518365b8e692a6a451da695553bd65dcad3ef9"
+      "blob": "911b531cffe1d261bae4288a8e5a0e5c5eded1d1"
     },
     {
       "path": "test/fixtures/recorded/k58-probe-matrix.json",
@@ -1756,7 +1836,7 @@
     {
       "path": "test/harness-acp.test.mjs",
       "mode": "100644",
-      "blob": "496c3fcad656074260f7b575f3ed41b21c87fe41"
+      "blob": "1c0239581cefcb261b0c21a0966796f34f5abf74"
     },
     {
       "path": "test/harness-contract.test.mjs",
@@ -1766,12 +1846,12 @@
     {
       "path": "test/harness-discovery.test.mjs",
       "mode": "100644",
-      "blob": "58e76cbab78bf301e00cb26044ef0fd737c30ef8"
+      "blob": "8d8ec60f53ebb5e9e1aa659866d82835f953ae24"
     },
     {
       "path": "test/harness-registry.test.mjs",
       "mode": "100644",
-      "blob": "744f9d3dffaab7b23fb2050c941902cc0ba43211"
+      "blob": "ba859dd42f1071334cd16fe60e99bc3141ff93d7"
     },
     {
       "path": "test/helpers/evidence-out.mjs",
@@ -1842,6 +1922,11 @@
       "path": "test/helpers/zh-source.mjs",
       "mode": "100644",
       "blob": "cfdbc0e534816d628cf6b47f591b47cca98a2b4f"
+    },
+    {
+      "path": "test/hermes-default.test.mjs",
+      "mode": "100644",
+      "blob": "2347861505b70d014ccc037c8e9b12f69626b1fa"
     },
     {
       "path": "test/http-web.test.mjs",
@@ -1956,7 +2041,7 @@
     {
       "path": "test/k53-concurrency-admission.test.mjs",
       "mode": "100644",
-      "blob": "7dd551094d3383c33e4cc12967e9bfabc508876b"
+      "blob": "8b821185ac35b4f181131050e61b3ad7670ad46a"
     },
     {
       "path": "test/k55-board-motion.test.mjs",
@@ -1976,7 +2061,7 @@
     {
       "path": "test/k56-compact-topic-session.test.mjs",
       "mode": "100644",
-      "blob": "7f489481d42dec89f41705a57361b89c9e00e0b8"
+      "blob": "487953dbeca7b95d7c05e7e5108801504a40e0b3"
     },
     {
       "path": "test/k57-brand-ia.test.mjs",
@@ -1986,7 +2071,7 @@
     {
       "path": "test/k58-harness-matrix.test.mjs",
       "mode": "100644",
-      "blob": "72ce9bb0e1bd6dc9e93a08ab6a7ba4cf0bff53f1"
+      "blob": "a8b5338dd73e17dd75ce1c814e9d3a3f0fd19345"
     },
     {
       "path": "test/k59-scale-lifecycle.test.mjs",
@@ -2041,7 +2126,7 @@
     {
       "path": "test/k67-notifications.test.mjs",
       "mode": "100644",
-      "blob": "c0e6483d99175ee096769206f4279d8b71a5da00"
+      "blob": "e7a72632023b4f0e596e72eb776c115715e5213b"
     },
     {
       "path": "test/k68-chat-motion-model-picker.test.mjs",
@@ -2189,6 +2274,11 @@
       "blob": "7e43b31d5169f9f6247ec76d6de2b1b7a2f1e6a7"
     },
     {
+      "path": "test/mobile-sidebar.test.mjs",
+      "mode": "100644",
+      "blob": "8f2a33b57e462d7e1259fc6420b154222a8a0809"
+    },
+    {
       "path": "test/mobile-topbar.test.mjs",
       "mode": "100644",
       "blob": "d63240eb66c4d2709cfed26cb1e42f18d3bd28d5"
@@ -2216,7 +2306,7 @@
     {
       "path": "test/onboarding-render.test.mjs",
       "mode": "100644",
-      "blob": "95a914daec61c218a73ac41b578cb274c1b7f51b"
+      "blob": "0150c978fa9595d35ae9df902bbdfb434d64ea44"
     },
     {
       "path": "test/onboarding-wizard.test.mjs",
@@ -2264,6 +2354,11 @@
       "blob": "51d48b52796846f71035343bbde38cbabe78f0ad"
     },
     {
+      "path": "test/question-lifecycle.test.mjs",
+      "mode": "100644",
+      "blob": "688bfd9bbf40b19b9edb6d6eaf77d8f7eba56c06"
+    },
+    {
       "path": "test/quota-antigravity-notice.test.mjs",
       "mode": "100644",
       "blob": "496b0a6acee2e62164c85dec3512c6178e06a20b"
@@ -2304,6 +2399,11 @@
       "blob": "54c5a55a92a975fe88dfea53124a461ffc000552"
     },
     {
+      "path": "test/site.test.mjs",
+      "mode": "100644",
+      "blob": "d96841b1178977f4d78fa5923a7926e61ca0b225"
+    },
+    {
       "path": "test/smoke-card.test.mjs",
       "mode": "100644",
       "blob": "5500ed9742be4cfaf53c48f7e182a0c9ed9e2c2d"
@@ -2324,6 +2424,16 @@
       "blob": "cbc1e86dd8eba87ce7b5e38f4015289cb11f62f7"
     },
     {
+      "path": "test/update-check-render.test.mjs",
+      "mode": "100644",
+      "blob": "208e3ee1aafc227e08aa35442f11ed836864bb44"
+    },
+    {
+      "path": "test/update-check.test.mjs",
+      "mode": "100644",
+      "blob": "71ff82ee27adf35a27f9255c14b3c8f75bc71ac4"
+    },
+    {
       "path": "test/waiting-overflow.test.mjs",
       "mode": "100644",
       "blob": "5fe83d579a39acd166ff54da399ea51eda866530"
@@ -2331,7 +2441,7 @@
     {
       "path": "test/windows-compat.test.mjs",
       "mode": "100644",
-      "blob": "2a5b0205aa4aaa1dfce66d3ac62473587b3b7ad2"
+      "blob": "beff48b3b3c6300d7d40c9e8e2941c4aa891aef9"
     },
     {
       "path": "test/worker-prompts.test.mjs",
@@ -2341,7 +2451,7 @@
     {
       "path": "test/workflow-audit-fixes.test.mjs",
       "mode": "100644",
-      "blob": "9c8f01e2902609e4f1e894b1c13745481436519c"
+      "blob": "6ee9d78013c0bdfbd3c53283d1519d72d90ae1c0"
     },
     {
       "path": "web/logo-mono.svg",

@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   Edit3,
+  ExternalLink,
   FolderPlus,
   Folders,
   KanbanSquare,
@@ -43,6 +44,7 @@ import {
  * and turns the project / topic lists into two flyout entries.
  */
 export default function Sidebar({
+  update,
   navItems,
   settingsItem,
   view,
@@ -80,7 +82,9 @@ export default function Sidebar({
   onLoadMoreTopics,
 }) {
   const isRail = Boolean(rail) && !isMobile
+  const updateLabel = update?.updateAvailable === true && translate('updates.badge', { version: update.latestVersion })
   const asideRef = useRef(null)
+  const [projectsOpen, setProjectsOpen] = useState(false)
   const [tip, setTip] = useState(null)
   const [railMenu, setRailMenu] = useState(null) // { kind: 'projects' | 'topics', left, top }
   const menuRef = useRef(null)
@@ -122,6 +126,10 @@ export default function Sidebar({
   const activeProjectObj = projects.find(p => p.id === activeProjectId) || null
   const activeProjectLabel = activeProjectObj ? (activeProjectObj.displayName || activeProjectObj.name) : ''
   const projectScopeCount = Math.max(projectTopicCount(pageTopics, activeProjectId), Number(topicPage?.byProject?.[activeProjectId] || 0))
+
+  useEffect(() => {
+    if (!mobileOpen || !isMobile) setProjectsOpen(false)
+  }, [mobileOpen, isMobile])
 
   useEffect(() => {
     if (!assignMenu) return () => {}
@@ -554,11 +562,25 @@ export default function Sidebar({
   const lists = (
     <div className="ic-sb-scroll" aria-hidden={isRail || undefined} inert={isRail || undefined}>
       <div className="ic-nav-section ic-sb-section ic-sb-section--projects">
-        <div className="ic-section-head">
-          {/* #57 New projects are created from Settings → 项目; the sidebar keeps only the empty-state row below. */}
-          <span>{translate('sidebar.project2', { count: projects.length })}</span>
-        </div>
-        <div className="ic-sb-section-list">
+        {isMobile ? (
+          <button
+            type="button"
+            className="ic-sb-row ic-sb-project-toggle"
+            aria-expanded={projectsOpen}
+            aria-controls="sidebar-projects"
+            onClick={() => setProjectsOpen(open => !open)}
+          >
+            <Folders size={16} strokeWidth={1.6} aria-hidden="true" />
+            <span>{translate('sidebar.project2', { count: projects.length })}</span>
+            <span className="ic-sb-label">{activeProjectLabel || translate('sidebar.noProjectSelected')}</span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
+        ) : (
+          <div className="ic-section-head">
+            <span>{translate('sidebar.project2', { count: projects.length })}</span>
+          </div>
+        )}
+        <div className="ic-sb-section-list" id="sidebar-projects" hidden={isMobile && !projectsOpen}>
           {projects.length === 0 ? (
             <button type="button" className="ic-nav-item ic-sb-empty-row" onClick={onAddProject}>
               <span className="ic-nav-item-left">
@@ -705,7 +727,7 @@ export default function Sidebar({
         {...tipAttr(item.label)}
       >
         <Icon size={16} strokeWidth={1.6} />
-        <span className="ic-sb-label">{item.label}</span>
+        <span className="ic-sb-label">{isMobile ? item.shortLabel || item.label : item.label}</span>
       </button>
     )
   }
@@ -775,6 +797,13 @@ export default function Sidebar({
       <nav className="ic-sb-foot" aria-label={translate('sidebar.mainNavigation')}>
         {navItems.map(navRow)}
         <div className="ic-sb-foot-divider" />
+        {updateLabel && (
+          <a className="ic-sb-row ic-sb-update" href={update.releaseUrl} target="_blank" rel="noopener noreferrer"
+            aria-label={updateLabel} {...tipAttr(updateLabel)} data-testid="sidebar-update">
+            <ExternalLink size={16} strokeWidth={1.6} aria-hidden="true" />
+            <span className="ic-sb-label">{updateLabel}</span>
+          </a>
+        )}
         {navRow(settingsItem)}
       </nav>
 

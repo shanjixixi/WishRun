@@ -315,7 +315,7 @@ export function todoCardStub(todo) {
     ...(todo.lastErrorRemedy ? { lastErrorRemedy: clampText(todo.lastErrorRemedy, 120) } : {}),
     ...(todo.lastErrorCode ? { lastErrorCode: String(todo.lastErrorCode) } : {}),
     diffCount: Array.isArray(todo.diffs) ? todo.diffs.length : Number(todo.diffCount || 0),
-    hasQuestion: Boolean(todo.question && !todo.question.answeredAt),
+    hasQuestion: Boolean(todo.phase === 'confirm' && todo.question && !todo.question.answeredAt),
     hasPlan: Boolean(todo.plan),
     testGate: todo.testGate ? { executed: Boolean(todo.testGate.executed), exitCode: todo.testGate.exitCode, headSha: todo.testGate.headSha || '', summary: clampText(todo.testGate.summary || '', 240) } : null,
     review: todo.review

@@ -7,6 +7,28 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-16
+
+### Added
+
+- **#104 WishRun 静态官网**　新增 WishRun 静态官网及内容、资源与隐私回归测试。
+- **#108 GitHub 版本更新检查**　在工作台提示可用的新版本，不自动安装。
+
+### Changed
+
+- **#109 手机版侧边栏精简展示**　收起项目区并优化底部导航，为话题列表留出空间，避免遮挡。
+- **#118 Hermes 默认模型提取**　无缓存时使用 Hermes 原生 YAML 解析读取 `config.yaml` 中的默认模型，同时保留自动路由并校验运行时对照。
+- **#121 hermes-acp 模型自动探测扩展**　纳入命名自定义供应商及新模型，支持刷新后保留模型目录。
+
+### Fixed
+
+- **#111 稳定模型发现与探测节流**　修复模型发现指纹不稳定、hermes-acp 探测创建空会话及自动探测节流不统一的问题。
+- **#115 ACP 权限判定与审查护栏**　合并 `ToolCallUpdate` 进行权限判定；审查信息不足时采用 fail-closed 的只读护栏。
+- **#114 ACP 会话生命周期**　其余 harness 不再通过 `session/new` 自动探测，临时会话补齐 `session/close` 清理。
+- **#116 ACP 停止与关停保护**　修复停止原因语义、取消宽限和关停前取消，并增加停止确认与工作树保护。
+- **#119 hermes-acp 推理档位上报**　修复模型目录未上报推理档位的问题。
+- **#120 待答复状态同步**　修复已答复或已完工任务仍显示待答复，贯通问题关闭与顶部待拍板、看板及详情状态同步。
+
 ## [0.2.4] - 2026-12-15
 
 ### Removed
@@ -243,7 +265,8 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.5
 [0.2.4]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.4
 [0.2.3]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.3
 [0.2.2]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.2

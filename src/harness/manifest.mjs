@@ -14,7 +14,7 @@
 //   • `version` must equal the version pinned in `distribution` (npx/uvx). A launch-only harness pins nothing; its
 //     `version` records the upstream version the entry was written against and is not compared with detect().
 //   • `_meta["infinite-code"].mcp.verifyListed` (K6-1 tool-listing self-check) is accepted as an optional boolean.
-//   • `_meta["infinite-code"].timeouts` accepts `initializeMs`, `sessionNewMs`, `loadMs`, `compactMs`, `exitGraceMs`,
+//   • `_meta["infinite-code"].timeouts` accepts `initializeMs`, `sessionNewMs`, `loadMs`, `compactMs`, `cancelMs`, `exitGraceMs`,
 //     `mcpListedMs`, `reattachRetries` and `reattachRetryMs` (optional positive integers).
 //   • unknown keys at the top level and inside `_meta["infinite-code"]` are rejected (private fields live in _meta).
 //   • #65: `protocol` is `acp` (default when absent) or `stream-json`. A stream-json manifest drops
@@ -60,7 +60,7 @@ export const MATRIX_CAPABILITY_VALUES = Object.freeze([true, false, 'version'])
 /** #65: the only checkpoint value a stream-json harness may (and must) declare: continuation = new process + summary. */
 export const STREAM_JSON_CHECKPOINT = 'restart'
 export const ALL_CAPABILITY_KEYS = Object.freeze([...CAPABILITY_KEYS, ...MATRIX_CAPABILITY_KEYS])
-export const TIMEOUT_KEYS = Object.freeze(['initializeMs', 'sessionNewMs', 'loadMs', 'compactMs', 'exitGraceMs', 'mcpListedMs', 'reattachRetries', 'reattachRetryMs'])
+export const TIMEOUT_KEYS = Object.freeze(['initializeMs', 'sessionNewMs', 'loadMs', 'compactMs', 'cancelMs', 'exitGraceMs', 'mcpListedMs', 'reattachRetries', 'reattachRetryMs'])
 /**
  * #65 stream-json timeouts (same names = same meaning as ACP where it applies):
  *   initializeMs  — spawn → first JSON event (the CLI's init/handshake line), else killed;

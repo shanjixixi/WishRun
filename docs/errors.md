@@ -12,27 +12,28 @@
 
 类别说明：
 
-- `jsonrpc`：JSON-RPC 2.0 的数值 `error.code`，发给对端（HTTP 上的 MCP 客户端，或 stdio 上的 ACP agent）。
+- `jsonrpc`：JSON-RPC 2.0 的数值 `error.code`，与对端交换（HTTP 上的 MCP 客户端，或 stdio 上的 ACP agent）。
 - `internal`：内核里 JS Error 的字符串 `err.code`，不会单独作为 JSON-RPC 码发出。
 
 | 稳定名 | 数值 | 类别 | 含义 | 处置建议 | 首次出现 |
 | --- | --- | --- | --- | --- | --- |
 | MCP_TOKEN_INVALID | -32001 | jsonrpc | tools/call 携带的 MCP 会话令牌未知、过期或已吊销 | 重新发起该会话 run 签发新 MCP 令牌；勿复用已过期或跨会话令牌 | src/mcp-bridge.mjs:182 |
-| METHOD_NOT_FOUND | -32601 | jsonrpc | MCP 桥收到未实现的方法；ACP 客户端处理 agent 发来的请求失败时也用此码回复 | 检查调用方 JSON-RPC method 拼写与协议版本；内核仅实现已登记方法 | src/acp/client.mjs:112 |
+| ACP_SESSION_NOT_FOUND | -32002 | jsonrpc | ACP 引擎报告会话不存在，关闭或删除时视为已清理 | 清理时无需重试，其他操作请核对会话 ID | src/harness/acp/session-cleanup.mjs:19 |
+| METHOD_NOT_FOUND | -32601 | jsonrpc | MCP 桥收到未实现的方法；ACP 客户端处理 agent 发来的请求失败时也用此码回复 | 检查调用方 JSON-RPC method 拼写与协议版本；内核仅实现已登记方法 | src/acp/client.mjs:115 |
 | INVALID_PARAMS | -32602 | jsonrpc | tools/call 指定的工具名不存在 | 先调用 tools/list 核对当前会话可用工具名，修正 tools/call 参数后重试 | src/mcp-bridge.mjs:113 |
 | INTERNAL_ERROR | -32603 | jsonrpc | MCP 桥处理消息抛错且错误自身没有数值 code 时的兜底码 | 引擎或上游模型返回内部错误（-32603）；请核对模型/provider 或查看内核日志后重试 | src/mcp-bridge.mjs:236 |
 | PARSE_ERROR | -32700 | jsonrpc | MCP 请求体不是合法 JSON，或超过 4 MiB 上限（此时 HTTP 状态为 413） | 校验 MCP 请求体为合法 UTF-8 JSON 且体积不超过 4 MiB 后重发 | src/mcp-bridge.mjs:222 |
-| ACP_TIMEOUT | ACP_TIMEOUT | internal | 发给 agent 的 ACP 请求超过超时时间未得到响应 | 确认引擎 CLI 未卡死且网络正常，可在会话内重试或检查模型响应延迟 | src/acp/client.mjs:70 |
-| ACP_EXIT | ACP_EXIT | internal | agent 进程退出，所有待决 ACP 请求以此拒绝 | 检查引擎 CLI 安装、登录态与 stderr 日志，排除崩溃后重试该回合 | src/acp/client.mjs:134 |
-| UNSUPPORTED | UNSUPPORTED | internal | agent 请求了内核不提供的客户端能力（如 fs），经 ACP 客户端以 METHOD_NOT_FOUND 回给 agent | 检查引擎侧插件配置，勿调用内核未声明的客户端能力（如 fs） | src/harness/acp/adapter.mjs:455 |
-| HARNESS_MANIFEST_INVALID | HARNESS_MANIFEST_INVALID | internal | manifest（harness.json）字段缺失或取值非法，或权限策略不是 allow/reject；适配器拒绝创建，注册表跳过该条并记入 skipped（docs/archive/04-oss-alignment.md §4.2 全量校验在 src/harness/manifest.mjs） | 按 docs/archive/04-oss-alignment.md 修正 harnesses/*/harness.json 字段与权限策略后重启 | src/harness/acp/adapter.mjs:51 |
+| ACP_TIMEOUT | ACP_TIMEOUT | internal | 发给 agent 的 ACP 请求超过超时时间未得到响应 | 确认引擎 CLI 未卡死且网络正常，可在会话内重试或检查模型响应延迟 | src/acp/client.mjs:69 |
+| ACP_EXIT | ACP_EXIT | internal | agent 进程退出，所有待决 ACP 请求以此拒绝 | 检查引擎 CLI 安装、登录态与 stderr 日志，排除崩溃后重试该回合 | src/acp/client.mjs:138 |
+| UNSUPPORTED | UNSUPPORTED | internal | agent 请求了内核不提供的客户端能力（如 fs），经 ACP 客户端以 METHOD_NOT_FOUND 回给 agent | 检查引擎侧插件配置，勿调用内核未声明的客户端能力（如 fs） | src/harness/acp/adapter.mjs:472 |
+| HARNESS_MANIFEST_INVALID | HARNESS_MANIFEST_INVALID | internal | manifest（harness.json）字段缺失或取值非法，或权限策略不是 allow/reject；适配器拒绝创建，注册表跳过该条并记入 skipped（docs/archive/04-oss-alignment.md §4.2 全量校验在 src/harness/manifest.mjs） | 按 docs/archive/04-oss-alignment.md 修正 harnesses/*/harness.json 字段与权限策略后重启 | src/harness/acp/adapter.mjs:54 |
 | HARNESS_REGISTRY_DUPLICATE | HARNESS_REGISTRY_DUPLICATE | internal | harnesses/ 下两份 harness.json 声明了同一个 id 或同一个 engine；注册表无法确定会话该落到哪一个，拒绝建表 | 清理 harnesses/ 下重复声明同一 id 或 engine 的 harness.json 后重启内核 | src/harness/registry.mjs:22 |
-| HARNESS_MCP_UNSUPPORTED | HARNESS_MCP_UNSUPPORTED | internal | 会话要注入 HTTP MCP，但 manifest 的 mcp.transport 不是 http，或 agent 未宣告 mcpCapabilities.http 且 manifest 未设 ignoreAdvertisedCapability；拒绝而不静默丢弃 | 确认 harness.json 的 mcp.transport 为 http，或补齐引擎 HTTP MCP 能力声明 | src/harness/acp/adapter.mjs:530 |
-| HARNESS_MCP_INVALID | HARNESS_MCP_INVALID | internal | 会话的 mcpServers 条目不符合 ACP McpServer 形状：headers/env 不是 [{name, value}]、stdio 的 command 不是绝对路径且在 PATH 上找不到、缺 name/url 等 | 修正会话 mcpServers 配置：补齐 name/url，stdio command 改为绝对路径或入 PATH | src/harness/acp/adapter.mjs:210 |
-| HARNESS_MCP_NOT_LISTED | HARNESS_MCP_NOT_LISTED | internal | 开会话后 agent 没有向该会话的 MCP 桥取 tools/list；重启 agent 重开一次后仍没有，拒绝在没有工具的情况下运行 | 检查引擎能否访问 127.0.0.1 MCP 桥并放行代理，运行 npm run doctor 核验 | src/harness/acp/adapter.mjs:703 |
+| HARNESS_MCP_UNSUPPORTED | HARNESS_MCP_UNSUPPORTED | internal | 会话要注入 HTTP MCP，但 manifest 的 mcp.transport 不是 http，或 agent 未宣告 mcpCapabilities.http 且 manifest 未设 ignoreAdvertisedCapability；拒绝而不静默丢弃 | 确认 harness.json 的 mcp.transport 为 http，或补齐引擎 HTTP MCP 能力声明 | src/harness/acp/adapter.mjs:547 |
+| HARNESS_MCP_INVALID | HARNESS_MCP_INVALID | internal | 会话的 mcpServers 条目不符合 ACP McpServer 形状：headers/env 不是 [{name, value}]、stdio 的 command 不是绝对路径且在 PATH 上找不到、缺 name/url 等 | 修正会话 mcpServers 配置：补齐 name/url，stdio command 改为绝对路径或入 PATH | src/harness/acp/adapter.mjs:213 |
+| HARNESS_MCP_NOT_LISTED | HARNESS_MCP_NOT_LISTED | internal | 开会话后 agent 没有向该会话的 MCP 桥取 tools/list；重启 agent 重开一次后仍没有，拒绝在没有工具的情况下运行 | 检查引擎能否访问 127.0.0.1 MCP 桥并放行代理，运行 npm run doctor 核验 | src/harness/acp/adapter.mjs:780 |
 | HARNESS_STREAM_TIMEOUT | HARNESS_STREAM_TIMEOUT | internal | stream-json 引擎（一回合一个进程）在 initializeMs 内没有给出 --version 应答或首行 JSON（init），或回合中 idleMs 内 stdout 无任何输出；进程组被 SIGTERM→SIGKILL 结束 | 确认引擎 CLI 已登录且网络可达，必要时调大 harness.json 的 initializeMs/idleMs 后重试 | src/harness/stream-json/adapter.mjs:122 |
 | HARNESS_STREAM_ERROR | HARNESS_STREAM_ERROR | internal | stream-json 引擎回合以错误结束：结果行报错（is_error / turn.failed / status=ERROR）、进程非零退出，或未给结果行就退出；错误上带 exitCode、signal 与 stderr 尾部，按包裹型码先走文本规则分类 | 按错误原文与 stderr 尾部处置（登录、额度、网络），排除后在会话内重试该回合 | src/harness/stream-json/adapter.mjs:125 |
-| HARNESS_NOT_INSTALLED | HARNESS_NOT_INSTALLED | internal | 会话指定的引擎名（sessions.agent）在当前内核未注册或没有对应适配器，该 run 以失败结束并恰好发一次 run.failed | 在工作台 Agent 设置改选已注册引擎，或安装对应 CLI 后跑 npm run doctor | src/session-runtime.mjs:687 |
+| HARNESS_NOT_INSTALLED | HARNESS_NOT_INSTALLED | internal | 会话指定的引擎名（sessions.agent）在当前内核未注册或没有对应适配器，该 run 以失败结束并恰好发一次 run.failed | 在工作台 Agent 设置改选已注册引擎，或安装对应 CLI 后跑 npm run doctor | src/session-runtime.mjs:715 |
 | TOOL_TIMEOUT | TOOL_TIMEOUT | internal | MCP 工具调用超过调用预算（上限 120 秒），或其运行句柄的 signal 已中止 | 缩减单次工具耗时至 120 秒内或拆分长操作，避免运行句柄超时中止 | src/mcp-bridge.mjs:128 |
 | HTTP_ORIGIN_FORBIDDEN | HTTP_ORIGIN_FORBIDDEN | internal | HTTP 或 MCP 请求携带不被允许的 Origin 或 Host 被拒绝（默认仅允许本机回环；局域网模式允许私网/.local 同 Host Origin，仍拦截公网域名与跨站 Origin）（HTTP 403） | 改从本机回环访问，或启动时用 --host 0.0.0.0 / --allowed-hosts 放行来源 | src/mcp-bridge.mjs:193 |
 | RPC_NOT_FOUND | RPC_NOT_FOUND | internal | 请求的 /api/rpc/:name 未在工作台 RPC 分发器中登记（HTTP 404） | 核对 /api/rpc/:name 路径与前端产物版本，确认 web/dist 与当前内核一致 | src/server.mjs:831 |
@@ -47,11 +48,11 @@
 | ATTACHMENT_BLOCKED_TYPE | ATTACHMENT_BLOCKED_TYPE | internal | 上传的文件是可执行或安装程序（.exe / .msi / .bat / .sh / .app / .dmg / .jar / .dll 等扩展名或对应 MIME），拒绝保存（HTTP 415） | 可执行文件不能作为附件；请改传源码、文档或压缩包（.zip） | src/attachments.mjs:302 |
 | ATTACHMENT_NOT_FOUND | ATTACHMENT_NOT_FOUND | internal | 请求的附件 ID 或项目仓库图片不存在或文件已丢失（HTTP 404） | 核对附件 ID 或仓库相对路径，若已被清理请重新上传图片 | src/attachments.mjs:600 |
 | ATTACHMENT_IN_USE | ATTACHMENT_IN_USE | internal | 附件仍被全库文本字段引用、已发生去重复用或超过 1 小时直接删除窗口，拒绝直接删除（HTTP 409） | 先移除引用该附件的文本或等待保留期清理回收，勿直接硬删 | src/server.mjs:583 |
-| COMPLETE_REFUSED | COMPLETE_REFUSED | internal | complete_todo / 标记完成拒绝把未合入主分支的代码卡（代码类 kind，或登记了 worktree/分支，且无 mergeCommitSha）标为 done；仅用户显式 force 可越过（HTTP 409） | 走 merge_build 合入（过门禁与审查），不要的改动用 cancel_build 或关闭卡片 | src/core/orchestrator.mjs:3408 |
-| QUEUE_ROW_CONFLICT | QUEUE_ROW_CONFLICT | internal | 构建队列行已作为新建启动（startBuild，含 fresh / withPlan）排队，拒绝把它改写为续跑行；一行只有一种语义，防止全新重跑被静默执行成续聊旧会话 | 内核内部护栏：续跑指令会作为启动附言随该次启动发送；如需改为续跑，先取消该卡的排队再重新发起 | src/core/db.mjs:3543 |
-| QUOTA_BLOCKED | QUOTA_BLOCKED | internal | 任务卡因额度类失败（provider_quota_exceeded / provider_rate_limited）达到单卡上限（默认 3 次，settings.quotaFailLimit）被标记 quota_blocked；队列出队、失败自动换模重跑、定时触发与总管 MCP 等自动路径拒绝再派发（HTTP 409） | 确认账号额度已恢复后由用户在卡片上手动重跑（会解除标记并清零计数），或在设置里调大上限 | src/core/orchestrator.mjs:2561 |
-| KERNEL_RESTART_INTERRUPTED | KERNEL_RESTART_INTERRUPTED | internal | 内核启动对账：上一进程退出时卡片仍处于 building/reviewing/merging，运行已随进程中断；卡片退回 failed 并写时间线，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6145 |
-| RUN_ORPHANED | RUN_ORPHANED | internal | 停滞看门狗发现库中卡片处于 building/reviewing/merging，但本进程没有对应运行且超过硬阈值无写入（孤儿）；卡片退回 failed，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6146 |
+| COMPLETE_REFUSED | COMPLETE_REFUSED | internal | complete_todo / 标记完成拒绝把未合入主分支的代码卡（代码类 kind，或登记了 worktree/分支，且无 mergeCommitSha）标为 done；仅用户显式 force 可越过（HTTP 409） | 走 merge_build 合入（过门禁与审查），不要的改动用 cancel_build 或关闭卡片 | src/core/orchestrator.mjs:3544 |
+| QUEUE_ROW_CONFLICT | QUEUE_ROW_CONFLICT | internal | 构建队列行已作为新建启动（startBuild，含 fresh / withPlan）排队，拒绝把它改写为续跑行；一行只有一种语义，防止全新重跑被静默执行成续聊旧会话 | 内核内部护栏：续跑指令会作为启动附言随该次启动发送；如需改为续跑，先取消该卡的排队再重新发起 | src/core/db.mjs:3559 |
+| QUOTA_BLOCKED | QUOTA_BLOCKED | internal | 任务卡因额度类失败（provider_quota_exceeded / provider_rate_limited）达到单卡上限（默认 3 次，settings.quotaFailLimit）被标记 quota_blocked；队列出队、失败自动换模重跑、定时触发与总管 MCP 等自动路径拒绝再派发（HTTP 409） | 确认账号额度已恢复后由用户在卡片上手动重跑（会解除标记并清零计数），或在设置里调大上限 | src/core/orchestrator.mjs:2629 |
+| KERNEL_RESTART_INTERRUPTED | KERNEL_RESTART_INTERRUPTED | internal | 内核启动对账：上一进程退出时卡片仍处于 building/reviewing/merging，运行已随进程中断；卡片退回 failed 并写时间线，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6384 |
+| RUN_ORPHANED | RUN_ORPHANED | internal | 停滞看门狗发现库中卡片处于 building/reviewing/merging，但本进程没有对应运行且超过硬阈值无写入（孤儿）；卡片退回 failed，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6385 |
 | DOCUMENT_NOT_FOUND | DOCUMENT_NOT_FOUND | internal | 按 /api/documents/<id> 读取的文档不存在、已被删除或 ID 含非法字符（HTTP 404） | 在知识库文档页核对文档是否仍在；总管可用 save_document 重新保存后引用新的 reference | src/server.mjs:620 |
 | AUTH_REQUIRED | AUTH_REQUIRED | internal | 已开启登录（设置 auth_enabled=1），请求 /api/* 时没有有效的会话 cookie（缺失、签名不符、已过期或签名密钥已旋转）；仅 /api/login、/api/logout、/api/auth/state 公开（HTTP 401） | 在登录页用用户名和密码重新登录；忘记密码时运行 node main.mjs --set-password 重设 | src/server.mjs:407 |
 | AUTH_INVALID_CREDENTIALS | AUTH_INVALID_CREDENTIALS | internal | 登录或修改登录设置时用户名或密码不对；统一提示「用户名或密码错误」，不区分账号是否存在（HTTP 401） | 核对用户名与密码后重试；忘记密码时运行 node main.mjs --set-password 重设 | src/auth.mjs:355 |
@@ -60,18 +61,18 @@
 | GH_NOT_LOGGED_IN | GH_NOT_LOGGED_IN | internal | gh repo list 报未登录或凭据无效（提示 gh auth login / 401）；以 ok:false 返回，不含任何 token 字段 | 在终端运行 gh auth login 后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:88 |
 | GH_TIMEOUT | GH_TIMEOUT | internal | gh repo list 超过 15 秒未返回被结束；以 ok:false 返回 | 检查网络或代理后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:85 |
 | GH_FAILED | GH_FAILED | internal | gh repo list 以其他原因失败（非 JSON 输出、账号名非法、命令报错）；错误文本先脱敏 token 再返回 | 按返回的错误文本处理后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:90 |
-| COMPACT_UNSUPPORTED | COMPACT_UNSUPPORTED | internal | 总管话题「立即压缩」（compact-topic-session）：该话题所用引擎不支持主动压缩——内核 --no-engine、引擎未安装、stream-json 引擎没有常驻会话、清单声明 capabilities.compaction=false，或引擎回报 unsupported（HTTP 409） | 换用支持压缩的引擎（如 hermes-acp / claude-acp / codex-acp），或在面板点「新开话题」开一个全新会话 | src/core/orchestrator.mjs:8425 |
-| COMPACT_NO_SESSION | COMPACT_NO_SESSION | internal | 手动压缩时该话题还没有引擎会话（从未对话过），或引擎会话不在本进程中（内核重启后尚未恢复）（HTTP 409） | 先给总管发一条消息建立或唤醒会话，再点「立即压缩」 | src/core/orchestrator.mjs:8428 |
-| COMPACT_IN_PROGRESS | COMPACT_IN_PROGRESS | internal | 同一引擎会话已有一次手动压缩在进行，重入被拒（同一会话同时只允许一个压缩）（HTTP 409） | 等当前压缩结束（最长受 compactMs 限制）后再试 | src/core/orchestrator.mjs:8431 |
-| COMPACT_TOPIC_BUSY | COMPACT_TOPIC_BUSY | internal | 总管话题正在运行本轮对话时请求手动压缩被拒，避免压缩指令与进行中的回合在同一会话里交错（HTTP 409） | 等本轮回复结束或先点「停止」，再点「立即压缩」 | src/core/orchestrator.mjs:8434 |
-| COMPACT_TIMEOUT | COMPACT_TIMEOUT | internal | 手动压缩超过清单 timeouts.compactMs（默认 300 s）仍未完成；适配器已结束该引擎进程，下一条消息会重新拉起会话（HTTP 504） | 稍后重试；长期超时可调大该引擎清单的 timeouts.compactMs 或改用「新开话题」 | src/core/orchestrator.mjs:8459 |
-| COMPACT_FAILED | COMPACT_FAILED | internal | 手动压缩时引擎返回错误（压缩斜杠命令的 session/prompt 失败），原因原样附在错误信息里（HTTP 502） | 按错误信息排查引擎侧（登录、模型、网络）后重试，或改用「新开话题」 | src/core/orchestrator.mjs:8465 |
-| MEMORY_UNDO_CONFLICT | MEMORY_UNDO_CONFLICT | internal | 撤销记忆历史记录时目标记忆已在之后被修改或版本不匹配，拒绝静默覆盖较新内容（HTTP 409） | 刷新记忆列表核对最新内容，或基于当前版本手动编辑覆盖后重试 | src/core/db.mjs:2277 |
-| DEPENDENCY_CYCLE | DEPENDENCY_CYCLE | internal | 任务卡的 depends_on 声明包含自身引用或与现有依赖构成有向环路，拒绝保存（HTTP 400） | 检查并移除导致环路的前置 depends_on 任务卡 ID 后重新保存 | src/core/db.mjs:3126 |
-| DEPENDENCY_NOT_FOUND | DEPENDENCY_NOT_FOUND | internal | 任务卡的 depends_on 指向不存在的任务卡 ID，拒绝保存（HTTP 400） | 先调用 list_todos 确认前置任务卡仍存在，修正 depends_on 后重试 | src/core/db.mjs:3132 |
+| COMPACT_UNSUPPORTED | COMPACT_UNSUPPORTED | internal | 总管话题「立即压缩」（compact-topic-session）：该话题所用引擎不支持主动压缩——内核 --no-engine、引擎未安装、stream-json 引擎没有常驻会话、清单声明 capabilities.compaction=false，或引擎回报 unsupported（HTTP 409） | 换用支持压缩的引擎（如 hermes-acp / claude-acp / codex-acp），或在面板点「新开话题」开一个全新会话 | src/core/orchestrator.mjs:8786 |
+| COMPACT_NO_SESSION | COMPACT_NO_SESSION | internal | 手动压缩时该话题还没有引擎会话（从未对话过），或引擎会话不在本进程中（内核重启后尚未恢复）（HTTP 409） | 先给总管发一条消息建立或唤醒会话，再点「立即压缩」 | src/core/orchestrator.mjs:8789 |
+| COMPACT_IN_PROGRESS | COMPACT_IN_PROGRESS | internal | 同一引擎会话已有一次手动压缩在进行，重入被拒（同一会话同时只允许一个压缩）（HTTP 409） | 等当前压缩结束（最长受 compactMs 限制）后再试 | src/core/orchestrator.mjs:8792 |
+| COMPACT_TOPIC_BUSY | COMPACT_TOPIC_BUSY | internal | 总管话题正在运行本轮对话时请求手动压缩被拒，避免压缩指令与进行中的回合在同一会话里交错（HTTP 409） | 等本轮回复结束或先点「停止」，再点「立即压缩」 | src/core/orchestrator.mjs:8795 |
+| COMPACT_TIMEOUT | COMPACT_TIMEOUT | internal | 手动压缩超过清单 timeouts.compactMs（默认 300 s）仍未完成；适配器已结束该引擎进程，下一条消息会重新拉起会话（HTTP 504） | 稍后重试；长期超时可调大该引擎清单的 timeouts.compactMs 或改用「新开话题」 | src/core/orchestrator.mjs:8820 |
+| COMPACT_FAILED | COMPACT_FAILED | internal | 手动压缩时引擎返回错误（压缩斜杠命令的 session/prompt 失败），原因原样附在错误信息里（HTTP 502） | 按错误信息排查引擎侧（登录、模型、网络）后重试，或改用「新开话题」 | src/core/orchestrator.mjs:8826 |
+| MEMORY_UNDO_CONFLICT | MEMORY_UNDO_CONFLICT | internal | 撤销记忆历史记录时目标记忆已在之后被修改或版本不匹配，拒绝静默覆盖较新内容（HTTP 409） | 刷新记忆列表核对最新内容，或基于当前版本手动编辑覆盖后重试 | src/core/db.mjs:2280 |
+| DEPENDENCY_CYCLE | DEPENDENCY_CYCLE | internal | 任务卡的 depends_on 声明包含自身引用或与现有依赖构成有向环路，拒绝保存（HTTP 400） | 检查并移除导致环路的前置 depends_on 任务卡 ID 后重新保存 | src/core/db.mjs:3136 |
+| DEPENDENCY_NOT_FOUND | DEPENDENCY_NOT_FOUND | internal | 任务卡的 depends_on 指向不存在的任务卡 ID，拒绝保存（HTTP 400） | 先调用 list_todos 确认前置任务卡仍存在，修正 depends_on 后重试 | src/core/db.mjs:3142 |
 | ITEM_HAS_OPEN_WORK | ITEM_HAS_OPEN_WORK | internal | 任务卡仍有进行中的构建、审查、合入或待派发队列项，拒绝直接完成或关闭（HTTP 409） | 等待或先取消该卡正在进行的构建、审查、合入或队列任务后再完成/关闭 | src/core/orchestrator.mjs:602 |
-| AGENT_DISPATCH_FORBIDDEN | AGENT_DISPATCH_FORBIDDEN | internal | 临时任务缺少 agent_id，或指定的 Agent 不存在、属于不可派工角色（chief/reviewer）、审查官角色不合法或自审，或属于其他项目的专属主程（跨项目派单被硬拦截）（HTTP 400/403） | 临时任务用 list_agents 选择非专属执行者并传 agent_id。普通项目可省略 agent_id 使用专属主程 | src/core/orchestrator.mjs:1077 |
-| AGENT_OWNERSHIP_REQUIRED | AGENT_OWNERSHIP_REQUIRED | internal | 项目已配置专属主程，总管在未显式声明 allow_agent_override 与 override_reason 时试图外派非专属 Agent，或试图通过 configure_project 改换/清空现有专属主程（HTTP 403） | 省略 agent_id 派给项目专属主程（支持多卡并发），确需借调则补齐 override 参数 | src/core/orchestrator.mjs:1151 |
+| AGENT_DISPATCH_FORBIDDEN | AGENT_DISPATCH_FORBIDDEN | internal | 临时任务缺少 agent_id，或指定的 Agent 不存在、属于不可派工角色（chief/reviewer）、审查官角色不合法或自审，或属于其他项目的专属主程（跨项目派单被硬拦截）（HTTP 400/403） | 临时任务用 list_agents 选择非专属执行者并传 agent_id。普通项目可省略 agent_id 使用专属主程 | src/core/orchestrator.mjs:1079 |
+| AGENT_OWNERSHIP_REQUIRED | AGENT_OWNERSHIP_REQUIRED | internal | 项目已配置专属主程，总管在未显式声明 allow_agent_override 与 override_reason 时试图外派非专属 Agent，或试图通过 configure_project 改换/清空现有专属主程（HTTP 403） | 省略 agent_id 派给项目专属主程（支持多卡并发），确需借调则补齐 override 参数 | src/core/orchestrator.mjs:1153 |
 | NOTIFY_CHANNEL_RETIRED | NOTIFY_CHANNEL_RETIRED | internal | 保存或测试通知时指定了已下线的通用 Webhook 通道（channel 或字段 webhook）；旧配置原样保留在库里但不再发送（HTTP 400） | 改用 Server酱 通道：在设置 → 通知填写 SendKey（SCT 开头）后保存并测试 | src/core/webhook-notify.mjs:40 |
 | NOTIFY_SENDKEY_INVALID | NOTIFY_SENDKEY_INVALID | internal | 保存 Server酱 通道时 SendKey 既不是 SCT 开头的密钥，也不是 https://sctapi.ftqq.com/<KEY>.send 链接（如误填 sct.ftqq.com 网页或推荐页），或启用时未填写（HTTP 400） | 只填 SendKey（SCT 开头）或整条 .send 链接，不要填 sct.ftqq.com 网页地址 | src/core/webhook-notify.mjs:43 |
 

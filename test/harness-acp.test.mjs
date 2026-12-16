@@ -147,6 +147,7 @@ test('manifest: the Hermes manifest resolves to the K4 launch parameters', () =>
     sessionNewMs: 120000,
     loadMs: 300000,
     compactMs: 300000,
+    cancelMs: 20000,
     exitGraceMs: 15000,
     mcpListedMs: 10000,
     reattachRetries: 5,
@@ -578,7 +579,7 @@ test('K6-3 boundary A: reattach fails tools/list → restart tries reattach firs
         pid: 200 + num,
         running: true,
         async start() {},
-        async initialize() { return { agentInfo: { name: 'mock', version: '1.0' }, agentCapabilities: { sessionCapabilities: { resume: {} } } } },
+        async initialize() { return { agentInfo: { name: 'mock', version: '1.0' }, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } } },
         async request(method, params) {
           calls.push({ client: num, method, params })
           if (method === 'session/new') {
@@ -606,6 +607,7 @@ test('K6-3 boundary A: reattach fails tools/list → restart tries reattach firs
     onExitHook(new Error('died'))
     const res = await adapter.createSession({ sessionId: 'k2', cwd: '/w', mcpServers: [{ type: 'http', name: 'infinite-code', url: 'http://127.0.0.1:9/mcp/t' }] })
     assert.equal(res.sessionId, 'acp-3-new', 'fell back to newSession after reattach still missed tools/list')
+    assert.deepEqual(calls.filter(c => c.client === 3).map(c => c.method), ['session/resume', 'session/cancel', 'session/close', 'session/new'])
     assert.ok(calls.some(c => c.client === 3 && c.method === 'session/cancel' && c.params.sessionId === 'acp-1-new'), 'abandoned restored ACP session cancelled')
     assert.ok(events.some(e => e.type === 'status' && e.message === 'MCP tools were not listed; agent restarted, session could not be restored, started a new one'))
     await adapter.dispose()
@@ -947,6 +949,7 @@ test('#32 defaults: unconfigured timeouts fall back to DEFAULT_TIMEOUTS and reac
     sessionNewMs: 120000,
     loadMs: 300000,
     compactMs: 300000,
+    cancelMs: 3000,
     exitGraceMs: 10000,
     mcpListedMs: 10000,
     reattachRetries: 5,
@@ -964,6 +967,7 @@ test('#32 defaults: unconfigured timeouts fall back to DEFAULT_TIMEOUTS and reac
   for (const badTimeouts of [
     { loadMs: 0 }, { loadMs: -1 }, { loadMs: 1.5 },
     { compactMs: 0 }, { compactMs: '300000' },
+    { cancelMs: 0 }, { cancelMs: -1 }, { cancelMs: 1.5 },
     { exitGraceMs: 0 }, { exitGraceMs: -100 },
     { unknownStageMs: 5000 },
   ]) {

@@ -6,8 +6,9 @@
 // 第 3 步确认摘要（引擎/模型/项目/四角色）→ 一键完成 → 看板出现示例卡、onboardingCompleted=true。
 // 只有本机找不到 Chromium / Chrome 时跳过（并写明原因）。
 import assert from 'node:assert/strict'
+import { test } from 'node:test'
 import { spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,7 +19,7 @@ const REPO = fileURLToPath(new URL('..', import.meta.url))
 const CHROMIUM = findChromium()
 const SHOTS = process.env.K71_SHOTS || ''
 
-function startEnginelessKernel(root, port, mcpPort) {
+function startEnginelessKernel(root, port, mcpPort, { testContext = true } = {}) {
   const bin = join(root, 'bin')
   const home = join(root, 'home')
   mkdirSync(bin, { recursive: true })
@@ -26,14 +27,51 @@ function startEnginelessKernel(root, port, mcpPort) {
   if (process.platform === 'win32') copyFileSync(process.execPath, join(bin, 'node.exe'))
   else symlinkSync(process.execPath, join(bin, 'node'))
   const dataDir = join(root, 'data')
-  const proc = spawn(process.execPath, ['main.mjs', '--no-engine', '--port', String(port), '--mcp-port', String(mcpPort),
+  // Intercept before main imports the checker. Even a broken test guard must never reach GitHub.
+  const fetchLog = join(root, 'fetch.log')
+  const mock = 'data:text/javascript,' + encodeURIComponent(`
+    import { appendFileSync } from 'node:fs'
+    globalThis.fetch = async url => {
+      appendFileSync(${JSON.stringify(fetchLog)}, process.uptime() + '\\n')
+      if (url !== 'https://api.github.com/repos/wuyangfan234/WishRun/releases/latest') throw new Error('unexpected request')
+      return Response.json({ tag_name: 'v99.10.0' })
+    }
+  `)
+  const proc = spawn(process.execPath, ['--import', mock, 'main.mjs', '--no-engine', '--port', String(port), '--mcp-port', String(mcpPort),
     '--data-dir', dataDir, '--workspace', join(root, 'ws')], {
     cwd: REPO,
     stdio: 'ignore',
-    env: { PATH: bin, HOME: home, USERPROFILE: home, HERMES_HOME: join(root, 'hermes'), INFINITE_CODE_SKIP_WEB_BUILD: '1', TMPDIR: tmpdir() },
+    env: {
+      PATH: bin, HOME: home, USERPROFILE: home, HERMES_HOME: join(root, 'hermes'), INFINITE_CODE_SKIP_WEB_BUILD: '1', TMPDIR: tmpdir(),
+      NODE_TEST_CONTEXT: testContext ? process.env.NODE_TEST_CONTEXT || 'child-v8' : undefined,
+    },
   })
-  return { proc, dataDir, base: `http://127.0.0.1:${port}` }
+  return { proc, dataDir, fetchLog, base: `http://127.0.0.1:${port}` }
 }
+
+test('#108 kernel startup schedules one delayed check while the onboarding fixture stays offline', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ic-check-startup-'))
+  const [port, mcp, otherPort, otherMcp] = await freePorts(4)
+  const fixture = startEnginelessKernel(join(root, 'fixture'), port, mcp)
+  const normal = startEnginelessKernel(join(root, 'normal'), otherPort, otherMcp, { testContext: false })
+  const status = async kernel => (await fetchBounded(kernel.base + '/api/update-check')).json()
+  try {
+    for (const kernel of [fixture, normal]) {
+      await waitFor(async () => (await status(kernel)).enabled, 'kernel ready')
+    }
+    await sleep(10_500)
+    assert.equal(existsSync(fixture.fetchLog), false, 'test kernel attempted an outbound fetch')
+    assert.equal((await status(fixture)).checkedAt, null)
+    assert.equal(existsSync(join(fixture.dataDir, 'update-check.json')), false)
+    await waitFor(async () => (await status(normal)).latestTag === 'v99.10.0', 5000, 'scheduled release check')
+    const times = readFileSync(normal.fetchLog, 'utf8').trim().split('\n').map(Number)
+    assert.equal(times.length, 1)
+    assert.ok(times[0] >= 10, 'startup check ran too early')
+  } finally {
+    await Promise.all([stop(fixture.proc), stop(normal.proc)])
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 renderTest('#71 engineless machine: first-launch wizard → demo project → board',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 90000 },

@@ -65,7 +65,16 @@ export interface HarnessAdapter {
   prompt(sessionId: string, text: string): Promise<PromptResult>
   /** Run an explicit context-compaction turn (/compact or /compress) bounded by manifest timeouts.compactMs. */
   compact?(sessionId: string, opts?: { instruction?: string }): Promise<PromptResult & { command: string }>
-  cancel(sessionId: string): Promise<void>
+  cancel(sessionId: string, opts?: { graceMs?: number }): Promise<void>
+  /** Bounded cancellation result. An abandoned request still owns its card and workspace. */
+  waitForCancellation?(sessionId: string): Promise<'replied' | 'exited' | 'verified' | 'abandoned'>
+  /** Resolves on a turn reply, local engine exit, or verified gateway stop. Hermes requires verification after exit. */
+  pendingCancellation?(sessionId: string): Promise<unknown> | null
+  /** Carry unresolved gateway identities across kernel shutdown without retaining MCP endpoints. */
+  unconfirmedGatewayStops?(): Array<{ kernelId: string; acpId: string }>
+  confirmGatewayStop?(o: { sessionId: string; acpSessionId: string; cwd: string; mcpServers: McpServerRef[] }): Promise<boolean>
+  /** Stop admitting prompts and await active turns up to the cancellation grace before disposal. */
+  cancelActivePrompts?(): Promise<void>
   onUpdate(fn: (e: HarnessEvent) => void): () => void
   dispose(): Promise<void>
 }
@@ -100,6 +109,7 @@ export interface AcpHarnessManifest {
         sessionNewMs?: number
         loadMs?: number
         compactMs?: number
+        cancelMs?: number
         exitGraceMs?: number
         mcpListedMs?: number
         reattachRetries?: number

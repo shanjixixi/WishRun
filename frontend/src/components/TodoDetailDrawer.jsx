@@ -110,6 +110,10 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, notif
 
 export default function TodoDetailDrawer({
   todoId,
+  hasQuestion,
+  questionUpdatedAt,
+  missingFromSnapshot,
+  onRemoved,
   agents = [],
   modelWindows = {},
   contextWarnPercent = 80,
@@ -123,7 +127,7 @@ export default function TodoDetailDrawer({
   const [loading, setLoading] = useState(false)
   const [busyAction, setBusyAction] = useState('')
   const [note, setNote] = useState('')
-  const [selectedOptionId, setSelectedOptionId] = useState('')
+  const [reply, setReply] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
 
@@ -139,21 +143,42 @@ export default function TodoDetailDrawer({
       setTodo(res.todo || null)
     } catch (err) {
       if (seq !== detailSeqRef.current) return
+      if (err?.message === `Todo not found: ${todoId}`) {
+        onRemoved?.(todoId)
+        return
+      }
       notify?.(String(err?.message || err), 'error')
     } finally {
       if (seq === detailSeqRef.current) setLoading(false)
     }
-  }, [todoId, notify])
+  }, [todoId, notify, onRemoved])
 
   useEffect(() => {
     setTab('overview')
     setNote('')
-    setSelectedOptionId('')
     setConfirmDelete(false)
     setDiffExpandSignal(null)
     loadDetail()
     return () => { detailSeqRef.current += 1 }
   }, [loadDetail])
+
+  // A snapshot can omit archived or paginated cards. Confirm disappearance with the detail RPC.
+  const previouslyMissing = useRef(missingFromSnapshot)
+  useEffect(() => {
+    if (missingFromSnapshot && !previouslyMissing.current) loadDetail()
+    previouslyMissing.current = missingFromSnapshot
+  }, [missingFromSnapshot, loadDetail])
+
+  // A chief can ask or resume outside this drawer, including queue and plan transitions.
+  const detailHasQuestion = Boolean(todo?.phase === 'confirm' && todo.question && !todo.question.answeredAt)
+  // Option IDs repeat across questions. Reset before rendering the new round, independently of command notes.
+  const openQuestion = todo?.id === todoId && hasQuestion !== false && detailHasQuestion ? reviewQuestion(todo.question) : null
+  const round = openQuestion ? `${todoId}:${todo.question.askedAt}` : null
+  if ((reply?.round ?? null) !== round) setReply(round ? { round, optionId: '', text: '' } : null)
+  useEffect(() => {
+    if (todoId && todo?.id === todoId && hasQuestion !== undefined &&
+      (hasQuestion !== detailHasQuestion || questionUpdatedAt > todo.updatedAt)) loadDetail()
+  }, [todoId, todo?.id, todo?.updatedAt, hasQuestion, questionUpdatedAt, detailHasQuestion, loadDetail])
 
   // Keep drawer overview (stall banner, review model, gate progress, phase) live via workbench SSE.
   useEffect(() => {
@@ -167,7 +192,7 @@ export default function TodoDetailDrawer({
         }
         return
       }
-      if (!/^core\.todo\.(build|review|merge|model|stall|gate)\./.test(t) && t !== 'core.todo.merged') return
+      if (!/^core\.todo\.(build|review|merge|model|stall|gate)\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.question') return
       const id = evt?.data?.todo?.id || evt?.data?.todoId
       if (id !== todoId) return
       clearTimeout(timer)
@@ -217,7 +242,7 @@ export default function TodoDetailDrawer({
         return
       }
       if (state) onStateUpdated?.(state)
-      setNote('')
+      if (action !== 'answer_question') setNote('')
       await loadDetail()
       notify?.(translate('card.actionComplete', { action }), 'success')
     } catch (err) {
@@ -260,7 +285,7 @@ export default function TodoDetailDrawer({
     warnPercent: contextWarnPercent,
   })
   const isRunning = ['building', 'reviewing', 'merging'].includes(todo?.phase)
-  const openQuestion = todo?.question && !todo.question.answeredAt ? reviewQuestion(todo.question) : null
+
   const needsDeployApproval = todo?.kind === 'deploy' && todo?.gateOwner === 'human' && !todo?.deployApprovedAt
   const isUnreviewedCode = codeCard && todo?.phase === 'review' && (todo?.review?.verdict !== 'APPROVED' || Boolean(todo?.review?.stale))
   const exportable = canExportTodo(todo)
@@ -508,8 +533,8 @@ export default function TodoDetailDrawer({
 
             <div className="ic-modal-body" style={{ flex: 1 }}>
               {/* Pending Question Card */}
-              {openQuestion && (
-                <div className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
+              {openQuestion && reply?.round === round && (
+                <div key={round} className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                   <div className="ic-card-title">{translate('card.decisionNeeded')}{openQuestion.title || translate('card.confirmNextSteps')}</div>
                   {openQuestion.why && <div style={{ fontSize: '12.5px' }}>{openQuestion.why}</div>}
                   {openQuestion.recommendation && (
@@ -524,8 +549,8 @@ export default function TodoDetailDrawer({
                           <button
                             key={oid}
                             type="button"
-                            className={`ic-btn sm ${selectedOptionId === oid ? 'primary' : ''}`}
-                            onClick={() => setSelectedOptionId(oid)}
+                            className={`ic-btn sm ${reply.optionId === oid ? 'primary' : ''}`}
+                            onClick={() => setReply({ ...reply, optionId: oid })}
                           >
                             {label}
                           </button>
@@ -536,8 +561,8 @@ export default function TodoDetailDrawer({
                   <div className="ic-input-row">
                     <input
                       className="ic-input"
-                      value={note}
-                      onChange={e => setNote(e.target.value)}
+                      value={reply.text}
+                      onChange={e => setReply({ ...reply, text: e.target.value })}
                       placeholder={translate('card.addAReply')}
                       {...imeGuardProps()}
                     />
@@ -545,7 +570,7 @@ export default function TodoDetailDrawer({
                       type="button"
                       className="ic-btn primary"
                       disabled={Boolean(busyAction)}
-                      onClick={() => runAction('answer_question', { optionId: selectedOptionId, note })}
+                      onClick={() => runAction('answer_question', { optionId: reply.optionId, note: reply.text })}
                     >
                       {translate('card.submitReply')}
                     </button>

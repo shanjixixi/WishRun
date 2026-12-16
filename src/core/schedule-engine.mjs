@@ -365,6 +365,7 @@ export function createScheduleRunner({
   quotaPaused = () => false,
   probeQuota = async () => ({ recovered: false, detail: '未配置额度探测' }),
   canAutoRun = () => true,
+  isStopping = () => false,
 }) {
   const targetIdOf = sch => (sch.target === 'topic' ? sch.topicId : sch.todoId)
 
@@ -489,9 +490,11 @@ export function createScheduleRunner({
     db.updateWakeLog(row.id, { attempts: 1, attemptedAt: now })
     try {
       const res = await sendTopicMessage({ topicId: topic.id, content, meta })
+      if (isStopping()) return
       if (res && !res.queued) db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
       return { status: 'triggered', result: res?.queued ? 'queued-behind-run' : 'delivered', wakeId: row.id, watch: true }
     } catch (err) {
+      if (isStopping()) return
       db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
       return {
         status: `error: ${String(err?.message || err).slice(0, 120)}`,
@@ -515,16 +518,19 @@ export function createScheduleRunner({
   }
 
   async function trigger(scheduleId, now = Date.now(), { mode = 'regular' } = {}) {
+    if (isStopping()) return
     const sch = db.getSchedule(scheduleId)
     if (!sch) throw new Error(`Schedule not found: ${scheduleId}`)
     const retry = mode === 'retry'
     let probeDetail = ''
     if (retry) {
       const q = await quotaReady(sch, now)
+      if (isStopping()) return
       if (!q.ready) return deferRetry(sch, now, q.detail)
       probeDetail = q.detail
     }
     const out = sch.target === 'topic' ? await fireTopic(sch, now, { probed: retry }) : await fireCard(sch, now)
+    if (isStopping()) return
     const isOnce = sch.frequency === 'once'
     let patch
     if (out.disable) {
@@ -626,12 +632,15 @@ export function createScheduleRunner({
   }
 
   async function tick(now = Date.now()) {
+    if (isStopping()) return []
     sweepTopicTargets(now)
     checkOutcomes(now)
     const results = []
     for (const sch of db.listDueSchedules(now)) {
       const regular = sch.nextRunAt > 0 && sch.nextRunAt <= now
-      results.push(await trigger(sch.id, now, { mode: regular ? 'regular' : 'retry' }))
+      const result = await trigger(sch.id, now, { mode: regular ? 'regular' : 'retry' })
+      if (isStopping()) break
+      results.push(result)
     }
     return results
   }

@@ -70,7 +70,7 @@ test('E2: wire values the business layer branches on are pinned', () => {
   // Changing any of these breaks callers (e.g. runtime.test asserts -32001 for a rejected token).
   assert.deepEqual(
     Object.fromEntries(ERRORS.filter(e => e.kind === 'jsonrpc').map(e => [e.name, e.code])),
-    { MCP_TOKEN_INVALID: -32001, METHOD_NOT_FOUND: -32601, INVALID_PARAMS: -32602, INTERNAL_ERROR: -32603, PARSE_ERROR: -32700 },
+    { MCP_TOKEN_INVALID: -32001, ACP_SESSION_NOT_FOUND: -32002, METHOD_NOT_FOUND: -32601, INVALID_PARAMS: -32602, INTERNAL_ERROR: -32603, PARSE_ERROR: -32700 },
   )
 })
 
