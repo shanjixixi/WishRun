@@ -2131,6 +2131,8 @@ export const zh = {
   'projectAvatar.upload': "上传头像",
   'projectAvatar.uploadAria': "为项目「{name}」上传自定义头像",
 
+  'projectGithub.openRepo': "打开 GitHub 仓库：{slug}",
+
   'punctuation.clause': "；",
   'punctuation.close': "）",
   'punctuation.comma': "，",

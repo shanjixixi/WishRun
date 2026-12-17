@@ -35,6 +35,7 @@ import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
+import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
 import {
   SETTINGS_ADV_SECTIONS,
@@ -1181,6 +1182,7 @@ function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEd
                 <div className="ic-project-row-text">
                   <div className="ic-project-row-title">
                     <span className="ic-project-row-name">{p.displayName || p.name}</span>
+                    <ProjectGithubBadge project={p} interactive />
                     {p.mode === 'workspace'
                       ? <span className="ic-badge info">{translate('settings.folder')}</span>
                       : (p.defaultBranch && <span className="ic-badge ic-mono">{p.defaultBranch}</span>)}

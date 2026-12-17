@@ -6,6 +6,7 @@ import { OrbitSearchIcon, OrbitThinkingIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { imeGuardProps } from '../lib/ime.js'
 import {
   KANBAN_COLUMNS,
@@ -555,6 +556,8 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
         <span className="ic-badge ic-todo-card-project" title={projectLabel} data-testid="card-project">
           <ProjectAvatar project={project} size={15} />
           <span>{projectLabel}</span>
+          {/* the card is a <button>: tooltip-only badge, never a link */}
+          <ProjectGithubBadge project={project} interactive={false} />
         </span>
       )}
       {liveTelemetry && (

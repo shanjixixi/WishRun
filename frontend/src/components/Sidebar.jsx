@@ -22,6 +22,7 @@ import { usePresence } from '../lib/motion.js'
 import { railFlyoutPosition } from '../lib/sidebar.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import {
   EMPTY_TOPIC_STATS,
   isTopicRunning,
@@ -353,6 +354,8 @@ export default function Sidebar({
             <ProjectAvatar project={p} size="sm" />
           </span>
           <span className="ic-nav-item-label">{label}</span>
+          {/* the row is a div[role=button], so the badge may be a real link */}
+          <ProjectGithubBadge project={p} interactive />
         </span>
         <span className="ic-nav-item-actions">
           {activeCount > 0 && <span className="ic-count-pill">{activeCount}</span>}
@@ -935,6 +938,8 @@ export default function Sidebar({
                   <span className="ic-nav-item-left">
                     <ProjectAvatar project={p} size="sm" />
                     <span className="ic-nav-item-label">{p.displayName || p.name}</span>
+                    {/* inside a menu button: tooltip-only badge, never a link */}
+                    <ProjectGithubBadge project={p} interactive={false} />
                   </span>
                 </button>
               ))
@@ -1091,6 +1096,8 @@ export default function Sidebar({
                   <span className="ic-nav-item-left">
                     <ProjectAvatar project={p} size="sm" />
                     <span className="ic-nav-item-label">{p.displayName || p.name}</span>
+                    {/* inside a menu button: tooltip-only badge, never a link */}
+                    <ProjectGithubBadge project={p} interactive={false} />
                   </span>
                   {cur && <Check size={13} aria-label={translate('sidebar.currentProject')} />}
                 </button>

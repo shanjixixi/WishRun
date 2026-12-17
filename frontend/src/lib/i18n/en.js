@@ -2131,6 +2131,8 @@ export const en = {
   'projectAvatar.upload': "Upload avatar",
   'projectAvatar.uploadAria': "Upload a custom avatar for project {name}",
 
+  'projectGithub.openRepo': "Open GitHub repository: {slug}",
+
   'punctuation.clause': ". ",
   'punctuation.close': ")",
   'punctuation.comma': ", ",

@@ -16378,6 +16378,71 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 }
 
+/* GitHub badge next to project names (sidebar project rows and menus, settings project list, board card chip).
+   14px solid Octocat mark in a 24x24 hit box. The -5px margins fold the box back to a 14px layout footprint, so it
+   never makes a row taller or pushes the label; it never shrinks and never steals the label's ellipsis. Colour is
+   --text-secondary at full opacity; hover / focus lifts it to --text-primary on a --surface-row chip. */
+.ic-project-gh-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  width: 24px;
+  height: 24px;
+  margin: -5px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  line-height: 0;
+  text-decoration: none;
+  overflow: visible;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ic-project-gh-badge > .ic-project-gh-mark {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.ic-project-gh-badge.is-link {
+  cursor: pointer;
+}
+
+.ic-project-gh-badge.is-link:hover,
+.ic-project-gh-badge.is-link:focus-visible {
+  color: var(--text-primary);
+  background: var(--surface-row);
+}
+
+.ic-project-gh-badge.is-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-sidebar .ic-nav-item-left > .ic-project-gh-badge {
+  margin-left: -7px;
+}
+
+.ic-project-row-title > .ic-project-gh-badge {
+  margin: -5px -3px;
+}
+
+/* Board card chip: the chip is an overflow-hidden .ic-badge inside the card <button>, so the mark keeps a plain
+   14px box there (nothing to click) and the project name, no longer the chip's last child, keeps its ellipsis. */
+.ic-todo-card-project > .ic-project-gh-badge {
+  width: 14px;
+  height: 14px;
+  margin: 0 0 0 -1px;
+}
+
+.ic-todo-card-project > .ic-project-avatar + span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 /* ==========================================================================
  * k170 Project custom avatar image display & upload / replace / reset picker
  * Sits before the mobile touch targets block so k81 remains the final rule.
