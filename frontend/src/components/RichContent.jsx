@@ -23,7 +23,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { copyImage, copyImageLink, copyText } from '../lib/api.js'
-import { parseBlocks, parseInlineTokens, resolveImageSrc, resolveLinkTarget } from '../lib/markdown.js'
+import { isShortInlineCode, parseBlocks, parseInlineTokens, resolveImageSrc, resolveLinkTarget } from '../lib/markdown.js'
 import { parseDocumentHref } from '../lib/doc-ref.js'
 import { fileBasename, normalizeKernelApiUrl } from '../../../src/shared/local-file-kinds.mjs'
 import DocRefCard from './DocRefCard.jsx'
@@ -515,16 +515,23 @@ function CodeBlock({ lang, code, notify }) {
   )
 }
 
-function renderInline(text, keyPrefix, { notify, projectId, baseDir, repoBaseDir, onOpenFile, onOpenImage }) {
-  const tokens = parseInlineTokens(text)
+function renderInline(text, keyPrefix, ctx) {
+  return renderInlineTokens(parseInlineTokens(text), keyPrefix, ctx)
+}
+
+// Bold / italic / strike render their parsed children (inline code, links, nested emphasis); parseInlineTokens caps
+// the nesting depth, so this recursion is bounded too.
+function renderInlineTokens(tokens, keyPrefix, ctx) {
+  const { notify, projectId, baseDir, repoBaseDir, onOpenFile, onOpenImage } = ctx
   if (!tokens.length) return null
+  const inner = (tok, key) => (Array.isArray(tok.children) ? renderInlineTokens(tok.children, key, ctx) : tok.value)
   return tokens.map((tok, idx) => {
     const key = `${keyPrefix}-${idx}`
     if (tok.type === 'text') return <React.Fragment key={key}>{tok.value}</React.Fragment>
-    if (tok.type === 'code') return <code key={key} className="ic-md-inline-code">{tok.value}</code>
-    if (tok.type === 'bold') return <strong key={key}>{tok.value}</strong>
-    if (tok.type === 'italic') return <em key={key}>{tok.value}</em>
-    if (tok.type === 'strike') return <del key={key}>{tok.value}</del>
+    if (tok.type === 'code') return <code key={key} className={`ic-md-inline-code${isShortInlineCode(tok.value) ? ' is-short' : ''}`}>{tok.value}</code>
+    if (tok.type === 'bold') return <strong key={key}>{inner(tok, key)}</strong>
+    if (tok.type === 'italic') return <em key={key}>{inner(tok, key)}</em>
+    if (tok.type === 'strike') return <del key={key}>{inner(tok, key)}</del>
     if (tok.type === 'link') {
       const normalizedHref = normalizeKernelApiUrl(tok.href)
       const docId = parseDocumentHref(normalizedHref)
@@ -679,7 +686,7 @@ export default function RichContent({ content, projectId = '', baseDir = '', rep
           }
           if (block.type === 'ol') {
             return (
-              <ol key={idx} className="ic-md-list">
+              <ol key={idx} className="ic-md-list" start={block.start > 1 ? block.start : undefined}>
                 {block.items.map((item, ii) => (
                   <li key={ii}>{renderInline(item, `ol-${idx}-${ii}`, inlineCtx)}</li>
                 ))}

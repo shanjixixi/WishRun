@@ -5262,6 +5262,22 @@ code, pre, .ic-mono {
   background: var(--surface-code);
   border: 1px solid var(--border-subtle);
   font-size: 0.9em;
+  /* Long paths / URLs / commands may wrap anywhere instead of widening their container. */
+  overflow-wrap: anywhere;
+}
+
+/* In chat bubbles a wrapped span repeats its padding / border / background on every line instead of two
+ * half-boxes. Scoped to bubbles on purpose: every cloned line fragment ends up to 7px (padding + border) past
+ * the text column, which the bubble's own padding absorbs; flush containers such as the card timeline would
+ * overflow instead. */
+.ic-msg-bubble .ic-md-inline-code {
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* Short spans (RichContent marks them via isShortInlineCode) never break at "-" or ":". */
+.ic-md-inline-code.is-short {
+  white-space: nowrap;
 }
 
 .ic-md-link {
