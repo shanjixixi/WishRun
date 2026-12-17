@@ -3048,6 +3048,15 @@ export const zh = {
   'topicScope.topicUnavailable': "话题不可用",
   'topicScope.topicUnavailableDeletedOrArchived': "话题不可用（已删除或已归档）",
 
+  'topicUnread.empty': "没有待看的话题",
+  'topicUnread.filter': "待看",
+  'topicUnread.filterTitleNone': "暂无待看：没有未读新回复，也没有待决",
+  'topicUnread.filterTitleOff': "待看 {attention} 个（未读 {unread} · 待决 {waiting}），点击只看这些",
+  'topicUnread.filterTitleOn': "只看待看（未读 {unread} · 待决 {waiting}），点击显示全部",
+  'topicUnread.railTip': "{base} · {unread} 个有新回复未读",
+  'topicUnread.srSuffix': "，有新回复未读",
+  'topicUnread.unreadReply': "有新回复未读",
+
   'updates.automatic': "自动检查版本更新",
   'updates.available': "有新版本",
   'updates.badge': "新版本 v{version}",

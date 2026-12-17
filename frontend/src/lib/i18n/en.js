@@ -3048,6 +3048,15 @@ export const en = {
   'topicScope.topicUnavailable': "Topic unavailable",
   'topicScope.topicUnavailableDeletedOrArchived': "Topic unavailable (deleted or archived)",
 
+  'topicUnread.empty': "Nothing needs a look",
+  'topicUnread.filter': "Needs a look",
+  'topicUnread.filterTitleNone': "Nothing needs a look: no unread replies and nothing pending.",
+  'topicUnread.filterTitleOff': "{attention} need a look ({unread} unread · {waiting} pending). Click to show only these.",
+  'topicUnread.filterTitleOn': "Showing only topics that need a look ({unread} unread · {waiting} pending). Click to show all.",
+  'topicUnread.railTip': "{base} · {unread} with unread replies",
+  'topicUnread.srSuffix': ", new reply unread",
+  'topicUnread.unreadReply': "New reply unread",
+
   'updates.automatic': "Automatically check for updates",
   'updates.available': "Update available",
   'updates.badge': "New version v{version}",

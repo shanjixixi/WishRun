@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Edit3,
   ExternalLink,
+  Eye,
   FolderPlus,
   Folders,
   MessageSquarePlus,
@@ -31,6 +32,7 @@ import {
   topicOwnership,
   topicStatsTitle,
 } from '../lib/topic-scope.js'
+import { isTopicUnread, isTopicWaiting, latestTopicReply, newerReply, topicAttentionCounts } from '../lib/topic-unread.js'
 
 /**
  * #38 Unified left sidebar (aligned with the legacy plugin's Sidebar):
@@ -48,6 +50,8 @@ export default function Sidebar({
   todos,
   activeProjectId,
   activeTopicId,
+  readCursors = null,
+  topicReplies = null,
   rail,
   isMobile,
   mobileOpen,
@@ -102,6 +106,8 @@ export default function Sidebar({
   const shownNewMenu = newMenu || lastNewMenuRef.current
   const newBtnRef = useRef(null)
   const newMenuRef = useRef(null)
+  // "Needs a look" filter: only topics with an unread reply or a pending decision. A view filter, it clears nothing.
+  const [attentionOnly, setAttentionOnly] = useState(false)
 
   // #80 The topic list no longer follows the selected project: default scope 'all' shows every live topic,
   // 'project' shows this project's topics + the unassigned ones (never hidden).
@@ -328,6 +334,25 @@ export default function Sidebar({
   const tipAttr = label => (isRail ? { 'data-tip': label } : {})
   const runningTopics = liveTopics.filter(t => isTopicRunning(t, statsByTopic.get(t.id))).length
   const waitingTopics = liveTopics.filter(t => t.waiting).length
+  // Unread replies (looking at the topic clears them) are separate from pending decisions (answering clears them).
+  // A running topic keeps its pulse dot and never counts as unread.
+  const unreadIds = useMemo(() => {
+    const ids = new Set()
+    for (const tp of liveTopics) {
+      const reply = newerReply(topicReplies?.[tp.id], latestTopicReply(tp))
+      if (isTopicUnread(tp, readCursors, { running: isTopicRunning(tp, statsByTopic.get(tp.id)), reply })) ids.add(tp.id)
+    }
+    return ids
+  }, [liveTopics, readCursors, topicReplies, statsByTopic])
+  const unreadOf = tp => unreadIds.has(tp.id)
+  const attention = topicAttentionCounts(liveTopics, unreadOf)
+  // The topic open on the workbench stays listed while the filter is on: it has just become read by being looked at.
+  const listRows = attentionOnly
+    ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || unreadOf(r.topic) || isTopicWaiting(r.topic))
+    : topicRows
+  const attentionTitle = attentionOnly
+    ? translate('topicUnread.filterTitleOn', attention)
+    : attention.attention > 0 ? translate('topicUnread.filterTitleOff', attention) : translate('topicUnread.filterTitleNone')
 
   const renderProjectRow = p => {
     const activeCount = todos.filter(t => t.projectId === p.id && !['done', 'closed'].includes(t.phase)).length
@@ -456,6 +481,8 @@ export default function Sidebar({
     const statsTitle = topicStatsTitle(stats)
     const assigned = own.kind === 'project'
     const runTitle = running ? (stats.active > 0 ? translate('sidebar.activeCards', { active: stats.active }) : translate('sidebar.leadSessionRunning')) : ''
+    const unread = unreadOf(tp)
+    const unreadTitle = unread ? translate('topicUnread.unreadReply') : ''
     const treeTier = running ? 'running' : waiting ? 'waiting' : tp.pinned ? 'pinned' : unassignedTail ? 'unassigned' : 'normal'
     const pinButton = (
       // #77 Pin toggle: a real button. Pinned = filled pin in heading ink, always visible (it explains why the
@@ -480,11 +507,12 @@ export default function Sidebar({
         key={tp.id}
         role="button"
         tabIndex={0}
-        className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${waiting ? 'is-waiting' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
-        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}`}
+        className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${waiting ? 'is-waiting' : ''} ${unread ? 'is-unread' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
+        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}${unread ? `\n${unreadTitle}` : ''}`}
         data-testid={`topic-row-${tp.id}`}
         data-topic-owner={own.kind}
         data-topic-running={running ? 'true' : 'false'}
+        data-topic-unread={unread ? 'true' : 'false'}
         data-topic-pinned={tp.pinned ? 'true' : 'false'}
         data-tree-pos={tree.pos}
         data-tree-tier={treeTier}
@@ -513,8 +541,9 @@ export default function Sidebar({
         </span>
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
-            <span className="ic-sb-icon" title={runTitle || undefined}>
+            <span className="ic-sb-icon" title={runTitle || unreadTitle || undefined}>
               {running && <span className="ic-pulse-dot" aria-hidden="true" data-testid={`topic-running-${tp.id}`} />}
+              {unread && <span className="ic-unread-dot" aria-hidden="true" data-testid={`topic-unread-${tp.id}`} />}
             </span>
             <span className="ic-nav-item-label">{tp.title}</span>
           </span>
@@ -574,6 +603,7 @@ export default function Sidebar({
         {/* Screen readers still get ownership, run state and card stats (no longer drawn). */}
         <span className="ic-sr-only">
           {translate('sidebar.topicDetails', { first: assigned ? translate('sidebar.assignTo', { label: own.label }) : translate('board.noProject'), second: running ? translate('punctuation.suffix', { text: runTitle }) : '', statsTitle })}
+          {unread && translate('topicUnread.srSuffix')}
         </span>
       </div>
     )
@@ -595,8 +625,9 @@ export default function Sidebar({
     if (tp && String(tp.projectId || '') !== projectId) onAssignTopic?.(tp, projectId)
   }
 
-  const firstTailIndex = topicRows.findIndex(r => r.unassignedTail)
-  const tailCount = firstTailIndex >= 0 ? topicRows.length - firstTailIndex : 0
+  // Tree positions follow the rows actually listed, so a filtered list still draws a closed index track.
+  const firstTailIndex = listRows.findIndex(r => r.unassignedTail)
+  const tailCount = firstTailIndex >= 0 ? listRows.length - firstTailIndex : 0
 
   const lists = (
     <div className="ic-sb-scroll" aria-hidden={isRail || undefined} inert={isRail || undefined}>
@@ -674,6 +705,22 @@ export default function Sidebar({
             >
               <Archive size={12} strokeWidth={1.8} aria-hidden="true" />
             </button>
+            {/* Fourth segment, icon only: the count is a corner badge that takes no width in the 252px head. */}
+            <button
+              type="button"
+              className={`ic-topic-scope-btn ic-topic-attn-toggle ${attentionOnly ? 'active' : ''} ${attention.attention > 0 ? 'has-items' : ''}`}
+              aria-pressed={attentionOnly}
+              title={attentionTitle}
+              disabled={!attentionOnly && attention.attention === 0}
+              data-testid="topic-attention-filter"
+              onClick={() => setAttentionOnly(on => !on)}
+            >
+              <Eye size={12} strokeWidth={1.8} aria-hidden="true" />
+              <span className="ic-sr-only">{translate('topicUnread.filter')}</span>
+              {attention.attention > 0 && (
+                <span className="ic-topic-attn-count" aria-hidden="true" data-testid="topic-attention-count">{attention.attention}</span>
+              )}
+            </button>
           </span>
         </div>
         <div className="ic-sb-section-list ic-topic-tree" data-testid="topic-list" data-topic-scope={effectiveScope}>
@@ -692,9 +739,12 @@ export default function Sidebar({
               {effectiveScope === 'project' && projectScopeCount === 0 && (
                 <div className="ic-sb-empty-hint">{translate('punctuation.quote')}{activeProjectLabel}{translate('sidebar.hasNoTopics')}</div>
               )}
+              {attentionOnly && listRows.length === 0 && (
+                <div className="ic-sb-empty-hint" data-testid="topic-attention-empty">{translate('topicUnread.empty')}</div>
+              )}
               {(() => {
-                const mainLen = firstTailIndex >= 0 ? firstTailIndex : topicRows.length
-                return topicRows.map((row, i) => {
+                const mainLen = firstTailIndex >= 0 ? firstTailIndex : listRows.length
+                return listRows.map((row, i) => {
                   const inTail = firstTailIndex >= 0 && i >= firstTailIndex
                   const groupIdx = inTail ? i - firstTailIndex : i
                   const groupLen = inTail ? tailCount : mainLen
@@ -730,6 +780,7 @@ export default function Sidebar({
     </div>
   )
 
+  const railTopicsTip = waitingTopics > 0 ? translate('sidebar.leadTopicPending', { liveTotal, waitingTopics }) : translate('sidebar.leadTopic', { liveTotal })
   const railMid = (
     <div className="ic-sb-railmid" aria-hidden={!isRail || undefined}>
       <button
@@ -748,15 +799,15 @@ export default function Sidebar({
         type="button"
         className={`ic-sb-row ${railMenu?.kind === 'topics' ? 'active' : ''}`}
         data-rail-menu="topics"
-        {...tipAttr(waitingTopics > 0 ? translate('sidebar.leadTopicPending', { liveTotal, waitingTopics }) : translate('sidebar.leadTopic', { liveTotal }))}
+        {...tipAttr(attention.unread > 0 ? translate('topicUnread.railTip', { base: railTopicsTip, unread: attention.unread }) : railTopicsTip)}
         aria-label={translate('sidebar.leadTopics2', { liveTotal })}
         aria-expanded={railMenu?.kind === 'topics'}
         tabIndex={isRail ? 0 : -1}
         onClick={e => openRailMenu('topics', e)}
       >
         <OrbitTopicIcon size={16} strokeWidth={1.65} />
-        {(waitingTopics > 0 || runningTopics > 0) && (
-          <span className={`ic-sb-rail-dot ${waitingTopics > 0 ? 'warn' : ''}`} aria-hidden="true" />
+        {(waitingTopics > 0 || runningTopics > 0 || attention.unread > 0) && (
+          <span className={`ic-sb-rail-dot ${waitingTopics > 0 ? 'warn' : ''}`} aria-hidden="true" data-testid="rail-topics-dot" />
         )}
       </button>
     </div>
@@ -944,17 +995,22 @@ export default function Sidebar({
               ) : topicRows.map(({ topic: tp }) => {
                 const running = isTopicRunning(tp, statsByTopic.get(tp.id))
                 const own = topicOwnership(tp, projects)
+                const unread = unreadOf(tp)
                 return (
                   <button
                     key={tp.id}
                     type="button"
-                    className={`ic-nav-item ${activeTopicId === tp.id && view === 'workbench' ? 'active' : ''}`}
-                    title={`${tp.title} · ${own.kind === 'project' ? own.label : translate('sidebar.unassigned')}`}
+                    className={`ic-nav-item ${activeTopicId === tp.id && view === 'workbench' ? 'active' : ''} ${unread ? 'is-unread' : ''}`}
+                    title={`${tp.title} · ${own.kind === 'project' ? own.label : translate('sidebar.unassigned')}${unread ? ` · ${translate('topicUnread.unreadReply')}` : ''}`}
+                    data-topic-unread={unread ? 'true' : 'false'}
                     onClick={closeAfter(() => onSelectTopic(tp))}
                   >
                     <span className="ic-nav-item-left">
-                      {running ? <span className="ic-pulse-dot" /> : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
+                      {running ? <span className="ic-pulse-dot" /> : unread
+                        ? <span className="ic-unread-dot is-pop" aria-hidden="true" data-testid={`rail-topic-unread-${tp.id}`} />
+                        : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
                       <span className="ic-nav-item-label">{tp.title}</span>
+                      {unread && <span className="ic-sr-only">{translate('topicUnread.srSuffix')}</span>}
                     </span>
                     {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
                     {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}

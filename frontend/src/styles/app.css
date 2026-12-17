@@ -16482,6 +16482,81 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Sidebar unread-reply dot and "needs a look" filter
+ * Idle topic rows hide their icon slot (tree index track); an unread row shows it again for a static dot in the
+ * 10px slot a running row uses for its pulse. Running rows never count as unread, so the two never meet. Row
+ * heights are unchanged. Token colours only. Sits before the #81 block because test/k81-mobile-touch.test.mjs
+ * requires #81 to stay last.
+ * ========================================================================== */
+.ic-unread-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--accent-block);
+}
+
+/* Wins over the idle-row rule of the tree track and over the phone rule that drops the slot next to a pending
+ * badge (same specificity, later in the file). */
+.ic-sidebar .ic-topic-row.is-unread:not(.is-running):not(.is-archived) .ic-sb-icon {
+  display: inline-flex;
+  width: 10px;
+}
+
+.ic-sidebar .ic-nav-item.ic-topic-row.is-unread .ic-nav-item-label,
+.ic-rail-pop .ic-nav-item.is-unread .ic-nav-item-label {
+  font-weight: 600;
+  color: var(--text-heading);
+}
+
+/* Rail flyout rows: the dot takes the 14px slot of the topic icon, so titles stay aligned. */
+.ic-unread-dot.is-pop {
+  margin-inline: 3.5px;
+}
+
+/* Fourth scope segment, icon only; the count is a corner badge that takes no width. */
+.ic-topic-scope .ic-topic-scope-btn.ic-topic-attn-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+}
+
+.ic-topic-scope .ic-topic-scope-btn.ic-topic-attn-toggle.has-items:not(.active) {
+  color: var(--text-heading);
+}
+
+.ic-topic-attn-count {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: var(--radius-full);
+  background: var(--accent-block);
+  color: var(--text-on-accent);
+  box-shadow: 0 0 0 1.5px var(--surface-panel);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+/* With three-digit counts the four segments no longer fit beside the title in the 252px column: the switch wraps
+ * under the title instead of overflowing it, and the head keeps that height (a long topic list below would
+ * otherwise squeeze it back to 28px and cover the switch). Phones keep one line. */
+@media (min-width: 861px) {
+  .ic-sidebar .ic-section-head.ic-topic-section-head {
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

@@ -71,6 +71,18 @@ import AchievementCelebration from './components/AchievementCelebration.jsx'
 import WelcomeTransition from './components/WelcomeTransition.jsx'
 
 import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
+import {
+  TOPIC_READ_CURSORS_KEY,
+  latestTopicReply,
+  markTopicRead,
+  mergeTopicReadCursors,
+  newerReply,
+  readTopicReadCursors,
+  rememberTopicReplies,
+  seedTopicReadCursors,
+  shouldMarkTopicRead,
+  writeTopicReadCursors,
+} from './lib/topic-unread.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -608,6 +620,42 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     [topics, activeTopicId],
   )
 
+  // Unread replies in the sidebar. Read cursors stay in this browser (localStorage). The first snapshot seeds a
+  // baseline (everything current counts as read); after that only the workbench in a visible page marks its open
+  // topic read, so a reply that lands while another view or another tab is in front keeps its dot until you return.
+  // The decision lives here, not in WorkbenchView, which remounts on every view switch.
+  const [topicReadCursors, setTopicReadCursors] = useState(() => readTopicReadCursors())
+  const [pageHidden, setPageHidden] = useState(() => document.visibilityState === 'hidden')
+  // Newest reply seen per topic: a snapshot only carries the last message of topics that are not open.
+  const [topicReplies, setTopicReplies] = useState({})
+  useEffect(() => {
+    setTopicReplies(prev => rememberTopicReplies(prev, topics))
+  }, [topics])
+  useEffect(() => {
+    const onVisibility = () => setPageHidden(document.visibilityState === 'hidden')
+    // Another tab read something: keep the newer cursor per topic.
+    const onStorage = e => {
+      if (e.key === TOPIC_READ_CURSORS_KEY) setTopicReadCursors(prev => mergeTopicReadCursors(prev, readTopicReadCursors()))
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+  useEffect(() => {
+    if (topicReadCursors || !Array.isArray(state?.topics)) return
+    setTopicReadCursors(writeTopicReadCursors(seedTopicReadCursors(state.topics, { now: state.updatedAt })))
+  }, [topicReadCursors, state])
+  useEffect(() => {
+    if (!topicReadCursors || !activeTopic) return
+    if (!shouldMarkTopicRead({ view, topicId: activeTopic.id, pageHidden })) return
+    const reply = newerReply(topicReplies[activeTopic.id], latestTopicReply(activeTopic))
+    const next = markTopicRead(topicReadCursors, activeTopic.id, reply)
+    if (next !== topicReadCursors) setTopicReadCursors(writeTopicReadCursors(next))
+  }, [topicReadCursors, activeTopic, topicReplies, view, pageHidden])
+
   // #80 Ownership is written through the existing update-topic RPC (projectId '' = unassigned).
   const handleAssignTopic = useCallback(async (topic, projectId) => {
     try {
@@ -1029,6 +1077,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           todos={todos}
           activeProjectId={activeProjectId}
           activeTopicId={activeTopic?.id || ''}
+          readCursors={topicReadCursors}
+          topicReplies={topicReplies}
           rail={sidebarRail}
           isMobile={isMobile}
           mobileOpen={sidebarOpen}
