@@ -524,6 +524,45 @@ export async function deleteAttachment(id) {
   return data
 }
 
+export async function uploadProjectAvatar(projectId, file) {
+  const pid = String(projectId || '').trim()
+  if (!pid) throw new Error(translate('api.invalidProjectId'))
+  const form = new FormData()
+  const name = file?.name || 'avatar.png'
+  form.append('filename', name)
+  form.append('file', file, name)
+  const res = await fetch(`/api/projects/${encodeURIComponent(pid)}/avatar`, {
+    method: 'POST',
+    body: form,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || data.ok === false || !data.project) {
+    noteAuthRequired(res.status, data)
+    const err = new Error(kernelText(data.error) || translate('api.uploadFailedHttp', { status: res.status }))
+    err.code = data.code || ''
+    err.status = res.status
+    throw err
+  }
+  return data
+}
+
+export async function resetProjectAvatar(projectId) {
+  const pid = String(projectId || '').trim()
+  if (!pid) throw new Error(translate('api.invalidProjectId'))
+  const res = await fetch(`/api/projects/${encodeURIComponent(pid)}/avatar`, {
+    method: 'DELETE',
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || data.ok === false) {
+    noteAuthRequired(res.status, data)
+    const err = new Error(kernelText(data.error) || translate('api.requestFailedHttp', { status: res.status }))
+    err.code = data.code || ''
+    err.status = res.status
+    throw err
+  }
+  return data
+}
+
 export function resolveAbsoluteUrl(url) {
   const raw = String(url || '').trim()
   if (!raw) return ''

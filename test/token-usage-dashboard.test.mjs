@@ -17,7 +17,7 @@ const DAY = 86_400_000
 const NOW_MS = Date.UTC(2026, 11, 11, 8, 30, 0)
 const TODAY_START_SH = Date.UTC(2026, 11, 10, 16, 0, 0)
 
-test('summarizeLocalTokenUsage buckets today/7d/30d/all in Asia/Shanghai with byAgent, byProject, heatmap and cacheHitRate', () => {
+test('summarizeLocalTokenUsage buckets today/7d/30d/all in Asia/Shanghai with byAgent, byProject, heatmap and omits unreliable cacheHitRate', () => {
   const records = [
     { agentId: 'chief', projectId: 'p1', harness: 'hermes-acp', provider: 'anthropic', model: 'claude-opus-4-6', inputTokens: 2000, outputTokens: 1000, cacheReadTokens: 7000, cacheWriteTokens: 1000, totalTokens: 11000, recordedAt: TODAY_START_SH + 9 * HOUR + 120_000 },
     { agentId: 'builder', projectId: 'p1', harness: 'codex-acp', provider: 'openai', model: 'gpt-5.4', inputTokens: 3000, outputTokens: 2000, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 5000, recordedAt: TODAY_START_SH + 14 * HOUR },
@@ -28,6 +28,7 @@ test('summarizeLocalTokenUsage buckets today/7d/30d/all in Asia/Shanghai with by
   const today = summarizeLocalTokenUsage(records, { range: 'today', nowMs: NOW_MS })
   assert.equal(today.range, 'today')
   assert.equal(today.allTimeCount, 4)
+  assert.equal(today.allTimeTotalTokens, 21500)
   assert.equal(today.count, 2)
   assert.equal(today.totalTokens, 16000)
   assert.equal(today.avgPerRun, 8000)
@@ -35,9 +36,14 @@ test('summarizeLocalTokenUsage buckets today/7d/30d/all in Asia/Shanghai with by
   assert.equal(today.series[9].totalTokens, 11000)
   assert.equal(today.series[14].totalTokens, 5000)
   assert.equal(today.peakBucket.label, '09:00')
-  assert.ok(Math.abs(today.cacheHitRate - 7000 / (5000 + 7000 + 1000)) < 1e-9)
+  assert.equal(today.peakBucket.count, 1)
+  assert.equal('cacheHitRate' in today, false)
+  assert.equal(today.cacheReadTokens, 7000)
+  assert.equal(today.cacheWriteTokens, 1000)
   assert.deepEqual(today.byAgent, { chief: 11000, builder: 5000 })
   assert.deepEqual(today.byProject, { p1: 16000 })
+  assert.equal(today.breakdown.agent.chief.count, 1)
+  assert.equal(today.breakdown.project.p1.count, 2)
   // Heatmap stays 7 days x 24 hours covering recent history
   assert.equal(today.heatmap.length, 7)
   assert.equal(today.heatmap[6].hours[9], 11000)

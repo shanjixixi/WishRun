@@ -160,6 +160,20 @@ export function summarizeQuotaProvider(provider) {
   }
 }
 
+export function computeQuotaScrollState({ scrollLeft = 0, scrollWidth = 0, clientWidth = 0, epsilon = 1 } = {}) {
+  const sl = Number.isFinite(Number(scrollLeft)) ? Math.max(0, Number(scrollLeft)) : 0
+  const sw = Number.isFinite(Number(scrollWidth)) ? Math.max(0, Number(scrollWidth)) : 0
+  const cw = Number.isFinite(Number(clientWidth)) ? Math.max(0, Number(clientWidth)) : 0
+  const eps = Number.isFinite(Number(epsilon)) && Number(epsilon) >= 0 ? Number(epsilon) : 1
+  const maxScroll = Math.max(0, sw - cw)
+  const scrollable = maxScroll > eps
+  return {
+    scrollable,
+    canScrollLeft: scrollable && sl > eps,
+    canScrollRight: scrollable && sl < maxScroll - eps,
+  }
+}
+
 export function selectVisibleQuotaProviders(providers, limit = QUOTA_STRIP_LIMIT) {
   const safeLimit = Math.max(1, Number(limit) || QUOTA_STRIP_LIMIT)
   const enabled = (Array.isArray(providers) ? providers : []).filter(p => Boolean(p && p.enabled))

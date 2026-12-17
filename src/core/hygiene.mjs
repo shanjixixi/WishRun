@@ -660,7 +660,7 @@ export function createHygieneService({
     } catch {}
     return makeProtection({
       contain: [dataDir, logDir, workspaceDir, ...repos, ...externalPaths, ...protectPaths],
-      inside: [...repos, workspaceDir, join(dataDir, 'attachments'), ...externalPaths, ...protectPaths],
+      inside: [...repos, workspaceDir, join(dataDir, 'attachments'), join(dataDir, 'project-avatars'), ...externalPaths, ...protectPaths],
     })
   }
 

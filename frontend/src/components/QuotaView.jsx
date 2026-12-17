@@ -27,14 +27,17 @@ import {
   X,
 } from 'lucide-react'
 import { OrbitSparkIcon } from './Icons.jsx'
+import { NoQuotaIllustration } from './BrandIllustrations.jsx'
 import { AUTH_MODE_OPTIONS, formatShanghaiTime, rpc } from '../lib/api.js'
 import { formatPauseEta, resumedByLabel } from '../lib/quota-pause.js'
 import {
   describeQuotaProvider,
+  formatResetCountdown,
   isBuiltinQuotaProvider,
   providerFormFromRow,
   quotaFailureRemedy,
   quotaPolicyNotice,
+  quotaResetAt,
   toSavePayload,
 } from '../lib/quota-view.js'
 import { mergeQuotaRows } from '../lib/quota-auto-refresh.js'
@@ -440,11 +443,13 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
   )
 }
 
-function ProviderCard({ row, rpcError, probing, confirmingDelete, onProbe, onEdit, onToggle, onDelete }) {
+function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe, onEdit, onToggle, onDelete }) {
   const d = describeQuotaProvider(row, null, rpcError)
   const unchecked = !d.checkedAt && !rpcError && !row.status?.status
   const deletable = !isBuiltinQuotaProvider(row)
   const notice = quotaPolicyNotice(row)
+  const resetInfo = formatResetCountdown(d.resetAt, nowMs)
+  const resetAbs = d.resetAt ? formatShanghaiTime(d.resetAt) : ''
   return (
     <div className={`ic-stat-box ic-quota-provider is-${d.tone}`} id={`quota-provider-${d.id}`} data-testid={`quota-provider-${d.id}`}>
       <div className="ic-between ic-quota-provider-head">
@@ -460,22 +465,35 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, onProbe, onEdi
       )}
       {d.windows.length > 0 && (
         <div className="ic-quota-windows" data-testid={`quota-provider-windows-${d.id}`}>
-          {d.windows.map(w => (
-            <div key={w.id} className="ic-quota-win-row">
-              <div className="ic-between ic-quota-win-head">
-                <span className="ic-quota-win-name">{w.name}</span>
-                <span className="ic-mono ic-quota-win-val">{w.display}</span>
-              </div>
-              {w.remainingPct !== null && w.usageReported && (
-                <div className="ic-quota-win-bar" aria-hidden="true">
-                  <div
-                    className={`ic-quota-win-fill is-${w.tone}`}
-                    style={{ width: `${Math.max(3, Math.min(100, w.remainingPct))}%` }}
-                  />
+          {d.windows.map(w => {
+            const winReset = w.resetAt ? formatResetCountdown(w.resetAt, nowMs) : null
+            const winAbs = w.resetAt ? formatShanghaiTime(w.resetAt) : ''
+            return (
+              <div key={w.id} className="ic-quota-win-row">
+                <div className="ic-between ic-quota-win-head">
+                  <span className="ic-quota-win-name">{w.name}</span>
+                  <span className="ic-mono ic-quota-win-val">{w.display}</span>
                 </div>
-              )}
-            </div>
-          ))}
+                {w.remainingPct !== null && w.usageReported && (
+                  <div className="ic-quota-win-bar" aria-hidden="true">
+                    <div
+                      className={`ic-quota-win-fill is-${w.tone}`}
+                      style={{ width: `${Math.max(3, Math.min(100, w.remainingPct))}%` }}
+                    />
+                  </div>
+                )}
+                {winReset && (
+                  <div
+                    className={`ic-mono ic-quota-win-reset is-${winReset.status}`}
+                    title={winAbs || undefined}
+                    data-testid={`quota-window-reset-${d.id}-${w.id}`}
+                  >
+                    {winReset.text}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
       {d.paceSummary && <div className="ic-quota-pace">{d.paceSummary}</div>}
@@ -488,7 +506,14 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, onProbe, onEdi
         <dt>{translate('quota.remainingLimit')}</dt>
         <dd>{d.remainingText}</dd>
         <dt>{translate('quota.resetTime')}</dt>
-        <dd className="ic-mono">{d.resetAt ? formatShanghaiTime(d.resetAt) : '—'}</dd>
+        <dd
+          className={`ic-mono ic-quota-reset-val is-${resetInfo.status}`}
+          title={resetAbs || undefined}
+          data-testid={`quota-provider-reset-${d.id}`}
+        >
+          <span>{resetInfo.text}</span>
+          {resetAbs && <span className="ic-quota-reset-abs">({resetAbs})</span>}
+        </dd>
         <dt>{translate('quota.lastChecked')}</dt>
         <dd className="ic-mono">{d.checkedAt ? formatShanghaiTime(d.checkedAt, { includeSeconds: true }) : translate('quota.neverChecked')}</dd>
         {(d.source || d.accountHint || d.plan) && !d.problem && (
@@ -575,6 +600,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
   const [probingIds, setProbingIds] = useState({})
   const [modal, setModal] = useState({ open: false, row: null })
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const loadSeqRef = useRef(0)
   const usageSeqRef = useRef(0)
   const usageRangeRef = useRef(usageRange)
@@ -600,6 +626,32 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
       if (deleteTimerRef.current) clearTimeout(deleteTimerRef.current)
     }
   }, [])
+
+  const hasAnyReset = providers.some(p => {
+    const st = p?.status
+    if (!st || typeof st !== 'object') return false
+    if (quotaResetAt(st) > 0) return true
+    return Array.isArray(st.windows) && st.windows.some(w => Boolean(w?.resetAt || w?.resetsAt))
+  })
+
+  useEffect(() => {
+    if (!hasAnyReset) return undefined
+    const sync = () => setNowMs(Date.now())
+    sync()
+    const timer = window.setInterval(sync, 15_000)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') sync()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('focus', sync)
+    window.addEventListener('pageshow', sync)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('focus', sync)
+      window.removeEventListener('pageshow', sync)
+    }
+  }, [hasAnyReset])
 
   const syncAppState = useCallback(async () => {
     if (!onStateUpdated) return
@@ -630,6 +682,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
         setUsage(u || null)
       }
       if (g?.quotaGate) setGate(g.quotaGate)
+      setNowMs(Date.now())
       setLoadError('')
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return
@@ -685,6 +738,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
       const { probes: updated = [], errors = [] } = res
       onQuotaResult(res)
       setRowErrors(Object.fromEntries(errors.map(({ id }) => [id, translate('quota.noRefreshResult')])))
+      setNowMs(Date.now())
       await syncAppState()
       if (!mountedRef.current) return
       if (errors.length) {
@@ -712,6 +766,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
         delete next[p.id]
         return next
       })
+      setNowMs(Date.now())
       await syncAppState()
       notify?.(translate('quota.refreshed', { label: quotaName(p) || p.provider }), 'success')
     } catch (err) {
@@ -832,14 +887,16 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
           {!loaded ? (
             <div className="ic-hint">{translate('quota.loadingMonitors')}</div>
           ) : providers.length === 0 ? (
-            <div className="ic-dashed-card compact" data-testid="quota-empty">
-              <Gauge size={28} strokeWidth={1.4} style={{ color: 'var(--text-heading)' }} />
+            <div className="ic-dashed-card compact ic-empty-state" data-testid="quota-empty">
+              <NoQuotaIllustration size={72} />
               <div className="ic-dashed-title">{translate('quota.noQuotaMonitorsYet')}</div>
               <p className="ic-dashed-desc">{translate('quota.startLocal')}</p>
-              <button type="button" className="ic-btn primary" onClick={() => setModal({ open: true, row: null })} data-testid="quota-add-first">
-                <Plus size={14} />
-                {translate('quota.addFirstMonitor')}
-              </button>
+              <div className="ic-empty-actions">
+                <button type="button" className="ic-btn primary" onClick={() => setModal({ open: true, row: null })} data-testid="quota-add-first">
+                  <Plus size={14} />
+                  {translate('quota.addFirstMonitor')}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="ic-quota-provider-grid">
@@ -850,6 +907,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
                   rpcError={rowErrors[p.id] || ''}
                   probing={Boolean(probingIds[p.id]) || probingAll}
                   confirmingDelete={confirmDeleteId === p.id}
+                  nowMs={nowMs}
                   onProbe={handleProbeSingle}
                   onEdit={row => setModal({ open: true, row })}
                   onToggle={handleToggleEnabled}

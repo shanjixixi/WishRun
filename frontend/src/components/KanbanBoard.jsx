@@ -212,28 +212,31 @@ class LaneMotion extends React.Component {
   render() { return null }
 }
 
-/** Multi-segment board progress ring coloured by the four lanes (done / active / review / todo). */
+/** Multi-segment board progress ring coloured by unfinished lanes (active / review / todo); excludes done. */
 export function ProgressRing({ done = 0, total = 0, counts = null, size = 16 }) {
   const model = computeProgressRingSegments({ counts, done, total })
   const r = (size - 3) / 2
   const c = size / 2
   const byId = Object.fromEntries(model.segments.map(s => [s.id, s]))
+  const ringParams = {
+    active: byId.active.count,
+    activePct: byId.active.pct,
+    review: byId.review.count,
+    reviewPct: byId.review.pct,
+    todo: byId.todo.count,
+    todoPct: byId.todo.pct,
+    total: model.total,
+  }
   const ariaLabel = model.total > 0
-    ? translate('board.ringLabel', {
-        todo: byId.todo.count,
-        todoPct: byId.todo.pct,
-        active: byId.active.count,
-        activePct: byId.active.pct,
-        review: byId.review.count,
-        reviewPct: byId.review.pct,
-        done: byId.done.count,
-        donePct: byId.done.pct,
-        total: model.total,
-      })
-    : translate('board.ringEmpty')
+    ? (model.done > 0
+      ? translate('board.ringLabelWithDone', { ...ringParams, done: model.done })
+      : translate('board.ringLabel', ringParams))
+    : model.done > 0
+      ? translate('board.ringAllDone', { done: model.done })
+      : translate('board.ringEmpty')
   return (
     <svg
-      className="ic-progress-ring"
+      className={`ic-progress-ring is-${model.state}`}
       width={size}
       height={size}
       viewBox={`0 0 ${size} ${size}`}
@@ -241,6 +244,8 @@ export function ProgressRing({ done = 0, total = 0, counts = null, size = 16 }) 
       aria-label={ariaLabel}
       data-testid="board-progress-ring"
       data-ring-total={model.total}
+      data-ring-done={model.done}
+      data-ring-state={model.state}
     >
       <title>{ariaLabel}</title>
       <circle cx={c} cy={c} r={r} fill="none" className="ic-progress-ring-track" strokeWidth="2.1" />
@@ -854,6 +859,7 @@ const KanbanBoard = memo(function KanbanBoard({
             <div className="ic-kanban-col-body">
               {cards.length === 0 ? (
                 <div className="ic-kanban-empty-slot" data-testid={`lane-empty-${col.id}`}>
+                  <span className="ic-kanban-empty-mark" aria-hidden="true" />
                   <span>
                     {translate('board.emptyScoped', {
                       scope: boardScope === 'all' ? translate('board.allProjects') : translate('board.scope.project'),

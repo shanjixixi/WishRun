@@ -1,4 +1,25 @@
 import { t as translate } from './i18n/index.js'
+import {
+  MAX_PROJECT_AVATAR_BYTES,
+  MAX_PROJECT_AVATAR_DIMENSION,
+  MAX_PROJECT_AVATAR_MB,
+  PROJECT_AVATAR_ACCEPT,
+  PROJECT_AVATAR_MIMES,
+  formatProjectAvatarLimit,
+  isSupportedProjectAvatarFile,
+  projectAvatarRejection,
+} from '../../../src/shared/attachment-types.mjs'
+
+export {
+  MAX_PROJECT_AVATAR_BYTES,
+  MAX_PROJECT_AVATAR_DIMENSION,
+  MAX_PROJECT_AVATAR_MB,
+  PROJECT_AVATAR_ACCEPT,
+  PROJECT_AVATAR_MIMES,
+  formatProjectAvatarLimit,
+  isSupportedProjectAvatarFile,
+  projectAvatarRejection,
+}
 // #57 Project avatar: pure helpers behind components/ProjectAvatar.jsx (node --test can import this file directly).
 //
 // Shape decision: a rounded block, not a circle. Agent avatars (AgentAvatar) are circles, so a project reads as
@@ -72,14 +93,32 @@ export function projectAvatarSize(size) {
   return PROJECT_AVATAR_SIZES[size] || PROJECT_AVATAR_SIZES.sm
 }
 
+const PROJECT_AVATAR_URL_RE = /^\/api\/projects\/[A-Za-z0-9._~%-]+\/avatar(?:\?v=\d+)?$/
+const SAFE_PREVIEW_SRC_RE = /^(?:blob:|data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$)/i
+
+/** Same-origin relative project avatar URL only (blocks external hosts, traversal and non-image schemes). */
+export function safeProjectAvatarUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s || s.includes('..') || s.includes('\\') || /%2f|%5c/i.test(s)) return ''
+  return PROJECT_AVATAR_URL_RE.test(s) ? s : ''
+}
+
+/** Preview image source accepted by ProjectAvatarPicker (local blob: / raster data: URL or saved avatar URL). */
+export function safeProjectAvatarPreviewUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  return SAFE_PREVIEW_SRC_RE.test(s) ? s : safeProjectAvatarUrl(s)
+}
+
 // Everything ProjectAvatar renders, as plain data.
-export function projectAvatarModel(project, size) {
+export function projectAvatarModel(project, size, { previewSrc = '' } = {}) {
   const px = projectAvatarSize(size)
   const pick = pickAvatarTone(project?.accent)
   const colors = pick
     ? { background: String(project.accent).trim(), color: AVATAR_TEXT_TOKENS[pick.tone] }
     : { ...AVATAR_FALLBACK }
   const initial = projectInitial(project)
+  const imageUrl = previewSrc ? safeProjectAvatarPreviewUrl(previewSrc) : safeProjectAvatarUrl(project?.avatarUrl)
   return {
     size: px,
     initial,
@@ -87,6 +126,8 @@ export function projectAvatarModel(project, size) {
     accentValid: Boolean(pick),
     background: colors.background,
     color: colors.color,
+    imageUrl,
+    hasImage: Boolean(imageUrl),
     label: String(project?.displayName || project?.name || '').trim() || translate('projectAvatar.unnamedProject'),
   }
 }

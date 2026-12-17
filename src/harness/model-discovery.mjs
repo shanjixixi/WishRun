@@ -3,7 +3,7 @@
 // for external login auto-activation, and persists discovered catalogs atomically under dataDir.
 import { execCli, killTree, spawnCli } from './cli-process.mjs'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
@@ -18,6 +18,7 @@ import { hermesCacheRows } from './hermes-cache-rows.mjs'
 import { AUTHORITATIVE_STATUSES, discoverHermesCustom, HERMES_STALE_SERVE_S } from './hermes-custom-models.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions, launchOf } from './status.mjs'
 import { acpBaseModels, dshAccountDefault } from './acp/model-options.mjs'
+import { enrichDshModels, readDshLocalConfig } from './dsh-config.mjs'
 import { modelEfforts, normalizeEfforts } from '../shared/reasoning-effort.mjs'
 import { VERSION } from '../shared/version.mjs'
 
@@ -648,7 +649,7 @@ async function discoverAcpOptions(manifest, meta, { cwd, env, timeoutMs, binaryP
   }
 }
 
-function discoveryStrategy(manifest) {
+export function discoveryStrategy(manifest) {
   const protocol = manifest?._meta?.['infinite-code']?.protocol || 'acp'
   return detectSpecFor(manifest)?.discovery || (protocol === 'acp' ? 'acp-options' : 'version-only')
 }
@@ -709,6 +710,60 @@ export async function probeHarnessCatalog(manifest, {
       models = await discoverOpencodeHttp(native.path, meta, { cwd: probeCwd, env, timeoutMs: effectiveTimeoutMs, signal })
     } else if (strategy === 'acp-options') {
       models = await discoverAcpOptions(manifest, meta, { cwd: probeCwd, env, timeoutMs: effectiveTimeoutMs, binaryPath: native.path, signal, manual })
+      if (harness === 'dsh-acp') {
+        const local = readDshLocalConfig({ env, home, meta })
+        if (models.length) {
+          const enriched = local.configFailed ? models : enrichDshModels(models, local)
+          const localSet = new Set((local.models || []).map(m => m.id))
+          return {
+            ok: true,
+            state: 'available',
+            reason: '',
+            stage: 'discovery',
+            models: enriched,
+            binaryPath: native.path,
+            localIds: enriched.map(m => m.id).filter(mid => localSet.has(mid)),
+            managedProviders: local.managedProviders || [],
+          }
+        }
+        if (!manual) {
+          if (local.configFailed) {
+            return {
+              ok: true,
+              state: 'unknown',
+              reason: 'DSH 本地模型配置读取失败，保留已知模型，登录状态待会话验证',
+              stage: 'local',
+              configFailed: true,
+              models: [],
+              managedProviders: [],
+              binaryPath: native.path,
+            }
+          }
+          if (local.hasConfig) {
+            const normalizedLocal = dedupeModels(local.models.map(m => normalizeDiscoveredModel(m, meta)).filter(Boolean))
+            return {
+              ok: true,
+              state: 'unknown',
+              reason: normalizedLocal.length
+                ? '已读取 DSH 本地模型配置，登录状态待会话验证'
+                : '未在 DSH 本地配置中发现自定义模型，待手动刷新或首次会话',
+              stage: 'local',
+              models: normalizedLocal,
+              managedProviders: local.managedProviders,
+              binaryPath: native.path,
+            }
+          }
+          return {
+            ok: true,
+            state: 'unknown',
+            reason: '未取得模型预览，待手动刷新或首次会话',
+            stage: 'preview',
+            dshConfigAbsent: true,
+            models: [],
+            binaryPath: native.path,
+          }
+        }
+      }
       if (!manual && !models.length) return { ok: true, state: 'unknown', reason: '未取得模型预览，待手动刷新或首次会话', stage: 'preview', models, binaryPath: native.path }
     } else {
       const versionArgs = Array.isArray(metaInfo.streamJson?.versionArgs) ? metaInfo.streamJson.versionArgs : ['--version']
@@ -867,6 +922,68 @@ export function acceptRuntimeReport(prev, report, currentBinaryId) {
   return !reported || reported === String(prev?.binaryId || '') || reported === String(currentBinaryId || '')
 }
 
+/**
+ * #161 Merges a local DSH `cordis.patch.yml` (`llm-pi-ai`) catalog read with existing cached rows:
+ * - On unreadable/corrupt config (`configFailed`), preserves the previous catalog and ownership intact.
+ * - Updates/adds local `llm-pi-ai` models, carrying over cached efforts/contextWindow when omitted locally.
+ * - Drops rows previously owned by `llm-pi-ai` (`prevLocalIds` / `prevLocalProviders` / `managedProviders`)
+ *   that disappeared from the latest config, while preserving runtime-only models (e.g. `deepseek-account/*`).
+ */
+export function mergeDshLocalCatalog({
+  previous = [],
+  prevLocalIds = [],
+  prevLocalProviders = [],
+  localModels = [],
+  managedProviders = [],
+  configFailed = false,
+} = {}) {
+  const prevList = Array.isArray(previous) ? previous : []
+  const prevIds = Array.isArray(prevLocalIds) ? prevLocalIds.filter(id => typeof id === 'string') : []
+  const prevProviders = Array.isArray(prevLocalProviders) ? prevLocalProviders.filter(p => typeof p === 'string') : []
+  if (configFailed) {
+    return { models: prevList, localIds: prevIds, localProviders: prevProviders }
+  }
+  const nextLocal = Array.isArray(localModels) ? localModels : []
+  const nextProviders = [...new Set((Array.isArray(managedProviders) ? managedProviders : []).filter(p => typeof p === 'string' && p))]
+  const listed = new Set(nextLocal.map(m => m.id))
+  const ownedIds = new Set(prevIds)
+  const ownedProviders = new Set([...prevProviders, ...nextProviders])
+  const prevById = new Map(prevList.map(m => [m.id, m]))
+  const enrichedLocal = nextLocal.map(m => {
+    const old = prevById.get(m.id)
+    if (!old) return m
+    return {
+      ...m,
+      ...(!m.description && old.description ? { description: old.description } : {}),
+      ...(!m.contextWindow && old.contextWindow ? { contextWindow: old.contextWindow } : {}),
+      ...(!m.reasoningEfforts?.length && old.reasoningEfforts?.length ? { reasoningEfforts: old.reasoningEfforts } : {}),
+      ...(!m.defaultEffort && old.defaultEffort ? { defaultEffort: old.defaultEffort } : {}),
+    }
+  })
+  const preserved = prevList.filter(old => {
+    if (listed.has(old.id)) return false
+    if (ownedIds.has(old.id)) return false
+    if (old.provider && ownedProviders.has(old.provider)) return false
+    return true
+  })
+  return {
+    models: dedupeModels([...preserved, ...enrichedLocal]),
+    localIds: enrichedLocal.map(m => m.id),
+    localProviders: nextProviders,
+  }
+}
+
+function dshBinaryStamp(path) {
+  if (!path) return ''
+  try {
+    const real = realpathSync.native(path)
+    const st = statSync(real, { bigint: true })
+    return st.isFile() ? `${real}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` : ''
+  } catch {
+    return ''
+  }
+}
+
 export function createHarnessDiscoveryService({
   dataDir,
   registry = null,
@@ -959,6 +1076,7 @@ export function createHarnessDiscoveryService({
             ? dedupeModels(rec.models.map(m => normalizeDiscoveredModel(m, { harness: id })).filter(Boolean))
             : []
           const hermes = id === 'hermes-acp'
+          const dsh = id === 'dsh-acp'
           if (hermes && models.length && !/^[a-f0-9]{64}$/.test(rec.profileId || '')) continue
           const inheritedIds = hermes && Array.isArray(rec.inheritedIds) ? rec.inheritedIds : []
           entries.set(id, normalizeEntry(id, {
@@ -978,6 +1096,11 @@ export function createHarnessDiscoveryService({
               runtimeIds: Array.isArray(rec.runtimeIds) ? rec.runtimeIds : [],
               staleIds: Array.isArray(rec.staleIds) ? rec.staleIds : [],
               named: legacy ? {} : namedRecords(rec.named),
+            }),
+            ...(dsh && {
+              localIds: Array.isArray(rec.localIds) ? rec.localIds.filter(x => typeof x === 'string') : [],
+              localProviders: Array.isArray(rec.localProviders) ? rec.localProviders.filter(x => typeof x === 'string') : [],
+              binaryStamp: String(rec.binaryStamp || ''),
             }),
             profileId: hermes ? String(rec.profileId || '') : '',
             models: explicitModels({ models, inheritedIds }),
@@ -1016,7 +1139,12 @@ export function createHarnessDiscoveryService({
       ? authSnapshotFor(manifest, { env, home, cwd: workspaceDir, hermesHome }) : { fingerprint: '' }
     const profileId = hermesProfileId(hermesHome)
     const binaryId = native.found && manifest.id === 'hermes-acp' ? hermesBinaryId(native.path) : ''
-    return { binaryId, found: native.found, path: native.path || '', command: native.command, fp, hermesHome, profileId, hermesRows, selectCustom, readDefault, readRows, key: `${native.found ? 1 : 0}:${native.path || ''}:${binaryId}:${fp}` }
+    const dshStamp = native.found && manifest.id === 'dsh-acp' ? dshBinaryStamp(native.path) : ''
+    return {
+      binaryId, dshStamp, found: native.found, path: native.path || '', command: native.command, fp,
+      hermesHome, profileId, hermesRows, selectCustom, readDefault, readRows,
+      key: `${native.found ? 1 : 0}:${native.path || ''}:${binaryId}:${dshStamp}:${fp}`,
+    }
   }
 
   // '' while the command is missing, for example mid-upgrade.
@@ -1072,8 +1200,10 @@ export function createHarnessDiscoveryService({
     const obs = observe(manifest)
     const prev = getEntry(id)
     state.lastObserved ??= obs.key
-    // A watch-only restart must also revalidate a pre-upgrade cache once.
-    const changed = state.lastObserved !== obs.key || (watch && state.lastProbeAt === undefined
+    // A watch-only restart must also revalidate a pre-upgrade or config-drifted cache once.
+    const dshDrifted = id === 'dsh-acp' && watch && state.lastProbeAt === undefined && prev
+      && (prev.authFingerprint !== obs.fp || (obs.dshStamp && (prev.binaryStamp || '') !== obs.dshStamp))
+    const changed = state.lastObserved !== obs.key || dshDrifted || (watch && state.lastProbeAt === undefined
       && prev && obs.binaryId && prev.localBinaryId !== obs.binaryId)
     const now = clock()
     if (!changed) {
@@ -1113,9 +1243,10 @@ export function createHarnessDiscoveryService({
     if (!changed && manual && state.lastManualAt !== undefined && now - state.lastManualAt < MANUAL_DEBOUNCE_MS) return null
     if (!changed && !manual && !revalidate && prev && prev.binaryPath === obs.path && prev.authFingerprint === obs.fp
       && (prev.localBinaryId || '') === obs.binaryId
+      && (id !== 'dsh-acp' || !obs.dshStamp || (prev.binaryStamp || '') === obs.dshStamp)
       && now - prev.checkedAt < cacheTtlMs
       && ((prev.state !== 'unknown' && (prev.state !== 'available' || prev.models.length > 0)) || prev.stage === 'version' || prev.stage === 'preview' || prev.stage === 'local')) {
-      if (prev.stage === 'local') state.hermesHome = obs.hermesHome
+      if (id === 'hermes-acp' && prev.stage === 'local') state.hermesHome = obs.hermesHome
       return null
     }
 
@@ -1150,6 +1281,7 @@ export function createHarnessDiscoveryService({
     if (id === 'hermes-acp' && currentProfile(manifest) !== obs.profileId) return getEntry(id)
     const prev = getEntry(id)
     const hermes = id === 'hermes-acp'
+    const dsh = id === 'dsh-acp'
     // Do not overwrite a newer runtime report with a probe started before the upgrade.
     if (hermes && prev?.binaryId && prev.binaryId !== obs.binaryId && installedBinaryId(manifest) !== obs.binaryId) return prev
     const sameProfile = hermes && prev && prev.profileId === obs.profileId
@@ -1160,14 +1292,40 @@ export function createHarnessDiscoveryService({
     const runtimeIds = new Set(sameProfile && prev.binaryId === obs.binaryId ? prev.runtimeIds : [])
     let staleIds = []
     let named = sameProfile ? prev.named || {} : {}
+    let dshLocalIds = dsh && Array.isArray(prev?.localIds) ? [...prev.localIds] : []
+    let dshLocalProviders = dsh && Array.isArray(prev?.localProviders) ? [...prev.localProviders] : []
     const engine = String(manifest._meta?.['infinite-code']?.engine || id.replace(/-acp$/i, ''))
     let models = dedupeModels((res?.models || []).map(m => normalizeDiscoveredModel(m, { harness: id, engine })).filter(Boolean))
-    if ((res?.state === 'error' || res?.stage === 'preview') && previous.length) {
+    const dshConfigRemoved = dsh && res?.stage === 'preview' && res?.dshConfigAbsent && (dshLocalIds.length > 0 || dshLocalProviders.length > 0)
+    if (hermes) {
+      if ((res?.state === 'error' || res?.stage === 'preview') && previous.length) {
+        models = previous
+        staleIds = previous.map(m => m.id)
+      }
+    } else if (dsh && (res?.stage === 'local' || dshConfigRemoved)) {
+      const merged = mergeDshLocalCatalog({
+        previous,
+        prevLocalIds: dshLocalIds,
+        prevLocalProviders: dshLocalProviders,
+        localModels: dshConfigRemoved ? [] : models,
+        managedProviders: dshConfigRemoved ? [] : (Array.isArray(res?.managedProviders) ? res.managedProviders : []),
+        configFailed: Boolean(res?.configFailed),
+      })
+      models = merged.models
+      dshLocalIds = merged.localIds
+      dshLocalProviders = merged.localProviders
+    } else if ((res?.state === 'error' || res?.stage === 'preview' || (res?.state !== 'not-installed' && !models.length)) && previous.length) {
+      // Failed, timed-out, preview, version-only, or empty probes never wipe a valid cached catalog.
       models = previous
-      if (hermes) staleIds = previous.map(m => m.id)
+    } else if (dsh && res?.stage === 'discovery' && models.length) {
+      const listed = new Set(models.map(m => m.id))
+      dshLocalIds = Array.isArray(res.localIds)
+        ? res.localIds.filter(mid => listed.has(mid))
+        : dshLocalIds.filter(mid => listed.has(mid))
+      if (Array.isArray(res.managedProviders)) dshLocalProviders = [...new Set(res.managedProviders)]
     }
     // A local read may lack effort levels and models learned during real sessions.
-    if (res?.stage === 'local') {
+    if (hermes && res?.stage === 'local') {
       const state = probeState(id)
       const sampled = models.map(m => m.id)
       named = {}
@@ -1212,13 +1370,18 @@ export function createHarnessDiscoveryService({
         binaryId: obs.binaryId, localBinaryId: obs.binaryId, localIds: [...localIds], staleIds, named,
         runtimeIds: [...runtimeIds].filter(modelId => models.some(m => m.id === modelId)),
       }),
+      ...(dsh && {
+        localIds: dshLocalIds,
+        localProviders: dshLocalProviders,
+        binaryStamp: obs.dshStamp,
+      }),
       ...(obs.profileId ? { profileId: obs.profileId } : {}),
       models,
     })
     entries.set(id, next)
     persist()
     if (summarySignature(prev) !== summarySignature(next)) {
-      try { onChange({ harnessId: id, entry: next }) } catch {}
+      try { onChange({ harnessId: id, entry: next, source: 'probe' }) } catch {}
     }
     return next
   }
@@ -1312,6 +1475,7 @@ export function createHarnessDiscoveryService({
     const id = String(harnessId || '').trim()
     if (disposed || !id || !Array.isArray(rawModels)) return
     const hermes = id === 'hermes-acp'
+    const dsh = id === 'dsh-acp'
     const profileId = hermes ? currentProfile(manifestFor(id)) : ''
     if (hermes && report.profileId !== undefined && (!profileId || report.profileId !== profileId)) return
     const cached = getEntry(id)
@@ -1338,7 +1502,53 @@ export function createHarnessDiscoveryService({
     // A new installation starts its own runtime set. Its rows survive the local scan that follows.
     const runtimeIds = new Set(replaced ? [] : prev?.runtimeIds)
     for (const model of normalized) runtimeIds.add(model.id)
-    const merged = dedupeModels([...previous, ...normalized], { preferFirstEfforts: !hermes })
+    let dshLocalIds = dsh && Array.isArray(prev?.localIds) ? [...prev.localIds] : []
+    let dshLocalProviders = dsh && Array.isArray(prev?.localProviders) ? [...prev.localProviders] : []
+    let merged
+    if (!hermes && report.authoritative === true && normalized.length) {
+      const prevById = new Map(previous.map(m => [m.id, m]))
+      const enriched = normalized.map(m => {
+        const old = prevById.get(m.id)
+        if (!old) return m
+        const efforts = (prev?.stage === 'discovery' && old.reasoningEfforts?.length)
+          ? old.reasoningEfforts
+          : (m.reasoningEfforts?.length ? m.reasoningEfforts : old.reasoningEfforts)
+        return {
+          ...m,
+          ...(!m.description && old.description ? { description: old.description } : {}),
+          ...(!m.contextWindow && old.contextWindow ? { contextWindow: old.contextWindow } : {}),
+          ...(efforts?.length ? { reasoningEfforts: efforts } : {}),
+          ...(!m.defaultEffort && old.defaultEffort ? { defaultEffort: old.defaultEffort } : {}),
+        }
+      })
+      const staleDshProcess = Boolean(
+        dsh && report.authFingerprint && prev?.authFingerprint && report.authFingerprint !== prev.authFingerprint
+        && (dshLocalIds.length || dshLocalProviders.length)
+      )
+      if (staleDshProcess) {
+        // An older dsh process started before the current disk config: learn non-local rows
+        // without resurrecting removed local models or dropping newly added ones.
+        const ownedIds = new Set(dshLocalIds)
+        const ownedProviders = new Set(dshLocalProviders)
+        const currentLocal = previous.filter(m => ownedIds.has(m.id) || (m.provider && ownedProviders.has(m.provider)))
+        const nonLocalReported = enriched.filter(m => !ownedIds.has(m.id) && !(m.provider && ownedProviders.has(m.provider)))
+        merged = dedupeModels([...nonLocalReported, ...currentLocal], { preferFirstEfforts: true })
+      } else {
+        let nextModels = enriched
+        if (dsh) {
+          const local = readDshLocalConfig({ env, home, meta: { harness: id, engine: engine || 'dsh' } })
+          if (!local.configFailed) {
+            nextModels = enrichDshModels(enriched, local)
+            const localSet = new Set((local.models || []).map(m => m.id))
+            dshLocalIds = nextModels.map(m => m.id).filter(mid => localSet.has(mid))
+            if (local.hasConfig) dshLocalProviders = [...new Set(local.managedProviders)]
+          }
+        }
+        merged = dedupeModels(nextModels, { preferFirstEfforts: true })
+      }
+    } else {
+      merged = dedupeModels([...previous, ...normalized], { preferFirstEfforts: !hermes })
+    }
     const next = normalizeEntry(id, {
       state: prev?.state || 'unknown',
       reason: prev?.reason || '',
@@ -1350,15 +1560,26 @@ export function createHarnessDiscoveryService({
         binaryId, localBinaryId: prev?.localBinaryId || '',
         localIds: [...localIds], runtimeIds: [...runtimeIds], staleIds: prev?.staleIds || [], named: prev?.named || {},
       }),
+      ...(dsh && {
+        localIds: dshLocalIds,
+        localProviders: dshLocalProviders,
+        binaryStamp: prev?.binaryStamp || '',
+      }),
       ...(profileId ? { profileId } : {}),
       models: merged,
     })
     // A known row can still gain runtime ownership without changing the picker.
-    if (!sharedChanged && prev && summarySignature(prev) === summarySignature(next)
+    const sigChanged = !prev || summarySignature(prev) !== summarySignature(next)
+    if (!sharedChanged && !sigChanged
       && JSON.stringify(prev.inheritedIds) === JSON.stringify(next.inheritedIds)
-      && JSON.stringify(prev.runtimeIds) === JSON.stringify(next.runtimeIds)) return
+      && JSON.stringify(prev.runtimeIds) === JSON.stringify(next.runtimeIds)
+      && (!dsh || (JSON.stringify(prev.localIds) === JSON.stringify(next.localIds)
+        && JSON.stringify(prev.localProviders) === JSON.stringify(next.localProviders)))) return
     entries.set(id, next)
     persist()
+    if (report.emitChange === true && sigChanged) {
+      try { onChange({ harnessId: id, entry: next, source: 'runtime' }) } catch {}
+    }
   }
 
   function dispose() {

@@ -733,7 +733,10 @@ test('Hermes named endpoint failures keep cached and last known models without e
     if (mode === 'timeout') return
     if (mode === 'unauthorized') return res.writeHead(401).end('private-unauthorized')
     res.end(JSON.stringify({ data: [{ id: 'live' }, { id: 'private-credential' }, { id: base }, { id: endpointFp }] }))
-  }, { timeoutMs: 1200, leaks: [endpointFp], runtime: true })
+  // #162 runtime:true runs newly written POSIX sh + Node + Python helpers concurrently; under parallel npm test load
+  // on macOS, 1200ms frequently aborts hermesCacheRows before the first refresh finishes. 4000ms keeps the timeout
+  // probe bounded while absorbing cold-spawn queueing.
+  }, { timeoutMs: 4000, leaks: [endpointFp], runtime: true })
   const config = { custom_providers: [{ name: 'example', base_url: base + '/v1/', api_key: 'private-credential' }] }
   configure(config)
   const cache = join(profile, 'provider_models_cache.json')

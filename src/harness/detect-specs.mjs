@@ -341,6 +341,55 @@ export function resolveHermesProfile({ env = process.env, home = homedir(), plat
   }
 }
 
+// #141 Strip CLI profile flags (-p / --profile / --profile=...) before `--` so an explicit Agent profile
+// cannot be overridden by a manifest's launch args.
+export function stripHermesProfileArgs(args = []) {
+  const list = Array.isArray(args) ? args : []
+  const out = []
+  for (let i = 0; i < list.length; i++) {
+    const arg = list[i]
+    if (arg === '--') {
+      out.push(...list.slice(i))
+      break
+    }
+    if (arg === '-p' || arg === '--profile') {
+      if (i + 1 < list.length) i++
+      continue
+    }
+    if (typeof arg === 'string' && arg.startsWith('--profile=')) continue
+    out.push(arg)
+  }
+  return out
+}
+
+// #141 Launch args for an explicitly selected Hermes profile.
+// A named profile (<root>/profiles/<name>) is pinned by HERMES_HOME alone in Hermes v1.0.4 (profile_layout_root
+// detects the profiles/<name> layout and skips active_profile), so no extra CLI flag is added.
+// Explicit 'default' points HERMES_HOME at <root>, where Hermes v1.0.4 still reads active_profile unless
+// `--profile default` is present in argv (same rule as hermes-custom-models.mjs readConfig).
+export function hermesProfileLaunchArgs(baseArgs = [], profileName = '') {
+  const stripped = stripHermesProfileArgs(baseArgs)
+  if (String(profileName || '').trim().toLowerCase() !== 'default') return stripped
+  const dashIdx = stripped.indexOf('--')
+  if (dashIdx < 0) return [...stripped, '--profile', 'default']
+  return [...stripped.slice(0, dashIdx), '--profile', 'default', ...stripped.slice(dashIdx)]
+}
+
+// #141 Resolve an Agent-level Hermes profile setting using the single Hermes profile resolver (resolveHermesProfile).
+// Empty profile -> inherited default behavior (no HERMES_HOME injection or arg override).
+// Non-empty profile -> validated Hermes profile name ('default' or an existing live named profile under <root>/profiles/<name>).
+// Never guesses directories and never falls back to default when a requested profile is invalid or missing.
+export function resolveHermesAgentProfile(profile, { env = process.env, home, platform = process.platform, cwd = tmpdir() } = {}) {
+  const requested = String(profile ?? '').trim()
+  if (!requested) return { requested: '', inherited: true, valid: true, home: null, name: '' }
+  const effectiveHome = home !== undefined
+    ? home
+    : (platform === 'win32' ? (env?.USERPROFILE || env?.HOME || homedir()) : (env?.HOME || homedir()))
+  const resolved = resolveHermesProfile({ env, home: effectiveHome, platform, cwd, args: ['--profile', requested] })
+  if (!resolved) return { requested, inherited: false, valid: false, home: null, name: '' }
+  return { requested, inherited: false, valid: true, home: resolved.home, name: resolved.name }
+}
+
 function xdgConfig(env, home) {
   return env?.XDG_CONFIG_HOME || join(home, '.config')
 }
@@ -443,7 +492,16 @@ export const DETECT_SPECS = Object.freeze({
     homeDirs: Object.freeze([]),
     desktopCopies: Object.freeze([]),
     discovery: 'acp-options',
-    authFiles: ({ env, home }) => [join(env?.DSH_HOME || join(home, '.dsh'), '.credentials.yaml')],
+    contentFingerprint: true,
+    authFiles: ({ env, home }) => {
+      const base = env?.DSH_HOME || join(home, '.dsh')
+      return [
+        join(base, '.credentials.yaml'),
+        join(base, 'cordis.patch.yml'),
+        join(base, 'profiles', 'acp', 'cordis.patch.yml'),
+        join(base, 'profiles', 'acp', 'cordis.yml'),
+      ]
+    },
   }),
   'devin-acp': Object.freeze({
     overrideEnv: 'INFINITE_CODE_DEVIN_BIN',

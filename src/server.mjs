@@ -28,7 +28,7 @@ import {
 import { createAuthGate } from './auth.mjs'
 import { VERSION } from './shared/version.mjs'; import { BRAND_NAME } from './shared/brand.mjs'
 import { DOCUMENT_ID_RE } from './shared/reply-length.mjs'
-import { guardRequestHandler } from './shared/runtime-faults.mjs'; import { MAX_META_PREVIEW_BYTES, serveLocalFileRequest } from './local-files.mjs'; import { classifyLocalFile } from './shared/local-file-kinds.mjs'
+import { guardRequestHandler } from './shared/runtime-faults.mjs'; import { MAX_META_PREVIEW_BYTES, serveLocalFileRequest } from './local-files.mjs'; import { classifyLocalFile } from './shared/local-file-kinds.mjs'; import { MAX_PROJECT_AVATAR_BYTES, MAX_PROJECT_AVATAR_MB, assertProjectAvatarMutable, isValidProjectIdSegment, loadProjectAvatar, resetProjectAvatar, saveProjectAvatar } from './project-avatars.mjs'
 
 const WEB_DIR = resolve(fileURLToPath(new URL('../web/', import.meta.url)))
 const DEFAULT_WEB_DIST_DIR = resolve(fileURLToPath(new URL('../web/dist/', import.meta.url)))
@@ -90,12 +90,12 @@ function readBody(req) {
   })
 }
 
-function readBinaryBody(req, maxBytes = MAX_ATTACHMENT_BYTES + MAX_MULTIPART_OVERHEAD) {
+function readBinaryBody(req, maxBytes = MAX_ATTACHMENT_BYTES + MAX_MULTIPART_OVERHEAD, limitMb = MAX_ATTACHMENT_MB) {
   return new Promise((ok, fail) => {
     const cl = Number(req.headers['content-length'] || 0)
     if (Number.isFinite(cl) && cl > maxBytes) {
       req.resume()
-      fail(Object.assign(new Error(`上传文件超过 ${MAX_ATTACHMENT_MB} MB 大小限制`), {
+      fail(Object.assign(new Error(`上传文件超过 ${limitMb} MB 大小限制`), {
         status: 413,
         code: 'ATTACHMENT_TOO_LARGE',
       }))
@@ -110,7 +110,7 @@ function readBinaryBody(req, maxBytes = MAX_ATTACHMENT_BYTES + MAX_MULTIPART_OVE
       if (size > maxBytes) {
         exceeded = true
         chunks.length = 0
-        fail(Object.assign(new Error(`上传文件超过 ${MAX_ATTACHMENT_MB} MB 大小限制`), {
+        fail(Object.assign(new Error(`上传文件超过 ${limitMb} MB 大小限制`), {
           status: 413,
           code: 'ATTACHMENT_TOO_LARGE',
         }))
@@ -845,6 +845,111 @@ export function createStandaloneServer({
         res.setHeader('Cache-Control', 'no-store')
         res.setHeader('X-Settings-Updated-At', core.db.getSettings().updatedAt)
         return sendJson(res, 200, { ok: true, ...status })
+      }
+
+      // #170 Project custom avatar (GET / HEAD / POST / DELETE under /api/* Host/Origin + auth gate)
+      const projectAvatarMatch = /^\/api\/projects\/([^/]+)\/avatar$/.exec(rawPath)
+      if (projectAvatarMatch && (req.method === 'GET' || req.method === 'HEAD' || req.method === 'POST' || req.method === 'DELETE')) {
+        let projectId = ''
+        try {
+          projectId = decodeURIComponent(projectAvatarMatch[1])
+        } catch {
+          req.resume()
+          return sendJson(res, 400, { ok: false, error: '非法项目 ID', code: 'ATTACHMENT_INVALID' })
+        }
+        if (!isValidProjectIdSegment(projectId) || path !== `/api/projects/${projectId}/avatar`) {
+          req.resume()
+          return sendJson(res, 400, { ok: false, error: '非法项目 ID', code: 'ATTACHMENT_INVALID' })
+        }
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          try {
+            const loaded = loadProjectAvatar({
+              db: core.db,
+              dataDir,
+              projectId,
+              version: url.searchParams.get('v') || '',
+            })
+            if (req.headers['if-none-match'] && req.headers['if-none-match'] === loaded.headers.etag) {
+              res.writeHead(304, loaded.headers)
+              res.end()
+              return
+            }
+            res.writeHead(200, { ...loaded.headers, 'content-length': String(loaded.buffer.length) })
+            res.end(req.method === 'HEAD' ? undefined : loaded.buffer)
+            return
+          } catch (err) {
+            const status = err?.status || 404
+            return sendJson(res, status, {
+              ok: false,
+              error: String(err?.message || err),
+              code: typeof err?.code === 'string' && err.code ? err.code : 'ATTACHMENT_NOT_FOUND',
+            })
+          }
+        }
+        if (req.method === 'POST') {
+          try {
+            assertProjectAvatarMutable(core.db, projectId)
+            const contentType = String(req.headers['content-type'] || '')
+            const isMultipart = contentType.toLowerCase().includes('multipart/form-data')
+            const rawBuf = await readBinaryBody(
+              req,
+              isMultipart ? MAX_PROJECT_AVATAR_BYTES + MAX_MULTIPART_OVERHEAD : MAX_PROJECT_AVATAR_BYTES,
+              MAX_PROJECT_AVATAR_MB,
+            )
+            let fileBuf = rawBuf
+            let originalName = decodeHeaderFilename(req.headers['x-attachment-filename'])
+            let claimedMime = String(req.headers['x-attachment-mime'] || contentType || '').split(';')[0].trim()
+            if (isMultipart) {
+              const parsed = parseMultipartFormData(rawBuf, contentType)
+              if (!parsed.file) {
+                throw Object.assign(new Error('未找到上传文件字段 (file)'), {
+                  status: 400,
+                  code: 'ATTACHMENT_INVALID',
+                })
+              }
+              fileBuf = parsed.file.buffer
+              originalName = parsed.fields.filename || parsed.file.originalName || originalName
+              claimedMime = parsed.file.mime || claimedMime
+            }
+            const saved = saveProjectAvatar({
+              db: core.db,
+              dataDir,
+              projectId,
+              buffer: fileBuf,
+              originalName,
+              claimedMime,
+            })
+            broadcast({ type: 'core.project.updated', data: { projectId: saved.project.id, avatarUpdatedAt: saved.project.avatarUpdatedAt } })
+            return sendJson(res, 200, { ok: true, project: saved.project })
+          } catch (err) {
+            req.resume()
+            const status = err?.status || 400
+            return sendJson(res, status, {
+              ok: false,
+              error: String(err?.message || err),
+              code: typeof err?.code === 'string' && err.code ? err.code : 'ATTACHMENT_INVALID',
+            })
+          }
+        }
+        if (req.method === 'DELETE') {
+          try {
+            const cleared = resetProjectAvatar({ db: core.db, dataDir, projectId })
+            broadcast({ type: 'core.project.updated', data: { projectId: cleared.project.id, avatarUpdatedAt: 0 } })
+            return sendJson(res, 200, {
+              ok: true,
+              project: cleared.project,
+              removed: cleared.removed,
+              fileDeleted: cleared.fileDeleted,
+            })
+          } catch (err) {
+            const status = err?.status || 400
+            return sendJson(res, status, {
+              ok: false,
+              error: String(err?.message || err),
+              code: typeof err?.code === 'string' && err.code ? err.code : 'ATTACHMENT_INVALID',
+            })
+          }
+        }
       }
 
       sendJson(res, 404, { ok: false, error: 'not found' })

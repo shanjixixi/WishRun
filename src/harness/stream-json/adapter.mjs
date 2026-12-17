@@ -20,6 +20,7 @@ import { spawnCli, killTree as signalTree } from '../cli-process.mjs'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { effortFailure } from '../../shared/reasoning-effort.mjs'
+import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { compileRedactPatterns, redactText } from '../../shared/redact.mjs'
 import { META_KEY, STREAM_JSON_CHECKPOINT, validateHarnessManifest } from '../manifest.mjs'
 import { windowsLaunchCommand } from '../detect-specs.mjs'
@@ -498,6 +499,7 @@ export function createStreamJsonAdapter({
   return {
     id: m.id,
     protocol: 'stream-json',
+    get usageScope() { return USAGE_SCOPES.turn },
     manifest: m,
     get agentInfo() { return agentInfo },
     get agentCapabilities() { return null },

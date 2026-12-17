@@ -20,6 +20,16 @@ import {
 } from './shared/context-window.mjs'
 import { effortFailure } from './shared/reasoning-effort.mjs'
 import { classifyHarnessFailure } from './shared/failure-classifier.mjs'
+import {
+  USAGE_SCOPES,
+  extractTokenCounts,
+  hasAnyTokenCount,
+  normalizeUsagePayload,
+  prepareUsageCycleState,
+  reconcileRunUsage,
+  resolveUsageScope,
+  sanitizeUsageCycleState,
+} from './shared/usage-accounting.mjs'
 export const RUN_STATUS = Object.freeze({ queued: 'queued', running: 'running', completed: 'completed', failed: 'failed', stopped: 'stopped' })
 
 /**
@@ -80,14 +90,7 @@ export function acpStopFailure(reason) {
 
 /** Normalize harness usage (inputTokens/outputTokens/isEstimated required). Never invents counts. */
 export function normalizeUsage(u) {
-  if (!u || typeof u !== 'object') return null
-  const num = v => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : null)
-  return {
-    ...u,
-    inputTokens: num(u.inputTokens ?? u.input_tokens),
-    outputTokens: num(u.outputTokens ?? u.output_tokens),
-    isEstimated: typeof u.isEstimated === 'boolean' ? u.isEstimated : false,
-  }
+  return normalizeUsagePayload(u)
 }
 
 /** `run()` input → plain text (accepts a string or content block array). */
@@ -340,6 +343,8 @@ function openStore(dataDir) {
   ensureSessionColumn(db, 'pending_acp_stop', 'TEXT')
   // #130: the ACP session of a Hermes turn whose session/prompt went out and whose own reply has not come back.
   ensureSessionColumn(db, 'inflight_acp_prompt', 'TEXT')
+  // #134: persisted per-session cumulative usage cycle baseline (e.g. Hermes gateway session counters).
+  ensureSessionColumn(db, 'usage_state_json', 'TEXT')
   return db
 }
 
@@ -482,6 +487,7 @@ export function createSessionRuntime({
   const reasoningByRun = new Map() // runId -> string[]
   const sessionModelConfigs = new Map() // sessionId -> modelConfig object
   const sessionModelStates = new Map() // sessionId -> last applyModelConfig result
+  const sessionUsageStates = new Map() // sessionId -> persisted cumulative usage cycle baseline
   const runModelConfigs = new Map() // runId -> config captured at admission, including the engine default
   const waiters = new Map() // runId -> resolve a waiting caller after the terminal write
   function settleWaiter(runId, status = RUN_STATUS.stopped, { error, usage } = {}) {
@@ -554,6 +560,27 @@ export function createSessionRuntime({
     }
   }
 
+  function getSessionUsageState(sessionId) {
+    const sid = String(sessionId)
+    if (sessionUsageStates.has(sid)) return sessionUsageStates.get(sid)
+    const row = getSessionRow(sid)
+    const persisted = sanitizeUsageCycleState(safeParseJson(row?.usage_state_json))
+    if (persisted) sessionUsageStates.set(sid, persisted)
+    return persisted
+  }
+
+  function setSessionUsageState(sessionId, usageState) {
+    const sid = String(sessionId)
+    const clean = sanitizeUsageCycleState(usageState)
+    if (clean) sessionUsageStates.set(sid, clean)
+    else sessionUsageStates.delete(sid)
+    try {
+      db.prepare('UPDATE sessions SET usage_state_json = ? WHERE id = ?').run(clean ? JSON.stringify(clean) : null, sid)
+    } catch (err) {
+      log.warn?.('[runtime] persist usage_state_json failed', { sessionId: sid, error: String(err?.message || err) })
+    }
+  }
+
   // Core provides context for direct/custom sessions and cold card continuations.
   let coldPromptProvider = null
   function getSessionContext(sid) {
@@ -583,6 +610,16 @@ export function createSessionRuntime({
       sessionModelConfigs.delete(sid)
       persistSessionModelConfig(sid, null)
     }
+  }
+
+  function getSessionModelConfig(sessionId) {
+    const sid = String(sessionId || '')
+    if (!sid) return null
+    if (sessionModelConfigs.has(sid)) return sessionModelConfigs.get(sid)
+    const row = getSessionRow(sid)
+    const persisted = safeParseModelConfig(row?.model_config_json)
+    if (persisted) sessionModelConfigs.set(sid, persisted)
+    return persisted
   }
 
   function getSessionModelState(sessionId) {
@@ -742,6 +779,8 @@ export function createSessionRuntime({
     let offset = 0
     let reasoningOffset = 0
     let streamedUsage = null
+    let streamedContext = null
+    let streamedTokenUsage = null
     const toolsById = new Map()
     const anonymous = new Set()
     const onUpdate = event => {
@@ -796,15 +835,32 @@ export function createSessionRuntime({
         state.lastActivityAt = now()
         const normalized = normalizeUsage(event.usage)
         if (normalized) {
-          // Avoid letting an interim 0-used heartbeat frame clobber an already observed positive reading in the same turn.
-          const prevUsed = parseContextUsed(streamedUsage?.contextUsed)
+          // Avoid letting an interim 0-used heartbeat frame clobber an already observed positive reading in the same turn,
+          // and keep context-only updates separate from streamed token counters so neither clobbers the other.
+          const prevUsed = parseContextUsed(streamedContext?.contextUsed)
           const nextUsed = parseContextUsed(normalized.contextUsed)
+          const nextSize = parseContextWindow(normalized.contextSize)
+          if (nextUsed !== null || nextSize !== null || normalized.cost !== undefined) {
+            const mergedUsed = (prevUsed !== null && prevUsed > 0 && nextUsed === 0)
+              ? prevUsed
+              : (nextUsed ?? prevUsed)
+            const mergedSize = nextSize ?? parseContextWindow(streamedContext?.contextSize) ?? null
+            streamedContext = {
+              ...(streamedContext || {}),
+              ...(mergedUsed !== null ? { contextUsed: mergedUsed } : {}),
+              ...(mergedSize !== null ? { contextSize: mergedSize } : {}),
+              ...(normalized.cost !== undefined ? { cost: normalized.cost } : {}),
+            }
+          }
+          if (hasAnyTokenCount(extractTokenCounts(normalized))) {
+            streamedTokenUsage = normalized
+          }
           if (streamedUsage && prevUsed !== null && prevUsed > 0 && nextUsed === 0) {
             streamedUsage = {
               ...streamedUsage,
               ...normalized,
               contextUsed: prevUsed,
-              contextSize: parseContextWindow(normalized.contextSize) ?? streamedUsage.contextSize,
+              contextSize: nextSize ?? streamedUsage.contextSize,
             }
           } else {
             streamedUsage = normalized
@@ -816,7 +872,11 @@ export function createSessionRuntime({
     let off = null
     let outcome = RUN_STATUS.completed
     let errorText = '', failureInfo = null
+    let rawResultUsage = null
     let usage = null
+    let usageCycleId = ''
+    let usageSessionOpened = ''
+    let usageCyclePrepared = false
     let appliedModelId = ''
     let appliedEffort = ''
     try {
@@ -839,10 +899,31 @@ export function createSessionRuntime({
       const hadContext = hasLiveSession(sessionId)
       const { created } = await Promise.race([ensureAdapterSession(row, target, cfgForRun), state.interrupt.promise])
       if (state.cancelled || state.removed || shuttingDown) throw new Error('session closed during initialization')
+      const adapterUsageCtx = typeof target.getSessionUsageContext === 'function' ? target.getSessionUsageContext(sessionId) : null
+      usageCycleId = String(
+        created?.acpSessionId
+        || adapterUsageCtx?.acpSessionId
+        || (created?.sessionOpened && created.sessionOpened !== 'reused' ? created?.sessionId : '')
+        || '',
+      ).trim()
+      usageSessionOpened = String(created?.sessionOpened || adapterUsageCtx?.sessionOpened || '').trim()
+      const adapterUsageScope = resolveUsageScope(null, target)
+      if (adapterUsageScope === USAGE_SCOPES.sessionCumulative) {
+        const prepared = prepareUsageCycleState(getSessionUsageState(sessionId), {
+          scope: adapterUsageScope,
+          cycleId: usageCycleId,
+          sessionOpened: usageSessionOpened,
+          now: now(),
+        })
+        setSessionUsageState(sessionId, prepared)
+        usageCyclePrepared = true
+      }
       const sessionMeta = typeof target.getSessionModel === 'function' ? target.getSessionModel(sessionId) : null
       const sessionModels = Array.isArray(sessionMeta?.models) && sessionMeta.models.length
         ? sessionMeta.models
-        : (Array.isArray(created?.models) && created.models.length ? created.models : (Array.isArray(target.models) ? target.models : []))
+        : (Array.isArray(created?.models) && created.models.length
+          ? created.models
+          : (sessionMeta ? [] : (Array.isArray(target.models) ? target.models : [])))
       const modelWindows = collectModelWindowsMap(sessionModels)
       const hasModelWindows = Object.keys(modelWindows).length > 0
       const createdContextWindow = parseContextWindow(sessionMeta?.contextWindow)
@@ -921,7 +1002,7 @@ export function createSessionRuntime({
         hydratedSessions.add(sessionId)
         state.prompt = target.prompt(sessionId, text)
         const result = await Promise.race([state.prompt, state.interrupt.promise])
-        usage = normalizeUsage(result?.usage) || streamedUsage
+        rawResultUsage = normalizeUsage(result?.usage)
         const reason = result?.stopReason
         const failure = acpStopFailure(reason)
         if (state.cancelled || reason === 'cancelled') outcome = RUN_STATUS.stopped
@@ -946,7 +1027,6 @@ export function createSessionRuntime({
       state.finished.resolve()
       if (state.removed) discardAdapterSession(state.adapter, sessionId)
     }
-    if (!usage && streamedUsage) usage = streamedUsage
 
     const assistantText = (assistantByRun.get(run.id) || []).join('')
     const reasoningText = (reasoningByRun.get(run.id) || []).join('')
@@ -985,8 +1065,68 @@ export function createSessionRuntime({
       emitPlugin(PLUGIN_EVENTS.messageCreated, { session_id: sessionId, run_id: run.id, message_id: messageId, content: assistantText, ...(reasoningText ? { reasoning: reasoningText } : {}) })
     }
 
+    // Reconcile streamed + prompt-result usage once per run (never double-counting a cumulative reading
+    // carried by both streamed updates and PromptResponse.usage).
+    const resultHasTokens = Boolean(rawResultUsage && hasAnyTokenCount(extractTokenCounts(rawResultUsage)))
+    let rawTurnUsage = null
+    if (resultHasTokens) {
+      rawTurnUsage = rawResultUsage
+      if (!rawTurnUsage.usageScope && streamedTokenUsage?.usageScope) {
+        rawTurnUsage = { ...rawTurnUsage, usageScope: streamedTokenUsage.usageScope }
+      }
+      if (!rawTurnUsage.usageCycleId && !rawTurnUsage.cycleId && (streamedTokenUsage?.usageCycleId || streamedTokenUsage?.cycleId)) {
+        rawTurnUsage = { ...rawTurnUsage, usageCycleId: streamedTokenUsage.usageCycleId || streamedTokenUsage.cycleId }
+      }
+    } else if (streamedTokenUsage) {
+      rawTurnUsage = streamedContext
+        ? { ...streamedTokenUsage, ...streamedContext }
+        : streamedTokenUsage
+    } else if (rawResultUsage) {
+      rawTurnUsage = rawResultUsage
+    } else if (streamedContext) {
+      rawTurnUsage = normalizeUsage(streamedContext)
+    } else if (streamedUsage) {
+      rawTurnUsage = streamedUsage
+    }
+
+    if (rawTurnUsage) {
+      const effectiveScope = resolveUsageScope(rawTurnUsage, state.adapter)
+      const storedCycle = getSessionUsageState(sessionId)
+      const effectiveCycleId = String(usageCycleId || rawTurnUsage.usageCycleId || rawTurnUsage.cycleId || '').trim()
+      const needsPrepare = effectiveScope === USAGE_SCOPES.sessionCumulative && (
+        !usageCyclePrepared
+        || !storedCycle
+        || storedCycle.cycleId !== effectiveCycleId
+        || rawTurnUsage.usageBaselineKnown !== undefined
+      )
+      const cycleState = needsPrepare
+        ? prepareUsageCycleState(storedCycle, {
+            scope: effectiveScope,
+            cycleId: effectiveCycleId,
+            sessionOpened: usageSessionOpened || rawTurnUsage.sessionOpened || '',
+            baselineKnown: rawTurnUsage.usageBaselineKnown,
+            now: now(),
+          })
+        : storedCycle
+      const reconciled = reconcileRunUsage({
+        rawUsage: rawTurnUsage,
+        scope: effectiveScope,
+        cycleState,
+        cycleId: effectiveCycleId,
+        now: now(),
+      })
+      usage = reconciled.usage
+      if (effectiveScope === USAGE_SCOPES.sessionCumulative && reconciled.nextState && reconciled.nextState !== storedCycle) {
+        setSessionUsageState(sessionId, reconciled.nextState)
+      }
+    }
+
     if (usage) {
-      const ctxSource = streamedUsage || usage
+      const resultContext = rawResultUsage
+        && (parseContextUsed(rawResultUsage.contextUsed) !== null || parseContextWindow(rawResultUsage.contextSize) !== null)
+        ? rawResultUsage
+        : null
+      const ctxSource = streamedContext || resultContext || usage
       const ctxUsed = parseContextUsed(ctxSource?.contextUsed) ?? parseContextUsed(usage.contextUsed)
       const ctxSize = parseContextWindow(ctxSource?.contextSize) ?? parseContextWindow(usage.contextSize) ?? null
       if (ctxUsed !== null || ctxSize !== null) {
@@ -1005,7 +1145,7 @@ export function createSessionRuntime({
         session_id: sessionId,
         run_id: run.id,
         usage,
-        ...(streamedUsage ? { context_usage: { contextUsed: streamedUsage.contextUsed, contextSize: streamedUsage.contextSize } } : {}),
+        ...(streamedContext ? { context_usage: { contextUsed: streamedContext.contextUsed, contextSize: streamedContext.contextSize } } : {}),
         model: appliedModelId,
       })
     } else {
@@ -1314,6 +1454,7 @@ export function createSessionRuntime({
     hydratedSessions.delete(sid)
     sessionModelConfigs.delete(sid)
     sessionModelStates.delete(sid)
+    sessionUsageStates.delete(sid)
     try {
       onSessionRemoved?.(sid)
     } catch (err) {
@@ -1357,7 +1498,7 @@ export function createSessionRuntime({
     createSession, listSessions, getSession, liveSnapshot, messages, run, stop, waitForStop, pendingCancellation, connect,
     stopStatus, acknowledgeStop, pendingStopSessions,
     remove, rename, archive, setWorkspace, setCategory,
-    setSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
+    setSessionModelConfig, getSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
     setColdPromptProvider(fn) { coldPromptProvider = fn },
     isRunning: sessionId => active.has(String(sessionId)),
     reconciledOnBoot,

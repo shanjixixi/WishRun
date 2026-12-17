@@ -4,7 +4,7 @@ import MemorySettings from './MemorySettings.jsx'
 import NotificationSettings from './NotificationSettings.jsx'
 import LanguageSwitch from './LanguageSwitch.jsx'
 import { WORKBENCH_NAME } from '../lib/brand.js'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowLeft,
@@ -30,15 +30,19 @@ import {
 } from 'lucide-react'
 import { LampMoonIcon, LampSunIcon, OrbitKnowledgeIcon, OrbitPaletteIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
-import { copyTextSafe, formatShanghaiTime, logoutAllSessions, rpc, saveAuthSettings } from '../lib/api.js'
+import { copyTextSafe, formatShanghaiTime, logoutAllSessions, resetProjectAvatar, rpc, saveAuthSettings, uploadProjectAvatar } from '../lib/api.js'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-settings.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
 import {
+  SETTINGS_ADV_SECTIONS,
   SETTINGS_ADVANCED_TAB,
   SETTINGS_TABS,
   buildSettingsPatch,
+  computeAdvNavEdges,
+  computeAdvNavScrollLeft,
   diffDraftKeys,
   draftsFromSettings,
   rollbackDrafts,
@@ -169,23 +173,32 @@ function Section({ title, desc, actions, children, testId }) {
   )
 }
 
-function CollapsibleGroup({ title, summary, defaultOpen = false, testId, children }) {
-  const [open, setOpen] = useState(defaultOpen)
+function CollapsibleGroup({ title, summary, defaultOpen = false, open: controlledOpen, onToggle, testId, children }) {
+  const [innerOpen, setInnerOpen] = useState(defaultOpen)
+  const panelId = useId()
+  const isControlled = typeof controlledOpen === 'boolean'
+  const open = isControlled ? controlledOpen : innerOpen
+  const handleToggle = () => {
+    const next = !open
+    if (!isControlled) setInnerOpen(next)
+    onToggle?.(next)
+  }
   return (
     <section className={`ic-set-disclosure ${open ? 'is-open' : ''}`} data-testid={testId}>
       <button
         type="button"
         className="ic-set-disclosure-head"
         aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
+        aria-controls={panelId}
+        onClick={handleToggle}
       >
         <span className="ic-set-disclosure-left">
-          {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+          <ChevronRight size={15} className="ic-set-disclosure-chevron" aria-hidden="true" />
           <span className="ic-set-disclosure-title">{title}</span>
         </span>
         {summary && <span className="ic-set-disclosure-summary">{summary}</span>}
       </button>
-      {open && <div className="ic-set-disclosure-body">{children}</div>}
+      {open && <div id={panelId} className="ic-set-disclosure-body">{children}</div>}
     </section>
   )
 }
@@ -227,13 +240,17 @@ function NumberField({ value, onChange, min, max, unit, label, testId }) {
 function StorageSection({ notify }) {
   const [data, setData] = useState(null)
   const [busy, setBusy] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [preview, setPreview] = useState(null)
   const load = async () => {
     setBusy('load')
+    setLoadError('')
     try {
       setData(await rpc('get-storage-stats', {}))
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      const msg = String(err?.message || err)
+      setLoadError(msg)
+      notify?.(msg, 'error')
     } finally {
       setBusy('')
     }
@@ -261,6 +278,16 @@ function StorageSection({ notify }) {
   const maint = loadInfo?.maintenance
   return (
     <div className="ic-set-list" data-testid="settings-storage">
+      {loadError && (
+        <div className="ic-set-pad-row ic-storage-error-wrap">
+          <div className="ic-diag-state-banner is-error" role="alert" data-testid="storage-error">
+            <span className="ic-diag-state-text">{translate('settings.storageErrorLoad', { error: loadError })}</span>
+            <button type="button" className="ic-btn ghost sm" disabled={busy === 'load'} onClick={load}>
+              {translate('settings.storageRetry')}
+            </button>
+          </div>
+        </div>
+      )}
       <Row
         title={translate('settings.databaseAttachments')}
         desc={storage
@@ -273,20 +300,22 @@ function StorageSection({ notify }) {
       </Row>
       {rows.length > 0 && (
         <div className="ic-set-pad-row">
-          <table className="ic-storage-table" data-testid="storage-table">
-            <thead>
-              <tr><th>{translate('settings.table')}</th><th>{translate('settings.rows')}</th><th>{translate('settings.size')}</th></tr>
-            </thead>
-            <tbody>
-              {rows.map(r => (
-                <tr key={r.name} data-table={r.name}>
-                  <td title={r.name}>{r.label}</td>
-                  <td>{r.rows.toLocaleString(localeTag())}</td>
-                  <td>{r.bytes == null ? '—' : formatBytes(r.bytes)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="ic-diag-table-wrap">
+            <table className="ic-storage-table" data-testid="storage-table">
+              <thead>
+                <tr><th>{translate('settings.table')}</th><th>{translate('settings.rows')}</th><th>{translate('settings.size')}</th></tr>
+              </thead>
+              <tbody>
+                {rows.map(r => (
+                  <tr key={r.name} data-table={r.name}>
+                    <td title={r.name}>{r.label}</td>
+                    <td>{r.rows.toLocaleString(localeTag())}</td>
+                    <td>{r.bytes == null ? '—' : formatBytes(r.bytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
       {storage?.todoColumns && (
@@ -306,20 +335,22 @@ function StorageSection({ notify }) {
           testId="storage-logs"
         >
           {storage.logs.files?.length > 0 && (
-            <table className="ic-storage-table" data-testid="storage-logs-table">
-              <thead>
-                <tr><th>{translate('settings.file')}</th><th>{translate('settings.size2')}</th><th>{translate('settings.lastWritten')}</th></tr>
-              </thead>
-              <tbody>
-                {logFileRows(storage.logs).map(f => (
-                  <tr key={f.name}>
-                    <td title={f.name}>{f.name}</td>
-                    <td>{formatBytes(f.bytes)}</td>
-                    <td>{f.mtime ? formatShanghaiTime(f.mtime) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="ic-diag-table-wrap">
+              <table className="ic-storage-table" data-testid="storage-logs-table">
+                <thead>
+                  <tr><th>{translate('settings.file')}</th><th>{translate('settings.size2')}</th><th>{translate('settings.lastWritten')}</th></tr>
+                </thead>
+                <tbody>
+                  {logFileRows(storage.logs).map(f => (
+                    <tr key={f.name}>
+                      <td title={f.name}>{f.name}</td>
+                      <td>{formatBytes(f.bytes)}</td>
+                      <td className="ic-diag-nowrap">{f.mtime ? formatShanghaiTime(f.mtime) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </Row>
       )}
@@ -333,10 +364,10 @@ function StorageSection({ notify }) {
       <Row
         title={translate('settings.dailyMaintenance')}
         desc={maint
-          ? translate('settings.lastRunMsTopicsArchived', { first: formatShanghaiTime(maint.at), ms: maint.ms ?? 0, archived: maint.topicArchive?.archived ?? 0 })
+          ? translate('settings.lastRunMsTopicsArchived', { first: formatShanghaiTime(maint.at), ms: maint.ms ?? 0, archived: maint.topicArchive?.archived ?? 0, documentsDeleted: maint.retention?.documentsDeleted ?? 0 })
           : translate('settings.topicArchivingAndLogRotationRun')}
       >
-        <span className="ic-row" style={{ gap: '6px' }}>
+        <span className="ic-row ic-storage-actions">
           <button type="button" className="ic-btn sm" disabled={Boolean(busy)} onClick={() => runArchive(true)} data-testid="btn-topic-archive-preview">
             {busy === 'preview' ? translate('settings.checking') : translate('settings.previewArchive')}
           </button>
@@ -347,6 +378,22 @@ function StorageSection({ notify }) {
           )}
         </span>
       </Row>
+      {maint?.memoryGovernance && (
+        <Row
+          title={translate('settings.memoryGovernanceStats')}
+          desc={maint.memoryGovernance.error
+            ? translate('settings.memoryGovernanceStatsError', { error: maint.memoryGovernance.error })
+            : translate('settings.memoryGovernanceSummary', {
+                approved: maint.memoryGovernance.approved ?? 0,
+                total: maint.memoryGovernance.total ?? 0,
+                groups: maint.memoryGovernance.duplicateGroups ?? 0,
+                entries: maint.memoryGovernance.duplicateEntries ?? 0,
+                stale: maint.memoryGovernance.staleCandidates ?? 0,
+                invalidScopes: maint.memoryGovernance.invalidScopes ?? 0,
+              })}
+          testId="storage-memory-governance"
+        />
+      )}
       {preview && (
         <Row
           title={translate('settings.previewResults')}
@@ -871,6 +918,9 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
     ownerAgentId: project.ownerAgentId || '',
     reviewerAgentId: project.reviewerAgentId || '',
   }))
+  const [pendingAvatarFile, setPendingAvatarFile] = useState(null)
+  const [pendingAvatarReset, setPendingAvatarReset] = useState(false)
+  const [avatarError, setAvatarError] = useState('')
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
   const { confirm, dialog: confirmDialog } = useConfirm()
@@ -880,21 +930,53 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
 
   const handleSave = async () => {
     setSaving(true)
+    setAvatarError('')
     try {
-      const res = await rpc('update-project', {
-        id: project.id,
-        displayName: draft.displayName.trim() || project.name,
-        defaultBranch: draft.defaultBranch.trim() || 'main',
-        testCommand: draft.testCommand.trim(),
-        testTimeoutSec: String(draft.testTimeoutSec || '').trim() ? Number(draft.testTimeoutSec) : 0,
-        ownerAgentId: draft.ownerAgentId,
-        reviewerAgentId: draft.reviewerAgentId,
-      })
+      let res = null
+      let avatarUpdated = null
+      if (pendingAvatarFile) {
+        avatarUpdated = await uploadProjectAvatar(project.id, pendingAvatarFile)
+        setPendingAvatarFile(null)
+      }
+      const nextDisplayName = draft.displayName.trim() || project.name
+      const nextDefaultBranch = draft.defaultBranch.trim() || 'main'
+      const nextTestCommand = draft.testCommand.trim()
+      const nextTimeout = String(draft.testTimeoutSec || '').trim() ? Number(draft.testTimeoutSec) : 0
+      const fieldsChanged = (
+        nextDisplayName !== (project.displayName || project.name)
+        || nextDefaultBranch !== (project.defaultBranch || 'main')
+        || nextTestCommand !== (project.testCommand || '')
+        || nextTimeout !== (project.testTimeoutSec || 0)
+        || draft.ownerAgentId !== (project.ownerAgentId || '')
+        || draft.reviewerAgentId !== (project.reviewerAgentId || '')
+      )
+      if (fieldsChanged || (!pendingAvatarFile && !pendingAvatarReset)) {
+        res = await rpc('update-project', {
+          id: project.id,
+          displayName: nextDisplayName,
+          defaultBranch: nextDefaultBranch,
+          testCommand: nextTestCommand,
+          testTimeoutSec: nextTimeout,
+          ownerAgentId: draft.ownerAgentId,
+          reviewerAgentId: draft.reviewerAgentId,
+        })
+      }
+      if (pendingAvatarReset && !pendingAvatarFile) {
+        avatarUpdated = await resetProjectAvatar(project.id)
+      }
+      if (!res?.state || (pendingAvatarReset && !pendingAvatarFile)) {
+        const state = await rpc('get-state', {})
+        res = { project: avatarUpdated?.project || res?.project || project, state }
+      }
+      setPendingAvatarFile(null)
+      setPendingAvatarReset(false)
       onSaved?.(res)
       notify?.(translate('settings.projectSettingsSaved'), 'success')
       onCancel?.()
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      const msg = String(err?.message || err)
+      if (pendingAvatarFile || pendingAvatarReset) setAvatarError(msg)
+      notify?.(msg, 'error')
     } finally {
       setSaving(false)
     }
@@ -926,6 +1008,33 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
 
   return (
     <div className="ic-project-editor" data-testid={`project-editor-${project.id}`}>
+      <ProjectAvatarPicker
+        project={{ ...project, displayName: draft.displayName.trim() || project.name }}
+        pendingFile={pendingAvatarFile}
+        pendingReset={pendingAvatarReset}
+        disabled={saving || removing}
+        error={avatarError}
+        onSelectFile={file => {
+          setPendingAvatarFile(file)
+          setPendingAvatarReset(false)
+          setAvatarError('')
+        }}
+        onReset={() => {
+          setPendingAvatarFile(null)
+          setPendingAvatarReset(true)
+          setAvatarError('')
+        }}
+        onCancelPending={() => {
+          setPendingAvatarFile(null)
+          setPendingAvatarReset(false)
+          setAvatarError('')
+        }}
+        onError={msg => {
+          setAvatarError(msg)
+          if (msg) notify?.(msg, 'error')
+        }}
+        testIdPrefix={`project-avatar-${project.id}`}
+      />
       <div className="ic-project-editor-grid">
         <label className="ic-field">
           <span className="ic-label">{translate('project.displayName')}</span>
@@ -1220,6 +1329,173 @@ export default function SettingsView({
   const [savingKey, setSavingKey] = useState('')
   const [cleaning, setCleaning] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const scrollRef = useRef(null)
+  const advNavRef = useRef(null)
+  const advNavTrackRef = useRef(null)
+  const jumpLockRef = useRef(null)
+  const [activeAdvSection, setActiveAdvSection] = useState('overview')
+  const activeAdvSectionRef = useRef(activeAdvSection)
+  activeAdvSectionRef.current = activeAdvSection
+  const [advNavEdges, setAdvNavEdges] = useState({ left: false, right: false })
+  const [thresholdsOpen, setThresholdsOpen] = useState(false)
+  const [matrixOpen, setMatrixOpen] = useState(false)
+  const [storageOpen, setStorageOpen] = useState(false)
+
+  const syncAdvNavEdges = useCallback(() => {
+    const track = advNavTrackRef.current
+    if (!track) return
+    const next = computeAdvNavEdges({
+      scrollLeft: track.scrollLeft,
+      clientWidth: track.clientWidth,
+      scrollWidth: track.scrollWidth,
+    })
+    setAdvNavEdges(prev => (prev.left === next.left && prev.right === next.right ? prev : next))
+  }, [])
+
+  const revealAdvNavItem = useCallback((secId, { instant = false } = {}) => {
+    const track = advNavTrackRef.current
+    if (!track || !secId) return
+    const link = track.querySelector(`[data-testid="adv-nav-${secId}"]`)
+    if (!link) {
+      syncAdvNavEdges()
+      return
+    }
+    const trackRect = track.getBoundingClientRect()
+    const linkRect = link.getBoundingClientRect()
+    const itemLeft = linkRect.left - trackRect.left + track.scrollLeft
+    const nextLeft = computeAdvNavScrollLeft({
+      scrollLeft: track.scrollLeft,
+      clientWidth: track.clientWidth,
+      scrollWidth: track.scrollWidth,
+      itemLeft,
+      itemWidth: linkRect.width,
+    })
+    if (Math.abs(nextLeft - track.scrollLeft) >= 1) {
+      const reduced = instant || (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+      if (typeof track.scrollTo === 'function') {
+        track.scrollTo({ left: nextLeft, behavior: reduced ? 'auto' : 'smooth' })
+      } else {
+        track.scrollLeft = nextLeft
+      }
+    }
+    syncAdvNavEdges()
+  }, [syncAdvNavEdges])
+
+  useEffect(() => {
+    if (!isAdvanced) return undefined
+    setActiveAdvSection('overview')
+    jumpLockRef.current = null
+    const scroller = scrollRef.current
+    if (!scroller) return undefined
+    let raf = 0
+    const syncActive = () => {
+      raf = 0
+      const scrollerRect = scroller.getBoundingClientRect()
+      const navBottom = advNavRef.current ? advNavRef.current.getBoundingClientRect().bottom : scrollerRect.top + 56
+      const topOffset = navBottom + 40
+      let current = SETTINGS_ADV_SECTIONS[0].id
+      for (const sec of SETTINGS_ADV_SECTIONS) {
+        const el = document.getElementById(sec.anchor)
+        if (!el) continue
+        if (el.getBoundingClientRect().top <= topOffset) current = sec.id
+      }
+      const atBottom = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
+      if (atBottom) {
+        const lastSec = SETTINGS_ADV_SECTIONS[SETTINGS_ADV_SECTIONS.length - 1]
+        const lastEl = document.getElementById(lastSec.anchor)
+        if (lastEl && lastEl.getBoundingClientRect().top < scrollerRect.bottom) {
+          current = lastSec.id
+        }
+      }
+      const lock = jumpLockRef.current
+      if (lock) {
+        if (current === lock.id) {
+          jumpLockRef.current = null
+        } else if (Date.now() < lock.until) {
+          return
+        } else {
+          jumpLockRef.current = null
+        }
+      }
+      setActiveAdvSection(prev => (prev === current ? prev : current))
+    }
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(syncActive)
+    }
+    const releaseJumpLock = () => {
+      jumpLockRef.current = null
+    }
+    const onScrollEnd = () => {
+      const lock = jumpLockRef.current
+      if (lock) {
+        jumpLockRef.current = null
+        const target = document.getElementById(lock.anchor)
+        const scrollerRect = scroller.getBoundingClientRect()
+        const navBottom = advNavRef.current ? advNavRef.current.getBoundingClientRect().bottom : scrollerRect.top + 56
+        const atBottom = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
+        if (target && atBottom && target.getBoundingClientRect().top >= navBottom && target.getBoundingClientRect().top < scrollerRect.bottom) {
+          setActiveAdvSection(lock.id)
+          return
+        }
+      }
+      syncActive()
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    scroller.addEventListener('scrollend', onScrollEnd, { passive: true })
+    scroller.addEventListener('wheel', releaseJumpLock, { passive: true })
+    scroller.addEventListener('touchstart', releaseJumpLock, { passive: true })
+    return () => {
+      scroller.removeEventListener('scroll', onScroll)
+      scroller.removeEventListener('scrollend', onScrollEnd)
+      scroller.removeEventListener('wheel', releaseJumpLock)
+      scroller.removeEventListener('touchstart', releaseJumpLock)
+      if (raf) window.cancelAnimationFrame(raf)
+    }
+  }, [isAdvanced])
+
+  useEffect(() => {
+    if (!isAdvanced) return undefined
+    const track = advNavTrackRef.current
+    if (!track) return undefined
+    const onResize = () => {
+      syncAdvNavEdges()
+      revealAdvNavItem(activeAdvSectionRef.current, { instant: true })
+    }
+    syncAdvNavEdges()
+    let ro = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(onResize)
+      ro.observe(track)
+      for (const link of track.querySelectorAll('a.ic-adv-nav-link')) ro.observe(link)
+    }
+    window.addEventListener('resize', onResize, { passive: true })
+    return () => {
+      ro?.disconnect()
+      window.removeEventListener('resize', onResize)
+    }
+  }, [isAdvanced, syncAdvNavEdges, revealAdvNavItem])
+
+  useEffect(() => {
+    if (!isAdvanced) return undefined
+    const raf = window.requestAnimationFrame(() => {
+      revealAdvNavItem(activeAdvSection)
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [isAdvanced, activeAdvSection, revealAdvNavItem])
+
+  const jumpAdvSection = useCallback((secId, anchorId) => {
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    jumpLockRef.current = { id: secId, anchor: anchorId, until: Date.now() + (reduced ? 150 : 700) }
+    setActiveAdvSection(secId)
+    revealAdvNavItem(secId)
+    if (secId === 'config' && !thresholdsOpen && !matrixOpen) setThresholdsOpen(true)
+    if (secId === 'storage') setStorageOpen(true)
+    const scrollToTarget = () => {
+      const target = document.getElementById(anchorId)
+      target?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
+    }
+    window.requestAnimationFrame(scrollToTarget)
+  }, [thresholdsOpen, matrixOpen, revealAdvNavItem])
 
   useEffect(() => {
     if (!isAdvanced) return undefined
@@ -1289,7 +1565,7 @@ export default function SettingsView({
     try {
       const days = Math.max(1, Math.min(365, Number(drafts.retentionDays) || 30))
       const res = await rpc('run-retention-cleanup', { retentionDays: days })
-      notify?.(translate('settings.archivedCardsClearedLogsAndAttachments', { archivedTodos: res.archivedTodos || 0, wakeDeleted: res.wakeDeleted || 0, attachmentsDeleted: res.attachmentsDeleted || 0 }), 'success')
+      notify?.(translate('settings.archivedCardsClearedLogsAndAttachments', { archivedTodos: res.archivedTodos || 0, wakeDeleted: res.wakeDeleted || 0, documentsDeleted: res.documentsDeleted || 0, attachmentsDeleted: res.attachmentsDeleted || 0 }), 'success')
       const next = await rpc('get-retention-status', {})
       setRetentionInfo(next)
       const st = await rpc('get-state', {})
@@ -1311,32 +1587,70 @@ export default function SettingsView({
       onChange={value => saveNow({ updateCheckEnabled: value })} />
   )
 
+  const tabTrackRef = useRef({ tab: activeTab, switched: false })
+  if (tabTrackRef.current.tab !== activeTab) {
+    tabTrackRef.current = { tab: activeTab, switched: true }
+  }
+  const settingsTabAnim = tabTrackRef.current.switched
+
   return (
-    <div className="ic-page-scroll">
-      <div className="ic-page-inner ic-settings-inner ic-settings-minimal">
+    <div className={`ic-page-scroll${isAdvanced ? ' ic-adv-scroll' : ''}`} ref={scrollRef}>
+      <div className={`ic-page-inner ic-settings-inner ic-settings-minimal${isAdvanced ? ' is-advanced' : ''}`}>
         {isAdvanced ? (
-          <div className="ic-settings-subhead" data-testid="settings-advanced-header">
-            <div className="ic-settings-subhead-bar">
-              <button
-                type="button"
-                className="ic-btn ghost sm ic-settings-back-btn"
-                onClick={exitAdvanced}
-                data-testid="btn-settings-back-from-advanced"
-              >
-                <ArrowLeft size={14} aria-hidden="true" />
-                <span>{translate('settings.backToSettings')}</span>
-              </button>
-              <nav className="ic-settings-crumb" aria-label={translate('agents.currentLocation')}>
-                <button type="button" className="ic-settings-crumb-link" onClick={exitAdvanced}>
-                  {translate('settings.settings')} {prevPrimaryLabel}
+          <>
+            <div className="ic-settings-subhead" data-testid="settings-advanced-header">
+              <div className="ic-settings-subhead-bar">
+                <button
+                  type="button"
+                  className="ic-btn ghost sm ic-settings-back-btn"
+                  onClick={exitAdvanced}
+                  data-testid="btn-settings-back-from-advanced"
+                >
+                  <ArrowLeft size={14} aria-hidden="true" />
+                  <span>{translate('settings.backToSettings')}</span>
                 </button>
-                <ChevronRight size={12} aria-hidden="true" />
-                <span aria-current="page">{SETTINGS_ADVANCED_TAB.label}</span>
-              </nav>
+                <nav className="ic-settings-crumb" aria-label={translate('agents.currentLocation')}>
+                  <button type="button" className="ic-settings-crumb-link" onClick={exitAdvanced}>
+                    {translate('settings.settings')} {prevPrimaryLabel}
+                  </button>
+                  <ChevronRight size={12} aria-hidden="true" />
+                  <span aria-current="page">{SETTINGS_ADVANCED_TAB.label}</span>
+                </nav>
+              </div>
+              <h1 className="ic-page-title">{SETTINGS_ADVANCED_TAB.label}</h1>
+              <div className="ic-hint">{currentTab.desc}</div>
             </div>
-            <h1 className="ic-page-title">{SETTINGS_ADVANCED_TAB.label}</h1>
-            <div className="ic-hint">{currentTab.desc}</div>
-          </div>
+            <nav
+              ref={advNavRef}
+              className={`ic-adv-nav${advNavEdges.left ? ' has-more-left' : ''}${advNavEdges.right ? ' has-more-right' : ''}`}
+              aria-label={translate('settings.advJumpNavLabel')}
+              data-testid="settings-adv-nav"
+            >
+              <div
+                ref={advNavTrackRef}
+                className="ic-adv-nav-track"
+                onScroll={syncAdvNavEdges}
+                data-testid="settings-adv-nav-track"
+              >
+                {SETTINGS_ADV_SECTIONS.map(sec => (
+                  <a
+                    key={sec.id}
+                    href={`#${sec.anchor}`}
+                    className={`ic-adv-nav-link${activeAdvSection === sec.id ? ' is-active' : ''}`}
+                    aria-current={activeAdvSection === sec.id ? 'location' : undefined}
+                    data-testid={`adv-nav-${sec.id}`}
+                    onFocus={() => window.requestAnimationFrame(() => revealAdvNavItem(sec.id))}
+                    onClick={e => {
+                      e.preventDefault()
+                      jumpAdvSection(sec.id, sec.anchor)
+                    }}
+                  >
+                    {sec.label}
+                  </a>
+                ))}
+              </div>
+            </nav>
+          </>
         ) : (
           <>
             <div className="ic-settings-head">
@@ -1378,7 +1692,7 @@ export default function SettingsView({
           </>
         )}
 
-        <div key={activeTab} className="ic-tab-panel-anim" data-settings-panel={activeTab}>
+        <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}>
         {activeTab === 'general' && (
           <>
             <Section title={translate('settings.appearance')}>
@@ -1540,7 +1854,7 @@ export default function SettingsView({
               <Row
                 title={translate('settings.dataRetention')}
                 desc={retentionInfo
-                  ? translate('settings.wakeLogsAttachments', { wakeLogCount: retentionInfo.wakeLogCount ?? 0, attachmentCount: retentionInfo.attachmentCount ?? 0 })
+                  ? translate('settings.wakeLogsAttachments', { wakeLogCount: retentionInfo.wakeLogCount ?? 0, documentCount: retentionInfo.documentCount ?? 0, attachmentCount: retentionInfo.attachmentCount ?? 0 })
                   : translate('settings.archiveCompletedCardsAndRemoveExpired')}
               >
                 <div className="ic-notify-control">
@@ -1611,100 +1925,118 @@ export default function SettingsView({
         )}
 
         {activeTab === 'diagnostics' && (
-          <>
-            {updateSection}
-            <QuotaSummaryRow onOpen={() => onNavigate?.(QUOTA_VIEW_ID)} />
-
-            <CollapsibleGroup
-              title={translate('settings.limitsSafeguards')}
-              summary={translate('settings.concurrencyContext', { maxConcurrentBuilds: drafts.maxConcurrentBuilds, contextWarnPercent: drafts.contextWarnPercent })}
-              defaultOpen={false}
-              testId="settings-advanced-thresholds"
-            >
-              <div className="ic-set-list">
-                <Row title={translate('settings.concurrentBuilds')} desc={translate('settings.extraCardsWaitInTheQueue')}>
-                  <NumberField value={drafts.maxConcurrentBuilds} onChange={v => setDraft('maxConcurrentBuilds', v)} min={1} max={16} unit={translate('settings.cardUnit')} label={translate('settings.concurrentBuilds')} testId="input-max-concurrent-builds" />
-                </Row>
-                <Row title={translate('settings.contextWarning')} desc={translate('settings.promptToCompactManuallyOrSwitch')}>
-                  <NumberField value={drafts.contextWarnPercent} onChange={v => setDraft('contextWarnPercent', v)} min={10} max={99} unit="%" label={translate('settings.contextWarning')} testId="input-context-warn-percent" />
-                </Row>
-                <Row title={translate('settings.leadReplyCharacterLimit')} desc={translate('settings.suggestMovingDetailsToADocument')}>
-                  <NumberField value={drafts.chiefReplyMaxChars} onChange={v => setDraft('chiefReplyMaxChars', v)} min={400} max={4000} unit={translate('chat.chars')} label={translate('settings.leadReplyCharacterLimit')} testId="input-chief-reply-max-chars" />
-                </Row>
-                <Row title={translate('settings.defaultTestTimeout')} desc={translate('settings.timeLimitPerTestRunProjects')}>
-                  <NumberField value={drafts.testGateTimeoutSec} onChange={v => setDraft('testGateTimeoutSec', v)} min={30} max={3600} unit={translate('settings.sec')} label={translate('settings.defaultTestTimeout')} testId="input-test-gate-timeout-sec" />
-                </Row>
-                <Row title={translate('settings.memoryInjection')} desc={translate('settings.includeApprovedProjectMemoriesForThe')}>
-                  <Switch
-                    checked={settings.memoryEnabled !== false}
-                    disabled={savingKey === 'memoryEnabled'}
-                    onChange={v => saveNow({ memoryEnabled: v }, v ? translate('settings.memoryInjectionEnabled') : translate('settings.memoryInjectionDisabled'))}
-                    label={translate('settings.memoryInjection')}
-                    testId="switch-memory-enabled"
-                  />
-                </Row>
-                <Row title={translate('settings.confirmUnreviewedMerges')} desc={translate('settings.codeWithoutIndependentApprovalCannotMerge')}>
-                  <Switch
-                    checked={settings.confirmUnreviewedMerge !== false}
-                    disabled={savingKey === 'confirmUnreviewedMerge'}
-                    onChange={v => saveNow({ confirmUnreviewedMerge: v }, v ? translate('settings.unreviewedMergesRequireConfirmation') : translate('settings.unreviewedMergeConfirmationDisabled'))}
-                    label={translate('settings.confirmUnreviewedMerges')}
-                    testId="switch-confirm-unreviewed-merge"
-                  />
-                </Row>
-                <Row title={translate('settings.stallRecovery')} desc={translate('settings.warnAfterInactivityThenStopAnd')}>
-                  <Switch
-                    checked={settings.buildStallWatchdog !== false}
-                    disabled={savingKey === 'buildStallWatchdog'}
-                    onChange={v => saveNow({ buildStallWatchdog: v }, v ? translate('settings.stallRecoveryEnabled') : translate('settings.stallRecoveryDisabled'))}
-                    label={translate('settings.enableStallRecovery')}
-                    testId="switch-build-stall-watchdog"
-                  />
-                </Row>
-                {settings.buildStallWatchdog !== false && (
-                  <>
-                    <Row title={translate('settings.stallWarningThreshold')}>
-                      <NumberField value={drafts.buildStallWarnMin} onChange={v => setDraft('buildStallWarnMin', v)} min={1} max={240} unit={translate('settings.min')} label={translate('settings.warningThreshold')} testId="input-stall-warn-min" />
-                    </Row>
-                    <Row title={translate('settings.autoRestartThreshold')} hint={translate('settings.mustExceedTheWarningThreshold')}>
-                      <NumberField value={drafts.buildStallHealMin} onChange={v => setDraft('buildStallHealMin', v)} min={5} max={720} unit={translate('settings.min')} label={translate('settings.recoveryThreshold')} testId="input-stall-heal-min" />
-                    </Row>
-                    <Row title={translate('settings.recoveryCooldownInterval')}>
-                      <NumberField value={drafts.buildStallCooldownMin} onChange={v => setDraft('buildStallCooldownMin', v)} min={1} max={60} unit={translate('settings.min')} label={translate('settings.recoveryCooldown')} testId="input-stall-cooldown-min" />
-                    </Row>
-                  </>
-                )}
+          <div className="ic-adv-stack" data-testid="settings-advanced-stack">
+            <section id="adv-overview" className="ic-adv-group" data-testid="adv-section-overview">
+              <div className="ic-adv-group-eyebrow">{translate('settings.advOverviewEyebrow')}</div>
+              <div className="ic-adv-section-stack">
+                {updateSection}
+                <QuotaSummaryRow onOpen={() => onNavigate?.(QUOTA_VIEW_ID)} />
               </div>
-            </CollapsibleGroup>
+            </section>
 
-            <CollapsibleGroup
-              title={translate('settings.engineCapabilities')}
-              summary={translate('settings.registered', { count: harnesses.length })}
-              defaultOpen={false}
-              testId="row-harness-matrix"
-            >
-              <div className="ic-set-pad-block">
-                <HarnessMatrix harnesses={harnesses} onStateUpdated={onStateUpdated} notify={notify} />
+            <section id="adv-config" className="ic-adv-group" data-testid="adv-section-config">
+              <div className="ic-adv-group-eyebrow">{translate('settings.advConfigEyebrow')}</div>
+              <div className="ic-adv-disclosures">
+                <CollapsibleGroup
+                  title={translate('settings.limitsSafeguards')}
+                  summary={translate('settings.concurrencyContext', { maxConcurrentBuilds: drafts.maxConcurrentBuilds, contextWarnPercent: drafts.contextWarnPercent })}
+                  open={thresholdsOpen}
+                  onToggle={setThresholdsOpen}
+                  testId="settings-advanced-thresholds"
+                >
+                  <div className="ic-set-list">
+                    <div className="ic-set-subhead">{translate('settings.advThresholdsSubLimits')}</div>
+                    <Row title={translate('settings.concurrentBuilds')} desc={translate('settings.extraCardsWaitInTheQueue')}>
+                      <NumberField value={drafts.maxConcurrentBuilds} onChange={v => setDraft('maxConcurrentBuilds', v)} min={1} max={16} unit={translate('settings.cardUnit')} label={translate('settings.concurrentBuilds')} testId="input-max-concurrent-builds" />
+                    </Row>
+                    <Row title={translate('settings.contextWarning')} desc={translate('settings.promptToCompactManuallyOrSwitch')}>
+                      <NumberField value={drafts.contextWarnPercent} onChange={v => setDraft('contextWarnPercent', v)} min={10} max={99} unit="%" label={translate('settings.contextWarning')} testId="input-context-warn-percent" />
+                    </Row>
+                    <Row title={translate('settings.leadReplyCharacterLimit')} desc={translate('settings.suggestMovingDetailsToADocument')}>
+                      <NumberField value={drafts.chiefReplyMaxChars} onChange={v => setDraft('chiefReplyMaxChars', v)} min={400} max={4000} unit={translate('chat.chars')} label={translate('settings.leadReplyCharacterLimit')} testId="input-chief-reply-max-chars" />
+                    </Row>
+                    <Row title={translate('settings.defaultTestTimeout')} desc={translate('settings.timeLimitPerTestRunProjects')}>
+                      <NumberField value={drafts.testGateTimeoutSec} onChange={v => setDraft('testGateTimeoutSec', v)} min={30} max={3600} unit={translate('settings.sec')} label={translate('settings.defaultTestTimeout')} testId="input-test-gate-timeout-sec" />
+                    </Row>
+                    <div className="ic-set-subhead">{translate('settings.advThresholdsSubGuards')}</div>
+                    <Row title={translate('settings.memoryInjection')} desc={translate('settings.includeApprovedProjectMemoriesForThe')}>
+                      <Switch
+                        checked={settings.memoryEnabled !== false}
+                        disabled={savingKey === 'memoryEnabled'}
+                        onChange={v => saveNow({ memoryEnabled: v }, v ? translate('settings.memoryInjectionEnabled') : translate('settings.memoryInjectionDisabled'))}
+                        label={translate('settings.memoryInjection')}
+                        testId="switch-memory-enabled"
+                      />
+                    </Row>
+                    <Row title={translate('settings.confirmUnreviewedMerges')} desc={translate('settings.codeWithoutIndependentApprovalCannotMerge')}>
+                      <Switch
+                        checked={settings.confirmUnreviewedMerge !== false}
+                        disabled={savingKey === 'confirmUnreviewedMerge'}
+                        onChange={v => saveNow({ confirmUnreviewedMerge: v }, v ? translate('settings.unreviewedMergesRequireConfirmation') : translate('settings.unreviewedMergeConfirmationDisabled'))}
+                        label={translate('settings.confirmUnreviewedMerges')}
+                        testId="switch-confirm-unreviewed-merge"
+                      />
+                    </Row>
+                    <Row title={translate('settings.stallRecovery')} desc={translate('settings.warnAfterInactivityThenStopAnd')}>
+                      <Switch
+                        checked={settings.buildStallWatchdog !== false}
+                        disabled={savingKey === 'buildStallWatchdog'}
+                        onChange={v => saveNow({ buildStallWatchdog: v }, v ? translate('settings.stallRecoveryEnabled') : translate('settings.stallRecoveryDisabled'))}
+                        label={translate('settings.enableStallRecovery')}
+                        testId="switch-build-stall-watchdog"
+                      />
+                    </Row>
+                    {settings.buildStallWatchdog !== false && (
+                      <>
+                        <div className="ic-set-subhead">{translate('settings.advThresholdsSubStall')}</div>
+                        <Row title={translate('settings.stallWarningThreshold')}>
+                          <NumberField value={drafts.buildStallWarnMin} onChange={v => setDraft('buildStallWarnMin', v)} min={1} max={240} unit={translate('settings.min')} label={translate('settings.warningThreshold')} testId="input-stall-warn-min" />
+                        </Row>
+                        <Row title={translate('settings.autoRestartThreshold')} hint={translate('settings.mustExceedTheWarningThreshold')}>
+                          <NumberField value={drafts.buildStallHealMin} onChange={v => setDraft('buildStallHealMin', v)} min={5} max={720} unit={translate('settings.min')} label={translate('settings.recoveryThreshold')} testId="input-stall-heal-min" />
+                        </Row>
+                        <Row title={translate('settings.recoveryCooldownInterval')}>
+                          <NumberField value={drafts.buildStallCooldownMin} onChange={v => setDraft('buildStallCooldownMin', v)} min={1} max={60} unit={translate('settings.min')} label={translate('settings.recoveryCooldown')} testId="input-stall-cooldown-min" />
+                        </Row>
+                      </>
+                    )}
+                  </div>
+                </CollapsibleGroup>
+
+                <CollapsibleGroup
+                  title={translate('settings.engineCapabilities')}
+                  summary={translate('settings.registered', { count: harnesses.length })}
+                  open={matrixOpen}
+                  onToggle={setMatrixOpen}
+                  testId="row-harness-matrix"
+                >
+                  <div className="ic-set-pad-block">
+                    <HarnessMatrix harnesses={harnesses} onStateUpdated={onStateUpdated} notify={notify} />
+                  </div>
+                </CollapsibleGroup>
               </div>
-            </CollapsibleGroup>
+            </section>
 
-            <CollapsibleGroup
-              title={translate('settings.storageLoad')}
-              summary={translate('settings.databaseAttachmentsLogs')}
-              defaultOpen={false}
-            >
-              <StorageSection notify={notify} />
-            </CollapsibleGroup>
-
-            <CollapsibleGroup
-              title={translate('settings.environmentChecksWakeLog')}
-              defaultOpen
-            >
-              <div className="ic-set-pad-block">
-                <DiagnosticsView embedded notify={notify} />
+            <section id="adv-storage" className="ic-adv-group" data-testid="adv-section-storage">
+              <div className="ic-adv-group-eyebrow">{translate('settings.advStorageEyebrow')}</div>
+              <div className="ic-adv-disclosures">
+                <CollapsibleGroup
+                  title={translate('settings.storageLoad')}
+                  summary={translate('settings.databaseAttachmentsLogs')}
+                  open={storageOpen}
+                  onToggle={setStorageOpen}
+                  testId="settings-storage-group"
+                >
+                  <StorageSection notify={notify} />
+                </CollapsibleGroup>
               </div>
-            </CollapsibleGroup>
-          </>
+            </section>
+
+            <section id="adv-diagnostics" className="ic-adv-group" data-testid="adv-section-diagnostics" aria-label={translate('settings.environmentChecksWakeLog')}>
+              <div className="ic-adv-group-eyebrow">{translate('settings.advDiagnosticsEyebrow')}</div>
+              <DiagnosticsView embedded notify={notify} />
+            </section>
+          </div>
         )}
         </div>
 

@@ -186,9 +186,9 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
   })
   const http = createStandaloneServer({ core: engine, runtime, log: quiet })
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 39)
-    assert.equal(NATIVE_MCP_TOOL_NAMES.at(-1), 'save_document')
-    assert.equal(engine.tools.size, 39)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 41)
+    assert.ok(NATIVE_MCP_TOOL_NAMES.includes('save_document'))
+    assert.equal(engine.tools.size, 41)
     assert.equal(MAX_DOCUMENT_CONTENT_CHARS, 200_000, 'document cap is still 200000')
 
     const { project } = await engine.dispatchRpc('add-project', { name: 'k73-proj' })
@@ -203,7 +203,7 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })).json()
-    assert.equal(list.result.tools.length, 39)
+    assert.equal(list.result.tools.length, 41)
     const schema = list.result.tools.find(t => t.name === 'save_document').inputSchema
     assert.deepEqual(schema.required, ['title', 'content'])
     for (const k of ['title', 'content', 'document_id', 'project_id', 'topic_id', 'todo_id', 'tags']) assert.ok(schema.properties[k], k)

@@ -61,6 +61,16 @@ export function memoryConflicts(rows) {
   return [...conflicts.values()]
 }
 
+export const VALID_MEMORY_SCOPES = Object.freeze(['global', 'project', 'agent'])
+export const STALE_MEMORY_DAYS = 90
+export const STALE_MEMORY_AGE_MS = STALE_MEMORY_DAYS * 86400000
+
+const VALID_SCOPE_SET = new Set(VALID_MEMORY_SCOPES)
+
+export function isValidMemoryScope(scope) {
+  return typeof scope === 'string' && VALID_SCOPE_SET.has(scope)
+}
+
 export function duplicateGroups(rows) {
   const groups = new Map()
   for (const m of rows) {
@@ -73,7 +83,43 @@ export function duplicateGroups(rows) {
   return [...groups.values()].filter(ids => ids.length > 1).map(ids => ({ sourceIds: ids, keepId: ids[0] }))
 }
 
-export function staleCandidates(rows, now = Date.now()) {
-  return rows.filter(m => m.updatedAt < now - 90 * 86400000 && !isProtectedMemoryForTidy(m))
-    .sort((a, b) => a.updatedAt - b.updatedAt).slice(0, 5).map(m => m.id)
+export function staleCandidates(rows, now = Date.now(), { limit = 5 } = {}) {
+  const cutoff = now - STALE_MEMORY_AGE_MS
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter(m => m && !m.archivedAt && m.status === 'approved' && Number(m.updatedAt || 0) > 0 && Number(m.updatedAt) < cutoff && !isProtectedMemoryForTidy(m))
+    .sort((a, b) => a.updatedAt - b.updatedAt)
+    .map(m => m.id)
+  return Number.isFinite(limit) && limit >= 0 ? list.slice(0, limit) : list
+}
+
+// #142: lightweight read-only counts for daily maintenance (no bodies, titles, or IDs).
+export function summarizeMemoryGovernance(rows, { now = Date.now() } = {}) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : []
+  let approved = 0
+  let pending = 0
+  let archived = 0
+  let invalidScopes = 0
+  for (const m of list) {
+    if (Number(m.archivedAt || 0) > 0) {
+      archived += 1
+      continue
+    }
+    if (m.status === 'approved') approved += 1
+    else if (m.status === 'pending') pending += 1
+    if (m.status !== 'rejected' && !isValidMemoryScope(m.scope)) invalidScopes += 1
+  }
+  const groups = duplicateGroups(list)
+  const duplicateEntries = groups.reduce((n, g) => n + g.sourceIds.length, 0)
+  const staleIds = staleCandidates(list, now, { limit: Infinity })
+  return {
+    total: list.length,
+    approved,
+    pending,
+    archived,
+    duplicateGroups: groups.length,
+    duplicateEntries,
+    staleCandidates: staleIds.length,
+    invalidScopes,
+    staleDays: STALE_MEMORY_DAYS,
+  }
 }

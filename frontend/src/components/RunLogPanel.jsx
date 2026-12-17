@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { AlertTriangle, Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
 import { OrbitThinkingIcon } from './Icons.jsx'
 import { copyText, formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
+import { LoadingOrbitalIllustration, NoLogsIllustration } from './BrandIllustrations.jsx'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
 import {
@@ -137,7 +138,7 @@ function ToolRow({ row, threshold, now, live }) {
       </span>
       <div className="ic-runlog-main">
         <div className="ic-runlog-tool-line">
-          <span className="ic-runlog-tool-name ic-mono">{row.name}</span>
+          <span className="ic-runlog-tool-name ic-mono" title={row.name}>{row.name}</span>
           {row.args && <span className="ic-runlog-tool-args ic-mono" title={row.args}>{row.args}</span>}
         </div>
         {row.out && <div className="ic-runlog-tool-out ic-mono" title={row.out}>{row.out}</div>}
@@ -306,9 +307,15 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
         </button>
       </div>
       {transcriptLoading && !transcript ? (
-        <div className="ic-runlog-empty">{translate('run.loadingCompleteSessionHistory')}</div>
+        <div className="ic-runlog-empty">
+          <LoadingOrbitalIllustration size={46} />
+          <span>{translate('run.loadingCompleteSessionHistory')}</span>
+        </div>
       ) : !activeTranscriptMessages.length && !activeTranscriptLive?.text && !activeTranscriptLive?.reasoning ? (
-        <div className="ic-runlog-empty">{translate('run.noMessagesSavedYetRefreshLater')}</div>
+        <div className="ic-runlog-empty">
+          <NoLogsIllustration size={56} />
+          <span>{translate('run.noMessagesSavedYetRefreshLater')}</span>
+        </div>
       ) : (
         <div className="ic-runlog-transcript-list">
           {activeTranscriptMessages.map((m, idx) => (
@@ -340,9 +347,12 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
           )}
         </div>
         <div className="ic-runlog-empty" data-testid="runlog-empty">
-          {running
-            ? translate('run.waitingForTheFirstEventResponses')
-            : translate('run.thisCardPredatesSessionRecords55')}
+          {running ? <LoadingOrbitalIllustration size={48} /> : <NoLogsIllustration size={60} />}
+          <span>
+            {running
+              ? translate('run.waitingForTheFirstEventResponses')
+              : translate('run.thisCardPredatesSessionRecords55')}
+          </span>
         </div>
         {rows.length > 0 && (
           <div className="ic-runlog-list">
@@ -361,8 +371,8 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
         {displayModelLabel && <span className="ic-badge neutral ic-mono" data-testid="runlog-active-model">{displayModelLabel}</span>}
         <span>{running ? translate('run.elapsed') : translate('run.duration')} <strong className="ic-mono">{formatElapsed(latest.elapsedMs)}</strong></span>
         <span aria-hidden="true">·</span>
-        <span>
-          {translate('run.waitingFor')}<strong className="ic-mono" data-testid="runlog-waiting">{running && latest.waiting ? latest.waiting.name : '—'}</strong>
+        <span className="ic-runlog-waiting">
+          {translate('run.waitingFor')}<strong className="ic-mono" data-testid="runlog-waiting" title={running && latest.waiting ? latest.waiting.name : undefined}>{running && latest.waiting ? latest.waiting.name : '—'}</strong>
         </span>
         <span aria-hidden="true">·</span>
         <span>{translate('run.toolCalls')} <strong className="ic-mono" data-testid="runlog-toolcount">{translate('run.callCount', { count: latest.toolCalls })}</strong></span>

@@ -100,25 +100,34 @@ async function openTargetPage(debugPort, targetId) {
   return { send, evaluate, close: () => { try { ws.close() } catch {} } }
 }
 
-test('#149 ProgressRing: proportional four-lane segments, empty state, single-lane solid fill, and paginated done counts', () => {
+test('#149 ProgressRing: proportional unfinished-lane segments, empty/all-done states, single-lane solid fill, and paginated done counts', () => {
   const empty = computeProgressRingSegments({ counts: { todo: 0, active: 0, review: 0, done: 0, total: 0 } })
   assert.equal(empty.total, 0)
+  assert.equal(empty.state, 'empty')
   assert.ok(empty.segments.every(s => s.count === 0 && s.length === 0))
 
   const allDone = computeProgressRingSegments({ counts: { todo: 0, active: 0, review: 0, done: 5, total: 5 } })
-  const doneSeg = allDone.segments.find(s => s.id === 'done')
-  assert.equal(doneSeg.pct, 100)
-  assert.equal(doneSeg.length, 100, 'single non-zero lane fills full 100% without optical gap')
+  assert.equal(allDone.total, 0, '#171 excludes done from ring denominator')
+  assert.equal(allDone.done, 5)
+  assert.equal(allDone.state, 'all-done')
+  assert.equal(allDone.segments.some(s => s.id === 'done'), false)
+  assert.ok(allDone.segments.every(s => s.count === 0 && s.length === 0))
+
+  const singleActive = computeProgressRingSegments({ counts: { todo: 0, active: 3, review: 0, done: 20, total: 23 } })
+  const activeSeg = singleActive.segments.find(s => s.id === 'active')
+  assert.equal(activeSeg.pct, 100)
+  assert.equal(activeSeg.length, 100, 'single non-zero unfinished lane fills full 100% without optical gap')
 
   const mixed = computeProgressRingSegments({ counts: { todo: 2, active: 1, review: 1, done: 6, total: 10 } })
+  assert.equal(mixed.total, 4)
+  assert.equal(mixed.done, 6)
   assert.deepEqual(
     mixed.segments.map(s => [s.id, s.count, s.pct]),
-    [['done', 6, 60], ['active', 1, 10], ['review', 1, 10], ['todo', 2, 20]],
+    [['active', 1, 25], ['review', 1, 25], ['todo', 2, 50]],
   )
   assert.equal(mixed.segments[0].start, 0)
-  assert.equal(mixed.segments[1].start, 60)
-  assert.equal(mixed.segments[2].start, 70)
-  assert.equal(mixed.segments[3].start, 80)
+  assert.equal(mixed.segments[1].start, 25)
+  assert.equal(mixed.segments[2].start, 50)
   assert.ok(mixed.segments.every(s => s.length > 0 && s.length < s.rawPct), 'multi-lane ring inserts subtle optical gaps')
 
   const todos = [
@@ -633,7 +642,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate('new Promise(r => setTimeout(r, 40))')
     assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=welcome-transition]'))"), false)
 
-    // 2. ProgressRing four-lane segments + BoardSummary color sync + closing presence
+    // 2. ProgressRing unfinished-lane segments (#171 excludes done) + BoardSummary color sync + closing presence
     const tabPt = await centerOf('[data-testid=board-tab]')
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tabPt.x, y: tabPt.y })
     await wait("Boolean(document.querySelector('[data-testid=board-summary]'))")
@@ -649,8 +658,9 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       ]))
       return { ariaLabel: ring.getAttribute('aria-label'), segs, dots }
     })()`)
-    assert.ok(ringSync.ariaLabel.includes('待开始') && ringSync.ariaLabel.includes('执行中') && ringSync.ariaLabel.includes('已完成'))
-    for (const lane of ['todo', 'active', 'review', 'done']) {
+    assert.ok(ringSync.ariaLabel.includes('待开始') && ringSync.ariaLabel.includes('执行中') && ringSync.ariaLabel.includes('待处理'))
+    assert.equal(ringSync.segs.done, undefined, '#171 excludes done segment from ProgressRing')
+    for (const lane of ['todo', 'active', 'review']) {
       assert.ok(ringSync.segs[lane].count > 0, `seed has non-zero ${lane}`)
       assert.equal(ringSync.segs[lane].stroke, ringSync.dots[lane])
     }

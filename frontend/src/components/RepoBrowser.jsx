@@ -2,7 +2,7 @@ import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, Copy, Eye, FileCode2, Folder, GitBranch, GitCommitHorizontal, RefreshCw } from 'lucide-react'
 import { copyText, formatShanghaiTime, rpc } from '../lib/api.js'
-import { NoProjectsIllustration } from './BrandIllustrations.jsx'
+import { NoDiffIllustration, NoDocumentsIllustration, NoProjectsIllustration } from './BrandIllustrations.jsx'
 import RichContent, { MediaImage } from './RichContent.jsx'
 import { fileDirname } from '../../../src/shared/local-file-kinds.mjs'
 
@@ -184,7 +184,10 @@ export default function RepoBrowser({ project, notify }) {
           </div>
           <div className="ic-repo-viewer">
             {!selectedFile ? (
-              <div className="ic-empty">{translate('repo.chooseATrackedFileToView')}</div>
+              <div className="ic-empty">
+                <NoDocumentsIllustration size={56} />
+                <div>{translate('repo.chooseATrackedFileToView')}</div>
+              </div>
             ) : (
               <>
                 <div className="ic-between">
@@ -227,7 +230,10 @@ export default function RepoBrowser({ project, notify }) {
                     notify={notify}
                   />
                 ) : selectedFile.isBinary ? (
-                  <div className="ic-empty">{translate('repo.binaryFileTextPreviewUnavailable')}</div>
+                  <div className="ic-empty">
+                    <NoDocumentsIllustration size={56} />
+                    <div>{translate('repo.binaryFileTextPreviewUnavailable')}</div>
+                  </div>
                 ) : (REPO_MD_RE.test(selectedFile.path || '') && renderMarkdown) ? (
                   <RichContent content={selectedFile.content} projectId={project.id} repoBaseDir={fileDirname(selectedFile.path || '')} notify={notify} />
                 ) : (
@@ -262,15 +268,18 @@ export default function RepoBrowser({ project, notify }) {
           </div>
           <div className="ic-repo-viewer">
             {!commitDiff ? (
-              <div className="ic-empty">{translate('repo.selectACommitToViewChanges')}</div>
+              <div className="ic-empty">
+                <NoDiffIllustration size={56} />
+                <div>{translate('repo.selectACommitToViewChanges')}</div>
+              </div>
             ) : (
               <>
                 <pre className="ic-code-pre" style={{ maxHeight: '160px' }}>{commitDiff.summary}</pre>
                 {(commitDiff.diffs || []).map((f, idx) => (
                   <div key={`${f.path}-${idx}`} className="ic-diff-file">
                     <div className="ic-diff-file-head">
-                      <span>{f.path}</span>
-                      <span className="ic-row" style={{ gap: '6px' }}>
+                      <span className="ic-diff-file-path" title={f.path}>{f.path}</span>
+                      <span className="ic-diff-file-stats">
                         <span style={{ color: 'var(--ic-success)' }}>+{f.additions}</span>
                         <span style={{ color: 'var(--ic-danger)' }}>-{f.deletions}</span>
                         {f.hunk && (

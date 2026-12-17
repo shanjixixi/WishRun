@@ -1,7 +1,8 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, ChevronRight } from 'lucide-react'
+import { ChevronRight } from 'lucide-react'
 import { OrbitBoardIcon, OrbitInboxIcon, OrbitTopicIcon } from './Icons.jsx'
+import { AllClearIllustration } from './BrandIllustrations.jsx'
 import { collectPendingApprovals } from '../lib/approvals.js'
 import { usePresence } from '../lib/motion.js'
 
@@ -68,7 +69,7 @@ export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
           </div>
           {count === 0 ? (
             <div className="ic-inbox-empty">
-              <CheckCircle2 size={20} strokeWidth={1.6} aria-hidden="true" />
+              <AllClearIllustration size={52} />
               <span>{translate('approvalInbox.nothingNeedsYourApproval')}</span>
             </div>
           ) : (

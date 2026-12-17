@@ -23,7 +23,8 @@ import { usePresence } from '../lib/motion.js'
 import { PHASE_META, rpc } from '../lib/api.js'
 import { buildPaletteCommands, filterPaletteCommands, groupPaletteCommands } from '../lib/command-palette.js'
 import { imeGuardProps } from '../lib/ime.js'
-import { LoadingSproutIllustration } from './BrandIllustrations.jsx'
+import { LoadingSproutIllustration, NoSearchIllustration } from './BrandIllustrations.jsx'
+import ProjectAvatar from './ProjectAvatar.jsx'
 
 const QUICK_NAV = [
   { id: 'workbench', view: 'workbench', get label() { return translate('commands.goToWorkbenchChatBoard') }, keywords: 'home chat board' },
@@ -38,7 +39,7 @@ const QUICK_NAV = [
   { id: 'settings-diagnostics', view: 'settings', opts: { tab: 'diagnostics' }, get label() { return translate('commands.settingsAdvancedDiagnostics') }, keywords: 'runtime storage logs' },
 ]
 
-function actionIcon(item, resolvedTheme) {
+function actionIcon(item, resolvedTheme, projectsById) {
   switch (item.kind) {
     case 'new-topic': return <MessageSquarePlus size={14} />
     case 'new-todo': return <OrbitPlusIcon size={14} />
@@ -46,7 +47,10 @@ function actionIcon(item, resolvedTheme) {
     case 'toggle-theme': return resolvedTheme === 'dark' ? <LampSunIcon size={14} /> : <LampMoonIcon size={14} />
     case 'refresh-harnesses': return <RefreshCw size={14} />
     case 'select-topic': return <OrbitTopicIcon size={14} />
-    case 'select-project': return <FolderGit2 size={14} />
+    case 'select-project': {
+      const p = projectsById?.get(item.projectId)
+      return p ? <ProjectAvatar project={p} size={16} /> : <FolderGit2 size={14} />
+    }
     case 'select-model': return <Cpu size={14} />
     case 'set-palette': return <OrbitPaletteIcon size={14} />
     default: return null
@@ -121,6 +125,8 @@ export default function CommandPalette({
       clearTimeout(timer)
     }
   }, [open, query, projectId])
+
+  const projectsById = useMemo(() => new Map(projects.map(p => [p.id, p])), [projects])
 
   const commandGroups = useMemo(() => {
     const all = buildPaletteCommands({
@@ -270,7 +276,7 @@ export default function CommandPalette({
                     onClick={() => runAction(item)}
                   >
                     <span className="ic-nav-item-left">
-                      {actionIcon(item, resolvedTheme)}
+                      {actionIcon(item, resolvedTheme, projectsById)}
                       <span className="ic-nav-item-label">{item.label}</span>
                     </span>
                     <span className="ic-cmd-item-right">
@@ -291,7 +297,10 @@ export default function CommandPalette({
           )}
 
           {query.trim() && !loading && !hasCommands && remoteHits === 0 && (
-            <div className="ic-empty">{translate('commands.noResultsFor')}{query.trim()}{translate('search.noMatchesEnd')}</div>
+            <div className="ic-empty">
+              <NoSearchIllustration size={54} />
+              <div>{translate('commands.noResultsFor')}{query.trim()}{translate('search.noMatchesEnd')}</div>
+            </div>
           )}
 
           {query.trim() && results && (

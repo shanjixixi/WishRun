@@ -1,14 +1,17 @@
 import { doctorText, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   Database,
+  MessageSquareText,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -16,20 +19,72 @@ import {
 import { formatShanghaiTime, rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { DEFAULT_PAGE_SIZE, flattenTeamSkills, normalizePageSize, paginate, splitDoctorChecks } from '../lib/kb-governance.js'
+import {
+  defaultDiagnosticsDetailOpen,
+  hasAnyDiagnosticsDetailOpen,
+  summarizeDiagnosticsDetails,
+  toggleAllDiagnosticsDetails,
+} from '../lib/diagnostics-view.js'
 import KbPager from './KbPager.jsx'
 
+function DiagDisclosure({
+  icon: Icon,
+  title,
+  summary,
+  badge,
+  open,
+  onToggle,
+  testId,
+  toggleTestId,
+  children,
+}) {
+  const panelId = useId()
+  return (
+    <section className={`ic-diag-disclosure${open ? ' is-open' : ''}`} data-testid={testId}>
+      <button
+        type="button"
+        className="ic-diag-disclosure-head"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={onToggle}
+        data-testid={toggleTestId}
+      >
+        <span className="ic-diag-disclosure-left">
+          <ChevronRight size={15} className="ic-diag-disclosure-chevron" aria-hidden="true" />
+          {Icon && <Icon size={15} className="ic-diag-icon" aria-hidden="true" />}
+          <span className="ic-diag-disclosure-title">{title}</span>
+        </span>
+        <span className="ic-diag-disclosure-right">
+          {badge}
+          {summary && <span className="ic-diag-disclosure-summary">{summary}</span>}
+        </span>
+      </button>
+      {open && (
+        <div id={panelId} className="ic-diag-disclosure-body">
+          {children}
+        </div>
+      )}
+    </section>
+  )
+}
+
 // #78: the quota half (providers, refresh, pause gate, token usage) moved to QuotaView.jsx (primary nav 额度与用量).
-// This view keeps the runtime diagnostics only and is embedded in Settings → 运行环境.
+// This view keeps the runtime diagnostics only and is embedded in Settings -> Advanced & Diagnostics.
 export default function DiagnosticsView({ notify, embedded = false }) {
   const [diag, setDiag] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [detailOpen, setDetailOpen] = useState(defaultDiagnosticsDetailOpen)
 
   const loadAll = useCallback(async () => {
     setLoading(true)
+    setLoadError('')
     try {
       setDiag(await rpc('get-diagnostics', {}))
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      const msg = String(err?.message || err)
+      setLoadError(msg)
+      notify?.(msg, 'error')
     } finally {
       setLoading(false)
     }
@@ -50,13 +105,53 @@ export default function DiagnosticsView({ notify, embedded = false }) {
   const skillLedger = useMemo(() => flattenTeamSkills(diag?.teamSkills, skillQuery), [localeTag(), diag?.teamSkills, skillQuery])
   const skillPaged = paginate(skillLedger.rows, skillPage, skillPageSize)
   useEffect(() => { setSkillPage(1) }, [skillQuery])
+  const maint = diag?.load?.maintenance || null
+  const memGov = maint?.memoryGovernance || null
+  const memGovHasIssues = Boolean(
+    memGov && !memGov.error && (
+      Number(memGov.duplicateGroups || 0) > 0
+      || Number(memGov.staleCandidates || 0) > 0
+      || Number(memGov.invalidScopes || 0) > 0
+    ),
+  )
+
+  const detailSummary = useMemo(() => summarizeDiagnosticsDetails(diag, skillLedger), [diag, skillLedger])
+  const anyDetailOpen = hasAnyDiagnosticsDetailOpen(detailOpen)
+  const toggleDetail = key => setDetailOpen(prev => ({ ...prev, [key]: !prev[key] }))
+  const toggleAllDetails = () => setDetailOpen(toggleAllDiagnosticsDetails(!anyDetailOpen))
+
+  const runtimeSummaryText = detailSummary.ready
+    ? translate('diagnostics.runtimeSummary', {
+        tables: detailSummary.tables,
+        harnesses: detailSummary.harnesses,
+        topics: detailSummary.activeTopics,
+      })
+    : '—'
+  const skillsSummaryText = detailSummary.ready
+    ? (detailSummary.skillErrors > 0
+        ? translate('diagnostics.skillsSummaryWithErrors', { count: detailSummary.skillsTotal, errors: detailSummary.skillErrors })
+        : translate('diagnostics.skillsSummary', { count: detailSummary.skillsTotal }))
+    : '—'
+  const wakesSummaryText = !detailSummary.ready
+    ? '—'
+    : detailSummary.wakesCount > 0
+      ? translate('diagnostics.wakesSummary', { count: detailSummary.wakesCount })
+      : translate('diagnostics.wakesEmptySummary')
+  const repliesSummaryText = !detailSummary.ready
+    ? '—'
+    : detailSummary.repliesSampled > 0
+      ? translate('diagnostics.last', { count: detailSummary.repliesSampled })
+      : translate('diagnostics.repliesEmptySummary')
 
   const body = (
-    <div className={embedded ? 'ic-embedded-diag' : 'ic-page-inner'} data-testid="diagnostics-view">
-      <div className="ic-between">
-        <div>
+    <div className={embedded ? 'ic-embedded-diag' : 'ic-page-inner ic-diag-standalone'} data-testid="diagnostics-view">
+      <div className="ic-diag-head">
+        <div className="ic-diag-head-titles">
           {embedded ? (
-            <h2 className="ic-section-title">{translate('diagnostics.systemDiagnostics')}</h2>
+            <>
+              <h2 className="ic-set-section-title">{translate('diagnostics.systemDiagnostics')}</h2>
+              <p className="ic-set-section-desc">{translate('diagnostics.engineChecksDoctorSqliteMcpSkills')}</p>
+            </>
           ) : (
             <>
               <div className="ic-eyebrow">RUNTIME TELEMETRY</div>
@@ -67,80 +162,65 @@ export default function DiagnosticsView({ notify, embedded = false }) {
             </>
           )}
         </div>
-        <div className="ic-row">
-          <button type="button" className="ic-btn" onClick={loadAll} disabled={loading}>
-            <RefreshCw size={14} />
-            {translate('diagnostics.refreshDiagnostics')}
+        <div className="ic-diag-head-actions">
+          <button
+            type="button"
+            className="ic-btn sm"
+            onClick={loadAll}
+            disabled={loading}
+            aria-busy={loading}
+            data-testid="diag-refresh-btn"
+          >
+            <RefreshCw size={13} className={loading ? 'ic-spin' : ''} aria-hidden="true" />
+            <span>{translate('diagnostics.refreshDiagnostics')}</span>
           </button>
         </div>
       </div>
 
-        {/* Overview KPI Grid */}
-        <div className="ic-grid-3">
-          <div className={embedded ? 'ic-stat-box' : 'ic-stat-box highlight'}>
-            <span className="ic-stat-label">{translate('diagnostics.workbenchVersion')}</span>
-            <span className="ic-stat-value ic-mono">v{diag?.version || '—'}</span>
-            <span className="ic-hint">{diag?.brand || 'WishRun'}</span>
-          </div>
-          <div className="ic-stat-box">
-            <span className="ic-stat-label">{translate('diagnostics.nativeMcpTools')}</span>
-            <span className="ic-stat-value">{diag?.mcpToolsCount ?? 0}</span>
-            <span className="ic-hint">{translate('diagnostics.service')}{diag?.mcpServerName || 'infinite-code'}</span>
-          </div>
-          <div className="ic-stat-box">
-            <span className="ic-stat-label">{translate('diagnostics.registeredHarnesses')}</span>
-            <span className="ic-stat-value">{diag?.harnesses?.length ?? 0}</span>
-            <span className="ic-hint">{translate('diagnostics.activeBuilds')} {diag?.activeBuilds ?? 0} {translate('diagnostics.reviews')} {diag?.activeReviews ?? 0}</span>
-          </div>
+      {loading && !diag && (
+        <div className="ic-diag-state-banner" role="status" data-testid="diag-loading">
+          <RefreshCw size={14} className="ic-spin" aria-hidden="true" />
+          <span>{translate('diagnostics.loadingStatus')}</span>
         </div>
+      )}
 
-        {/* Storage & Harnesses Card */}
-        <div className="ic-grid-2">
-          <div className="ic-card">
-            <div className="ic-card-title">
-              <Database size={16} style={{ color: 'var(--ic-accent)' }} />
-              {translate('diagnostics.runtimeStorage')}
-            </div>
-            <div className="ic-field">
-              <span className="ic-label">{translate('diagnostics.sqliteDatabasePath')}</span>
-              <code className="ic-code-pre" style={{ padding: '7px 10px', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{diag?.dbPath || '—'}</code>
-            </div>
-            <div className="ic-row">
-              <span className="ic-badge">{translate('diagnostics.tables')}{diag?.tables?.length || 0} {translate('diagnostics.total')}</span>
-              <span className="ic-badge">{translate('diagnostics.activeTopics')}{diag?.activeTopicRuns ?? 0}</span>
-              {diag?.bridgePort && <span className="ic-badge ic-mono">MCP Bridge :{diag.bridgePort}</span>}
-            </div>
-          </div>
-
-          <div className="ic-card">
-            <div className="ic-card-title">
-              <Cpu size={16} style={{ color: 'var(--ic-accent)' }} />
-              {translate('diagnostics.connectedAcpEnginesHarnesses')}
-            </div>
-            {!diag?.harnesses?.length ? (
-              <div className="ic-hint">{translate('diagnostics.noExternalHarnessesRegisteredMountHarnesses')}</div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {diag.harnesses.map(h => (
-                  <div key={h.id} className="ic-queue-item">
-                    <span className="ic-row">
-                      <strong className="ic-mono">{h.id}</strong>
-                      <span className="ic-hint">{h.name}</span>
-                    </span>
-                    <span className="ic-badge ic-mono">engine: {h.engine}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+      {loadError && (
+        <div className="ic-diag-state-banner is-error" role="alert" data-testid="diag-error">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span className="ic-diag-state-text">{translate('diagnostics.loadFailed', { error: loadError })}</span>
+          <button type="button" className="ic-btn sm ghost" onClick={loadAll} disabled={loading}>
+            {translate('diagnostics.retryLoad')}
+          </button>
         </div>
+      )}
 
+      {/* Overview KPI Grid (compact across desktop & mobile) */}
+      <div className="ic-diag-kpi-grid" data-testid="diag-kpi-grid">
+        <div className={embedded ? 'ic-stat-box ic-diag-kpi' : 'ic-stat-box ic-diag-kpi highlight'}>
+          <span className="ic-stat-label">{translate('diagnostics.workbenchVersion')}</span>
+          <span className="ic-stat-value ic-mono">v{diag?.version || '—'}</span>
+          <span className="ic-hint">{diag?.brand || 'WishRun'}</span>
+        </div>
+        <div className="ic-stat-box ic-diag-kpi">
+          <span className="ic-stat-label">{translate('diagnostics.nativeMcpTools')}</span>
+          <span className="ic-stat-value">{diag ? (diag.mcpToolsCount ?? 0) : '—'}</span>
+          <span className="ic-hint">{translate('diagnostics.service')}{diag?.mcpServerName || 'infinite-code'}</span>
+        </div>
+        <div className="ic-stat-box ic-diag-kpi ic-diag-kpi-wide">
+          <span className="ic-stat-label">{translate('diagnostics.registeredHarnesses')}</span>
+          <span className="ic-stat-value">{diag ? (diag.harnesses?.length ?? 0) : '—'}</span>
+          <span className="ic-hint">{translate('diagnostics.activeBuilds')} {diag ? (diag.activeBuilds ?? 0) : '—'} {translate('diagnostics.reviews')} {diag ? (diag.activeReviews ?? 0) : '—'}</span>
+        </div>
+      </div>
+
+      {/* Primary health signals: always visible above the fold without digging through logs */}
+      <div className="ic-diag-health-stack" data-testid="diag-health-stack">
         {/* Doctor checks */}
-        <div className="ic-card">
+        <div className="ic-diag-panel" data-testid="diag-doctor-card">
           <div className="ic-card-head">
-            <div className="ic-card-title">
-              <Activity size={16} style={{ color: 'var(--ic-accent)' }} />
-              {translate('diagnostics.environmentCheckDoctor')}
+            <div className="ic-diag-panel-title">
+              <Activity size={15} className="ic-diag-icon" aria-hidden="true" />
+              <span>{translate('diagnostics.environmentCheckDoctor')}</span>
             </div>
             {diag?.doctor && (
               <span className={`ic-badge ${diag.doctor.ok ? 'success' : 'warn'}`}>
@@ -149,11 +229,11 @@ export default function DiagnosticsView({ notify, embedded = false }) {
             )}
           </div>
           {doctorChecks.length === 0 ? (
-            <div className="ic-hint">
+            <div className="ic-inline-empty">
               {translate('diagnostics.theDoctorProbeIsUnavailableOr')} <code className="ic-mono">npm run doctor</code> {translate('diagnostics.inATerminalForFullDiagnostics')}
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }} data-testid="doctor-checks">
+            <div className="ic-diag-stack-sm" data-testid="doctor-checks">
               <div className="ic-diag-doctor-summary" data-testid="doctor-summary">
                 <span className="ic-diag-doctor-count">{doctor.passCount}/{doctor.total} {translate('common.passed')}</span>
                 {!doctorOpen && doctor.passed.map(chk => (
@@ -174,15 +254,15 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                 </button>
               </div>
               {(doctorOpen ? doctorChecks : doctor.attention).map(chk => (
-                <div key={chk.id} className="ic-queue-item" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '4px', padding: '9px 12px' }}>
+                <div key={chk.id} className="ic-diag-check-item">
                   <div className="ic-between">
                     <span className="ic-row">
                       {chk.status === 'pass' ? (
-                        <CheckCircle2 size={15} style={{ color: 'var(--ic-success)' }} />
+                        <CheckCircle2 size={15} className="ic-diag-status-pass" aria-hidden="true" />
                       ) : chk.status === 'warn' ? (
-                        <AlertTriangle size={15} style={{ color: 'var(--ic-warn)' }} />
+                        <AlertTriangle size={15} className="ic-diag-status-warn" aria-hidden="true" />
                       ) : (
-                        <ShieldAlert size={15} style={{ color: 'var(--ic-danger)' }} />
+                        <ShieldAlert size={15} className="ic-diag-status-fail" aria-hidden="true" />
                       )}
                       <strong>{kernelText(chk.title) || chk.id}</strong>
                     </span>
@@ -191,45 +271,177 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                     </span>
                   </div>
                   {/* Long data-dir paths have no break points; let them wrap instead of widening the page on phones. */}
-                  <div style={{ fontSize: '12.5px', color: 'var(--ic-text-secondary)', overflowWrap: 'anywhere' }}>{doctorText(chk.summary)}</div>
-                  {chk.fix && <div className="ic-hint ic-mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{translate('diagnostics.suggestedFix')}{doctorText(chk.fix)}</div>}
+                  <div className="ic-diag-check-summary">{doctorText(chk.summary)}</div>
+                  {chk.fix && <div className="ic-hint ic-mono ic-diag-check-fix">{translate('diagnostics.suggestedFix')}{doctorText(chk.fix)}</div>}
                 </div>
               ))}
             </div>
           )}
         </div>
 
-        {/* Team Skills Ledger (.agents/skills) */}
-        <div className="ic-card">
+        {/* #142: Lightweight daily memory governance report (read-only counts from maintenance.daily) */}
+        <div className="ic-diag-panel" data-testid="memory-governance-stats">
           <div className="ic-card-head">
-            <div className="ic-card-title">
-              <Cpu size={16} style={{ color: 'var(--ic-accent)' }} />
-              {translate('diagnostics.teamSkillsAgentsSkills')}
+            <div className="ic-diag-panel-title">
+              <Database size={15} className="ic-diag-icon" aria-hidden="true" />
+              <span>{translate('diagnostics.memoryGovernanceDaily')}</span>
             </div>
-            <span className="ic-badge">
-              {translate('diagnostics.total2')} {skillLedger.total} {translate('diagnostics.skills')}
-            </span>
+            {memGov && (
+              <span
+                className={`ic-badge ${memGov.error || memGovHasIssues ? 'warn' : 'success'}`}
+                data-testid="memory-gov-status"
+              >
+                {memGov.error
+                  ? translate('diagnostics.memoryGovernanceError')
+                  : memGovHasIssues
+                    ? translate('diagnostics.memoryGovernanceAttention')
+                    : translate('diagnostics.memoryGovernanceHealthy')}
+              </span>
+            )}
           </div>
+          {!memGov ? (
+            <div className="ic-inline-empty">{translate('diagnostics.noMemoryGovernanceReportYet')}</div>
+          ) : memGov.error ? (
+            <div className="ic-hint">{translate('diagnostics.memoryGovernanceErrorDetail', { error: memGov.error })}</div>
+          ) : (
+            <div className="ic-diag-stack-sm">
+              <div className="ic-diag-badge-grid">
+                {Number(maint?.at || 0) > 0 && (
+                  <span className="ic-badge" data-testid="memory-gov-last-run">
+                    {translate('diagnostics.memoryGovernanceLastRun', { time: formatShanghaiTime(maint.at) })}
+                  </span>
+                )}
+                <span className="ic-badge" data-testid="memory-gov-totals">
+                  {translate('diagnostics.memoryGovernanceTotals', {
+                    approved: memGov.approved ?? 0,
+                    total: memGov.total ?? 0,
+                  })}
+                </span>
+                <span className={`ic-badge ${(memGov.duplicateGroups || 0) > 0 ? 'warn' : ''}`} data-testid="memory-gov-duplicates">
+                  {translate('diagnostics.memoryGovernanceDuplicates', {
+                    groups: memGov.duplicateGroups ?? 0,
+                    entries: memGov.duplicateEntries ?? 0,
+                  })}
+                </span>
+                <span className={`ic-badge ${(memGov.staleCandidates || 0) > 0 ? 'warn' : ''}`} data-testid="memory-gov-stale">
+                  {translate('diagnostics.memoryGovernanceStale', {
+                    count: memGov.staleCandidates ?? 0,
+                    days: memGov.staleDays ?? 90,
+                  })}
+                </span>
+                <span className={`ic-badge ${(memGov.invalidScopes || 0) > 0 ? 'warn' : ''}`} data-testid="memory-gov-invalid-scopes">
+                  {translate('diagnostics.memoryGovernanceInvalidScopes', {
+                    count: memGov.invalidScopes ?? 0,
+                  })}
+                </span>
+              </div>
+              <div className="ic-hint">{translate('diagnostics.memoryGovernanceReadOnlyHint')}</div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible runtime details & logs: collapsed by default with live count summaries */}
+      <div className="ic-diag-details" data-testid="diag-details-group">
+        <div className="ic-diag-details-head">
+          <h3 className="ic-diag-details-title">{translate('diagnostics.detailsHeading')}</h3>
+          <button
+            type="button"
+            className="ic-btn ghost sm"
+            onClick={toggleAllDetails}
+            data-testid="diag-toggle-all-details"
+          >
+            {anyDetailOpen ? translate('diagnostics.collapseAllDetails') : translate('diagnostics.expandAllDetails')}
+          </button>
+        </div>
+
+        {/* 1. Runtime storage & Connected ACP engines */}
+        <DiagDisclosure
+          icon={Database}
+          title={translate('diagnostics.runtimeAndEnginesTitle')}
+          summary={runtimeSummaryText}
+          open={detailOpen.runtime}
+          onToggle={() => toggleDetail('runtime')}
+          testId="diag-group-runtime"
+          toggleTestId="diag-toggle-runtime"
+        >
+          <div className="ic-diag-runtime-stack">
+            <div className="ic-diag-subblock">
+              <div className="ic-diag-subblock-title">
+                <Database size={14} className="ic-diag-icon" aria-hidden="true" />
+                <span>{translate('diagnostics.runtimeStorage')}</span>
+              </div>
+              <div className="ic-field">
+                <span className="ic-label">{translate('diagnostics.sqliteDatabasePath')}</span>
+                <code className="ic-code-pre ic-diag-db-path">{diag?.dbPath || '—'}</code>
+              </div>
+              <div className="ic-diag-badge-grid">
+                <span className="ic-badge">{translate('diagnostics.tables')}{diag?.tables?.length || 0} {translate('diagnostics.total')}</span>
+                <span className="ic-badge">{translate('diagnostics.activeTopics')}{diag?.activeTopicRuns ?? 0}</span>
+                {diag?.bridgePort && <span className="ic-badge ic-mono">MCP Bridge :{diag.bridgePort}</span>}
+              </div>
+            </div>
+
+            <div className="ic-diag-subblock">
+              <div className="ic-diag-subblock-title">
+                <Cpu size={14} className="ic-diag-icon" aria-hidden="true" />
+                <span>{translate('diagnostics.connectedAcpEnginesHarnesses')}</span>
+              </div>
+              {!diag?.harnesses?.length ? (
+                <div className="ic-inline-empty">{translate('diagnostics.noExternalHarnessesRegisteredMountHarnesses')}</div>
+              ) : (
+                <div className="ic-diag-harness-grid" data-testid="diag-harness-list">
+                  {diag.harnesses.map(h => (
+                    <div key={h.id} className="ic-diag-harness-item">
+                      <div className="ic-diag-harness-ident">
+                        <strong className="ic-mono">{h.id}</strong>
+                        <span className="ic-hint">{h.name}</span>
+                      </div>
+                      <span className="ic-badge ic-mono ic-diag-harness-engine">engine: {h.engine}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </DiagDisclosure>
+
+        {/* 2. Team Skills Ledger (.agents/skills) */}
+        <DiagDisclosure
+          icon={BookOpen}
+          title={translate('diagnostics.teamSkillsAgentsSkills')}
+          summary={skillsSummaryText}
+          badge={detailSummary.skillErrors > 0 ? <span className="ic-badge warn">{translate('diagnostics.readFailed')}</span> : null}
+          open={detailOpen.skills}
+          onToggle={() => toggleDetail('skills')}
+          testId="diag-group-skills"
+          toggleTestId="diag-toggle-skills"
+        >
           {!diag?.teamSkills?.length ? (
-            <div className="ic-hint">
+            <div className="ic-inline-empty">
               {translate('diagnostics.noProjectHasALocalRepository')} <code className="ic-md-inline-code">.agents/skills/&lt;name&gt;/SKILL.md</code> {translate('diagnostics.onTheDefaultBranchForAutomatic')}
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }} data-testid="skill-ledger">
-              {skillLedger.total > 0 && (
-                <label className="ic-kb-search ic-diag-skill-search">
-                  <Search size={14} aria-hidden="true" />
-                  <input
-                    type="search"
-                    value={skillQuery}
-                    onChange={e => setSkillQuery(e.target.value)}
-                    placeholder={translate('diagnostics.searchSkillNamesDescriptionsOrProjects')}
-                    aria-label={translate('diagnostics.searchTeamSkills')}
-                    data-testid="skill-ledger-search"
-                    {...imeGuardProps()}
-                  />
-                </label>
-              )}
+            <div className="ic-diag-stack-md" data-testid="skill-ledger">
+              <div className="ic-diag-skill-toolbar">
+                {skillLedger.total > 0 && (
+                  <label className="ic-kb-search ic-diag-skill-search">
+                    <Search size={14} aria-hidden="true" />
+                    <input
+                      type="search"
+                      value={skillQuery}
+                      onChange={e => setSkillQuery(e.target.value)}
+                      placeholder={translate('diagnostics.searchSkillNamesDescriptionsOrProjects')}
+                      aria-label={translate('diagnostics.searchTeamSkills')}
+                      data-testid="skill-ledger-search"
+                      {...imeGuardProps()}
+                    />
+                  </label>
+                )}
+                <span className="ic-badge">
+                  {translate('diagnostics.total2')} {skillLedger.total} {translate('diagnostics.skills')}
+                </span>
+              </div>
               {skillLedger.notes.length > 0 && (
                 <div className="ic-diag-skill-notes">
                   {skillLedger.notes.map(n => (
@@ -240,32 +452,34 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                 </div>
               )}
               {skillLedger.total > 0 && (skillPaged.total === 0 ? (
-                <div className="ic-hint">{translate('diagnostics.noMatchingSkills')}</div>
+                <div className="ic-inline-empty">{translate('diagnostics.noMatchingSkills')}</div>
               ) : (
                 <>
-                  <table className="ic-table" data-testid="skill-ledger-table">
-                    <thead>
-                      <tr>
-                        <th>{translate('diagnostics.skill')}</th>
-                        <th>{translate('common.description')}</th>
-                        <th>{translate('common.project')}</th>
-                        <th>{translate('diagnostics.sourceCardCommit')}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {skillPaged.items.map(({ key, projectName, branch, skill: sk }) => (
-                        <tr key={key}>
-                          <td className="ic-mono">{sk.name}</td>
-                          <td>{sk.description || '—'}</td>
-                          <td title={branch}>{projectName}</td>
-                          <td className="ic-mono">
-                            {sk.sourceCard ? `#${sk.sourceCard}` : '—'}
-                            {sk.sourceCommit ? ` (${sk.sourceCommit.slice(0, 8)})` : ''}
-                          </td>
+                  <div className="ic-diag-table-wrap">
+                    <table className="ic-table ic-diag-table" data-testid="skill-ledger-table">
+                      <thead>
+                        <tr>
+                          <th>{translate('diagnostics.skill')}</th>
+                          <th>{translate('common.description')}</th>
+                          <th>{translate('common.project')}</th>
+                          <th>{translate('diagnostics.sourceCardCommit')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {skillPaged.items.map(({ key, projectName, branch, skill: sk }) => (
+                          <tr key={key}>
+                            <td className="ic-mono ic-diag-nowrap">{sk.name}</td>
+                            <td>{sk.description || '—'}</td>
+                            <td className="ic-diag-nowrap" title={branch}>{projectName}</td>
+                            <td className="ic-mono ic-diag-nowrap">
+                              {sk.sourceCard ? `#${sk.sourceCard}` : '—'}
+                              {sk.sourceCommit ? ` (${sk.sourceCommit.slice(0, 8)})` : ''}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                   <KbPager
                     paged={skillPaged}
                     onPage={setSkillPage}
@@ -277,15 +491,23 @@ export default function DiagnosticsView({ notify, embedded = false }) {
               ))}
             </div>
           )}
-        </div>
+        </DiagDisclosure>
 
-        {/* Wake Log */}
-          <div className="ic-card">
-            <div className="ic-card-title">{translate('diagnostics.recentWakeLog')}</div>
-            {!diag?.recentWakes?.length ? (
-              <div className="ic-hint">{translate('diagnostics.noAutomaticWakesYet')}</div>
-            ) : (
-              <table className="ic-table">
+        {/* 3. Wake Log */}
+        <DiagDisclosure
+          icon={Clock}
+          title={translate('diagnostics.recentWakeLog')}
+          summary={wakesSummaryText}
+          open={detailOpen.wakes}
+          onToggle={() => toggleDetail('wakes')}
+          testId="diag-group-wakes"
+          toggleTestId="diag-toggle-wakes"
+        >
+          {!diag?.recentWakes?.length ? (
+            <div className="ic-inline-empty">{translate('diagnostics.noAutomaticWakesYet')}</div>
+          ) : (
+            <div className="ic-diag-table-wrap">
+              <table className="ic-table ic-diag-table" data-testid="diag-wakes-table">
                 <thead>
                   <tr>
                     <th>{translate('diagnostics.trigger')}</th>
@@ -296,24 +518,37 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                 <tbody>
                   {diag.recentWakes.slice(0, 10).map(w => (
                     <tr key={w.id}>
-                      <td className="ic-mono">{w.trigger}</td>
+                      <td className="ic-mono ic-diag-nowrap">{w.trigger}</td>
                       <td>{kernelText(w.summary)}</td>
-                      <td className="ic-mono">{formatShanghaiTime(w.createdAt, { includeSeconds: true })}</td>
+                      <td className="ic-mono ic-diag-nowrap">{formatShanghaiTime(w.createdAt, { includeSeconds: true })}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            )}
-          </div>
+            </div>
+          )}
+        </DiagDisclosure>
 
-        {/* #73: Chief reply length vs. the configured ceiling (soft limit) */}
-        <div className="ic-card" data-testid="chief-reply-stats">
-          <div className="ic-card-title">{translate('diagnostics.leadReplyLength')}</div>
+        {/* 4. Chief reply length vs. the configured ceiling (soft limit) */}
+        <DiagDisclosure
+          icon={MessageSquareText}
+          title={translate('diagnostics.leadReplyLength')}
+          summary={repliesSummaryText}
+          badge={detailSummary.ready && detailSummary.repliesSampled > 0 ? (
+            <span className={`ic-badge ${detailSummary.repliesOverLimit > 0 ? 'warn' : 'success'}`} data-testid="chief-reply-summary-badge">
+              {translate('diagnostics.overLimit')} {detailSummary.repliesOverLimit} {translate('diagnostics.times')}
+            </span>
+          ) : null}
+          open={detailOpen.replies}
+          onToggle={() => toggleDetail('replies')}
+          testId="chief-reply-stats"
+          toggleTestId="diag-toggle-replies"
+        >
           {!diag?.chiefReplies?.sampled ? (
-            <div className="ic-hint">{translate('diagnostics.noLeadRepliesYet')}</div>
+            <div className="ic-inline-empty">{translate('diagnostics.noLeadRepliesYet')}</div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div className="ic-row">
+            <div className="ic-diag-stack-sm">
+              <div className="ic-diag-badge-grid">
                 <span className="ic-badge">{translate('diagnostics.limit')}{diag.chiefReplies.threshold} {translate('chat.chars')}</span>
                 <span className="ic-badge">{translate('diagnostics.last', { count: diag.chiefReplies.sampled })}</span>
                 <span className={`ic-badge ${diag.chiefReplies.overLengthCount ? 'warn' : 'success'}`} data-testid="chief-reply-over-count">
@@ -323,34 +558,38 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                 <span className="ic-badge">{translate('diagnostics.longest')} {diag.chiefReplies.maxChars} {translate('chat.chars')}</span>
                 <span className="ic-badge">{translate('diagnostics.average')} {diag.chiefReplies.avgChars} {translate('chat.chars')}</span>
               </div>
-              <table className="ic-table">
-                <thead>
-                  <tr>
-                    <th>{translate('diagnostics.timeBeijing')}</th>
-                    <th>{translate('diagnostics.characters')}</th>
-                    <th>{translate('common.status')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {diag.chiefReplies.recent.slice(0, 10).map(r => (
-                    <tr key={r.id}>
-                      <td className="ic-mono">{formatShanghaiTime(r.createdAt, { includeSeconds: true })}</td>
-                      <td className="ic-mono">{r.charCount}</td>
-                      <td>
-                        {r.overLength
-                          ? <span className="ic-badge warn">{translate('diagnostics.overLimitMax')} {r.replyLimit}{translate('punctuation.close')}</span>
-                          : <span className="ic-badge success">{translate('diagnostics.withinLimit')}</span>}
-                        {r.docRefs > 0 && <span className="ic-badge" style={{ marginLeft: '4px' }}>{translate('diagnostics.documents')} {r.docRefs}</span>}
-                        {!r.measured && <span className="ic-hint" style={{ marginLeft: '4px' }}>{translate('diagnostics.olderEntriesCountBodyText')}</span>}
-                      </td>
+              <div className="ic-diag-table-wrap">
+                <table className="ic-table ic-diag-table" data-testid="diag-replies-table">
+                  <thead>
+                    <tr>
+                      <th>{translate('diagnostics.timeBeijing')}</th>
+                      <th>{translate('diagnostics.characters')}</th>
+                      <th>{translate('common.status')}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {diag.chiefReplies.recent.slice(0, 10).map(r => (
+                      <tr key={r.id}>
+                        <td className="ic-mono ic-diag-nowrap">{formatShanghaiTime(r.createdAt, { includeSeconds: true })}</td>
+                        <td className="ic-mono ic-diag-nowrap">{r.charCount}</td>
+                        <td>
+                          <span className="ic-diag-reply-status">
+                            {r.overLength
+                              ? <span className="ic-badge warn">{translate('diagnostics.overLimitMax')} {r.replyLimit}{translate('punctuation.close')}</span>
+                              : <span className="ic-badge success">{translate('diagnostics.withinLimit')}</span>}
+                            {r.docRefs > 0 && <span className="ic-badge">{translate('diagnostics.documents')} {r.docRefs}</span>}
+                            {!r.measured && <span className="ic-hint">{translate('diagnostics.olderEntriesCountBodyText')}</span>}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
-        </div>
-
+        </DiagDisclosure>
+      </div>
     </div>
   )
 

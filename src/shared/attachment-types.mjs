@@ -57,6 +57,24 @@ export const IMAGE_ATTACHMENT_MIMES = Object.freeze([
 ])
 
 /**
+ * #170: project custom avatars derive from the shared attachment limits and raster image types above
+ * (SVG excluded to avoid active XML markup) with tighter icon-appropriate size and dimension caps.
+ */
+export const PROJECT_AVATAR_MIMES = Object.freeze(
+  IMAGE_ATTACHMENT_MIMES.filter(m => m !== 'image/svg+xml'),
+)
+export const PROJECT_AVATAR_EXTENSIONS = Object.freeze(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
+export const PROJECT_AVATAR_ACCEPT = PROJECT_AVATAR_MIMES.join(',')
+export const MAX_PROJECT_AVATAR_MB = Math.min(5, MAX_ATTACHMENT_MB)
+export const MAX_PROJECT_AVATAR_BYTES = MAX_PROJECT_AVATAR_MB * 1024 * 1024
+export const MAX_PROJECT_AVATAR_DIMENSION = 4096
+
+/** Human-readable project avatar upload limit for UI text, e.g. "5 MB". */
+export function formatProjectAvatarLimit() {
+  return `${MAX_PROJECT_AVATAR_MB} MB`
+}
+
+/**
  * Non-image documents accepted as attachments, keyed by lower-case extension.
  * `kind: 'text'` files are UTF-8 text the UI may preview inline; `kind: 'binary'` files are download-only.
  * `magic` is the byte signature the kernel requires for binary types (text types are checked as UTF-8 instead).
@@ -187,4 +205,31 @@ export function attachmentHref(att) {
   const id = String(att?.id || '').trim()
   if (!ATTACHMENT_ID_SAFE.test(id)) return ''
   return `/api/attachments/${encodeURIComponent(id)}`
+}
+
+/** True when a File-like object matches the allowed raster image MIME/extension rules for project avatars. */
+export function isSupportedProjectAvatarFile(file) {
+  if (!file) return false
+  const name = String(file.name || '')
+  const rawMime = String(file.type || '').split(';')[0].trim().toLowerCase()
+  const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
+  if (isBlockedAttachment(name, mime)) return false
+  const ext = attachmentExtension(name)
+  if (mime) {
+    if (!PROJECT_AVATAR_MIMES.includes(mime)) return false
+    if (ext && !PROJECT_AVATAR_EXTENSIONS.includes(ext)) return false
+    return true
+  }
+  return Boolean(ext && PROJECT_AVATAR_EXTENSIONS.includes(ext))
+}
+
+/** Client-side pre-check matching kernel project avatar validation: '' | 'invalid' | 'empty' | 'blocked' | 'unsupported' | 'too_large'. */
+export function projectAvatarRejection(file) {
+  if (!file) return 'invalid'
+  const size = Number(file.size)
+  if (!Number.isFinite(size) || size <= 0) return 'empty'
+  if (isBlockedAttachment(file.name, file.type)) return 'blocked'
+  if (!isSupportedProjectAvatarFile(file)) return 'unsupported'
+  if (size > MAX_PROJECT_AVATAR_BYTES) return 'too_large'
+  return ''
 }

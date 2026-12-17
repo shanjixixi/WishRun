@@ -150,9 +150,13 @@ function pageHelpers({ send, evaluate }) {
     }
   }
   // A real pointer click at the element's centre; the point must land on the element itself, not on whatever covers it.
-  const centerOf = sel => evaluate(`(() => {
+  const centerOf = sel => evaluate(`(async () => {
     const el = document.querySelector(${JSON.stringify(sel)})
     if (!el) return null
+    for (let cur = el; cur; cur = cur.parentElement) {
+      const anims = cur.getAnimations().filter(a => a.effect?.getComputedTiming?.().iterations !== Infinity)
+      if (anims.length) await Promise.allSettled(anims.map(a => a.finished))
+    }
     el.scrollIntoView({ block: 'center', inline: 'nearest' })
     const r = el.getBoundingClientRect()
     const x = r.left + r.width / 2, y = r.top + r.height / 2
@@ -299,6 +303,62 @@ renderTest('#146 phone top bar: one row, centred with the menu / logo / status d
         await waitFor(async () => !(await evaluate(`document.querySelector('[data-testid="topbar-tools"]').classList.contains('is-open')`)), 'tray reset on desktop')
       }
     }
+    // #162 Wide-metric font regression: Linux/Ubuntu default sans-serif (DejaVu Sans Bold) renders "12" at 11px/600 as
+    // 15.31px vs 11.1px on macOS, widening both badges and the approval inbox count by +4.2px each (+12.5px total).
+    // Calibrate a local @font-face via size-adjust so every platform exercises >= 15.5px digit pairs (badge >= 37.3px)
+    // at 320px without double-scaling on Linux.
+    async function applyWideMetricFont(targetDigitsPx = 15.5) {
+      const candidates = ['DejaVu Sans', 'Liberation Sans', 'Noto Sans', 'Ubuntu', 'FreeSans', 'Helvetica Neue', 'Arial', 'Segoe UI', 'Verdana']
+      const src = candidates.map(f => `local("${f}")`).join(', ')
+      const probeName = 'ICWideMetricProbe'
+      const measureDigits = family => {
+        const el = document.createElement('span')
+        el.textContent = '12'
+        el.style.cssText = `position:fixed;visibility:hidden;font-family:${family};font-size:11px;font-weight:600;line-height:1;padding:0;margin:0;`
+        document.body.appendChild(el)
+        const w = el.getBoundingClientRect().width
+        el.remove()
+        return w
+      }
+      let style = document.getElementById('ic-k162-wide-metric')
+      if (!style) {
+        style = document.createElement('style')
+        style.id = 'ic-k162-wide-metric'
+        document.head.appendChild(style)
+      }
+      style.textContent = `@font-face { font-family: "${probeName}"; src: ${src}; font-weight: 100 900; size-adjust: 100%; }`
+      await document.fonts.ready
+      const baseW = measureDigits(`"${probeName}", sans-serif`)
+      const pct = Math.max(100, Math.ceil((targetDigitsPx / baseW) * 100))
+      style.textContent = `@font-face { font-family: "${probeName}"; src: ${src}; font-weight: 100 900; size-adjust: ${pct}%; } :root { --font-sans: "${probeName}", sans-serif !important; }`
+      await document.fonts.ready
+      const scaledW = measureDigits('var(--font-sans)')
+      return { baseW: +baseW.toFixed(2), pct, scaledW: +scaledW.toFixed(2) }
+    }
+    await h.viewport(1280)
+    await send('Page.navigate', { url: `${kernel.base}/?theme=light&counts=12,12,12&auth=1` })
+    await waitFor(() => evaluate(`!!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') && !!document.querySelector('[data-testid="approval-inbox-btn"].has-items')`), 'ready wide-metric')
+    const wideCal = await evaluate(`(${applyWideMetricFont})(15.5)`)
+    assert.ok(wideCal.scaledW >= 15.3, 'wide-metric calibration failed: ' + JSON.stringify(wideCal))
+    for (const locale of ['zh', 'en']) {
+      await h.setLocale(locale)
+      await h.viewport(320)
+      const row = await evaluate('(' + measureTopbar + ')()')
+      const where = JSON.stringify({ scenario: 'crowded-wide-metric', wideCal, ...row })
+      const badges = row.actions.filter(a => a.id === 'badge')
+      assert.equal(badges.length, 2, 'both activity badges visible under wide font ' + where)
+      assert.ok(badges.every(b => b.w >= 37.3), 'badges must exercise Ubuntu >=37.3px width ' + where)
+      assert.ok(Math.abs(row.barH - row.barMinH) <= 0.5, 'bar height under wide font ' + where)
+      assert.ok(row.centerDelta <= 1, 'centre line under wide font ' + where)
+      assert.deepEqual(row.outsideBar, [], where)
+      assert.deepEqual(row.outsideViewport, [], where)
+      assert.deepEqual(row.overlaps, [], where)
+      assert.equal(row.brandOverlap, false, where)
+      assert.deepEqual(row.unreachable, [], where)
+      assert.deepEqual(row.smallTargets, [], where)
+      assert.equal(row.docOverflow || row.barOverflow, false, where)
+      report.checks.push({ scenario: 'crowded-wide-metric', wideCal, ...row })
+    }
     if (evidence) writeFileSync(join(evidence, 'topbar-report.json'), JSON.stringify(report, null, 2) + '\n')
   } finally {
     unwatch()
@@ -342,9 +402,14 @@ renderTest('#146 setup guide: auto only while incomplete, hidden on desktop and 
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + settingsWriteSpy + ')()' })
     const writes = () => evaluate('window.__settingsWrites')
     const guide = mode => `[data-testid="onboarding-guide"]${mode ? `[data-guide-mode="${mode}"]` : ''}`
+    let navSeq = 0
     const open = async (theme = 'light') => {
+      const mark = ++navSeq
+      await evaluate(`window.__k146NavMark = ${mark}`).catch(() => {})
       await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}` })
-      await waitFor(() => evaluate(`!!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar')`), 'ready')
+      await waitFor(() => evaluate(`window.__k146NavMark !== ${mark} &&
+        !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') &&
+        document.documentElement.dataset.theme === '${theme}'`), 'ready ' + theme)
     }
     const report = { browser: (await send('Browser.getVersion')).product, steps: [] }
     const step = (name, data = {}) => report.steps.push({ name, ...data })
@@ -404,6 +469,9 @@ renderTest('#146 setup guide: auto only while incomplete, hidden on desktop and 
     for (const width of [360, 390, 430]) {
       await h.viewport(width)
       const row = await evaluate(`(async () => {
+        // Wait for #160 view-enter (ic-panel-fade translateY) and sidebar transitions to finish so
+        // compositor float32 transform rounding cannot shave 2^-15 px off a 40px button's rect.
+        await Promise.allSettled([...document.querySelectorAll('.ic-view-panel, .ic-sidebar')].flatMap(el => el.getAnimations()).map(a => a.finished))
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
         const row = document.querySelector('[data-testid="settings-onboarding-row"]')
         row.scrollIntoView({ block: 'center' })

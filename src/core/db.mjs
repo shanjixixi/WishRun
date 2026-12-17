@@ -37,7 +37,8 @@ import {
   clampText,
   clampTimeline,
 } from './diff-budget.mjs'
-import { duplicateGroups, memoryConflicts, similarMemories, staleCandidates } from './memory-governance.mjs'
+import { duplicateGroups, memoryConflicts, similarMemories, staleCandidates, summarizeMemoryGovernance } from './memory-governance.mjs'
+import { buildDocumentIndex } from './document-index.mjs'
 import { buildMemoryHome, projectConvention } from './memory-home.mjs'
 import { normalizeTodoKind } from './text-deliverable.mjs'
 import { ensureAdhocWorkspace, normalizeProjectMode } from './project-setup.mjs'
@@ -63,6 +64,7 @@ import {
 } from './failover.mjs'
 import { TODO_PHASES } from './state-machine.mjs'
 import { removeAttachment } from '../attachments.mjs'
+import { PROJECT_AVATAR_FILE_RE, buildProjectAvatarUrl, unlinkProjectAvatarFile } from '../project-avatars.mjs'
 import { MAX_ALLOWED_HOSTS, MAX_ALLOWED_HOSTS_CHARS, normalizeAllowedHostsInput } from '../http.mjs'
 import { applyMemoryBudget, budgetNoticeEntry, estimateIndexChars, memoryContentLimit, resolveMemoryBudget } from '../shared/memory-budget.mjs' // #62
 
@@ -695,6 +697,8 @@ function initSchema(db) {
   ensureColumn(db, 'settings', 'update_check_enabled', 'INTEGER NOT NULL DEFAULT 1')
   ensureColumn(db, 'todos', 'build_intent_json', 'TEXT')
   ensureColumn(db, 'todo_queue', 'dispatch_id', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'projects', 'avatar_file', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'projects', 'avatar_updated_at', 'INTEGER NOT NULL DEFAULT 0')
 }
 
 export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp' } = {}) {
@@ -824,6 +828,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     name: row.name,
     displayName: row.display_name || row.name,
     accent: row.accent || '#3b82f6',
+    avatarUrl: row.avatar_file && PROJECT_AVATAR_FILE_RE.test(String(row.avatar_file))
+      ? buildProjectAvatarUrl(row.id, row.avatar_updated_at)
+      : '',
+    avatarUpdatedAt: row.avatar_file && PROJECT_AVATAR_FILE_RE.test(String(row.avatar_file))
+      ? Number(row.avatar_updated_at || 0)
+      : 0,
     description: row.description || '',
     repoPath: row.repo_path || '',
     githubRepo: row.github_repo || '',
@@ -961,6 +971,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     pinned: Boolean(row.pinned),
     instructionsKey: row.instructions_key || '',
     knownMemory: safeParseJson(row.known_memory_json, null),
+    knownDocuments: safeParseJson(row.known_documents_json, null),
     activeWorkKey: row.active_work_key || '',
     queuePaused: Boolean(row.queue_paused),
     createdAt: Number(row.created_at || 0),
@@ -1372,8 +1383,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   // Single-table delete of the project row only. Kept for internal/test use; the delete-project RPC goes
   // through deleteProjectCascade so no card, topic or document is left pointing at a missing project.
   function deleteProject(id) {
-    const res = db.prepare('DELETE FROM projects WHERE id = ? AND system_key IS NULL').run(String(id || ''))
-    return { deleted: Number(res.changes || 0) > 0 }
+    const pid = String(id || '')
+    const prevAvatar = db.prepare('SELECT avatar_file FROM projects WHERE id = ? AND system_key IS NULL').get(pid)?.avatar_file || ''
+    const res = db.prepare('DELETE FROM projects WHERE id = ? AND system_key IS NULL').run(pid)
+    const deleted = Number(res.changes || 0) > 0
+    if (deleted && prevAvatar) {
+      try { unlinkProjectAvatarFile(dataDir, prevAvatar) } catch {}
+    }
+    return { deleted }
   }
 
   // Every table carrying project_id (no REFERENCES on these, so nothing cascades by itself). Order = children
@@ -1422,7 +1439,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
    */
   function deleteProjectCascade(projectId) {
     const pid = String(projectId || '')
-    if (getProject(pid)?.systemKey) throw new Error('系统项目不可删除')
+    const curRow = db.prepare('SELECT system_key, avatar_file FROM projects WHERE id = ?').get(pid)
+    if (curRow?.system_key) throw new Error('系统项目不可删除')
+    const prevAvatar = curRow?.avatar_file || ''
     const cascade = {}
     const children = {}
     let deleted = false
@@ -1439,6 +1458,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     } catch (err) {
       try { db.exec('ROLLBACK') } catch {}
       throw err
+    }
+    if (deleted && prevAvatar) {
+      try { unlinkProjectAvatarFile(dataDir, prevAvatar) } catch {}
     }
     return { deleted, cascade, children }
   }
@@ -1479,8 +1501,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const autoFallback = input.autoFallback !== undefined ? Boolean(input.autoFallback) : (existing ? existing.autoFallback : true)
 
     const fallbackPrimary = { harness, authMode, profile, provider, model, effort, sandbox, baseUrl, customModel }
+    const sourceConfigs = input.modelConfigs !== undefined
+      ? input.modelConfigs
+      : (Array.isArray(existing?.modelConfigs) && existing.modelConfigs.length > 0 && input.profile !== undefined
+        ? existing.modelConfigs.map((cfg, i) => (i === 0 ? { ...cfg, profile } : cfg))
+        : existing?.modelConfigs)
     const modelConfigs = normalizeModelConfigs(
-      input.modelConfigs !== undefined ? input.modelConfigs : existing?.modelConfigs,
+      sourceConfigs,
       fallbackPrimary,
       { enforceLimits: true },
     )
@@ -2659,6 +2686,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       lastMessageAt: patch.lastMessageAt !== undefined ? Number(patch.lastMessageAt || 0) : cur.lastMessageAt,
       instructionsKey: patch.instructionsKey !== undefined ? String(patch.instructionsKey || '') : cur.instructionsKey,
       knownMemory: patch.knownMemory !== undefined ? (patch.knownMemory || null) : cur.knownMemory,
+      knownDocuments: patch.knownDocuments !== undefined ? (patch.knownDocuments || null) : cur.knownDocuments,
       activeWorkKey: patch.activeWorkKey !== undefined ? String(patch.activeWorkKey || '') : cur.activeWorkKey,
       queuePaused: patch.queuePaused !== undefined ? Boolean(patch.queuePaused) : Boolean(cur.queuePaused),
       // #59: an archive flip goes through setTopicArchived (audit row + archived_at/restored_at), not this UPDATE.
@@ -2669,14 +2697,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     db.prepare(`
       UPDATE topics SET title = ?, is_user_named = ?, project_id = ?, chief_agent_id = ?, session_id = ?, active_config_id = ?,
         model_state_json = ?, autopilot = ?, brief_json = ?, waiting_json = ?, running = ?, active_run_id = ?,
-        last_message_at = ?, instructions_key = ?, known_memory_json = ?, active_work_key = ?, queue_paused = ?, archived = ?, updated_at = ?
+        last_message_at = ?, instructions_key = ?, known_memory_json = ?, known_documents_json = ?, active_work_key = ?, queue_paused = ?, archived = ?, updated_at = ?
       WHERE id = ?
     `).run(
       next.title, next.isUserNamed ? 1 : 0, next.projectId, next.chiefAgentId, next.sessionId, next.activeConfigId,
       next.modelState ? JSON.stringify(next.modelState) : null,
       next.autopilot ? 1 : 0, JSON.stringify(next.brief), next.waiting ? JSON.stringify(next.waiting) : null,
       next.running ? 1 : 0, next.activeRunId, next.lastMessageAt,
-      next.instructionsKey, next.knownMemory ? JSON.stringify(next.knownMemory) : '', next.activeWorkKey,
+      next.instructionsKey, next.knownMemory ? JSON.stringify(next.knownMemory) : '', next.knownDocuments ? JSON.stringify(next.knownDocuments) : '', next.activeWorkKey,
       next.queuePaused ? 1 : 0, next.archived ? 1 : 0, next.updatedAt, cur.id,
     )
     if (archiveFlip) setTopicArchived(cur.id, Boolean(patch.archived), { actor: patch.archiveActor === 'auto' ? 'auto' : 'user', reason: String(patch.archiveReason || 'update-topic') })
@@ -3609,16 +3637,60 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
 
   // Documents
-  function listDocuments({ projectId = '', topicId = '', todoId = '', kind = '', includeContent = false } = {}) {
+  ensureColumn(db, 'topics', 'known_documents_json', "TEXT NOT NULL DEFAULT ''")
+
+  function countDocuments() {
+    return Number(db.prepare('SELECT COUNT(*) AS n FROM documents').get()?.n || 0)
+  }
+
+  function listDocuments({ projectId = '', topicId = '', todoId = '', kind = '', query = '', limit = 0, includeContent = false } = {}) {
     const clauses = []
     const params = []
     if (kind) { clauses.push('kind = ?'); params.push(String(kind)) }
     if (projectId) { clauses.push('project_id = ?'); params.push(String(projectId)) }
     if (topicId) { clauses.push('topic_id = ?'); params.push(String(topicId)) }
     if (todoId) { clauses.push('todo_id = ?'); params.push(String(todoId)) }
+    const q = String(query || '').trim()
+    if (q) {
+      const like = `%${escapeLike(q)}%`
+      clauses.push("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')")
+      params.push(like, like)
+    }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
-    const rows = db.prepare(`SELECT * FROM documents ${where} ORDER BY updated_at DESC`).all(...params).map(mapDocument)
+    const lim = Number.isInteger(Number(limit)) && Number(limit) > 0 ? Math.min(1000, Number(limit)) : 0
+    const limitSql = lim ? ' LIMIT ?' : ''
+    if (lim) params.push(lim)
+    const rows = db.prepare(`SELECT * FROM documents ${where} ORDER BY updated_at DESC, created_at DESC, id ASC${limitSql}`).all(...params).map(mapDocument)
     return includeContent ? rows : rows.map(({ content: _omit, ...rest }) => ({ ...rest, length: _omit.length }))
+  }
+
+  function selectDocumentIndex({ projectId = '', topicId = '', todoId = '', chief = false, executor = false, budget = null, env = process.env } = {}) {
+    const pid = String(projectId || '').trim()
+    const tid = String(topicId || '').trim()
+    const cid = String(todoId || '').trim()
+    let rows = []
+    if (executor) {
+      if (tid) {
+        rows = db.prepare("SELECT * FROM documents WHERE project_id = '' AND todo_id = '' AND topic_id = ? AND kind = 'artifact' ORDER BY updated_at DESC, id ASC")
+          .all(tid).map(mapDocument)
+      }
+    } else if (chief) {
+      const parts = ["(project_id = '' AND topic_id = '' AND todo_id = '')"]
+      const params = []
+      if (pid) { parts.unshift('project_id = ?'); params.push(pid) }
+      if (tid) { parts.push("(project_id = '' AND topic_id = ?)"); params.push(tid) }
+      if (cid) { parts.push("(project_id = '' AND todo_id = ?)"); params.push(cid) }
+      rows = db.prepare(`SELECT * FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
+        .all(...params).map(mapDocument)
+    } else if (pid || cid) {
+      const parts = []
+      const params = []
+      if (pid) { parts.push('project_id = ?'); params.push(pid) }
+      if (cid) { parts.push("(project_id = '' AND todo_id = ?)"); params.push(cid) }
+      rows = db.prepare(`SELECT * FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
+        .all(...params).map(mapDocument)
+    }
+    return buildDocumentIndex(rows, { projectId: pid, topicId: tid, todoId: cid, chief, executor, budget, env })
   }
 
   function getDocument(id) {
@@ -3974,8 +4046,23 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { deleted: Number(res.changes || 0) > 0 }
   }
 
-  // Usage records
+  // Usage records (#134: deduplicate by (session_id, run_id) when both are non-empty so repeated events never double-bill).
+  db.exec("CREATE INDEX IF NOT EXISTS idx_usage_session_run ON usage_records(session_id, run_id) WHERE session_id <> '' AND run_id <> '';")
+
+  function hasUsageForRun(sessionId, runId) {
+    const sid = String(sessionId || '')
+    const rid = String(runId || '')
+    if (!sid || !rid) return false
+    return Boolean(db.prepare('SELECT 1 FROM usage_records WHERE session_id = ? AND run_id = ? LIMIT 1').get(sid, rid))
+  }
+
   function recordUsage(input = {}) {
+    const sessionId = String(input.sessionId || '')
+    const runId = String(input.runId || '')
+    if (sessionId && runId) {
+      const existing = db.prepare('SELECT * FROM usage_records WHERE session_id = ? AND run_id = ? LIMIT 1').get(sessionId, runId)
+      if (existing) return mapUsage(existing)
+    }
     const id = String(input.id || genId('usg')).trim()
     const inputTokens = Math.max(0, Number(input.inputTokens || 0))
     const outputTokens = Math.max(0, Number(input.outputTokens || 0))
@@ -3991,8 +4078,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id,
-      String(input.sessionId || ''),
-      String(input.runId || ''),
+      sessionId,
+      runId,
       String(input.topicId || ''),
       String(input.todoId || ''),
       String(input.projectId || ''),
@@ -4008,14 +4095,20 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
 
   function listUsageRecords({ sinceMs = 0, limit = 500 } = {}) {
+    const unbounded = limit === null || limit === Infinity
+    const lim = unbounded ? 0 : (Number(limit) || 500)
     const rows = sinceMs > 0
-      ? db.prepare('SELECT * FROM usage_records WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?').all(Number(sinceMs), Number(limit) || 500)
-      : db.prepare('SELECT * FROM usage_records ORDER BY recorded_at DESC LIMIT ?').all(Number(limit) || 500)
+      ? (unbounded
+          ? db.prepare('SELECT * FROM usage_records WHERE recorded_at >= ? ORDER BY recorded_at DESC').all(Number(sinceMs))
+          : db.prepare('SELECT * FROM usage_records WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?').all(Number(sinceMs), lim))
+      : (unbounded
+          ? db.prepare('SELECT * FROM usage_records ORDER BY recorded_at DESC').all()
+          : db.prepare('SELECT * FROM usage_records ORDER BY recorded_at DESC LIMIT ?').all(lim))
     return rows.map(mapUsage)
   }
 
   function summarizeUsage({ sinceMs = 0 } = {}) {
-    const rows = listUsageRecords({ sinceMs, limit: 5000 })
+    const rows = listUsageRecords({ sinceMs, limit: null })
     const summary = {
       recordCount: rows.length,
       inputTokens: 0,
@@ -4301,6 +4394,193 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return found
   }
 
+  function referencedDocumentIds(ids, { cutoff, protectedTopicIds, protectedDocIds }) {
+    const unique = [...new Set((ids || []).map(x => String(x || '').trim()).filter(Boolean))]
+    const found = new Set()
+    if (!unique.length) return found
+    const groups = new Map()
+    for (const id of unique) {
+      const prefix = id.startsWith('doc-') ? 'doc-' : id
+      const list = groups.get(prefix) || []
+      list.push(id)
+      groups.set(prefix, list)
+    }
+    const scanSources = (sql, cols, prefix, baseParams, res) => {
+      const whereInstr = cols.map(c => `instr("${c}", ?) > 0`).join(' OR ')
+      const fullSql = sql.includes(' WHERE ') ? `${sql} AND (${whereInstr})` : `${sql} WHERE (${whereInstr})`
+      const params = [...baseParams, ...cols.map(() => prefix)]
+      for (const row of db.prepare(fullSql).iterate(...params)) {
+        for (const col of cols) {
+          const val = row[col]
+          if (typeof val !== 'string') continue
+          for (const [id, re] of res) if (!found.has(id) && val.includes(id) && re.test(val)) found.add(id)
+        }
+        if (found.size === unique.length) return
+      }
+    }
+    const activeTopicList = [...protectedTopicIds]
+    const activeDocList = [...protectedDocIds]
+    for (const [prefix, list] of groups.entries()) {
+      for (let i = 0; i < list.length; i += 200) {
+        const chunk = list.slice(i, i + 200)
+        const res = chunk.map(id => [id, new RegExp(`(?<![A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`)])
+        // 1. Active / unarchived todos
+        scanSources(
+          "SELECT spec, plan_json, deliverable_json, question_json, build_chat_json, timeline_json FROM todos WHERE (archived = 0 OR phase NOT IN ('done', 'closed'))",
+          ['spec', 'plan_json', 'deliverable_json', 'question_json', 'build_chat_json', 'timeline_json'],
+          prefix, [], res,
+        )
+        // 2. Active / approved memories
+        scanSources(
+          "SELECT title, content FROM memories WHERE archived_at = 0 AND status = 'approved'",
+          ['title', 'content'],
+          prefix, [], res,
+        )
+        // 3. Recent messages (within retention window)
+        scanSources(
+          'SELECT content, meta_json FROM topic_messages WHERE created_at >= ?',
+          ['content', 'meta_json'],
+          prefix, [cutoff], res,
+        )
+        // 4. Protected topics' briefs & messages
+        for (let j = 0; j < activeTopicList.length; j += 200) {
+          const tChunk = activeTopicList.slice(j, j + 200)
+          const placeholders = tChunk.map(() => '?').join(',')
+          scanSources(
+            `SELECT brief_json FROM topics WHERE id IN (${placeholders})`,
+            ['brief_json'],
+            prefix, tChunk, res,
+          )
+          scanSources(
+            `SELECT content, meta_json FROM topic_messages WHERE topic_id IN (${placeholders})`,
+            ['content', 'meta_json'],
+            prefix, tChunk, res,
+          )
+        }
+        // 5. Non-expired documents (and directly protected expired documents)
+        scanSources(
+          'SELECT title, content, meta_json FROM documents WHERE updated_at >= ?',
+          ['title', 'content', 'meta_json'],
+          prefix, [cutoff], res,
+        )
+        for (let j = 0; j < activeDocList.length; j += 200) {
+          const dChunk = activeDocList.slice(j, j + 200)
+          const placeholders = dChunk.map(() => '?').join(',')
+          scanSources(
+            `SELECT title, content, meta_json FROM documents WHERE id IN (${placeholders})`,
+            ['title', 'content', 'meta_json'],
+            prefix, dChunk, res,
+          )
+        }
+      }
+    }
+    return found
+  }
+
+  function cleanupExpiredDocuments({ cutoff }) {
+    const expired = db.prepare(`
+      SELECT id, project_id, topic_id, todo_id, title, kind, content, meta_json, updated_at
+      FROM documents
+      WHERE updated_at > 0 AND updated_at < ?
+      ORDER BY updated_at ASC, id ASC
+    `).all(cutoff)
+    const skippedReasons = {}
+    const bumpSkip = reason => { skippedReasons[reason] = (skippedReasons[reason] || 0) + 1 }
+    if (!expired.length) {
+      return { documentsDeleted: 0, documentsBytesFreed: 0, documentsSkipped: 0, documentsSkippedReasons: skippedReasons }
+    }
+    const protectedTodoIds = new Set(
+      db.prepare("SELECT id FROM todos WHERE archived = 0 OR phase NOT IN ('done', 'closed')").all().map(r => r.id),
+    )
+    const hasScheduleTopic = db.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('schedules') WHERE name IN ('topic_id', 'target')").get()?.n === 2
+    const scheduleClause = hasScheduleTopic
+      ? "OR EXISTS (SELECT 1 FROM schedules s WHERE s.target = 'topic' AND s.topic_id = t.id AND s.enabled = 1)"
+      : ''
+    const protectedTopicIds = new Set(
+      db.prepare(`
+        SELECT t.id FROM topics t
+        WHERE t.pinned = 1
+           OR t.running = 1
+           OR (t.waiting_json IS NOT NULL AND json_valid(t.waiting_json) AND json_type(t.waiting_json) = 'object' AND COALESCE(json_extract(t.waiting_json, '$.answeredAt'), 0) = 0)
+           OR (t.archived = 0 AND MAX(t.last_message_at, t.created_at, t.restored_at) >= ?)
+           OR EXISTS (SELECT 1 FROM topic_queue q WHERE q.topic_id = t.id)
+           OR EXISTS (SELECT 1 FROM todos d WHERE d.topic_id = t.id AND (d.archived = 0 OR d.phase NOT IN ('done', 'closed')))
+           ${scheduleClause}
+      `).all(cutoff).map(r => r.id),
+    )
+
+    const AUTO_RETENTION_DOC_KINDS = new Set(['report', 'artifact', 'plan'])
+    const directlyProtectedIds = new Set()
+    const unchecked = []
+    for (const row of expired) {
+      const meta = safeParseJson(row.meta_json, null)
+      if (meta === null) {
+        bumpSkip('meta_unreadable')
+        directlyProtectedIds.add(row.id)
+        continue
+      }
+      if (meta.pinned === true) {
+        bumpSkip('pinned')
+        directlyProtectedIds.add(row.id)
+        continue
+      }
+      if (!AUTO_RETENTION_DOC_KINDS.has(String(row.kind || 'note'))) {
+        bumpSkip('manual_note')
+        directlyProtectedIds.add(row.id)
+        continue
+      }
+      if (row.todo_id && protectedTodoIds.has(row.todo_id)) {
+        bumpSkip('active_todo')
+        directlyProtectedIds.add(row.id)
+        continue
+      }
+      if (row.topic_id && protectedTopicIds.has(row.topic_id)) {
+        bumpSkip('active_topic')
+        directlyProtectedIds.add(row.id)
+        continue
+      }
+      unchecked.push(row)
+    }
+
+    const referenced = unchecked.length
+      ? referencedDocumentIds(unchecked.map(r => r.id), { cutoff, protectedTopicIds, protectedDocIds: directlyProtectedIds })
+      : new Set()
+
+    const toDelete = []
+    for (const row of unchecked) {
+      if (referenced.has(row.id)) {
+        bumpSkip('referenced')
+        continue
+      }
+      toDelete.push(row)
+    }
+
+    let documentsDeleted = 0
+    let documentsBytesFreed = 0
+    if (toDelete.length) {
+      const delStmt = db.prepare('DELETE FROM documents WHERE id = ?')
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const row of toDelete) {
+          const changes = Number(delStmt.run(row.id).changes || 0)
+          if (changes > 0) {
+            documentsDeleted += changes
+            documentsBytesFreed += Buffer.byteLength(
+              `${String(row.title || '')}${String(row.content || '')}${String(row.meta_json || '')}`,
+              'utf8',
+            )
+          }
+        }
+        db.exec('COMMIT')
+      } catch (err) {
+        try { db.exec('ROLLBACK') } catch {}
+        throw err
+      }
+    }
+    const documentsSkipped = Object.values(skippedReasons).reduce((a, b) => a + b, 0)
+    return { documentsDeleted, documentsBytesFreed, documentsSkipped, documentsSkippedReasons: skippedReasons }
+  }
+
   // Retention cleanup
   function runRetentionCleanup({ retentionDays = getSettings().retentionDays, now = nowMs() } = {}) {
     const cutoff = now - Math.max(1, Number(retentionDays || 30)) * 24 * 60 * 60 * 1000
@@ -4312,6 +4592,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const archivedTodos = Number(db.prepare(`
       UPDATE todos SET archived = 1 WHERE archived = 0 AND phase IN ('done', 'closed') AND updated_at < ?
     `).run(cutoff).changes || 0)
+
+    const {
+      documentsDeleted,
+      documentsBytesFreed,
+      documentsSkipped,
+      documentsSkippedReasons,
+    } = cleanupExpiredDocuments({ cutoff })
 
     let attachmentsDeleted = 0
     const expiredAttachments = db.prepare('SELECT id FROM attachments WHERE created_at < ? ORDER BY created_at ASC')
@@ -4331,7 +4618,17 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       }
     }
 
-    return { cutoff, wakeDeleted, tokensDeleted, archivedTodos, attachmentsDeleted }
+    return {
+      cutoff,
+      wakeDeleted,
+      tokensDeleted,
+      archivedTodos,
+      documentsDeleted,
+      documentsBytesFreed,
+      documentsSkipped,
+      documentsSkippedReasons,
+      attachmentsDeleted,
+    }
   }
 
   // #59 capacity view: rows + on-disk bytes (dbstat, table + its indexes) per table, the large JSON columns of
@@ -4571,6 +4868,49 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { deleted: Number(res.changes || 0) > 0 }
   }
 
+  function getProjectAvatarMeta(id) {
+    const row = db.prepare('SELECT id, system_key, avatar_file, avatar_updated_at FROM projects WHERE id = ?').get(String(id || ''))
+    if (!row) return null
+    return {
+      id: row.id,
+      systemKey: row.system_key || '',
+      avatarFile: row.avatar_file || '',
+      avatarUpdatedAt: Number(row.avatar_updated_at || 0),
+    }
+  }
+
+  function setProjectAvatar(id, { avatarFile = '', avatarUpdatedAt = 0 } = {}) {
+    const pid = String(id || '')
+    const nextFile = String(avatarFile || '')
+    const nextUpdatedAt = nextFile ? Math.max(1, Math.floor(Number(avatarUpdatedAt || nowMs()))) : 0
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = db.prepare('SELECT id, system_key, avatar_file FROM projects WHERE id = ?').get(pid)
+      if (!row) {
+        db.exec('ROLLBACK')
+        return { found: false, system: false, updated: false, previousAvatarFile: '', project: null }
+      }
+      if (row.system_key) {
+        db.exec('ROLLBACK')
+        return { found: true, system: true, updated: false, previousAvatarFile: '', project: null }
+      }
+      const res = db.prepare(
+        'UPDATE projects SET avatar_file = ?, avatar_updated_at = ?, updated_at = ? WHERE id = ? AND system_key IS NULL',
+      ).run(nextFile, nextUpdatedAt, nowMs(), pid)
+      db.exec('COMMIT')
+      return {
+        found: true,
+        system: false,
+        updated: Number(res.changes || 0) > 0,
+        previousAvatarFile: row.avatar_file || '',
+        project: getProject(pid),
+      }
+    } catch (err) {
+      try { db.exec('ROLLBACK') } catch {}
+      throw err
+    }
+  }
+
   function listTables() {
     return db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`).all().map(r => r.name)
   }
@@ -4626,6 +4966,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
   const legacyChiefMemoryRepair = repairLegacyChiefMemoryScope()
 
+  // #142: read-only memory governance statistics for daily maintenance (never mutates memories).
+  function memoryGovernanceStats({ now = nowMs() } = {}) {
+    return summarizeMemoryGovernance(listMemories({ archived: 'include' }), { now })
+  }
+
   return {
     db,
     dbPath,
@@ -4670,6 +5015,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     saveMemory,
     saveMemoryWithFeedback,
     memoryGovernance,
+    memoryGovernanceStats,
     curateMemories,
     deleteMemory,
     issueMemoryToken,
@@ -4729,7 +5075,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listTodoQueue,
     shiftTodoQueue,
     removeTodoFromQueue,
+    countDocuments,
     listDocuments,
+    selectDocumentIndex,
     getDocument,
     getLatestTodoReport,
     saveDocument,
@@ -4746,6 +5094,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     saveQuotaProvider,
     saveQuotaProbeResultIfCurrent,
     deleteQuotaProvider,
+    hasUsageForRun,
     recordUsage,
     listUsageRecords,
     summarizeUsage,
@@ -4769,6 +5118,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     countAttachments,
     listAttachments,
     deleteAttachment,
+    getProjectAvatarMeta,
+    setProjectAvatar,
     listAttachmentReferenceColumns,
     isAttachmentReferenced,
     referencedAttachmentIds,

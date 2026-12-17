@@ -19,7 +19,9 @@ import {
   Snowflake,
   Trash2,
 } from 'lucide-react'
-import { OrbitSparkIcon } from './Icons.jsx'
+import { OrbitAgentsIcon, OrbitSparkIcon } from './Icons.jsx'
+import { ChiefCrownEmblem } from './BrandIllustrations.jsx'
+import { NoAgentsIllustration } from './BrandIllustrations.jsx'
 import {
   copyText,
   formatContextWindowLabel,
@@ -524,8 +526,27 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
   const primaryWindow = primaryCfg?.model
     ? resolveModelContextWindow(mergedModelWindows, primaryCfg.model, catalog.models)
     : null
+  const isSelectedChief = Boolean(!creating && chiefAgent && selectedAgent?.id === chiefAgent.id)
   const isBuiltinChief = Boolean(!creating && selectedAgent?.isBuiltin && selectedAgent?.role === 'chief')
   const canDelete = Boolean(!creating && selectedAgent && !isBuiltinChief)
+
+  const renderChiefAvatarFrame = (avatarNode, frameTestId, crownTestId) => {
+    const crownLabel = translate('agents.chiefCrownLabel')
+    return (
+      <span className="ic-chief-avatar-frame" data-testid={frameTestId}>
+        <span className="ic-chief-avatar-ring">{avatarNode}</span>
+        <span
+          className="ic-chief-crown-ornament"
+          role="img"
+          aria-label={crownLabel}
+          title={crownLabel}
+          data-testid={crownTestId}
+        >
+          <ChiefCrownEmblem />
+        </span>
+      </span>
+    )
+  }
 
   const renderChiefMeta = ag => {
     const agPrimary = ag.modelConfigs?.[0] || ag
@@ -568,16 +589,30 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                       onClick={() => selectAgent(chiefAgent)}
                       data-testid={`agent-list-item-${chiefAgent.id}`}
                     >
-                      <AgentAvatar
-                        agent={chiefAgent}
-                        size={54}
-                        className="ic-agent-list-avatar"
-                        testId={`agent-list-avatar-${chiefAgent.id}`}
-                      />
+                      {renderChiefAvatarFrame(
+                        <AgentAvatar
+                          agent={chiefAgent}
+                          size={54}
+                          className="ic-agent-list-avatar"
+                          testId={`agent-list-avatar-${chiefAgent.id}`}
+                        />,
+                        'chief-avatar-frame',
+                        'chief-avatar-crown',
+                      )}
                       <div className="ic-agent-tile-info">
                         <div className="ic-agent-tile-head">
                           <span className="ic-agent-tile-name is-chief">{chiefAgent.name}</span>
-                          <span className="ic-badge accent">{translate('agents.leadShort')}</span>
+                          <span className="ic-badge accent" title={translate('agents.chiefOrchestrationHint')}>
+                            {translate('agents.leadShort')}
+                          </span>
+                          <span
+                            className="ic-badge ic-chief-role-badge"
+                            data-testid="chief-orchestration-badge"
+                            title={translate('agents.chiefOrchestrationHint')}
+                          >
+                            <OrbitAgentsIcon size={11} />
+                            <span>{translate('agents.chiefPlatformRole')}</span>
+                          </span>
                           {agCooling.length > 0 && (
                             <span className="ic-badge warn">
                               <Snowflake size={10} />
@@ -598,8 +633,9 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                   {translate('agents.collaborators')} <span className="ic-mono">({teamMembers.length})</span>
                 </div>
                 {teamMembers.length === 0 ? (
-                  <div className="ic-dashed-card compact">
-                    <div className="ic-hint">{chiefAgent ? translate('agents.noCollaboratorsYetClickNewAgent') : translate('agents.noAgentsYetClickNewAgent')}</div>
+                  <div className="ic-dashed-card compact ic-empty-state" data-testid="agents-empty">
+                    <NoAgentsIllustration size={64} />
+                    <p className="ic-dashed-desc">{chiefAgent ? translate('agents.noCollaboratorsYetClickNewAgent') : translate('agents.noAgentsYetClickNewAgent')}</p>
                   </div>
                 ) : (
                   <div className="ic-agents-tile-grid">
@@ -678,22 +714,42 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
               {/* Hero Identity Header */}
               <div className="ic-agent-detail-head">
                 <div className="ic-agent-detail-identity">
-                  <AgentAvatar
-                    avatar={draft.avatar}
-                    id={draft.id || 'draft-new'}
-                    role={draft.role}
-                    name={draft.name}
-                    size={54}
-                    testId="agent-detail-avatar"
-                  />
+                  {(() => {
+                    const detailAvatar = (
+                      <AgentAvatar
+                        avatar={draft.avatar}
+                        id={draft.id || 'draft-new'}
+                        role={draft.role}
+                        name={draft.name}
+                        size={54}
+                        testId="agent-detail-avatar"
+                      />
+                    )
+                    return isSelectedChief
+                      ? renderChiefAvatarFrame(detailAvatar, 'chief-detail-avatar-frame', 'chief-detail-crown')
+                      : detailAvatar
+                  })()}
                   <div className="ic-agent-detail-title-col">
                     <div className="ic-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
                       <h2 className="ic-agent-detail-name">
                         {draft.name.trim() || (creating ? translate('agents.newAgent') : translate('common.unnamedAgent'))}
                       </h2>
-                      <span className={`ic-badge ${(!creating && selectedAgent?.id === chiefAgentId) ? 'accent' : ''}`}>
+                      <span
+                        className={`ic-badge ${isSelectedChief ? 'accent' : ''}`}
+                        title={isSelectedChief ? translate('agents.chiefOrchestrationHint') : undefined}
+                      >
                         {draftRoleLabel.trim() || ROLE_LABELS[draft.role] || draft.role}
                       </span>
+                      {isSelectedChief && (
+                        <span
+                          className="ic-badge ic-chief-role-badge"
+                          data-testid="chief-detail-orchestration-badge"
+                          title={translate('agents.chiefOrchestrationHint')}
+                        >
+                          <OrbitAgentsIcon size={11} />
+                          <span>{translate('agents.chiefPlatformRole')}</span>
+                        </span>
+                      )}
                       {!creating && selectedAgent?.isBuiltin && <span className="ic-badge">{translate('agents.builtIn')}</span>}
                       {dirty && <span className="ic-badge warn">{translate('agents.unsaved')}</span>}
                     </div>
@@ -1151,14 +1207,21 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                             {advOpen && (
                               <div className="ic-chain-adv-grid">
                                 <div className="ic-field">
-                                  <label className="ic-label">{translate('agents.profileOptional')}</label>
+                                  <label className="ic-label" htmlFor={`agent-profile-${idx}`}>{translate('agents.profileOptional')}</label>
                                   <input
+                                    id={`agent-profile-${idx}`}
+                                    data-testid={`agent-profile-input-${idx}`}
                                     className="ic-input ic-mono"
                                     value={cfg.profile || ''}
                                     onChange={e => updateConfig(idx, { profile: e.target.value })}
                                     placeholder={translate('agents.leaveBlankToInheritTheDefault')}
                                     {...imeGuardProps()}
                                   />
+                                  <span className="ic-hint" data-testid={`agent-profile-hint-${idx}`}>
+                                    {(cfg.harness || defaultHarness) === 'hermes-acp'
+                                      ? translate('agents.hermesProfileHint')
+                                      : translate('agents.profileOnlyHermesHint')}
+                                  </span>
                                 </div>
                                 <div className="ic-field">
                                   <label className="ic-label">{translate('agents.endpointUrlRequiredForCustomEndpoints')}</label>

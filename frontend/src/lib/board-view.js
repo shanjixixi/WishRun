@@ -479,9 +479,9 @@ export function formatCardLiveActivity(card, nowMs = Date.now()) {
   }
 }
 
-export const RING_LANE_ORDER = Object.freeze(['done', 'active', 'review', 'todo'])
+export const RING_LANE_ORDER = Object.freeze(['active', 'review', 'todo'])
 
-const LANE_PHASE_MAP = Object.freeze({
+export const LANE_PHASE_MAP = Object.freeze({
   todo: ['todo', 'queued', 'confirm'],
   active: ['building', 'reviewing', 'merging'],
   review: ['review', 'failed'],
@@ -507,37 +507,66 @@ export function boardLaneCounts({ todos = [], progress = null, filtered = false 
   return { todo, active, review, done, total }
 }
 
+function safeNonNegativeCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 /**
- * Compute proportional SVG arc segments (pathLength=100) for ProgressRing across all four lanes.
+ * Allocate integer percentages summing to 100 across non-zero raw percentages via the
+ * largest-remainder (Hamilton) method, breaking equal-remainder ties by RING_LANE_ORDER.
+ */
+function allocateRoundedPercents(rawPcts) {
+  const totalRaw = rawPcts.reduce((acc, v) => acc + v, 0)
+  if (totalRaw <= 0) return rawPcts.map(() => 0)
+  const floors = rawPcts.map(v => Math.floor(v))
+  let leftover = 100 - floors.reduce((acc, v) => acc + v, 0)
+  const order = rawPcts
+    .map((raw, index) => ({ index, raw, rem: raw - floors[index] }))
+    .filter(item => item.raw > 0)
+    .sort((a, b) => (Math.abs(b.rem - a.rem) > 1e-12 ? b.rem - a.rem : a.index - b.index))
+  for (let i = 0; i < order.length && leftover > 0; i += 1) {
+    floors[order[i].index] += 1
+    leftover -= 1
+  }
+  return floors
+}
+
+/**
+ * Compute proportional SVG arc segments (pathLength=100) for ProgressRing across the three
+ * unfinished lanes (`active` / `review` / `todo`). Completed/closed cards (`done`) are excluded
+ * from both the ring denominator and segments so unfinished proportions remain readable.
  * Keeps backward compatibility when only `{ done, total }` are provided.
  */
 export function computeProgressRingSegments({ counts = null, done = 0, total = 0 } = {}) {
   const raw = counts
     ? {
-        todo: Math.max(0, Number(counts.todo || 0)),
-        active: Math.max(0, Number(counts.active || 0)),
-        review: Math.max(0, Number(counts.review || 0)),
-        done: Math.max(0, Number(counts.done || 0)),
+        todo: safeNonNegativeCount(counts.todo),
+        active: safeNonNegativeCount(counts.active),
+        review: safeNonNegativeCount(counts.review),
+        done: safeNonNegativeCount(counts.done),
       }
     : {
-        todo: Math.max(0, Number(total || 0) - Number(done || 0)),
+        todo: Math.max(0, safeNonNegativeCount(total) - safeNonNegativeCount(done)),
         active: 0,
         review: 0,
-        done: Math.max(0, Number(done || 0)),
+        done: safeNonNegativeCount(done),
       }
-  const sum = raw.todo + raw.active + raw.review + raw.done
-  const denom = Math.max(sum, Number(counts?.total ?? total ?? 0), 0)
+  const denom = raw.active + raw.review + raw.todo
   const nonZero = RING_LANE_ORDER.filter(id => raw[id] > 0).length
+  const rawPcts = RING_LANE_ORDER.map(id => (denom > 0 ? (raw[id] / denom) * 100 : 0))
+  const pcts = allocateRoundedPercents(rawPcts)
   let cursor = 0
-  const segments = RING_LANE_ORDER.map(id => {
+  const segments = RING_LANE_ORDER.map((id, index) => {
     const count = raw[id]
-    const rawPct = denom > 0 ? (count / denom) * 100 : 0
-    const pct = denom > 0 ? Math.round((count / denom) * 100) : 0
+    const rawPct = rawPcts[index]
+    const pct = pcts[index]
     const gap = nonZero > 1 && rawPct > 0 ? Math.min(2.4, rawPct * 0.28) : 0
     const length = rawPct > 0 ? Math.max(1.2, rawPct - gap) : 0
     const start = cursor
     cursor += rawPct
     return { id, count, pct, rawPct, start, length }
   })
-  return { total: denom, counts: raw, segments }
+  const state = denom > 0 ? 'active' : (raw.done > 0 ? 'all-done' : 'empty')
+  return { total: denom, done: raw.done, state, counts: raw, segments }
 }

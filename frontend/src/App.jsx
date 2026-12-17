@@ -58,6 +58,7 @@ import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
 import { runThemeTransition } from './lib/theme-transition.js'
 import { usePresence } from './lib/motion.js'
+import ProjectAvatar from './components/ProjectAvatar.jsx'
 import {
   createAchievementCrossTabSync,
   createGlobalCompletionObserver,
@@ -167,12 +168,14 @@ export default function App() {
   if (!auth) {
     if (authError) {
       return (
-        <div className="ic-empty" style={{ height: '100dvh' }} data-ic-ready="error">
+        <div className="ic-empty ic-empty-stage" style={{ height: '100dvh' }} data-ic-ready="error">
           <ErrorWiltIllustration size={92} />
           <h2 className="ic-page-title">{translate('app.unavailable')}</h2>
           <p className="ic-dashed-desc">{translate('app.connectionHint')}</p>
           <div className="ic-badge danger">{authError}</div>
-          <button type="button" className="ic-btn primary" onClick={loadAuth}>{translate('app.retry')}</button>
+          <div className="ic-empty-actions">
+            <button type="button" className="ic-btn primary" onClick={loadAuth}>{translate('app.retry')}</button>
+          </div>
         </div>
       )
     }
@@ -818,17 +821,23 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
   }, [topbarToolsOpen])
 
+  const activeView = ['workbench', 'agents', 'schedules', 'knowledge', QUOTA_VIEW_ID].includes(view) ? view : 'settings'
+  const initialViewRef = useRef(activeView)
+  const hasSwitchedViewRef = useRef(false)
+  if (activeView !== initialViewRef.current) hasSwitchedViewRef.current = true
   const isEmptyProjects = Boolean(state) && projects.length === 0
   const isEmptyWorkbench = isEmptyProjects && todos.length === 0 && topics.length === 0 && !activeTopic
 
   if (bootError && !state) {
     return (
-      <div className="ic-empty" style={{ height: '100dvh' }}>
+      <div className="ic-empty ic-empty-stage" style={{ height: '100dvh' }}>
         <ErrorWiltIllustration size={92} />
         <h2 className="ic-page-title">{translate('app.unavailable')}</h2>
         <p className="ic-dashed-desc">{translate('app.connectionHint')}</p>
         <div className="ic-badge danger">{bootError}</div>
-        <button type="button" className="ic-btn primary" onClick={refreshState}>{translate('app.retry')}</button>
+        <div className="ic-empty-actions">
+          <button type="button" className="ic-btn primary" onClick={refreshState}>{translate('app.retry')}</button>
+        </div>
       </div>
     )
   }
@@ -865,6 +874,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           </div>
 
           <div className="ic-topbar-context">
+            {view === 'workbench' && activeProject && (
+              <ProjectAvatar
+                project={activeProject}
+                size={22}
+                className="ic-topbar-project-avatar"
+                testId="topbar-project-avatar"
+              />
+            )}
             <div className="ic-topbar-title">
               {view === 'workbench'
                 ? (activeProject ? (activeProject.displayName || activeProject.name) : translate('app.projectsWorkspace'))
@@ -1046,110 +1063,134 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         <main className="ic-main">
           <div className="ic-content">
             {!state ? (
-              <div className="ic-empty" style={{ flex: 1 }}>
-                <LoadingSproutIllustration size={72} />
-                <div style={{ fontSize: '18px' }}>{translate('app.starting')}{WORKBENCH_NAME}…</div>
-                <div className="ic-hint">{translate('app.connectingToTheLocalKernelEngines')}</div>
-              </div>
-            ) : view === 'workbench' ? (
-              <div className="ic-workbench-shell">
-                <QuotaPauseBanner
-                  pauses={state?.quotaPauses || []}
-                  onResume={handleResumeQuotaPause}
-                  onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
-                />
-                <QuotaStrip
-                  providers={state?.quotaProviders || []}
-                  refreshing={refreshingQuotas}
-                  onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
-                  onRefreshAll={handleRefreshQuotas}
-                />
-                {isEmptyWorkbench ? (
-                  <div className="ic-canvas-empty">
-                    <div className="ic-canvas-empty-inner">
-                      <BrandHeroIllustration size={172} />
-                      <h2 className="ic-canvas-empty-title">{WORKBENCH_SLOGAN}</h2>
-                      <p className="ic-canvas-empty-desc">
-                        {translate('app.tellTheLeadWhatYouWant')}
-                      </p>
-                      <div className="ic-row" style={{ justifyContent: 'center' }}>
-                        <button
-                          type="button"
-                          className="ic-btn primary"
-                          onClick={handleCreateTopic}
-                        >
-                          <OrbitTopicIcon size={15} strokeWidth={1.7} />
-                          {translate('app.newLeadTopic')}
-                        </button>
-                        <button
-                          type="button"
-                          className="ic-btn"
-                          onClick={() => setProjectModal({ open: true, project: null })}
-                          data-testid="empty-add-project"
-                        >
-                          <FolderPlus size={15} strokeWidth={1.6} />
-                          {translate('project.create')}
-                        </button>
-                        <button
-                          type="button"
-                          className="ic-btn"
-                          onClick={() => handleNavigate('agents')}
-                        >
-                          <OrbitAgentsIcon size={15} strokeWidth={1.65} />
-                          {translate('app.viewAgentTeam')}
-                        </button>
-                      </div>
-                    </div>
+              <div className="ic-waking-stage" role="status" aria-live="polite" data-testid="waking-splash">
+                <div className="ic-waking-card">
+                  <div className="ic-waking-emblem" aria-hidden="true">
+                    <span className="ic-waking-glow" />
+                    <LoadingSproutIllustration size={78} />
                   </div>
+                  <div className="ic-waking-brand" aria-hidden="true">
+                    <span className="ic-waking-brand-dot" />
+                    <span>{WORKBENCH_NAME}</span>
+                    <span className="ic-waking-brand-dot" />
+                  </div>
+                  <div className="ic-waking-copy">
+                    <div className="ic-waking-title">{translate('app.starting')}{WORKBENCH_NAME}…</div>
+                    <div className="ic-waking-slogan">{WORKBENCH_SLOGAN}</div>
+                  </div>
+                  <div className="ic-waking-status">
+                    <span className="ic-waking-cadence" aria-hidden="true"><span /><span /><span /></span>
+                    <span className="ic-waking-hint">{translate('app.connectingToTheLocalKernelEngines')}</span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div
+                key={activeView}
+                className={`ic-view-panel${hasSwitchedViewRef.current ? ' ic-view-panel-anim' : ''}`}
+                data-view-panel={activeView}
+              >
+                {view === 'workbench' ? (
+                  <div className="ic-workbench-shell">
+                    <QuotaPauseBanner
+                      pauses={state?.quotaPauses || []}
+                      onResume={handleResumeQuotaPause}
+                      onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
+                    />
+                    <QuotaStrip
+                      providers={state?.quotaProviders || []}
+                      refreshing={refreshingQuotas}
+                      onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
+                      onRefreshAll={handleRefreshQuotas}
+                    />
+                    {isEmptyWorkbench ? (
+                      <div className="ic-canvas-empty">
+                        <div className="ic-canvas-empty-inner">
+                          <BrandHeroIllustration size={172} />
+                          <h2 className="ic-canvas-empty-title">{WORKBENCH_SLOGAN}</h2>
+                          <p className="ic-canvas-empty-desc">
+                            {translate('app.tellTheLeadWhatYouWant')}
+                          </p>
+                          <div className="ic-row" style={{ justifyContent: 'center' }}>
+                            <button
+                              type="button"
+                              className="ic-btn primary"
+                              onClick={handleCreateTopic}
+                            >
+                              <OrbitTopicIcon size={15} strokeWidth={1.7} />
+                              {translate('app.newLeadTopic')}
+                            </button>
+                            <button
+                              type="button"
+                              className="ic-btn"
+                              onClick={() => setProjectModal({ open: true, project: null })}
+                              data-testid="empty-add-project"
+                            >
+                              <FolderPlus size={15} strokeWidth={1.6} />
+                              {translate('project.create')}
+                            </button>
+                            <button
+                              type="button"
+                              className="ic-btn"
+                              onClick={() => handleNavigate('agents')}
+                            >
+                              <OrbitAgentsIcon size={15} strokeWidth={1.65} />
+                              {translate('app.viewAgentTeam')}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <WorkbenchView
+                        state={state}
+                        activeProject={activeProject}
+                        boardProjectId={boardProjectId}
+                        onChangeBoardScope={setBoardScope}
+                        activeTopic={activeTopic}
+                        catalogRevision={catalogRevision}
+                        incomingCardRef={incomingCardRef}
+                        onConsumeIncomingCard={() => setIncomingCardRef(null)}
+                        onSelectTodo={id => setSelectedTodoId(id)}
+                        onSelectTopic={handleJumpToTopic}
+                        onOpenCreateTodo={() => setCreateTodoOpen(true)}
+                        onCreateTopic={handleCreateTopic}
+                        onStateUpdated={applySnapshot}
+                        onLoadMoreTodos={() => setTodoLimit(n => n + TODO_PAGE_STEP)}
+                        notify={notify}
+                      />
+                    )}
+                  </div>
+                ) : view === 'agents' ? (
+                  <AgentsView state={state} catalogRevision={catalogRevision} onStateUpdated={applySnapshot} onDirtyChange={handleViewDirtyChange} notify={notify} />
+                ) : view === 'schedules' ? (
+                  <SchedulesView state={state} notify={notify} />
+                ) : view === 'knowledge' ? (
+                  <DocsMemoriesView state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus} notify={notify} onStateUpdated={applySnapshot} />
+                ) : view === QUOTA_VIEW_ID ? (
+                  <QuotaView state={state} onStateUpdated={applySnapshot} notify={notify}
+                    autoRefreshError={autoQuotaRefreshError} onQuotaResult={publishQuota} />
                 ) : (
-                  <WorkbenchView
+                  <SettingsView
                     state={state}
-                    activeProject={activeProject}
-                    boardProjectId={boardProjectId}
-                    onChangeBoardScope={setBoardScope}
-                    activeTopic={activeTopic}
-                    catalogRevision={catalogRevision}
-                    incomingCardRef={incomingCardRef}
-                    onConsumeIncomingCard={() => setIncomingCardRef(null)}
-                    onSelectTodo={id => setSelectedTodoId(id)}
-                    onSelectTopic={handleJumpToTopic}
-                    onOpenCreateTodo={() => setCreateTodoOpen(true)}
-                    onCreateTopic={handleCreateTopic}
+                    updates={updates}
+                    themePref={themePref}
+                    activeTab={settingsTab}
+                    onChangeTab={setSettingsTab}
+                    onChangeTheme={handleThemeChange}
+                    palette={palette}
+                    onChangePalette={handlePaletteChange}
                     onStateUpdated={applySnapshot}
-                    onLoadMoreTodos={() => setTodoLimit(n => n + TODO_PAGE_STEP)}
+                    onAddProject={() => setProjectModal({ open: true, project: null })}
+                    onEditProject={p => setProjectModal({ open: true, project: p })}
+                    onNavigate={target => handleNavigate(target)}
+                    onOpenOnboarding={openOnboardingGuide}
                     notify={notify}
+                    auth={auth}
+                    onAuthChanged={onAuthChanged}
+                    onDirtyChange={handleViewDirtyChange}
                   />
                 )}
               </div>
-            ) : view === 'agents' ? (
-              <AgentsView state={state} catalogRevision={catalogRevision} onStateUpdated={applySnapshot} onDirtyChange={handleViewDirtyChange} notify={notify} />
-            ) : view === 'schedules' ? (
-              <SchedulesView state={state} notify={notify} />
-            ) : view === 'knowledge' ? (
-              <DocsMemoriesView state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus} notify={notify} onStateUpdated={applySnapshot} />
-            ) : view === QUOTA_VIEW_ID ? (
-              <QuotaView state={state} onStateUpdated={applySnapshot} notify={notify}
-                autoRefreshError={autoQuotaRefreshError} onQuotaResult={publishQuota} />
-            ) : (
-              <SettingsView
-                state={state}
-                updates={updates}
-                themePref={themePref}
-                activeTab={settingsTab}
-                onChangeTab={setSettingsTab}
-                onChangeTheme={handleThemeChange}
-                palette={palette}
-                onChangePalette={handlePaletteChange}
-                onStateUpdated={applySnapshot}
-                onAddProject={() => setProjectModal({ open: true, project: null })}
-                onEditProject={p => setProjectModal({ open: true, project: p })}
-                onNavigate={target => handleNavigate(target)}
-                onOpenOnboarding={openOnboardingGuide}
-                notify={notify}
-                auth={auth}
-                onAuthChanged={onAuthChanged}
-                onDirtyChange={handleViewDirtyChange}
-              />
             )}
 
             {/* Floating Right Onboarding / Quickstart Card */}
@@ -1255,7 +1296,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
       <AchievementCelebration event={achievementEvent} onClose={handleCloseAchievement} />
 
-      <WelcomeTransition ready={Boolean(state)} suppressed={autoShowOnboarding} />
+      <WelcomeTransition ready={Boolean(state)} suppressed={autoShowOnboarding} brandName={WORKBENCH_NAME} />
 
       {confirmDialog}
 

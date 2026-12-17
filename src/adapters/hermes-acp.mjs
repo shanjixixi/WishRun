@@ -1,7 +1,9 @@
 // Hermes ACP harness: thin wrapper over the generic ACP adapter (src/harness/acp/adapter.mjs) driven by the manifest below.
 //
-// 引擎使用默认当前 profile（继承进程/调用方的 HERMES_HOME，未设置时为 ~/.hermes），不注入或切换到专用隔离 profile，
-// 因此会话会继承该默认 profile 配置的全局 mcp_servers；同时内核仍通过 session/new 注入每会话独立的 infinite-code HTTP MCP 端点。
+// 默认情况下（Agent/模型配置的 profile 为空）使用当前默认 profile（继承进程/调用方的 HERMES_HOME，未设置时为 ~/.hermes），
+// 不注入或切换 HERMES_HOME；当会话的 Agent/模型配置携带非空 profile 时，由 ACP 适配器的 Hermes profile 路由器按 Hermes
+// 自身规则（resolveHermesProfile）解析对应 profile，并以独立子进程和隔离 HERMES_HOME 启动该会话（profile 无效或不存在时
+// fail-closed 拒绝启动，不回退到默认 profile）。内核仍通过 session/new 注入每会话独立的 infinite-code HTTP MCP 端点。
 //
 // Verified behaviour the manifest encodes (docs/archive/02-kernel-minimal.md §1, evidence/k4-final/acp-frames.jsonl):
 //   • session/new accepts per-session `mcpServers` (stdio and HTTP; HTTP may carry custom headers)
@@ -11,15 +13,17 @@
 //   • session/new fetches tools/list before it returns; resume after a restart does not list again (the gateway
 //     keeps the MCP client) — verifyListed accepts an earlier listing after resume
 //   • the final `session/prompt` result carries { stopReason, usage }
-//   • sessions run in the host gateway under the caller's active default profile (inherited HERMES_HOME / ~/.hermes)
+//   • sessions without an explicit Agent profile run under the caller's active default profile (inherited HERMES_HOME / ~/.hermes);
+//     sessions with a non-empty Agent profile run in an isolated per-profile Hermes ACP child process (pinned HERMES_HOME)
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createAcpAdapter, selectPermissionOption } from '../harness/acp/adapter.mjs'
+import { hermesProfileLaunchArgs, resolveHermesAgentProfile, stripHermesProfileArgs } from '../harness/detect-specs.mjs'
 import { validateHarnessManifest } from '../harness/manifest.mjs'
 
 // K4 re-exports: callers that imported the mapper from here keep working.
 export { mapSessionUpdate } from '../harness/acp/map-update.mjs'
-export { selectPermissionOption }
+export { selectPermissionOption, resolveHermesAgentProfile, stripHermesProfileArgs, hermesProfileLaunchArgs }
 
 /** Location of the Hermes manifest in the registry (docs/archive/04-oss-alignment.md §4.2). */
 export const HERMES_ACP_MANIFEST_FILE = fileURLToPath(new URL('../../harnesses/hermes-acp/harness.json', import.meta.url))

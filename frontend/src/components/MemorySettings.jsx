@@ -169,7 +169,7 @@ export default function MemorySettings({ state, notify }) {
           {Object.entries(statuses).map(([k, label]) => <option key={k} value={k}>{t(label)}</option>)}
         </select>
       </div>
-      {!filtered.length && <div className="ic-hint">{t('memory.empty')}</div>}
+      {!filtered.length && <div className="ic-inline-empty">{t('memory.empty')}</div>}
       {[...groups].map(([key, rows]) => (
         <section className="ic-set-section" key={key}>
           <h3 className="ic-set-section-title">{resolveMemoryOwner(rows[0], projects, agents).label}</h3>

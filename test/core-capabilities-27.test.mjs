@@ -1125,7 +1125,7 @@ test('MCP safety valve protection: configure_chief and configure_project cannot 
       log: quiet,
     })
     engine = createCoreEngine({ dataDir, workspaceDir: repoDir, runtime, adapters, defaultHarness: 'hermes-acp', log: quiet })
-    assert.equal(engine.tools.size, 39, 'MCP tool count must remain 39 (#36 added two memory tools)')
+    assert.equal(engine.tools.size, 41, 'MCP tool count must remain 41 (#36 added 2 memory tools, #154 added 2 document read tools)')
 
     // Schema must NOT expose safety valve / deploy redline toggles
     const chiefProps = engine.tools.get('configure_chief').inputSchema.properties

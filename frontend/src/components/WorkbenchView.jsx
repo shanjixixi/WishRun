@@ -2180,15 +2180,17 @@ export default function WorkbenchView({
             data-testid="chat-messages"
           >
             {!activeTopic ? (
-              <div className="ic-dashed-card" style={{ margin: 'auto 0' }}>
+              <div className="ic-dashed-card ic-empty-state" style={{ margin: 'auto 0' }}>
                 <NoTopicsIllustration size={76} />
                 <div className="ic-dashed-title">{translate('workbench.selectOrCreateALeadTopic')}</div>
                 <p className="ic-dashed-desc">{translate('workbench.describeYourRequestToTheLead')}</p>
                 {onCreateTopic && (
-                  <button type="button" className="ic-btn primary sm" onClick={onCreateTopic}>
-                    <Plus size={14} />
-                    {translate('app.newLeadTopic')}
-                  </button>
+                  <div className="ic-empty-actions">
+                    <button type="button" className="ic-btn primary sm" onClick={onCreateTopic}>
+                      <Plus size={14} />
+                      {translate('app.newLeadTopic')}
+                    </button>
+                  </div>
                 )}
               </div>
             ) : !hasHistory ? (
@@ -3284,8 +3286,8 @@ export default function WorkbenchView({
               <div className="ic-card">
                 <div className="ic-card-title">{translate('workbench.archivedCards')}{archivedTodos.length})</div>
                 {archivedTodos.length === 0 ? (
-                  <div className="ic-dashed-card">
-                    <NoCardsIllustration size={74} />
+                  <div className="ic-dashed-card ic-empty-state">
+                    <NoCardsIllustration size={76} />
                     <div className="ic-dashed-title">{translate('workbench.noArchivedCards')}</div>
                     <p className="ic-dashed-desc">{translate('workbench.completedCardsAppearHereAfterThe')}</p>
                   </div>

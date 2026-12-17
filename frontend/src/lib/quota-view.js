@@ -127,6 +127,69 @@ export function quotaResetAt(status) {
 }
 
 /**
+ * Format a positive duration (ms) into compact countdown parts (e.g. "4h 18min", "18min", "3d 5h").
+ * Returns "" when remaining duration is under 1 minute.
+ */
+export function formatResetDuration(diffMs) {
+  const n = Number(diffMs)
+  if (!Number.isFinite(n) || n < 60_000) return ''
+  const totalMin = Math.floor(n / 60_000)
+  const days = Math.floor(totalMin / 1440)
+  const hours = Math.floor((totalMin % 1440) / 60)
+  const mins = totalMin % 60
+  if (days > 0) {
+    if (hours > 0) return `${days}d ${hours}h`
+    if (mins > 0) return `${days}d ${mins}min`
+    return `${days}d`
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}min` : `${hours}h`
+  }
+  return `${mins}min`
+}
+
+/**
+ * Format a quota window reset timestamp as a localized relative countdown ("4h 18min 后重置" / "Resets in 4h 18min").
+ * Uses pure UTC epoch difference (immune to host timezone mismatch). Never fabricates a time when absent.
+ */
+export function formatResetCountdown(resetAt, nowMs = Date.now()) {
+  const targetMs = parseTimestampMs(resetAt)
+  if (!targetMs) {
+    return {
+      status: 'unavailable',
+      resetAt: 0,
+      remainingMs: null,
+      text: translate('quota.resetUnavailable'),
+    }
+  }
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+  const diffMs = targetMs - now
+  if (diffMs <= 0) {
+    return {
+      status: 'elapsed',
+      resetAt: targetMs,
+      remainingMs: 0,
+      text: translate('quota.resetElapsed'),
+    }
+  }
+  if (diffMs < 60_000) {
+    return {
+      status: 'soon',
+      resetAt: targetMs,
+      remainingMs: diffMs,
+      text: translate('quota.resetSoon'),
+    }
+  }
+  const duration = formatResetDuration(diffMs)
+  return {
+    status: 'active',
+    resetAt: targetMs,
+    remainingMs: diffMs,
+    text: translate('quota.resetsIn', { duration }),
+  }
+}
+
+/**
  * One provider row of the quota page.
  * @param provider row from list-quota-providers
  * @param probe    newer probe result (refresh-*) that overrides provider.status, optional
@@ -321,8 +384,18 @@ export function buildDonutSegments(rows = [], { maxSlices = 5, radius = 54 } = {
   const cap = Math.max(1, maxSlices)
   const head = clean.slice(0, clean.length > cap ? cap : clean.length)
   if (clean.length > cap) {
-    const restVal = clean.slice(cap).reduce((sum, r) => sum + r.value, 0)
-    if (restVal > 0) head.push({ key: '__other__', label: translate('quota.other', { count: clean.length - cap }), value: restVal, isOther: true })
+    const tail = clean.slice(cap)
+    const restVal = tail.reduce((sum, r) => sum + r.value, 0)
+    const restCount = tail.reduce((sum, r) => sum + Math.max(0, Number(r?.count) || 0), 0)
+    if (restVal > 0) {
+      head.push({
+        key: '__other__',
+        label: translate('quota.other', { count: tail.length }),
+        value: restVal,
+        ...(restCount > 0 ? { count: restCount } : {}),
+        isOther: true,
+      })
+    }
   }
 
   let offset = 0

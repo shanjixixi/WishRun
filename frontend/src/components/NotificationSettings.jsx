@@ -86,7 +86,7 @@ function History({ rows, refresh, busy }) {
         <button type="button" className="ic-btn ghost sm" onClick={refresh} disabled={busy}><RefreshCw size={13} />{t('push.refresh')}</button>
       </div>
       <div className="ic-set-list" data-testid="push-history">
-        {!rows.length && <div className="ic-set-row ic-hint">{t('push.empty')}</div>}
+        {!rows.length && <div className="ic-set-empty">{t('push.empty')}</div>}
         {rows.map(row => (
           <div className="ic-set-row" key={row.id}>
             <div className="ic-set-row-text">

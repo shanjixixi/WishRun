@@ -38,7 +38,7 @@ import {
 } from '../lib/api.js'
 import { buildTodoMarkdown, canExportTodo, downloadMarkdown, exportFilename } from '../lib/markdown-export.js'
 import { imeGuardProps } from '../lib/ime.js'
-import { LoadingSproutIllustration, NoCardsIllustration } from './BrandIllustrations.jsx'
+import { LoadingSproutIllustration, NoCardsIllustration, NoDiffIllustration, NoTimelineIllustration } from './BrandIllustrations.jsx'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import ConfirmDialog from './ConfirmDialog.jsx'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../lib/todo-delete.js'
@@ -74,12 +74,12 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, notif
   return (
     <div className="ic-diff-file">
       <div className="ic-diff-file-head" onClick={() => setExpanded(v => !v)}>
-        <span className="ic-row" style={{ minWidth: 0, flex: 1 }}>
+        <span className="ic-diff-file-path-wrap">
           {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{file.path}</span>
+          <span className="ic-diff-file-path" title={file.path}>{file.path}</span>
           {file.status && <span className="ic-badge">{file.status}</span>}
         </span>
-        <span className="ic-row" style={{ gap: '6px' }}>
+        <span className="ic-diff-file-stats">
           <span style={{ color: 'var(--ic-success)' }}>+{Number(file.additions || 0)}</span>
           <span style={{ color: 'var(--ic-danger)' }}>-{Number(file.deletions || 0)}</span>
           {file.hunk && (
@@ -136,6 +136,13 @@ export default function TodoDetailDrawer({
   const detailSeqRef = useRef(0)
   const isOpen = Boolean(todoId)
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 180, 'ic-drawer-exit')
+  const tabTrackRef = useRef({ todoId, tab, switched: false })
+  if (tabTrackRef.current.todoId !== todoId) {
+    tabTrackRef.current = { todoId, tab: 'overview', switched: false }
+  } else if (tabTrackRef.current.tab !== tab) {
+    tabTrackRef.current = { todoId, tab, switched: true }
+  }
+  const drawerTabAnim = tabTrackRef.current.switched
   const lastTodoRef = useRef(null)
   if (todo && todo.id === todoId) lastTodoRef.current = todo
 
@@ -398,14 +405,14 @@ export default function TodoDetailDrawer({
         </div>
 
         {loading && !todo ? (
-          <div className="ic-empty" style={{ flex: 1 }}>
-            <LoadingSproutIllustration size={58} />
-            <div>{translate('card.loading')}</div>
+          <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
+            <LoadingSproutIllustration size={60} />
+            <div className="ic-empty-title">{translate('card.loading')}</div>
           </div>
         ) : !todo ? (
-          <div className="ic-empty" style={{ flex: 1 }}>
-            <NoCardsIllustration size={68} />
-            <div>{translate('card.cardNotFound')}</div>
+          <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
+            <NoCardsIllustration size={72} />
+            <div className="ic-empty-title">{translate('card.cardNotFound')}</div>
           </div>
         ) : (
           <>
@@ -554,10 +561,14 @@ export default function TodoDetailDrawer({
               </div>
             </div>
 
-            <div className="ic-modal-body" style={{ flex: 1 }}>
+            <div
+              className={`ic-modal-body ic-drawer-tab-body${drawerTabAnim ? ' ic-drawer-tab-anim' : ''}`}
+              data-drawer-tab={tab}
+              style={{ flex: 1 }}
+            >
               {/* Pending Question Card */}
               {openQuestion && reply?.round === round && (
-                <div key={round} className="ic-card ic-question-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
+                <div key={round} className="ic-card ic-question-card" data-drawer-pinned="true" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                   <div className="ic-card-title">{translate('card.decisionNeeded')}{openQuestion.title || translate('card.confirmNextSteps')}</div>
                   {openQuestion.why && <div style={{ fontSize: '12.5px' }}>{openQuestion.why}</div>}
                   {openQuestion.recommendation && (
@@ -603,7 +614,7 @@ export default function TodoDetailDrawer({
 
               {/* Plan confirmation Card */}
               {todo.phase === 'confirm' && todo.plan && !openQuestion && (
-                <div className="ic-card ic-plan-card" style={{ borderColor: 'var(--ic-accent-border)' }}>
+                <div className="ic-card ic-plan-card" data-drawer-pinned="true" style={{ borderColor: 'var(--ic-accent-border)' }}>
                   <div className="ic-card-head">
                     <div className="ic-card-title">{translate('card.planAwaitingApproval')}</div>
                     <button
@@ -648,7 +659,7 @@ export default function TodoDetailDrawer({
               )}
 
               {todo.stopUnconfirmed && (
-                <div className="ic-card" data-testid="todo-stop-unconfirmed" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
+                <div className="ic-card" data-drawer-pinned="true" data-testid="todo-stop-unconfirmed" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                   <div className="ic-between" style={{ gap: '8px', alignItems: 'flex-start' }}>
                     <div className="ic-card-title" style={{ color: 'var(--ic-warn)', minWidth: 0 }}>{translate('card.stopUnconfirmedTitle')}</div>
                     <button
@@ -681,7 +692,7 @@ export default function TodoDetailDrawer({
               )}
 
               {todo.lastError && (
-                <div className="ic-card ic-error-block" data-testid="todo-error-block">
+                <div className="ic-card ic-error-block" data-drawer-pinned="true" data-testid="todo-error-block">
                   <div className="ic-card-head">
                     <div className="ic-row" style={{ gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
                       <div className="ic-card-title" style={{ color: 'var(--ic-danger)' }}>{translate('card.latestError')}</div>
@@ -840,7 +851,7 @@ export default function TodoDetailDrawer({
                         )}
                       </span>
                       {isReviewing && buildModelInfo?.fullModel && (
-                        <span className="ic-hint ic-mono" style={{ fontSize: '12px' }}>
+                        <span className="ic-hint ic-mono" style={{ fontSize: '12px', overflowWrap: 'anywhere' }}>
                           {translate('card.buildModel')}{buildModelInfo.fullModel}
                         </span>
                       )}
@@ -928,7 +939,7 @@ export default function TodoDetailDrawer({
                   {Array.isArray(todo.acceptance) && todo.acceptance.length > 0 && (
                     <div className="ic-card">
                       <div className="ic-card-title">{translate('card.checklist')}{todo.acceptance.length})</div>
-                      <ul style={{ margin: 0, paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <ul className="ic-drawer-checklist">
                         {todo.acceptance.map((item, idx) => (
                           <li key={idx}>{typeof item === 'string' ? item : (item.text || JSON.stringify(item))}</li>
                         ))}
@@ -1129,22 +1140,36 @@ export default function TodoDetailDrawer({
                           {(diffExpandSignal?.open ?? (todo.diffs.length <= 4)) ? translate('card.collapseAll') : translate('chat.expandAll')}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="ic-btn sm"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => runAction('refresh_diff_direct')}
-                      >
-                        <RefreshCw size={13} />
-                        {translate('card.refreshDiff')}
-                      </button>
+                      {todo.diffs?.length > 0 && (
+                        <button
+                          type="button"
+                          className="ic-btn sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => runAction('refresh_diff_direct')}
+                        >
+                          <RefreshCw size={13} />
+                          {translate('card.refreshDiff')}
+                        </button>
+                      )}
                     </div>
                   </div>
                   {!todo.diffs?.length ? (
-                    <div className="ic-dashed-card">
-                      <NoCardsIllustration size={68} />
+                    <div className="ic-dashed-card ic-empty-state" data-testid="todo-diff-empty">
+                      <NoDiffIllustration size={84} />
                       <div className="ic-dashed-title">{translate('card.noChangesCaptured')}</div>
                       <p className="ic-dashed-desc">{translate('card.afterTheAgentEditsTheIsolated')}</p>
+                      <div className="ic-empty-actions">
+                        <button
+                          type="button"
+                          className="ic-btn sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => runAction('refresh_diff_direct')}
+                          data-testid="btn-diff-empty-refresh"
+                        >
+                          <RefreshCw size={13} />
+                          {translate('card.refreshDiff')}
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     todo.diffs.map((file, idx) => (
@@ -1164,7 +1189,10 @@ export default function TodoDetailDrawer({
                 <div className="ic-card">
                   <div className="ic-card-title">{translate('card.timeline2')}</div>
                   {!todo.timeline?.length ? (
-                    <div className="ic-hint">{translate('card.noEventsYet')}</div>
+                    <div className="ic-dashed-card compact ic-empty-state" data-testid="todo-timeline-empty">
+                      <NoTimelineIllustration size={60} />
+                      <p className="ic-dashed-desc">{translate('card.noEventsYet')}</p>
+                    </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       {todo.timeline.map((item, idx) => {
@@ -1189,13 +1217,13 @@ export default function TodoDetailDrawer({
                                 <div className="ic-between" style={{ alignItems: 'flex-start', gap: '8px' }}>
                                   <div className="ic-row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0, flex: 1 }}>
                                     {errorCode && (
-                                      <span className="ic-badge danger ic-mono" style={{ flexShrink: 0 }}>{errorCode}</span>
+                                      <span className="ic-badge danger ic-mono" style={{ flexShrink: 0 }} title={errorCode}>{errorCode}</span>
                                     )}
-                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                    <div style={{ minWidth: 0, flex: '1 1 160px' }}>
                                       <RichContent content={text} {...markdownProps} />
                                     </div>
                                   </div>
-                                  <span className="ic-hint ic-mono" style={{ flexShrink: 0 }}>
+                                  <span className="ic-hint ic-mono" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                                     {formatShanghaiTime(item.at, { includeSeconds: true })}
                                   </span>
                                 </div>
@@ -1209,7 +1237,7 @@ export default function TodoDetailDrawer({
                                 <div style={{ minWidth: 0, flex: 1 }}>
                                   <RichContent content={text} {...markdownProps} />
                                 </div>
-                                <span className="ic-hint ic-mono" style={{ flexShrink: 0 }}>
+                                <span className="ic-hint ic-mono" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                                   {formatShanghaiTime(item.at, { includeSeconds: true })}
                                 </span>
                               </>

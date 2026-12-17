@@ -99,7 +99,7 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 - 持有者：每条登记记录 `holders`（`[{ pid, group }]`）。`group: true` 表示整个 POSIX 进程组，组长退出后组里还有进程（如 Chromium 的辅助进程）也算存活；`EPERM` 按存活处理。同一路径再次登记只会追加持有者，保留最早的登记时间、工作树和卡号。持有者格式不合法（不是 1–16 个 `{ 正整数 pid, 布尔 group }`）的记录按非法记录处理：只报告，目标记为 `unconfirmed-claim`。旧格式只有 `pid` 的记录视为单个持有者。
 - 登记路径的状态：`lstat` 报 `ENOENT` 才算已消失，丢弃登记；其他错误（权限、IO、名称过长等）记为 `stat-failed`，登记保留并报告。
 - 年龄与存活（fail-closed）：登记项看全部持有者，任一存活即跳过；所有临时目录都检查目录内（含一层子目录）的 `kernel.lock`。锁文件除「不存在」以外的任何读取或解析失败、解析后没有正整数 `pid`（`{}`、`null`、字符串、0、负数、小数）、目录枚举失败，都按存活处理（`lock-unreadable`、`scan-failed`）；顶层条目超过 1000 个或子目录超过 200 个时不做判断，跳过并报告 `scan-truncated`。
-- 永不删除：`evidence/**`、Git 跟踪文件、SQLite 业务数据、附件、文档、记忆、用户仓库与主工作树、其他项目目录、未知归属目录、`~/.hermes/**`。
+- 永不删除：`evidence/**`、Git 跟踪文件、SQLite 业务数据、附件、文档（文件系统清扫不碰业务库文档；超期且不受保护的数据库文档由每日维护 `runRetentionCleanup` 按 `retentionDays` 独立回收，见 [ARCHITECTURE.md](ARCHITECTURE.md)）、记忆、用户仓库与主工作树、其他项目目录、未知归属目录、`~/.hermes/**`。
 - 失败、无权限只记录到报告的 `errors`，不抛出。
 
 ## 5. 实测

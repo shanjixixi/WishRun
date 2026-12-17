@@ -729,3 +729,9 @@ export function loadRepoImageAsset({ db, projectId, relPath }) {
   })
   return { mime, buffer, headers }
 }
+
+/** #170: magic-byte raster image parser shared with project avatars (PNG / JPEG / GIF / WebP). */
+export function detectRasterImage(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return null
+  return parsePng(buf) || parseJpeg(buf) || parseGif(buf) || parseWebp(buf) || null
+}

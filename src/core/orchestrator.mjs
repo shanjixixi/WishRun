@@ -25,9 +25,10 @@ import { VERSION } from '../shared/version.mjs'; import { BRAND_NAME } from '../
 import { normalizeModelTarget } from '../harness/acp/adapter.mjs'
 import { harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
 import { cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
-import { createHarnessDiscoveryService, dedupeModels, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
+import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
 import { UNCONFIRMED_STOP_HINT, UNCONFIRMED_TOPIC_STOP_HINT, acpStopFailure, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
+import { USAGE_SCOPES, extractBillableUsage, prepareUsageCycleState, reconcileRunUsage, resolveUsageScope } from '../shared/usage-accounting.mjs'
 import { openCoreDb } from './db.mjs'
 import { createWebhookNotifier } from './webhook-notify.mjs'
 import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
@@ -91,6 +92,7 @@ import {
   buildChiefCarryPack,
   buildChiefInstructions,
   buildChiefRulesUpdateNotice,
+  buildDocumentDeltaNotice,
   buildMemoryDeltaNotice,
   buildReplyDisciplineReminder,
   buildFollowUpPrompt,
@@ -99,6 +101,10 @@ import {
   computeChiefInstructionsKey,
   parseReviewVerdict,
 } from './prompts.mjs'
+import {
+  buildKnownDocumentMap,
+  computeDocumentDelta,
+} from './document-index.mjs'
 import {
   buildKnownMemoryMap,
   buildTidyUpPrompt,
@@ -228,17 +234,55 @@ export function createOrchestrator({
   const db = openCoreDb({ dataDir, workspaceDir, defaultHarness })
   const notifications = createWebhookNotifier({ db, clock, sleep: notificationSleep, log })
   runtime?.setColdPromptProvider?.(({ sessionId, role, projectId, agentId }) => {
-    if (!db.getSettings().memoryEnabled) return ''
     const todo = db.getTodoBySessionId(sessionId)
     const topic = db.getTopicBySessionId(sessionId)
+    const execTopic = !todo && !topic && role === 'executor' ? db.getExecutorTopic(sessionId) : null
+    const isExecutor = role === 'executor' || Boolean(execTopic)
+    const resolvedProjectId = isExecutor ? '' : (todo?.projectId || topic?.projectId || projectId || '')
+    const resolvedTopicId = todo?.topicId || topic?.id || execTopic?.id || ''
     const cardAgent = todo?.reviewSessionId === sessionId ? todo.reviewerAgentId : todo?.agentId
-    return db.selectMemoryHome({
-      projectId: todo?.projectId || topic?.projectId || projectId,
-      agentId: cardAgent || topic?.chiefAgentId || agentId, chief: role === 'chief',
+    const parts = []
+    if (db.getSettings().memoryEnabled) {
+      const memText = db.selectMemoryHome({
+        projectId: resolvedProjectId,
+        agentId: cardAgent || topic?.chiefAgentId || agentId,
+        chief: role === 'chief',
+      }).text
+      if (memText) parts.push(memText)
+    }
+    const docText = db.selectDocumentIndex({
+      projectId: resolvedProjectId,
+      topicId: resolvedTopicId,
+      todoId: todo?.id || '',
+      chief: role === 'chief' || Boolean(topic),
+      executor: isExecutor,
     }).text
+    if (docText) parts.push(docText)
+    return parts.join('\n\n')
   })
   const worktreesRoot = join(dataDir, 'worktrees')
   const abortController = new AbortController()
+  // #161 Tracks per-harness adapter model snapshots superseded by a fresher authoritative/local discovery,
+  // preventing stale `adapter.models` from resurrecting removed rows in `getModelCatalog` or `harnessStatus`.
+  const supersededAdapterCatalog = new Map()
+  const adapterModelsSig = models => Array.isArray(models)
+    ? models.map(m => (typeof m === 'string' ? m : String(m?.id || m?.modelId || m?.value || ''))).filter(Boolean).join('\0')
+    : ''
+  function markAdapterCatalogSuperseded(harnessId) {
+    const manifest = registry?.get?.(harnessId)
+    const engine = manifest?._meta?.['infinite-code']?.engine || stripAcpSuffix(harnessId)
+    const adp = adapterForEngine(engine)
+    if (!adp || adp.onHermesCatalog) return
+    const seq = typeof adp.catalogSeq === 'number' ? adp.catalogSeq : null
+    supersededAdapterCatalog.set(harnessId, { seq, sig: adapterModelsSig(adp.models) })
+  }
+  function isAdapterCatalogSuperseded(harnessId, adp) {
+    if (!adp || adp.onHermesCatalog) return false
+    const mark = supersededAdapterCatalog.get(harnessId)
+    if (!mark) return false
+    if (mark.seq !== null && typeof adp.catalogSeq === 'number') return adp.catalogSeq === mark.seq
+    return adapterModelsSig(adp.models) === mark.sig
+  }
   const discovery = createHarnessDiscoveryService({
     dataDir,
     registry,
@@ -249,14 +293,19 @@ export function createOrchestrator({
     home: discoveryHome,
     enabled: Boolean(harnessAutoProbe && adapters && registry),
     ...(typeof discoverHarnessFn === 'function' ? { discoverFn: discoverHarnessFn } : {}),
-    onChange: ({ harnessId } = {}) => {
+    onChange: ({ harnessId, entry, source } = {}) => {
       if (harnessId === 'hermes-acp') adapterForEngine('hermes')?.checkHermesInstall?.()
+      if (source === 'probe' && entry && ((entry.stage === 'discovery' && entry.models?.length > 0)
+        || (harnessId === 'dsh-acp' && entry.stage === 'local' && !entry.configFailed))) {
+        markAdapterCatalogSuperseded(harnessId)
+      }
       try {
         emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() })
       } catch {}
     },
   })
   // Runtime tracking maps (all keyed by entity id or run id)
+  const rawCumulativeUsageStates = new Map() // defense-in-depth for raw un-reconciled cumulative usage events
   const activeTopicRuns = new Map() // topicId -> { runId, sessionId, agentId, configId, text, dispatchId }
   const activeBuilds = new Map() // todoId -> { runId, sessionId, agentId, configId, withPlan, instructions, dispatchId }
   const activeReviews = new Map() // todoId -> { runId, sessionId, agentId, configId, targetHeadSha, dispatchId }
@@ -1030,6 +1079,17 @@ export function createOrchestrator({
     return null
   }
 
+  // #141 A Hermes ACP session is bound to one HERMES_HOME/profile at launch; switching an Agent or route to a
+  // different profile must open a fresh session rather than reusing the previous profile's process/session.
+  function canonicalHermesProfile(cfg) {
+    return String(cfg?.profile || '').trim().toLowerCase()
+  }
+
+  function sameSessionProfile(rt, sessionId, engine, nextConfig) {
+    if (engine !== 'hermes' || typeof rt?.getSessionModelConfig !== 'function') return true
+    return canonicalHermesProfile(rt.getSessionModelConfig(sessionId)) === canonicalHermesProfile(nextConfig)
+  }
+
   // #58: one row per registered manifest (engine is a free id, no enum). Capabilities come from the manifest;
   // `status` is measured (src/harness/status.mjs): never "available" until this process opened a real session.
   function listAvailableHarnesses() {
@@ -1066,6 +1126,7 @@ export function createOrchestrator({
             noEngine: !adapters,
             discovery: discovery.getEntry(m.id),
             probing: discovery.isProbing(m.id),
+            adapterCatalogSuperseded: isAdapterCatalogSuperseded(m.id, adapterForEngine(engine)),
           }),
         })
         requestHarnessVersion(m, items[items.length - 1].status)
@@ -1368,6 +1429,16 @@ export function createOrchestrator({
     return text
   }
 
+  function collectRelevantDocuments({ projectId = '', topicId = '', todoId = '', chief = false, executor = false, purpose = '', budget = null } = {}) {
+    const { text, stats } = db.selectDocumentIndex({ projectId, topicId, todoId, chief, executor, budget })
+    if (stats.total > 0) {
+      const diag = { purpose, todoId, topicId, ...stats, injectedIds: undefined, omittedIds: undefined }
+      log?.info?.(`[core] document index injection 已注入 ${stats.injected} / 总 ${stats.total}`, diag)
+      emit('core.document.injection', diag)
+    }
+    return text
+  }
+
   async function wakeManagingTopic(todo, trigger, detail = '', { wakeKey = '', originRunId = '' } = {}) {
     if (shuttingDown) return null
     const topicId = db.getTodoWatch(todo.id)?.topicId || todo.topicId
@@ -1495,6 +1566,7 @@ export function createOrchestrator({
     const context = existing && rt.getSessionContext?.(sessionId)
     const reuse = !freshSession && existing && !isSessionUnsettled(sessionId)
       && existing.agent === engine && existing.cwd === cwd && sessionId !== topic.sessionId
+      && sameSessionProfile(rt, sessionId, engine, config)
       && (!context || (context.role === 'executor' && context.agentId === agent.id && !context.projectId))
     if (!reuse) {
       sessionId = rt.createSession({
@@ -1558,6 +1630,7 @@ export function createOrchestrator({
       const existingSession = rt.getSession?.(sessionId)
       // A live ACP session keeps its original working directory even after a project rebind.
       if (!existingSession || existingSession.agent !== engine || rt.getSessionContext?.(sessionId)?.role === 'executor'
+        || !sameSessionProfile(rt, sessionId, engine, pick.config)
         || (existingSession.cwd && cwd && resolve(existingSession.cwd) !== resolve(cwd))) sessionId = ''
     }
     if (!sessionId) {
@@ -1582,11 +1655,13 @@ export function createOrchestrator({
     const memSelection = settings.memoryEnabled
       ? db.selectMemoryHome({ projectId: project?.id, agentId: chief?.id, chief: true, seed: isNewSession || isColdResume })
       : { memories: [], stats: { total: 0, injected: 0, omitted: 0, injectedIds: [], omittedIds: [] } }
+    const docSelection = db.selectDocumentIndex({ projectId: project?.id, topicId: topic.id, chief: true })
     const nextInstructionsKey = computeChiefInstructionsKey({ chief, settings, project, projects: allProjects, agents: allAgents, topic })
     const projectTodos = db.listChiefTodos(project?.id)
     const activeWork = buildTopicActiveWork(projectTodos, project?.id, allAgents, allProjects)
     const nextActiveWorkKey = activeWork ? activeWork.key : (topic.activeWorkKey || '')
     let nextKnownMemory = topic.knownMemory
+    let nextKnownDocuments = topic.knownDocuments
     let inputPrompt = ''
 
     if (isNewSession || isColdResume) {
@@ -1594,6 +1669,11 @@ export function createOrchestrator({
         const diag = { purpose: 'chief', todoId: '', topicId: topic.id, ...memSelection.stats, injectedIds: undefined, omittedIds: undefined }
         log?.info?.(`[core] memory injection 已注入 ${memSelection.stats.injected} / 总 ${memSelection.stats.total}`, diag)
         emit('core.memory.injection', diag)
+      }
+      if (docSelection.stats.total > 0) {
+        const docDiag = { purpose: 'chief', todoId: '', topicId: topic.id, ...docSelection.stats, injectedIds: undefined, omittedIds: undefined }
+        log?.info?.(`[core] document index injection 已注入 ${docSelection.stats.injected} / 总 ${docSelection.stats.total}`, docDiag)
+        emit('core.document.injection', docDiag)
       }
       const journal = db.listWorkJournal({ projectId: project?.id, limit: 8 })
       const baseInstructions = buildChiefInstructions({
@@ -1604,6 +1684,7 @@ export function createOrchestrator({
         topic,
         agents: allAgents,
         memoryHome: memSelection.text,
+        documentIndex: docSelection.text,
         activeTodos: projectTodos,
         activeSnapshot: activeWork?.text,
         journal,
@@ -1620,6 +1701,7 @@ export function createOrchestrator({
         ? buildChiefCarryPack({ topic, project, messages: priorMsgs, agents: allAgents })
         : ''
       nextKnownMemory = buildKnownMemoryMap(memSelection.memories)
+      nextKnownDocuments = buildKnownDocumentMap(docSelection.documents)
       inputPrompt = [baseInstructions, carryPack, `---\n用户输入：\n${turnBody}`].filter(Boolean).join('\n\n')
     } else {
       const prefixes = []
@@ -1652,6 +1734,30 @@ export function createOrchestrator({
       } else {
         nextKnownMemory = buildKnownMemoryMap(memSelection.memories)
       }
+      const allActiveDocIds = new Set([
+        ...(docSelection.stats.injectedIds || []),
+        ...(docSelection.stats.omittedIds || []),
+      ])
+      if (topic.knownDocuments && typeof topic.knownDocuments === 'object') {
+        const docDelta = computeDocumentDelta({
+          previousKnown: topic.knownDocuments,
+          injected: docSelection.documents,
+          allActiveIds: allActiveDocIds,
+        })
+        nextKnownDocuments = docDelta.nextKnown
+        if (docDelta.changed) {
+          const docNotice = buildDocumentDeltaNotice({
+            delta: docDelta,
+            fullDocuments: docSelection.documents,
+            fullText: docSelection.text,
+            scope: { projectId: project?.id, topicId: topic.id, chief: true },
+          })
+          if (docNotice) prefixes.push(docNotice)
+        }
+      } else {
+        nextKnownDocuments = buildKnownDocumentMap(docSelection.documents)
+        if (docSelection.text) prefixes.push(docSelection.text)
+      }
       if (activeWork && activeWork.key !== (topic.activeWorkKey || '')) {
         if (activeWork.text) prefixes.push(activeWork.text)
         else if (topic.activeWorkKey && topic.activeWorkKey !== '[]') {
@@ -1672,13 +1778,14 @@ export function createOrchestrator({
           ...(topic.modelState?.userSelection?.configId === pick.config.id ? { userSelection: topic.modelState.userSelection } : {}),
         }
       : initialModelState(pick.config)
-    // Commit versioned instruction/memory/active-work keys strictly after rt.run succeeds (at-least-once sync).
+    // Commit versioned instruction/memory/document/active-work keys strictly after rt.run succeeds (at-least-once sync).
     db.updateTopic(topic.id, {
       sessionId,
       activeConfigId: pick.config.id,
       modelState: nextModelState,
       instructionsKey: nextInstructionsKey,
       knownMemory: nextKnownMemory,
+      knownDocuments: nextKnownDocuments,
       activeWorkKey: nextActiveWorkKey,
       running: true,
       activeRunId: runId,
@@ -1692,7 +1799,10 @@ export function createOrchestrator({
       sessionId,
       messageId,
       previousContext: {
-        instructionsKey: topic.instructionsKey, knownMemory: topic.knownMemory, activeWorkKey: topic.activeWorkKey,
+        instructionsKey: topic.instructionsKey,
+        knownMemory: topic.knownMemory,
+        knownDocuments: topic.knownDocuments,
+        activeWorkKey: topic.activeWorkKey,
       },
       agentId: chief?.id || '',
       configId: pick.config.id,
@@ -2449,7 +2559,9 @@ export function createOrchestrator({
     let sessionId = fresh ? '' : todo.sessionId
     if (sessionId) {
       const existing = rt.getSession?.(sessionId)
-      if (!existing || existing.agent !== engine || (project.systemKey === 'adhoc' && existing.cwd !== project.repoPath)) sessionId = ''
+      if (!existing || existing.agent !== engine
+        || !sameSessionProfile(rt, sessionId, engine, pick.config)
+        || (project.systemKey === 'adhoc' && existing.cwd !== project.repoPath)) sessionId = ''
     }
     if (!sessionId) {
       const created = rt.createSession({
@@ -2523,6 +2635,7 @@ export function createOrchestrator({
       project,
       agent: builder,
       memoryHome: collectRelevantMemories({ projectId: project.id, agentId: builder.id, purpose: 'build', todoId: todo.id }),
+      documentIndex: collectRelevantDocuments({ projectId: project.id, topicId: todo.topicId, todoId: todo.id, purpose: 'build' }),
       skills: worktreeSkills, ...selfServeCtx, // #66: globalSkills + tools + selfServe
       memoryToken,
       withPlan,
@@ -3067,14 +3180,18 @@ export function createOrchestrator({
     return true
   }
 
-  function canResumeBuild(todo, project, rt) {
+  function canResumeBuild(todo, project, rt, buildConfig = null) {
     if (!isSessionAliveForResume(todo.sessionId, rt)) return false
-    return project?.systemKey !== 'adhoc' || rt.getSession?.(todo.sessionId)?.cwd === project.repoPath
+    const existing = rt.getSession?.(todo.sessionId)
+    if (buildConfig && existing?.agent === 'hermes' && !sameSessionProfile(rt, todo.sessionId, 'hermes', buildConfig)) {
+      return false
+    }
+    return project?.systemKey !== 'adhoc' || existing?.cwd === project.repoPath
   }
 
   async function launchOrFallbackResume({ todo, project, buildConfig, prompt, fallbackReason, previousPhase, sourceId }) {
     const rt = ensureRuntimeAvailable()
-    if (!canResumeBuild(todo, project, rt)) {
+    if (!canResumeBuild(todo, project, rt, buildConfig)) {
       db.appendTodoTimeline(todo.id, `原会话已不可用，改用新会话执行（${fallbackReason}）`)
       return startBuild({ todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true })
     }
@@ -3123,7 +3240,7 @@ export function createOrchestrator({
     const { config: buildConfig } = resolveTodoBuildConfig(todo, project)
     const rt = ensureRuntimeAvailable()
     const prompt = queuedInstructionText(item)
-    if (!canResumeBuild(todo, project, rt)) {
+    if (!canResumeBuild(todo, project, rt, buildConfig)) {
       db.appendTodoTimeline(todo.id, `原会话已不在，改用新会话执行排队指令（${item.reason || '续跑'}）`)
       return startBuild({ todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true, fromQueue: true })
     }
@@ -3386,6 +3503,7 @@ export function createOrchestrator({
       project,
       agent: reviewer,
       memoryHome: collectRelevantMemories({ projectId: project.id, agentId: reviewer.id, purpose: 'review', todoId: todo.id }),
+      documentIndex: collectRelevantDocuments({ projectId: project.id, topicId: todo.topicId, todoId: todo.id, purpose: 'review' }),
       diffSummary,
       testGate: updated.testGate,
       headSha,
@@ -5016,20 +5134,48 @@ export function createOrchestrator({
           || agent?.model
           || '',
         )
-        db.recordUsage({
-          sessionId,
-          runId,
-          topicId: topic?.id || executor?.id || '',
-          todoId: todo?.id || '',
-          projectId: topic?.projectId || todo?.projectId || '',
-          agentId: agent?.id || '',
-          harness: agent?.harness || '',
-          provider: agent?.provider || '',
-          model: actualModel,
-          inputTokens: Number(u.inputTokens || 0),
-          outputTokens: Number(u.outputTokens || 0),
-          isEstimated: Boolean(u.isEstimated),
-        })
+        let accountedUsage = u
+        const alreadyRecordedRun = Boolean(sessionId && runId && db.hasUsageForRun?.(sessionId, runId))
+        if (!alreadyRecordedRun && !u.usageAccounting && resolveUsageScope(u) === USAGE_SCOPES.sessionCumulative) {
+          const cid = String(u.usageCycleId || u.cycleId || '').trim()
+          const stateKey = sessionId || cid || '__default__'
+          const prepared = prepareUsageCycleState(rawCumulativeUsageStates.get(stateKey) || null, {
+            scope: USAGE_SCOPES.sessionCumulative,
+            cycleId: cid,
+            sessionOpened: u.sessionOpened || '',
+            baselineKnown: u.usageBaselineKnown,
+            now: clock(),
+          })
+          const reconciled = reconcileRunUsage({
+            rawUsage: u,
+            scope: USAGE_SCOPES.sessionCumulative,
+            cycleState: prepared,
+            cycleId: cid,
+            now: clock(),
+          })
+          if (reconciled.nextState) rawCumulativeUsageStates.set(stateKey, reconciled.nextState)
+          accountedUsage = reconciled.usage || u
+        }
+        const billable = alreadyRecordedRun ? null : extractBillableUsage(accountedUsage)
+        if (billable) {
+          db.recordUsage({
+            sessionId,
+            runId,
+            topicId: topic?.id || executor?.id || '',
+            todoId: todo?.id || '',
+            projectId: topic?.projectId || todo?.projectId || '',
+            agentId: agent?.id || '',
+            harness: agent?.harness || '',
+            provider: agent?.provider || '',
+            model: actualModel,
+            inputTokens: billable.inputTokens,
+            outputTokens: billable.outputTokens,
+            cacheReadTokens: billable.cacheReadTokens,
+            cacheWriteTokens: billable.cacheWriteTokens,
+            totalTokens: billable.totalTokens,
+            isEstimated: billable.isEstimated,
+          })
+        }
         const ctxEvent = data.context_usage && typeof data.context_usage === 'object' ? data.context_usage : null
         const used = parseContextUsed(ctxEvent?.contextUsed) ?? parseContextUsed(u.contextUsed)
         const reportedWindow = parseContextWindow(ctxEvent?.contextSize) ?? parseContextWindow(u.contextSize) ?? null
@@ -7717,6 +7863,13 @@ export function createOrchestrator({
       // #150: another sweep (manual / startup) was still running, so the daily one did not happen. Recording the day as
       // done would throttle it for 24 h: leave the record alone, the next poll runs maintenance again.
       if (swept?.reason === 'in-flight') return { ran: false, reason: 'hygiene-in-flight', at: now }
+      // #142: lightweight read-only memory governance stats (never mutates memories or wakes the lead).
+      let memoryGovernance
+      try {
+        memoryGovernance = db.memoryGovernanceStats({ now })
+      } catch (err) {
+        memoryGovernance = { error: String(err?.message || err).slice(0, 200) }
+      }
       const report = {
         at: now,
         ms: Date.now() - started,
@@ -7726,6 +7879,7 @@ export function createOrchestrator({
         hygiene: swept?.ran
           ? { reason: swept.reason, dryRun: swept.dryRun, totals: swept.totals, ms: swept.ms }
           : { error: swept?.error || swept?.reason || 'not-run' },
+        memoryGovernance,
       }
       db.setKv(MAINTENANCE_KV, report)
       return { ran: true, ...report }
@@ -7841,7 +7995,7 @@ export function createOrchestrator({
       baseUrl: args.base_url ?? args.baseUrl ?? curChief?.baseUrl,
       customModel: args.custom_model ?? args.customModel ?? curChief?.customModel,
       systemPrompt: args.system_prompt ?? args.systemPrompt ?? curChief?.systemPrompt,
-      modelConfigs: args.model_configs ?? args.modelConfigs ?? curChief?.modelConfigs,
+      modelConfigs: args.model_configs ?? args.modelConfigs,
       autoFallback: args.auto_fallback ?? args.autoFallback ?? curChief?.autoFallback,
       modelCooldownMinutes: args.model_cooldown_minutes ?? args.modelCooldownMinutes ?? curChief?.modelCooldownMinutes,
       quotaCooldownMinutes: args.quota_cooldown_minutes ?? args.quotaCooldownMinutes ?? curChief?.quotaCooldownMinutes,
@@ -8249,6 +8403,15 @@ export function createOrchestrator({
       const options = { force: manual, revalidate: true } // Automatic effort lookups can bypass the cache only.
       if (harnessFilter) await discovery.refreshOne(harnessFilter, options)
       else await discovery.refreshAll(options)
+      if (manual) {
+        const refreshedManifests = typeof registry?.list === 'function' ? registry.list() : []
+        for (const m of refreshedManifests) {
+          const eng = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
+          if (harnessFilter && m.id !== harnessFilter && eng !== harnessFilter && eng !== filterBase) continue
+          const entry = discovery.getEntry(m.id)
+          if (entry?.stage === 'discovery' && entry.models?.length > 0) markAdapterCatalogSuperseded(m.id)
+        }
+      }
     }
     const manifests = typeof registry?.list === 'function' ? registry.list() : []
     const runtimeModels = []
@@ -8256,7 +8419,7 @@ export function createOrchestrator({
       for (const m of manifests) {
         const engine = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
         const adp = adapterForEngine(engine)
-        if (!adp?.onHermesCatalog && Array.isArray(adp?.models) && adp.models.length) {
+        if (!adp?.onHermesCatalog && !isAdapterCatalogSuperseded(m.id, adp) && Array.isArray(adp?.models) && adp.models.length) {
           discovery.recordExternalModels(m.id, engine, adp.models)
           if (!harnessFilter || m.id === harnessFilter || engine === harnessFilter || engine === filterBase) {
             for (const raw of adp.models) {
@@ -8365,8 +8528,12 @@ export function createOrchestrator({
         settleMaintenanceTurn(maintenanceKind, sid, { heldAt: clock(), ...(held[0]?.acpSessionId ? { acpSessionId: held[0].acpSessionId } : {}) })
       }
     }
-    if (!adapter.onHermesCatalog && Array.isArray(adapter.models) && adapter.models.length) {
-      discovery.recordExternalModels(manifest.id, engine, adapter.models)
+    if (!adapter.onHermesCatalog && !isAdapterCatalogSuperseded(manifest.id, adapter) && Array.isArray(adapter.models) && adapter.models.length) {
+      discovery.recordExternalModels(manifest.id, engine, adapter.models, {
+        authoritative: discoveryStrategy(manifest) === 'acp-options',
+        ...(adapter.authFingerprint ? { authFingerprint: adapter.authFingerprint } : {}),
+        emitChange: true,
+      })
     }
     const finalStatus = harnessStatus({
       manifest,
@@ -8374,6 +8541,7 @@ export function createOrchestrator({
       noEngine: !adapters,
       discovery: discovery.getEntry(manifest.id),
       probing: discovery.isProbing(manifest.id),
+      adapterCatalogSuperseded: isAdapterCatalogSuperseded(manifest.id, adapter),
     })
     return { id: manifest.id, status: finalStatus, harnesses: listAvailableHarnesses() }
   }
@@ -8406,6 +8574,7 @@ export function createOrchestrator({
           retentionDays: db.getSettings().retentionDays,
           wakeLogCount: db.listWakeLog(500).length,
           attachmentCount: db.countAttachments(),
+          documentCount: db.countDocuments(),
           hygiene: hygieneService.status().last,
         }
       case 'run-retention-cleanup':
@@ -8841,10 +9010,10 @@ export function createOrchestrator({
         return { probes, providers }
       }
       case 'get-token-usage': {
-        const records = db.listUsageRecords({ sinceMs: Number(payload.sinceMs || 0), limit: Number(payload.limit || 5000) })
+        const records = db.listUsageRecords({ sinceMs: Number(payload.sinceMs || 0), limit: payload.limit == null ? null : Number(payload.limit) })
         const adhocId = db.getAdhocProject().id
         for (const record of records) if (record.projectId === adhocId) record.projectId = ''
-        return summarizeLocalTokenUsage(records, { windowMs: Number(payload.windowMs || 0), range: String(payload.range || '') })
+        return summarizeLocalTokenUsage(records, { windowMs: Number(payload.windowMs || 0), range: String(payload.range || ''), nowMs: clock() })
       }
 
       // Search
@@ -9265,7 +9434,8 @@ export function createOrchestrator({
     reservingBuilds.clear()
     reservingReviews.clear()
     unsettledSessions.clear()
-    try { unsubscribeCatalog?.(); discovery.dispose() } catch {}
+    rawCumulativeUsageStates.clear()
+    try { for (const unsub of unsubscribeCatalogs) unsub?.(); discovery.dispose() } catch {}
     try { abortController.abort() } catch {}
     hygieneService.close()
     db.close()
@@ -9523,6 +9693,7 @@ export function createOrchestrator({
           label: '',
           harness: resolvedHarness,
           authMode: chief.authMode || 'native',
+          ...(resolvedHarness === 'hermes-acp' && chief.profile ? { profile: String(chief.profile).trim() } : {}),
           provider,
           model,
           effort,
@@ -9556,13 +9727,15 @@ export function createOrchestrator({
     const beforeCooldowns = db.listCooldownsForAgent(chief.id).filter(cd => cd.configId === config.id).length
     if (beforeCooldowns > 0) db.clearConfigCooldowns(chief.id, config.id)
 
-    // A live session of the same engine gets the config preset for its next turn; a different engine means the
-    // next turn opens a fresh session (launchTopicTurn drops a session whose agent differs), so nothing to preset.
+    // A live session of the same engine & Hermes profile gets the config preset for its next turn; a different
+    // engine or Hermes profile means the next turn opens a fresh session, so nothing to preset on the old session.
     const sessionId = String(topic.sessionId || '')
     const session = sessionId && typeof runtime?.getSession === 'function' ? runtime.getSession(sessionId) : null
-    const sameEngine = Boolean(session && session.agent === resolveRuntimeEngine(config.harness))
-    if (sameEngine && !sameConfig) runtime.setSessionModelConfig?.(sessionId, config)
-    const freshSessionNext = Boolean(sessionId && session && !sameEngine)
+    const nextEngine = resolveRuntimeEngine(config.harness)
+    const sameEngine = Boolean(session && session.agent === nextEngine)
+    const sameProfile = sameEngine && sameSessionProfile(runtime, sessionId, nextEngine, config)
+    if (sameProfile && !sameConfig) runtime.setSessionModelConfig?.(sessionId, config)
+    const freshSessionNext = Boolean(sessionId && session && (!sameEngine || !sameProfile))
 
     const selection = {
       configId: config.id,
@@ -9587,7 +9760,11 @@ export function createOrchestrator({
 
     if (!sameConfig) {
       const when = running ? '（本轮运行不受影响，下一轮生效）' : '（下一条消息生效）'
-      const extra = freshSessionNext ? '；引擎不同，下一轮会新开引擎会话，之前的对话上下文不会带过去' : ''
+      const extra = freshSessionNext
+        ? (sameEngine
+            ? '；Hermes profile 不同，下一轮会新开引擎会话，之前的对话上下文不会带过去'
+            : '；引擎不同，下一轮会新开引擎会话，之前的对话上下文不会带过去')
+        : ''
       const msg = db.appendTopicMessage(topicId, {
         role: 'system',
         content: `用户切换模型：${prevLabel} → ${nextLabel}${when}${extra}`,
@@ -9605,7 +9782,7 @@ export function createOrchestrator({
       running,
       appliesTo: 'next-turn',
       freshSessionNext,
-      sessionPreset: sameEngine && !sameConfig,
+      sessionPreset: sameProfile && !sameConfig,
       clearedCooldowns: beforeCooldowns,
       options,
       topic: db.getTopic(topicId),
@@ -9744,9 +9921,42 @@ export function createOrchestrator({
   orchestrator.startupRecovery = runStartupRecovery()
   // #150: one hygiene sweep after start-up reconciliation (delayed, skipped within an hour of the previous sweep).
   void orchestrator.startupRecovery.then(scheduleStartupHygiene, scheduleStartupHygiene)
-  const unsubscribeCatalog = adapterForEngine('hermes')?.onHermesCatalog?.(report => {
-    discovery.recordExternalModels('hermes-acp', 'hermes', report.models, report)
-  })
+  const unsubscribeCatalogs = []
+  const registeredManifests = typeof registry?.list === 'function' ? registry.list() : []
+  if (registeredManifests.length) {
+    for (const m of registeredManifests) {
+      const engine = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
+      const adp = adapterForEngine(engine)
+      if (!adp) continue
+      if (adp.onHermesCatalog) {
+        unsubscribeCatalogs.push(adp.onHermesCatalog(report => {
+          discovery.recordExternalModels(m.id, engine, report.models, report)
+        }))
+      } else if (adp.onCatalog) {
+        const authoritative = discoveryStrategy(m) === 'acp-options'
+        unsubscribeCatalogs.push(adp.onCatalog(report => {
+          const prev = discovery.getEntry(m.id)
+          const staleDsh = Boolean(
+            m.id === 'dsh-acp' && report.authFingerprint && prev?.authFingerprint
+            && report.authFingerprint !== prev.authFingerprint
+            && (prev.localIds?.length || prev.localProviders?.length)
+          )
+          discovery.recordExternalModels(m.id, engine, report.models, {
+            authoritative: authoritative && report.authoritative !== false,
+            ...(report.authFingerprint ? { authFingerprint: report.authFingerprint } : {}),
+            emitChange: true,
+          })
+          if (staleDsh) markAdapterCatalogSuperseded(m.id)
+          else supersededAdapterCatalog.delete(m.id)
+        }))
+      }
+    }
+  } else {
+    const unsubHermes = adapterForEngine('hermes')?.onHermesCatalog?.(report => {
+      discovery.recordExternalModels('hermes-acp', 'hermes', report.models, report)
+    })
+    if (unsubHermes) unsubscribeCatalogs.push(unsubHermes)
+  }
   discovery.start()
   return orchestrator
 }

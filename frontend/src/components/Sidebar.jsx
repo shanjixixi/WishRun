@@ -609,7 +609,9 @@ export default function Sidebar({
             aria-controls="sidebar-projects"
             onClick={() => setProjectsOpen(open => !open)}
           >
-            <Folders size={16} strokeWidth={1.6} aria-hidden="true" />
+            {activeProjectObj
+              ? <ProjectAvatar project={activeProjectObj} size={16} />
+              : <Folders size={16} strokeWidth={1.6} aria-hidden="true" />}
             <span>{translate('sidebar.project2', { count: projects.length })}</span>
             <span className="ic-sb-label">{activeProjectLabel || translate('sidebar.noProjectSelected')}</span>
             <ChevronDown size={13} aria-hidden="true" />

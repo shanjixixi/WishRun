@@ -2010,6 +2010,33 @@ function addMapTotal(obj, key, delta) {
   })
 }
 
+function addBreakdownRow(obj, key, inp, out, cr, cw, tot) {
+  const prev = Object.hasOwn(obj, key) ? obj[key] : null
+  const next = prev
+    ? {
+        totalTokens: prev.totalTokens + tot,
+        inputTokens: prev.inputTokens + inp,
+        outputTokens: prev.outputTokens + out,
+        cacheReadTokens: prev.cacheReadTokens + cr,
+        cacheWriteTokens: prev.cacheWriteTokens + cw,
+        count: prev.count + 1,
+      }
+    : {
+        totalTokens: tot,
+        inputTokens: inp,
+        outputTokens: out,
+        cacheReadTokens: cr,
+        cacheWriteTokens: cw,
+        count: 1,
+      }
+  Object.defineProperty(obj, key, {
+    value: next,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+}
+
 function shiftedParts(ms, offsetMs) {
   const d = new Date(ms + offsetMs)
   return {
@@ -2071,32 +2098,78 @@ export function summarizeLocalTokenUsage(records = [], { windowMs = 0, range = '
     cutoff = 0
   }
 
-  const filtered = all.filter(r => {
+  let allTimeCount = 0
+  let allTimeTotalTokens = 0
+  let allTimeLatestRecordedAt = 0
+  let allTimeUnreportedCount = 0
+  let unreportedCount = 0
+  const filtered = []
+  for (const r of all) {
+    const inp = safeNonNeg(r?.inputTokens)
+    const out = safeNonNeg(r?.outputTokens)
+    const cr = safeNonNeg(r?.cacheReadTokens)
+    const cw = safeNonNeg(r?.cacheWriteTokens)
+    const tot = safeNonNeg(r?.totalTokens) || (inp + out + cr + cw)
     const ts = Number(r?.recordedAt || 0)
-    if (cutoff && (!Number.isFinite(ts) || ts < cutoff)) return false
-    if (upperCutoff && (!Number.isFinite(ts) || ts >= upperCutoff)) return false
-    return true
-  })
+    const inRange = (!cutoff || (Number.isFinite(ts) && ts >= cutoff))
+      && (!upperCutoff || (Number.isFinite(ts) && ts < upperCutoff))
+    // Align with #134 extractBillableUsage: all-zero rows (e.g. legacy pre-#134 rows where an engine
+    // reported no token counts) are non-billable and excluded from counts, averages, sessions, and series.
+    if (inp <= 0 && out <= 0 && cr <= 0 && cw <= 0 && tot <= 0) {
+      allTimeUnreportedCount += 1
+      if (inRange) unreportedCount += 1
+      continue
+    }
+    allTimeCount += 1
+    allTimeTotalTokens += tot
+    if (isValidTimestamp(ts, offsetMs) && ts > allTimeLatestRecordedAt) allTimeLatestRecordedAt = ts
+    if (!inRange) continue
+    filtered.push(r)
+  }
+
+  // Note: cacheHitRate is intentionally omitted. Across heterogeneous harnesses, SQLite usage_records stores 0
+  // for both unreported and zero cache fields, Hermes ACP omits cache_write_tokens, and some harnesses include
+  // cached reads inside inputTokens — making any cross-record cache hit ratio mathematically invalid.
   const totals = {
     range: normRange || (windowMs > 0 ? 'window' : 'all'),
-    allTimeCount: all.length,
+    allTimeCount,
+    allTimeTotalTokens,
+    allTimeLatestRecordedAt,
+    allTimeUnreportedCount,
+    unreportedCount,
     count: filtered.length,
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     totalTokens: 0,
-    cacheHitRate: 0,
     avgPerRun: 0,
+    latestRecordedAt: 0,
+    sessionCount: 0,
+    activeDays: 0,
+    activeHours: 0,
+    topicCalls: 0,
+    todoCalls: 0,
+    cacheReportedCount: 0,
+    estimatedCount: 0,
+    ioExactSum: false,
     peakBucket: null,
     byProvider: {},
     byHarness: {},
     byModel: {},
     byAgent: {},
     byProject: {},
+    breakdown: {
+      provider: {},
+      harness: {},
+      model: {},
+      agent: {},
+      project: {},
+    },
     series: [],
     heatmap: [],
     heatmapMax: 0,
+    heatmapTotal: 0,
   }
 
   const heatMapByDay = new Map()
@@ -2111,16 +2184,18 @@ export function summarizeLocalTokenUsage(records = [], { windowMs = 0, range = '
   for (const r of all) {
     const ts = Number(r?.recordedAt || 0)
     if (!isValidTimestamp(ts, offsetMs) || ts < heatCutoff || ts >= tomorrowStart) continue
-    const p = shiftedParts(ts, offsetMs)
-    const row = heatMapByDay.get(dayKeyOf(p))
-    if (!row) continue
     const inp = safeNonNeg(r?.inputTokens)
     const out = safeNonNeg(r?.outputTokens)
     const cr = safeNonNeg(r?.cacheReadTokens)
     const cw = safeNonNeg(r?.cacheWriteTokens)
     const tot = safeNonNeg(r?.totalTokens) || (inp + out + cr + cw)
+    if (inp <= 0 && out <= 0 && cr <= 0 && cw <= 0 && tot <= 0) continue
+    const p = shiftedParts(ts, offsetMs)
+    const row = heatMapByDay.get(dayKeyOf(p))
+    if (!row) continue
     row.hours[p.hour] += tot
     row.total += tot
+    totals.heatmapTotal += tot
     if (row.hours[p.hour] > totals.heatmapMax) totals.heatmapMax = row.hours[p.hour]
   }
 
@@ -2188,6 +2263,11 @@ export function summarizeLocalTokenUsage(records = [], { windowMs = 0, range = '
     }
   }
 
+  const sessionsSeen = new Set()
+  const daysSeen = new Set()
+  const hoursSeen = new Set()
+  let allRowsExactIo = filtered.length > 0
+
   for (const r of filtered) {
     const inp = safeNonNeg(r?.inputTokens)
     const out = safeNonNeg(r?.outputTokens)
@@ -2199,36 +2279,65 @@ export function summarizeLocalTokenUsage(records = [], { windowMs = 0, range = '
     totals.cacheReadTokens += cr
     totals.cacheWriteTokens += cw
     totals.totalTokens += tot
-    addMapTotal(totals.byProvider, String(r?.provider || 'unknown'), tot)
-    addMapTotal(totals.byHarness, String(r?.harness || 'unknown'), tot)
-    addMapTotal(totals.byModel, String(r?.model || 'default'), tot)
-    addMapTotal(totals.byAgent, String(r?.agentId || 'unassigned'), tot)
-    addMapTotal(totals.byProject, String(r?.projectId || 'unassigned'), tot)
+    if (cr > 0 || cw > 0) totals.cacheReportedCount += 1
+    if (r?.isEstimated) totals.estimatedCount += 1
+    if (cr > 0 || cw > 0 || inp + out !== tot) allRowsExactIo = false
+
+    const sid = String(r?.sessionId || '').trim()
+    if (sid) sessionsSeen.add(sid)
+    const hasTodo = Boolean(String(r?.todoId || '').trim())
+    const hasTopic = Boolean(String(r?.topicId || '').trim())
+    if (hasTodo) totals.todoCalls += 1
+    else if (hasTopic) totals.topicCalls += 1
+
+    const providerKey = String(r?.provider || 'unknown')
+    const harnessKey = String(r?.harness || 'unknown')
+    const modelKey = String(r?.model || 'default')
+    const agentKey = String(r?.agentId || 'unassigned')
+    const projectKey = String(r?.projectId || 'unassigned')
+
+    addMapTotal(totals.byProvider, providerKey, tot)
+    addMapTotal(totals.byHarness, harnessKey, tot)
+    addMapTotal(totals.byModel, modelKey, tot)
+    addMapTotal(totals.byAgent, agentKey, tot)
+    addMapTotal(totals.byProject, projectKey, tot)
+
+    addBreakdownRow(totals.breakdown.provider, providerKey, inp, out, cr, cw, tot)
+    addBreakdownRow(totals.breakdown.harness, harnessKey, inp, out, cr, cw, tot)
+    addBreakdownRow(totals.breakdown.model, modelKey, inp, out, cr, cw, tot)
+    addBreakdownRow(totals.breakdown.agent, agentKey, inp, out, cr, cw, tot)
+    addBreakdownRow(totals.breakdown.project, projectKey, inp, out, cr, cw, tot)
 
     const ts = Number(r?.recordedAt || 0)
-    if (isValidTimestamp(ts, offsetMs) && (bucketMap.size > 0 || sparseWeekly)) {
+    if (isValidTimestamp(ts, offsetMs)) {
+      if (ts > totals.latestRecordedAt) totals.latestRecordedAt = ts
       const p = shiftedParts(ts, offsetMs)
-      let bKey = dayKeyOf(p)
-      let bucket = null
-      if (bucketMode === 'hour') {
-        bKey = `${bKey}T${pad2(p.hour)}`
-        bucket = bucketMap.get(bKey) || null
-      } else if (bucketMode === 'week') {
-        const ws = weekStartMsOf(p)
-        if (isValidShiftedDateMs(ws, offsetMs)) {
-          const wp = shiftedParts(ws, offsetMs)
-          bKey = dayKeyOf(wp)
+      const dKey = dayKeyOf(p)
+      daysSeen.add(dKey)
+      hoursSeen.add(`${dKey}T${pad2(p.hour)}`)
+      if (bucketMap.size > 0 || sparseWeekly) {
+        let bKey = dKey
+        let bucket = null
+        if (bucketMode === 'hour') {
+          bKey = `${bKey}T${pad2(p.hour)}`
           bucket = bucketMap.get(bKey) || null
-          if (!bucket && sparseWeekly) {
-            bucket = emptyBucket(bKey, `${wp.year}-${dayLabelOf(wp)}`)
-            bucketMap.set(bKey, bucket)
-            sparseOrder.set(bKey, ws)
+        } else if (bucketMode === 'week') {
+          const ws = weekStartMsOf(p)
+          if (isValidShiftedDateMs(ws, offsetMs)) {
+            const wp = shiftedParts(ws, offsetMs)
+            bKey = dayKeyOf(wp)
+            bucket = bucketMap.get(bKey) || null
+            if (!bucket && sparseWeekly) {
+              bucket = emptyBucket(bKey, `${wp.year}-${dayLabelOf(wp)}`)
+              bucketMap.set(bKey, bucket)
+              sparseOrder.set(bKey, ws)
+            }
           }
+        } else {
+          bucket = bucketMap.get(bKey) || null
         }
-      } else {
-        bucket = bucketMap.get(bKey) || null
+        if (bucket) addToBucket(bucket, inp, out, cr, cw, tot)
       }
-      if (bucket) addToBucket(bucket, inp, out, cr, cw, tot)
     }
   }
 
@@ -2239,12 +2348,14 @@ export function summarizeLocalTokenUsage(records = [], { windowMs = 0, range = '
       .map(([, b]) => b)
   }
 
-  const promptDenom = totals.inputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
-  totals.cacheHitRate = promptDenom > 0 ? totals.cacheReadTokens / promptDenom : 0
+  totals.sessionCount = sessionsSeen.size
+  totals.activeDays = daysSeen.size
+  totals.activeHours = hoursSeen.size
+  totals.ioExactSum = Boolean(allRowsExactIo && totals.totalTokens > 0)
   totals.avgPerRun = totals.count > 0 ? Math.round(totals.totalTokens / totals.count) : 0
   for (const b of totals.series) {
     if (b.totalTokens > 0 && (!totals.peakBucket || b.totalTokens > totals.peakBucket.totalTokens)) {
-      totals.peakBucket = { key: b.key, label: b.label, totalTokens: b.totalTokens }
+      totals.peakBucket = { key: b.key, label: b.label, totalTokens: b.totalTokens, count: b.count }
     }
   }
   return totals

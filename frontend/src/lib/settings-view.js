@@ -18,6 +18,52 @@ export const SETTINGS_ADVANCED_TAB = Object.freeze({
   get desc() { return translate('settings.limitsSafeguardsEngineCapabilitiesStorageAnd') },
 })
 
+/** In-page jump sections inside Settings -> Advanced & Diagnostics (sticky nav + anchor targets). */
+export const SETTINGS_ADV_SECTIONS = Object.freeze([
+  { id: 'overview', anchor: 'adv-overview', get label() { return translate('settings.advNavOverview') } },
+  { id: 'config', anchor: 'adv-config', get label() { return translate('settings.advNavConfig') } },
+  { id: 'storage', anchor: 'adv-storage', get label() { return translate('settings.advNavStorage') } },
+  { id: 'diagnostics', anchor: 'adv-diagnostics', get label() { return translate('settings.advNavDiagnostics') } },
+])
+
+/** Edge-overflow flags for the horizontally scrollable sticky advanced section nav. */
+export function computeAdvNavEdges({ scrollLeft = 0, clientWidth = 0, scrollWidth = 0, threshold = 2 } = {}) {
+  const maxScroll = Math.max(0, scrollWidth - clientWidth)
+  if (maxScroll <= threshold) return { left: false, right: false }
+  return {
+    left: scrollLeft > threshold,
+    right: scrollLeft + clientWidth < scrollWidth - threshold,
+  }
+}
+
+/**
+ * Compute the target horizontal scrollLeft for the sticky advanced section nav so the active
+ * link stays completely visible and clear of any edge fade indicator.
+ */
+export function computeAdvNavScrollLeft({
+  scrollLeft = 0,
+  clientWidth = 0,
+  scrollWidth = 0,
+  itemLeft = 0,
+  itemWidth = 0,
+  edgePad = 24,
+} = {}) {
+  const maxScroll = Math.max(0, scrollWidth - clientWidth)
+  if (maxScroll <= 1 || clientWidth <= 0 || itemWidth <= 0) return 0
+  const clamp = v => Math.max(0, Math.min(maxScroll, Math.round(v)))
+  if (itemWidth >= clientWidth) return clamp(itemLeft)
+  const effPad = Math.max(0, Math.min(edgePad, Math.floor((clientWidth - itemWidth) / 2)))
+  const itemRight = itemLeft + itemWidth
+  const minVisLeft = scrollLeft + (scrollLeft > 2 ? effPad : 0)
+  const maxVisRight = scrollLeft + clientWidth - (scrollLeft < maxScroll - 2 ? effPad : 0)
+  if (itemLeft >= minVisLeft && itemRight <= maxVisRight) return clamp(scrollLeft)
+  if (itemLeft < minVisLeft) {
+    return clamp(itemLeft <= effPad ? 0 : itemLeft - effPad)
+  }
+  const desiredRight = itemRight >= scrollWidth - effPad ? scrollWidth : itemRight + effPad
+  return clamp(desiredRight - clientWidth)
+}
+
 const ALL_TABS = Object.freeze([...SETTINGS_TABS, SETTINGS_ADVANCED_TAB])
 const TAB_IDS = ALL_TABS.map(t => t.id)
 const TAB_ALIASES = {

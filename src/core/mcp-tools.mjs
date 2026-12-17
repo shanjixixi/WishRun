@@ -1,6 +1,7 @@
-// Registers all 39 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 41 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
+import { documentIndexHash, documentInInjectionScope, summarizeDocumentContent } from './document-index.mjs'
 import { memoryContentHash } from './memory-ops.mjs'
 import {
   BRIEF_SOFT_LIMITS,
@@ -58,6 +59,8 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'update_schedule',
   'delete_schedule',
   'save_document',
+  'list_documents',
+  'get_document',
 ])
 
 function ok(data, content = '') {
@@ -1560,6 +1563,9 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       })
       const charCount = countReplyChars(doc.content)
       const url = documentUrl(doc.id)
+      if (!executor && !callerTodo && callerTopic?.id) {
+        syncCallerKnownDocuments(callerTopic.id, [doc])
+      }
       return ok({
         id: doc.id,
         title: doc.title,
@@ -1570,6 +1576,156 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topicId: doc.topicId,
         todoId: doc.todoId,
         reference: documentReference({ id: doc.id, title: doc.title, charCount }),
+      })
+    },
+  })
+
+  // Whose documents the calling session may read (#154, mirrors #140 memoryReadScope).
+  // `readOnly` grants no visibility: retired, unbound, or unidentified callers fail closed (see nothing).
+  function documentReadScope(run) {
+    if (isRetiredWorker(run)) return { role: 'none' }
+    const sid = callerSessionId(run)
+    const card = callerTodoOf(run)
+    if (card) {
+      return { role: 'card', projectId: card.projectId || '', todoId: card.id, topicId: card.topicId || '' }
+    }
+    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
+    const role = String(ctx?.role || '')
+    if (role === 'executor') {
+      const execTopic = sid ? orchestrator.db.getExecutorTopic(sid) : null
+      return { role: 'executor', topicId: execTopic?.id || '' }
+    }
+    if (role === 'builder' || role === 'reviewer') return { role: 'none' }
+    if (role && role !== 'chief') {
+      return ctx.projectId
+        ? { role: 'project', projectId: ctx.projectId }
+        : { role: 'none' }
+    }
+    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
+    return { role: 'none' }
+  }
+
+  function documentInReadScope(doc, scope) {
+    if (!doc || !doc.id) return false
+    if (!scope) return true
+    if (scope.role === 'none') return false
+    if (scope.role === 'executor') {
+      return Boolean(scope.topicId) && doc.kind === 'artifact' && !doc.projectId && !doc.todoId && doc.topicId === scope.topicId
+    }
+    if (scope.role === 'card') {
+      if (scope.todoId && doc.todoId === scope.todoId && (!doc.projectId || doc.projectId === scope.projectId)) return true
+      return Boolean(scope.projectId) && doc.projectId === scope.projectId
+    }
+    if (scope.role === 'project') {
+      return Boolean(scope.projectId) && doc.projectId === scope.projectId
+    }
+    return false
+  }
+
+  // Acknowledge only this chief's own save_document writes to avoid redundant self-echo deltas.
+  function syncCallerKnownDocuments(topicId, docs = []) {
+    if (!topicId) return
+    const topic = orchestrator.db.getTopic(topicId)
+    if (!topic?.knownDocuments || typeof topic.knownDocuments !== 'object') return
+    const knownDocuments = { ...topic.knownDocuments }
+    let changed = false
+    for (const doc of docs) {
+      if (!doc?.id) continue
+      if (documentInInjectionScope(doc, { projectId: topic.projectId, topicId: topic.id, chief: true })) {
+        knownDocuments[doc.id] = documentIndexHash(doc)
+        changed = true
+      }
+    }
+    if (changed) orchestrator.db.updateTopic(topicId, { knownDocuments })
+  }
+
+  // 40. list_documents (#154): scoped read-only catalog of knowledge-base documents (summaries only, no full body).
+  register({
+    name: 'list_documents',
+    description: '列出知识库文档目录摘要（不含全文），可按 project_id、topic_id、todo_id、kind、query 过滤。总管可读全部；任务卡构建/审查会话仅返回本卡所属项目与本卡关联的文档，执行会话仅返回本话题产物，未绑定或未识别会话返回空。过滤参数只能缩小范围、不能跨项目读取。读取全文请调用 get_document。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        todo_id: { type: 'string' },
+        kind: { type: 'string', description: '可选，如 report / plan / artifact / note' },
+        query: { type: 'string', description: '可选，按标题或正文子串过滤' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_TODO_LIST_LIMIT, default: DEFAULT_TODO_LIST_LIMIT },
+      },
+    },
+    execute: async (args, run) => {
+      let limit = args.limit ?? DEFAULT_TODO_LIST_LIMIT
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TODO_LIST_LIMIT) {
+        return fail(`limit 必须是 1 至 ${MAX_TODO_LIST_LIMIT} 的整数`)
+      }
+      const readScope = documentReadScope(run)
+      if (readScope?.role === 'none') {
+        return ok({ documents: [], total: 0, truncated: false })
+      }
+      const rows = orchestrator.db.listDocuments({
+        projectId: String(args.project_id || '').trim(),
+        topicId: String(args.topic_id || '').trim(),
+        todoId: String(args.todo_id || '').trim(),
+        kind: String(args.kind || '').trim(),
+        query: String(args.query || '').trim(),
+        includeContent: true,
+      })
+      // Caller filters only narrow results; they never widen the caller's read scope.
+      const visible = readScope ? rows.filter(doc => documentInReadScope(doc, readScope)) : rows
+      const mapped = visible.map(doc => ({
+        id: doc.id,
+        title: doc.title,
+        kind: doc.kind,
+        projectId: doc.projectId,
+        topicId: doc.topicId,
+        todoId: doc.todoId,
+        url: documentUrl(doc.id),
+        charCount: countReplyChars(doc.content),
+        summary: summarizeDocumentContent(doc.content),
+        tags: Array.isArray(doc.meta?.tags) ? doc.meta.tags : [],
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+      }))
+      let take = Math.min(limit, mapped.length)
+      for (;;) {
+        const page = mapped.slice(0, take)
+        const data = { documents: page, total: mapped.length, truncated: page.length < mapped.length }
+        const content = JSON.stringify(data)
+        if (Buffer.byteLength(content) <= SNAPSHOT_BUDGET || take <= 1) return ok(data, content)
+        take = Math.floor(take / 2)
+      }
+    },
+  })
+
+  // 41. get_document (#154): scoped read-only full document retrieval (out-of-scope answers like missing id).
+  register({
+    name: 'get_document',
+    description: '按 document_id 读取知识库文档全文。总管可读全部；任务卡构建/审查会话仅可读本卡所属项目与本卡关联的文档，执行会话仅可读本话题产物，范围外或已删除均按不存在处理。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['document_id'],
+      properties: {
+        document_id: { type: 'string' },
+      },
+    },
+    execute: async (args, run) => {
+      const id = String(args.document_id || '').trim()
+      if (!id) return fail('get_document 需要非空 document_id')
+      const doc = orchestrator.db.getDocument(id)
+      const readScope = documentReadScope(run)
+      // Out of scope answers identically to a missing id so document ids cannot be probed across projects.
+      if (!doc || (readScope && !documentInReadScope(doc, readScope))) {
+        return fail(`Document not found: ${id}`)
+      }
+      return ok({
+        document: {
+          ...doc,
+          url: documentUrl(doc.id),
+          charCount: countReplyChars(doc.content),
+        },
       })
     },
   })

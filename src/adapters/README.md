@@ -11,7 +11,7 @@
 | `src/harness/acp/adapter.mjs` | 通用 ACP 适配器 `createAcpAdapter({ manifest, … })`。所有 harness 差异都从 manifest 读 |
 | `src/harness/acp/map-update.mjs` | `session/update` → HarnessEvent，ACP schema-v1.36.1 的 19 种 kind 逐一决定映射或忽略 |
 | `src/harness/types.d.ts` | 冻结的接口类型 |
-| `src/adapters/hermes-acp.mjs` | Hermes 薄封装：`HERMES_ACP_MANIFEST`（直接使用当前默认 Hermes profile，继承进程 `HERMES_HOME` / `~/.hermes`） |
+| `src/adapters/hermes-acp.mjs` | Hermes 薄封装：`HERMES_ACP_MANIFEST`（profile 为空时继承当前默认 Hermes profile；Agent 配置非空 `profile` 时按 profile 独立进程与 `HERMES_HOME` 隔离） |
 
 ## 接口（冻结）
 
@@ -147,7 +147,7 @@ interface HarnessAdapter {
 3. `initialize` 宣告 `loadSession` 与 `sessionCapabilities.resume`；恢复/加载会话必须**重新带** `mcpServers`。
 4. 权限请求给的是 `allow_once` / `reject_once`，所以 `allow` 策略下的选择与 K4 相同；`session/set_mode dont_ask` 返回 `{}`。
 5. `session/new` 返回前就取了 `tools/list`；kill 后 `session/resume` 不再取，但工具照常可用。
-6. `hermes acp` 直接使用当前默认 Hermes profile（继承进程 `HERMES_HOME`，未设置时为 `~/.hermes`），会继承该默认 profile 配置的全局 `mcp_servers`，同时由内核按会话注入 `infinite-code` HTTP MCP 端点。（早期专用 profile 隔离方案已于 Todo #25 移除，历史调研见已归档文档 `docs/archive/04-mcp-isolation.md`。）
+6. `hermes acp` 在 Agent/模型配置 `profile` 为空时直接使用当前默认 Hermes profile（继承进程 `HERMES_HOME`，未设置时为 `~/.hermes`），会继承该默认 profile 配置的全局 `mcp_servers`；当配置了非空 `profile` 时，按 Hermes 自身规则（`resolveHermesProfile`）解析到对应 profile 并以独立子进程与固定 `HERMES_HOME` 隔离运行（无效或不存在时 fail-closed 拒绝，不回退默认）；同时由内核按会话注入 `infinite-code` HTTP MCP 端点。（早期硬编码专用 profile 隔离方案已于 Todo #25 移除，历史调研见已归档文档 `docs/archive/04-mcp-isolation.md`。）
 
 ## 注册表（K6-2）
 

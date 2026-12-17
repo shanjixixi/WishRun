@@ -19,10 +19,14 @@ import { mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
+import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
 import { hermesBinaryId, hermesInstallVersion } from '../hermes-version.mjs'
-import { detectSpecFor, hermesProfileId, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand } from '../detect-specs.mjs'
+import {
+  authFingerprintFor, detectSpecFor, hermesProfileId, hermesProfileLaunchArgs,
+  resolveHermesAgentProfile, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand,
+} from '../detect-specs.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions } from '../status.mjs'
 import { acpBaseModels, dshAccountDefault, splitAcpVariant } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
@@ -208,7 +212,7 @@ const REVIEWER_WRITE_RE = /\b(write_file|edit_file|replace_file|create_file|dele
 export const KERNEL_MCP_SERVER_NAME = 'infinite-code'
 export const REVIEWER_KERNEL_MCP_READ_TOOLS = Object.freeze([
   'list_projects', 'inspect_project_repo', 'list_agents', 'list_todos', 'get_todo_conversation', 'get_todo_detail',
-  'get_todo_diff', 'get_system_config', 'list_memories', 'get_memory', 'list_schedules',
+  'get_todo_diff', 'get_system_config', 'list_memories', 'get_memory', 'list_schedules', 'list_documents', 'get_document',
 ])
 const KERNEL_MCP_READ_TOOL_SET = new Set(REVIEWER_KERNEL_MCP_READ_TOOLS)
 const KERNEL_MCP_QUALIFIED_RE = new RegExp(`^mcp__${KERNEL_MCP_SERVER_NAME}__([a-z_]+)$`)
@@ -339,7 +343,7 @@ export function normalizeMcpServer(server, i = 0, lookup = {}) {
  *   mcpListed?: (o: { sessionId: string, since: number }) => boolean|Promise<boolean>,
  * }} opts
  */
-export function createAcpAdapter({
+function createSingleAcpAdapter({
   manifest,
   cwd,
   env,
@@ -404,9 +408,24 @@ export function createAcpAdapter({
   let agentInfo = null
   let agentCapabilities = null
   let lastModels = []
+  let catalogSeq = 0
+  let dshAuthFp = ''
   const catalogListeners = new Set()
+  const acpCatalogListeners = new Set()
   let profileId = ''
   let lastCatalog = null
+  let lastAcpCatalog = null
+  function publishAcpCatalog(models, authoritative = true) {
+    if (gateway || retiring || !Array.isArray(models) || !models.length) return
+    catalogSeq += 1
+    lastAcpCatalog = {
+      models,
+      seq: catalogSeq,
+      authoritative: Boolean(authoritative),
+      ...(m.id === 'dsh-acp' && dshAuthFp ? { authFingerprint: dshAuthFp } : {}),
+    }
+    for (const fn of acpCatalogListeners) { try { fn(lastAcpCatalog) } catch { log.warn?.('[acp] catalog listener failed') } }
+  }
   function reportCatalog(models, configOptions, owner = null) {
     if (!gateway || retiring) return
     const option = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
@@ -427,12 +446,23 @@ export function createAcpAdapter({
   }
   const emitFor = (acpSessionId, event) => emit({ ...event, sessionId: byAcpId.get(acpSessionId) || acpSessionId, acpSessionId })
 
-  function applyConfigOptions(sess, configOptions) {
+  function applyConfigOptions(sess, configOptions, { publish = true } = {}) {
     const modelOpt = configOptions.find(o => o && (o.id === 'model' || o.category === 'model'))
     const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
     sess.configOptions = configOptions
     sess.configUpdates = (sess.configUpdates || 0) + 1 // #132 setModel: did a readback arrive while its request ran
     if (gateway) reportCatalog([], configOptions, sess.catalogOwner)
+    if (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length) {
+      const updated = extractSessionModelMeta({ configOptions }, m.engine)
+      if (updated.models.length) {
+        const merged = mergeModelEntries(sess.models?.length ? sess.models : lastModels, updated.models)
+        if (merged.length) {
+          sess.models = merged
+          lastModels = merged
+          if (publish) publishAcpCatalog(merged, true)
+        }
+      }
+    }
     if (modelOpt?.currentValue) {
       sess.currentModelId = String(modelOpt.currentValue)
       sess.contextWindow = resolveModelContextWindow(sess.models?.length ? sess.models : lastModels, sess.currentModelId)
@@ -628,7 +658,10 @@ export function createAcpAdapter({
     if (gateway) {
       // Bind reports to the process, even if active_profile changes while it runs.
       const child = m.envAllowlist ? baseEnv : { ...process.env, ...baseEnv }
-      const nextId = hermesProfileId(resolveHermesDiscoveryHome({ env: child, cwd, args: m.args }))
+      const childHome = process.platform === 'win32'
+        ? (child.USERPROFILE || child.HOME || undefined)
+        : (child.HOME || undefined)
+      const nextId = hermesProfileId(resolveHermesDiscoveryHome({ env: child, ...(childHome ? { home: childHome } : {}), cwd, args: m.args }))
       launchEnv = baseEnv
       command = hermesCommand()
       const nextBinary = hermesBinaryId(command)
@@ -638,6 +671,10 @@ export function createAcpAdapter({
       profileId = nextId
     }
     if (m.engine === 'dsh') hasDshApiKey = Boolean(baseEnv.DEEPSEEK_API_KEY ?? (m.envAllowlist ? '' : process.env.DEEPSEEK_API_KEY))
+    if (m.id === 'dsh-acp') {
+      const child = m.envAllowlist ? baseEnv : { ...process.env, ...baseEnv }
+      dshAuthFp = authFingerprintFor(manifest, { env: child, ...(child.HOME ? { home: child.HOME } : {}) })
+    }
     const c = makeClient(extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv, gen, command)
     client = c
     try {
@@ -663,7 +700,10 @@ export function createAcpAdapter({
       agentCapabilities = result.agentCapabilities || {}
       if (health.state !== 'available') setHealth('unknown', 'initialize 握手成功，尚未打开会话（登录态在 session/new 时才校验）', 'initialize')
       const initMeta = extractSessionModelMeta(result)
-      if (initMeta.models.length) lastModels = mergeModelEntries(lastModels, initMeta.models)
+      if (initMeta.models.length) {
+        lastModels = mergeModelEntries(lastModels, initMeta.models)
+        publishAcpCatalog(lastModels, false)
+      }
       const advertised = Boolean(agentCapabilities.mcpCapabilities?.http)
       if (advertised !== m.capabilities.http_mcp && !m.mcp.ignoreAdvertisedCapability) {
         log.warn?.(`[acp] ${m.id}: manifest declares http_mcp=${m.capabilities.http_mcp}, agent advertises ${advertised}`)
@@ -913,6 +953,8 @@ export function createAcpAdapter({
       if (sessionRole) existing.sessionRole = String(sessionRole)
       return {
         sessionId: kernelId,
+        acpSessionId: existing.acpSessionId,
+        sessionOpened: 'reused',
         models: existing.models,
         currentModelId: existing.currentModelId,
         currentEffort: existing.currentEffort,
@@ -1005,10 +1047,11 @@ export function createAcpAdapter({
         sessionRole: String(sessionRole || prev?.sessionRole || 'chief'),
         catalogOwner: { profileId, generation },
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
+        openedHow: opened.how,
         acpSessionId,
       }
       if (gateway) reportCatalog(modelMeta.catalogModels || modelMeta.models, modelMeta.configOptions, entry.catalogOwner)
-      if (early?.configOptions) applyConfigOptions(entry, early.configOptions)
+      if (early?.configOptions) applyConfigOptions(entry, early.configOptions, { publish: false })
       if (m.engine === 'dsh' && opened.how === 'new' && !modelConfig?.model && !modelConfig?.provider) {
         const opt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
         const value = dshAccountDefault(opt, hasDshApiKey)
@@ -1017,7 +1060,7 @@ export function createAcpAdapter({
             const res = await requestRpc('session/set_config_option', {
               sessionId: acpSessionId, configId: opt.id, value,
             }, { timeoutMs: m.timeouts.sessionNewMs })
-            if (Array.isArray(res?.configOptions)) applyConfigOptions(entry, res.configOptions)
+            if (Array.isArray(res?.configOptions)) applyConfigOptions(entry, res.configOptions, { publish: false })
             if (entry.currentModelId !== value) throw new Error('ModelRejected: dsh 未确认账号线路，请手动选择模型')
             notes.push('dsh 已选择本机登录的 DeepSeek 账号')
           } catch (err) {
@@ -1025,6 +1068,9 @@ export function createAcpAdapter({
             throw err
           }
         }
+      }
+      if (!gateway && entry.models.length && (modelMeta.models.length || early?.configOptions)) {
+        publishAcpCatalog(entry.models, true)
       }
       const currentContextWindow = entry.contextWindow
       sessions.set(kernelId, entry)
@@ -1036,6 +1082,8 @@ export function createAcpAdapter({
       for (const message of notes) emitFor(acpSessionId, { type: 'status', phase: 'working', message })
       return {
         sessionId: acpSessionId,
+        acpSessionId,
+        sessionOpened: opened.how,
         models,
         currentModelId: entry.currentModelId,
         currentEffort: entry.currentEffort,
@@ -1866,10 +1914,16 @@ export function createAcpAdapter({
     get agentInfo() { return retiring ? null : agentInfo },
     get agentCapabilities() { return agentCapabilities },
     get models() { return retiring ? [] : lastModels },
-    ...(gateway && { onHermesCatalog(fn) {
+    get catalogSeq() { return catalogSeq },
+    ...(m.id === 'dsh-acp' ? { get authFingerprint() { return dshAuthFp } } : {}),
+    ...(gateway ? { onHermesCatalog(fn) {
       catalogListeners.add(fn)
       if (lastCatalog) fn(lastCatalog)
       return () => catalogListeners.delete(fn)
+    } } : { onCatalog(fn) {
+      acpCatalogListeners.add(fn)
+      if (lastAcpCatalog) fn(lastAcpCatalog)
+      return () => acpCatalogListeners.delete(fn)
     } }),
     get isolation() { return isolation },
     get pid() { return client?.pid ?? null },
@@ -1917,7 +1971,7 @@ export function createAcpAdapter({
       return {
         currentModelId: entry.currentModelId || '',
         currentEffort: entry.currentEffort || '',
-        models: entry.models || [],
+        models: modelPool || [],
         contextWindow,
       }
     },
@@ -2064,6 +2118,17 @@ export function createAcpAdapter({
     heldStops,
     // Hermes keeps turns in a gateway that outlives this process: its stops can be held unconfirmed.
     get gateway() { return gateway },
+    // #134: Hermes gateway returns session-cumulative token counters in PromptResponse.usage; other ACP harnesses are per-turn.
+    get usageScope() { return gateway ? USAGE_SCOPES.sessionCumulative : USAGE_SCOPES.turn },
+    getSessionUsageContext(sessionId) {
+      const entry = sessions.get(String(sessionId))
+      if (!entry) return null
+      return {
+        scope: gateway ? USAGE_SCOPES.sessionCumulative : USAGE_SCOPES.turn,
+        acpSessionId: entry.acpSessionId,
+        sessionOpened: entry.openedHow || 'reused',
+      }
+    },
     unconfirmedGatewayStops() {
       return gateway ? [...stops].map(({ kernelId, acpId }) => ({ kernelId, acpId })) : []
     },
@@ -2125,6 +2190,263 @@ export function createAcpAdapter({
     }
   }
   return adapter
+}
+
+function hermesProfileError(msg) {
+  return Object.assign(new Error(msg), { code: 'HERMES_PROFILE_INVALID' })
+}
+
+// #141 Agent-level Hermes profile isolation router.
+//   • Empty profile (default) routes straight to defaultAdapter, keeping inherited HERMES_HOME / active_profile
+//     behaviour and zero extra processes.
+//   • Non-empty profile resolves through resolveHermesAgentProfile (same rules as resolveHermesProfile / #133)
+//     and runs in a dedicated child ACP adapter pinned to that profile's HERMES_HOME (plus `--profile default`
+//     when explicitly selecting 'default' so sticky active_profile cannot override it).
+//   • Invalid/missing profiles fail closed with HERMES_PROFILE_INVALID before spawning any process or opening
+//     an empty ACP session; never silently falls back to the default profile.
+//   • Each profile child keeps its own process, sessions, catalog reports (#127 profileId guard) and #137
+//     upgrade-recycling lifecycle; checkHermesInstall() fans out without interrupting active sessions in other profiles.
+function createHermesProfileRouter(opts) {
+  const defaultAdapter = createSingleAcpAdapter(opts)
+  const baseManifest = opts.manifest
+  const baseResolved = defaultAdapter.manifest
+  const updateListeners = new Set()
+  const stopListeners = new Set()
+  const catalogListeners = new Set()
+  const profileAdapters = new Map() // `${name}:${home}` -> { key, name, home, adapter }
+  const sessionOwners = new Map() // kernelSessionId -> { key, name, home, adapter }
+  const discardedSessions = new Set() // kernelSessionId discarded while stop still pending (or restored stop)
+  let disposed = false
+
+  const bindChild = child => {
+    child.onUpdate(ev => {
+      for (const fn of updateListeners) {
+        try { fn(ev) } catch (err) { opts.log?.warn?.('[acp] update listener failed', { error: String(err?.message || err) }) }
+      }
+    })
+    child.onStopChange(info => {
+      let persisted = true
+      for (const fn of stopListeners) {
+        try {
+          if (fn(info) === false) persisted = false
+        } catch (err) {
+          persisted = false
+          opts.log?.warn?.('[acp] stop listener failed', { error: String(err?.message || err) })
+        }
+      }
+      const sid = String(info?.sessionId || '')
+      if (sid && discardedSessions.has(sid) && !child.hasSession(sid) && !child.pendingCancellation(sid)) {
+        discardedSessions.delete(sid)
+        if (sessionOwners.get(sid)?.adapter === child) sessionOwners.delete(sid)
+      }
+      return persisted
+    })
+    child.onHermesCatalog?.(report => {
+      for (const fn of catalogListeners) {
+        try { fn(report) } catch { opts.log?.warn?.('[acp] catalog listener failed') }
+      }
+    })
+  }
+
+  bindChild(defaultAdapter)
+
+  const allAdapters = () => [defaultAdapter, ...[...profileAdapters.values()].map(p => p.adapter)]
+  const ownerEntry = sessionId => sessionOwners.get(String(sessionId)) || null
+  const ownerOf = sessionId => ownerEntry(sessionId)?.adapter || defaultAdapter
+
+  function baseEnvForResolution() {
+    const picked = {}
+    if (baseResolved.envAllowlist) {
+      for (const k of baseResolved.envAllowlist) if (process.env[k] !== undefined) picked[k] = process.env[k]
+    }
+    const configured = { ...picked, ...baseResolved.env, ...(opts.env || {}) }
+    return baseResolved.envAllowlist ? configured : { ...process.env, ...configured }
+  }
+
+  function getOrCreateProfileEntry(resolved) {
+    const key = `${resolved.name}:${resolved.home}`
+    const existing = profileAdapters.get(key)
+    if (existing) return existing
+    const launchArgs = hermesProfileLaunchArgs(baseResolved.args, resolved.name)
+    const childManifest = {
+      ...baseManifest,
+      launch: {
+        ...(baseManifest?.launch || {}),
+        command: baseManifest?.launch?.command ?? baseResolved.command,
+        args: launchArgs,
+      },
+    }
+    const childPrepareEnv = async () => {
+      const base = typeof opts.prepareEnv === 'function' ? (await opts.prepareEnv()) || {} : {}
+      return {
+        ...base,
+        env: { ...(base.env || {}), HERMES_HOME: resolved.home },
+        isolation: { enabled: true, profile: resolved.name, hermesHome: resolved.home },
+      }
+    }
+    const child = createSingleAcpAdapter({
+      ...opts,
+      manifest: childManifest,
+      env: { ...(opts.env || {}), HERMES_HOME: resolved.home },
+      prepareEnv: childPrepareEnv,
+    })
+    bindChild(child)
+    const entry = { key, name: resolved.name, home: resolved.home, adapter: child }
+    profileAdapters.set(key, entry)
+    return entry
+  }
+
+  function resolveTargetForSession(modelConfig, sessionCwd) {
+    const requested = String(modelConfig?.profile ?? '').trim()
+    if (!requested) {
+      return { key: '', name: '', home: null, adapter: defaultAdapter }
+    }
+    const resolved = resolveHermesAgentProfile(requested, {
+      env: baseEnvForResolution(),
+      cwd: sessionCwd || opts.cwd || tmpdir(),
+    })
+    if (!resolved.valid || !resolved.home) {
+      throw hermesProfileError(
+        `HERMES_PROFILE_INVALID: Hermes profile "${requested}" 无效或不存在，已拒绝启动会话（不会回退到默认 profile）；请确认该 profile 已通过 hermes profile create 创建`,
+      )
+    }
+    return getOrCreateProfileEntry(resolved)
+  }
+
+  return {
+    id: defaultAdapter.id,
+    manifest: defaultAdapter.manifest,
+    get permission() { return defaultAdapter.permission },
+    get mode() { return defaultAdapter.mode },
+    get agentInfo() { return defaultAdapter.agentInfo },
+    get agentCapabilities() { return defaultAdapter.agentCapabilities },
+    get models() { return defaultAdapter.models },
+    get catalogSeq() { return defaultAdapter.catalogSeq },
+    onHermesCatalog(fn) {
+      catalogListeners.add(fn)
+      for (const child of allAdapters()) {
+        if (!catalogListeners.has(fn)) break
+        const off = child.onHermesCatalog?.(report => {
+          if (!catalogListeners.has(fn)) return
+          try { fn(report) } catch { opts.log?.warn?.('[acp] catalog listener failed') }
+        })
+        off?.()
+      }
+      return () => catalogListeners.delete(fn)
+    },
+    get isolation() { return defaultAdapter.isolation },
+    get pid() { return defaultAdapter.pid },
+    health: () => defaultAdapter.health(),
+    onUpdate(fn) {
+      updateListeners.add(fn)
+      return () => updateListeners.delete(fn)
+    },
+    start: () => defaultAdapter.start(),
+    detect: () => defaultAdapter.detect(),
+    async createSession(params = {}) {
+      if (disposed) throw new Error(`${defaultAdapter.id}: adapter disposed`)
+      const kernelId = String(params.sessionId)
+      const existing = ownerEntry(kernelId)
+      if (!existing && defaultAdapter.pendingCancellation(kernelId)) {
+        if (await defaultAdapter.waitForCancellation(kernelId) === 'abandoned') {
+          throw new Error('上一回合尚未确认停止')
+        }
+      }
+      const hasExplicitConfig = params.modelConfig != null && typeof params.modelConfig === 'object'
+      let target
+      if (existing && !hasExplicitConfig) {
+        target = existing
+      } else {
+        target = resolveTargetForSession(params.modelConfig, params.cwd)
+        if (existing && existing.key !== target.key) {
+          throw hermesProfileError(
+            `HERMES_PROFILE_INVALID: 会话 ${kernelId} 已绑定到 Hermes profile "${existing.name || 'default(inherited)'}"，不能在原会话切换到 "${target.name || 'default(inherited)'}"`,
+          )
+        }
+      }
+      const hadExisting = existing?.adapter === target.adapter
+      discardedSessions.delete(kernelId)
+      sessionOwners.set(kernelId, target)
+      try {
+        return await target.adapter.createSession(params)
+      } catch (err) {
+        if (!hadExisting && !target.adapter.hasSession(kernelId) && !target.adapter.pendingCancellation(kernelId)) {
+          if (sessionOwners.get(kernelId)?.adapter === target.adapter) sessionOwners.delete(kernelId)
+        }
+        throw err
+      }
+    },
+    setModel: (sessionId, optsArg) => ownerOf(sessionId).setModel(sessionId, optsArg),
+    hasSession: sessionId => ownerOf(sessionId).hasSession(sessionId),
+    getSessionLastActivity: sessionId => ownerOf(sessionId).getSessionLastActivity(sessionId),
+    getSessionModel: sessionId => ownerOf(sessionId).getSessionModel(sessionId),
+    compact: (sessionId, optsArg) => ownerOf(sessionId).compact(sessionId, optsArg),
+    prompt: (sessionId, text) => ownerOf(sessionId).prompt(sessionId, text),
+    checkKernelMcp: () => defaultAdapter.checkKernelMcp(),
+    recordFailure: (err, stage) => defaultAdapter.recordFailure(err, stage),
+    async discardSession(sessionId, optsArg) {
+      const kernelId = String(sessionId)
+      const owner = ownerOf(kernelId)
+      const result = await owner.discardSession(sessionId, optsArg)
+      if (!owner.hasSession(kernelId) && !owner.pendingCancellation(kernelId)) {
+        discardedSessions.delete(kernelId)
+        if (sessionOwners.get(kernelId)?.adapter === owner) sessionOwners.delete(kernelId)
+      } else {
+        discardedSessions.add(kernelId)
+      }
+      return result
+    },
+    cancel: (sessionId, optsArg) => ownerOf(sessionId).cancel(sessionId, optsArg),
+    waitForCancellation: sessionId => ownerOf(sessionId).waitForCancellation(sessionId),
+    acknowledgeStop(sessionId, optsArg) {
+      const kernelId = String(sessionId)
+      const owner = ownerOf(kernelId)
+      const res = owner.acknowledgeStop(sessionId, optsArg)
+      if (discardedSessions.has(kernelId) && !owner.hasSession(kernelId) && !owner.pendingCancellation(kernelId)) {
+        discardedSessions.delete(kernelId)
+        if (sessionOwners.get(kernelId)?.adapter === owner) sessionOwners.delete(kernelId)
+      }
+      return res
+    },
+    heldStops: sessionId => ownerOf(sessionId).heldStops(sessionId),
+    get gateway() { return defaultAdapter.gateway },
+    get usageScope() { return defaultAdapter.usageScope },
+    getSessionUsageContext: sessionId => ownerOf(sessionId).getSessionUsageContext(sessionId),
+    unconfirmedGatewayStops: () => allAdapters().flatMap(a => a.unconfirmedGatewayStops()),
+    inflightGatewayPrompts: () => allAdapters().flatMap(a => a.inflightGatewayPrompts()),
+    onStopChange(fn) {
+      stopListeners.add(fn)
+      return () => stopListeners.delete(fn)
+    },
+    holdRestoredStop(params) {
+      const kernelId = String(params?.sessionId || '')
+      const entry = ownerEntry(kernelId)
+      if (entry && kernelId) discardedSessions.add(kernelId)
+      return (entry?.adapter || defaultAdapter).holdRestoredStop(params)
+    },
+    pendingCancellation: sessionId => ownerOf(sessionId).pendingCancellation(sessionId),
+    async cancelActivePrompts() {
+      await Promise.allSettled(allAdapters().map(a => a.cancelActivePrompts()))
+    },
+    checkHermesInstall() {
+      for (const child of allAdapters()) child.checkHermesInstall?.()
+    },
+    async dispose() {
+      disposed = true
+      const list = allAdapters()
+      profileAdapters.clear()
+      sessionOwners.clear()
+      discardedSessions.clear()
+      await Promise.allSettled(list.map(a => a.dispose()))
+    },
+  }
+}
+
+export function createAcpAdapter(opts = {}) {
+  const m = resolveAcpManifest(opts?.manifest)
+  const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
+  if (!gateway) return createSingleAcpAdapter(opts)
+  return createHermesProfileRouter(opts)
 }
 
 // Both tool_call_update and request_permission.toolCall are sparse ToolCallUpdates.

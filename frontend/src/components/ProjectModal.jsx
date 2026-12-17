@@ -3,9 +3,10 @@ import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, RefreshCw, X } from 'lucide-react'
 import { OrbitPlusIcon } from './Icons.jsx'
-import { PROJECT_ACCENTS, rpc } from '../lib/api.js'
+import { PROJECT_ACCENTS, resetProjectAvatar, rpc, uploadProjectAvatar } from '../lib/api.js'
 import { usePresence } from '../lib/motion.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 
 // #60 New-project wizard: four sources in one dialog, defaults derived, Enter all the way.
 //   github-list — repos of the local `gh` login (list-github-repos); falls back to typing a repo in place
@@ -60,6 +61,9 @@ export default function ProjectModal({
   const [autoAnswerRoutine, setAutoAnswerRoutine] = useState(false)
   const [autoMergeAfterReview, setAutoMergeAfterReview] = useState(false)
   const [requireHumanForDeploy, setRequireHumanForDeploy] = useState(true)
+  const [pendingAvatarFile, setPendingAvatarFile] = useState(null)
+  const [pendingAvatarReset, setPendingAvatarReset] = useState(false)
+  const [avatarError, setAvatarError] = useState('')
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
   const [saving, setSaving] = useState(false)
   const [pickerTarget, setPickerTarget] = useState(null)
@@ -72,7 +76,8 @@ export default function ProjectModal({
   const wasOpenRef = useRef(false)
   const initProjectIdRef = useRef('')
   const backdropArmedAtRef = useRef(0)
-  const isDirty = !isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo)
+  const isDirty = (!isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo || pendingAvatarFile))
+    || (isEdit && Boolean(pendingAvatarFile || pendingAvatarReset))
   const dismissRef = useRef(null)
   dismissRef.current = () => {
     if (saving) return
@@ -121,6 +126,9 @@ export default function ProjectModal({
     setQuery('')
     setSelectedRepo('')
     setHighlight(0)
+    setPendingAvatarFile(null)
+    setPendingAvatarReset(false)
+    setAvatarError('')
     if (project) {
       setSourceMode(project.mode === 'workspace' ? 'workspace' : 'local')
       setName(project.name || '')
@@ -223,9 +231,14 @@ export default function ProjectModal({
       return
     }
     setSaving(true)
+    setAvatarError('')
     try {
       let result
       if (isEdit) {
+        if (pendingAvatarFile) {
+          await uploadProjectAvatar(project.id, pendingAvatarFile)
+          setPendingAvatarFile(null)
+        }
         result = await rpc('update-project', {
           id: project.id,
           ...commonPayload(),
@@ -233,6 +246,11 @@ export default function ProjectModal({
           githubRepo: githubRepo.trim(),
           defaultBranch: defaultBranch.trim() || 'main',
         })
+        if (pendingAvatarReset && !pendingAvatarFile) {
+          const cleared = await resetProjectAvatar(project.id)
+          const state = await rpc('get-state', {})
+          result = { ...result, project: cleared.project || result.project, state }
+        }
         notify?.(translate('project.projectUpdated'), 'success')
       } else if (sourceMode === 'github-list' || sourceMode === 'github') {
         const repo = sourceMode === 'github-list' && !ghFallback ? selectedRepo : githubRepo.trim()
@@ -248,10 +266,21 @@ export default function ProjectModal({
         result = await rpc('import-github-project', { ...commonPayload(), mode: 'workspace', repoPath: repoPath.trim() })
         notify?.(translate('project.createdFolderWorkspace', { displayName: result.project?.displayName || '', second: result.repo?.created ? translate('project.newDirectory') : '' }), 'success')
       }
+      if (!isEdit && pendingAvatarFile && result?.project?.id) {
+        try {
+          const uploaded = await uploadProjectAvatar(result.project.id, pendingAvatarFile)
+          const state = await rpc('get-state', {})
+          result = { ...result, project: uploaded.project || result.project, state }
+        } catch (avErr) {
+          notify?.(translate('project.createdButAvatarFailed', { error: String(avErr?.message || avErr) }), 'error')
+        }
+      }
       onSaved?.(result)
       onClose?.()
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      const msg = String(err?.message || err)
+      if (pendingAvatarFile || pendingAvatarReset) setAvatarError(msg)
+      notify?.(msg, 'error')
     } finally {
       setSaving(false)
     }
@@ -560,6 +589,42 @@ export default function ProjectModal({
                     ))}
                   </select>
                 </div>
+              </div>
+
+              <div className="ic-field">
+                <ProjectAvatarPicker
+                  project={{
+                    ...(project || {}),
+                    name: effectiveName.trim(),
+                    displayName: displayName.trim() || effectiveName.trim(),
+                    accent,
+                    avatarUrl: project?.avatarUrl || '',
+                  }}
+                  pendingFile={pendingAvatarFile}
+                  pendingReset={pendingAvatarReset}
+                  disabled={saving}
+                  error={avatarError}
+                  onSelectFile={file => {
+                    setPendingAvatarFile(file)
+                    setPendingAvatarReset(false)
+                    setAvatarError('')
+                  }}
+                  onReset={() => {
+                    setPendingAvatarFile(null)
+                    setPendingAvatarReset(true)
+                    setAvatarError('')
+                  }}
+                  onCancelPending={() => {
+                    setPendingAvatarFile(null)
+                    setPendingAvatarReset(false)
+                    setAvatarError('')
+                  }}
+                  onError={msg => {
+                    setAvatarError(msg)
+                    if (msg) notify?.(msg, 'error')
+                  }}
+                  testIdPrefix="project-modal-avatar"
+                />
               </div>
 
               <div className="ic-field">

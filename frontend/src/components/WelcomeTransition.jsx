@@ -1,5 +1,5 @@
 // First-open "Welcome back" orbital transition: restrained, non-blocking (pointer-events: none stage),
-// plays once per browser/session via storage flag, skips immediately on click/key, and degrades to instant under reduced motion.
+// plays once per browser/session via storage flag, skips immediately on click/key, and degrades cleanly under reduced motion.
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { t as translate, useI18n } from '../lib/i18n/index.js'
 import { BrandMark } from './BrandIllustrations.jsx'
@@ -12,7 +12,7 @@ import {
 
 export { WELCOME_DURATION_MS, WELCOME_EXIT_MS, WELCOME_STORAGE_KEY, shouldPlayWelcome }
 
-export default function WelcomeTransition({ ready = false, suppressed = false }) {
+export default function WelcomeTransition({ ready = false, suppressed = false, brandName = 'WishRun' }) {
   useI18n()
   const [phase, setPhase] = useState('idle') // 'idle' | 'showing' | 'leaving' | 'done'
   const checkedRef = useRef(false)
@@ -108,12 +108,52 @@ export default function WelcomeTransition({ ready = false, suppressed = false })
     >
       <div className="ic-welcome-card">
         <div className="ic-welcome-emblem" aria-hidden="true">
-          <span className="ic-welcome-orbit-ring" />
-          <BrandMark size={40} />
+          <span className="ic-welcome-glow" />
+          <svg
+            className="ic-welcome-orbit-ring"
+            width="86"
+            height="86"
+            viewBox="0 0 86 86"
+            fill="none"
+            focusable="false"
+            data-illust="welcome-orbit"
+          >
+            <g transform="rotate(-23 43 43)">
+              <ellipse
+                cx="43"
+                cy="43"
+                rx="38"
+                ry="16.5"
+                stroke="var(--illust-ink)"
+                strokeOpacity="0.18"
+                strokeWidth="1"
+                strokeDasharray="2.2 4.8"
+              />
+              <path
+                d="M79.5 43 A36.5 14 0 0 1 8.5 47"
+                stroke="var(--brand-core)"
+                strokeOpacity="0.72"
+                strokeWidth="1.65"
+                strokeLinecap="round"
+              />
+            </g>
+            <circle cx="71.5" cy="23.5" r="5" fill="var(--brand-core)" fillOpacity="0.18" />
+            <circle cx="71.5" cy="23.5" r="2.6" fill="var(--brand-core)" />
+            <circle cx="70.8" cy="22.8" r="0.95" fill="var(--brand-planet-spec)" fillOpacity="0.92" />
+          </svg>
+          <BrandMark size={44} className="ic-welcome-mark" />
+        </div>
+        <div className="ic-welcome-brand" aria-hidden="true">
+          <span className="ic-welcome-brand-dot" />
+          <span>{brandName}</span>
+          <span className="ic-welcome-brand-dot" />
         </div>
         <div className="ic-welcome-copy">
           <div className="ic-welcome-title">{translate('welcome.title')}</div>
           <div className="ic-welcome-sub">{translate('welcome.subtitle')}</div>
+        </div>
+        <div className="ic-welcome-track" aria-hidden="true">
+          <span className="ic-welcome-progress" />
         </div>
         <button
           type="button"

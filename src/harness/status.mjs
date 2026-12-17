@@ -117,7 +117,7 @@ export function classifyHarnessAvailability(err) {
  * Status of one registered harness, as get-state.harnesses reports it.
  * @param {{ manifest: object, adapter?: object|null, noEngine?: boolean, PATH?: string, now?: () => number }} o
  */
-export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false }) {
+export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false, adapterCatalogSuperseded = false }) {
   const setup = setupOf(manifest)
   const l = launchOf(manifest)
   const base = { ...setup, command: [l.command, ...l.args].filter(Boolean).join(' '), via: l.via }
@@ -156,7 +156,7 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
     // the recorded `--version` of that binary, '' until read. An npx/uvx pin runs the manifest version: none.
     ...(manifest?.id === 'hermes-acp' ? { installedVersion: hermesInstallVersion(native.path) }
       : base.via === 'launch' && native?.path ? { installedVersion: cliInstallVersion(manifest.id, native.path) } : {}),
-    modelCount: Math.max(adapterModels, discoveredModels),
+    modelCount: (adapterCatalogSuperseded && discoveredModels > 0) ? discoveredModels : Math.max(adapterModels, discoveredModels),
     probing: Boolean(probing),
   }
   const hHasState = Boolean(h && HARNESS_STATES.includes(h.state) && h.state !== 'unknown')

@@ -41,7 +41,12 @@ import {
   draftMergedMemory,
   summarizeMemoryOverview,
 } from '../../../src/shared/memory-budget.mjs'
-import { NoMemoriesIllustration } from './BrandIllustrations.jsx'
+import {
+  NoArtifactsIllustration,
+  NoDocumentsIllustration,
+  NoMemoriesIllustration,
+  NoSearchIllustration,
+} from './BrandIllustrations.jsx'
 import KbPager from './KbPager.jsx'
 import RichContent from './RichContent.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
@@ -109,7 +114,12 @@ function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
   }).filter(group => group.items.length)
   return (
     <div data-testid="artifact-center">
-      {!sections.length && <p className="ic-hint">{translate('knowledge.noArtifacts')}</p>}
+      {!sections.length && (
+        <div className="ic-dashed-card ic-empty-state" data-testid="artifacts-empty">
+          {q ? <NoSearchIllustration size={68} /> : <NoArtifactsIllustration size={76} />}
+          <p className="ic-dashed-desc">{translate('knowledge.noArtifacts')}</p>
+        </div>
+      )}
       {sortByUpdated(sections, sortOrder).map(group => (
         <section key={group.topicId} className="ic-artifact-section">
           <h2 className="ic-kb-row-head">
@@ -622,16 +632,22 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     else notify?.(translate('docRefCard.copyFailedSelectTheTextAnd'), 'error')
   }
 
-  const renderEmpty = (title, desc, onCreate, createLabel, primary = true) => (
-    <div className="ic-dashed-card">
-      <NoMemoriesIllustration size={72} />
+  const renderEmpty = (title, desc, onCreate, createLabel, primary = true, scene = 'memories') => (
+    <div className="ic-dashed-card ic-empty-state">
+      {scene === 'documents'
+        ? <NoDocumentsIllustration size={76} />
+        : scene === 'search'
+          ? <NoSearchIllustration size={68} />
+          : <NoMemoriesIllustration size={76} />}
       <div className="ic-dashed-title">{title}</div>
       {desc && <p className="ic-dashed-desc">{desc}</p>}
       {onCreate && (
-        <button type="button" className={`ic-btn sm ${primary ? 'primary' : ''}`} onClick={onCreate}>
-          {primary && <Plus size={14} />}
-          {createLabel}
-        </button>
+        <div className="ic-empty-actions">
+          <button type="button" className={`ic-btn sm ${primary ? 'primary' : ''}`} onClick={onCreate}>
+            {primary && <Plus size={14} />}
+            {createLabel}
+          </button>
+        </div>
       )}
     </div>
   )
@@ -900,6 +916,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                 } : null,
                 translate('common.clearFilters'),
                 false,
+                viewingArchived ? 'memories' : 'search',
               )
           ) : (
             <>
@@ -957,8 +974,8 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
         {tab === 'documents' && (
           visibleDocuments.length === 0 ? (
             documents.length === 0
-              ? renderEmpty(translate('knowledge.noDocumentsYet'), '', openNewDoc, translate('knowledge.newDocument'))
-              : renderEmpty(translate('knowledge.noMatchingDocuments'), translate('knowledge.tryAnotherKeyword'))
+              ? renderEmpty(translate('knowledge.noDocumentsYet'), '', openNewDoc, translate('knowledge.newDocument'), true, 'documents')
+              : renderEmpty(translate('knowledge.noMatchingDocuments'), translate('knowledge.tryAnotherKeyword'), null, '', false, 'search')
           ) : (
             <>
             <div className="ic-kb-list" data-testid="kb-document-list">

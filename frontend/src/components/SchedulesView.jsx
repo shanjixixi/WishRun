@@ -242,14 +242,16 @@ export default function SchedulesView({ state, notify }) {
         </div>
 
         {schedules.length === 0 ? (
-          <div className="ic-dashed-card ic-schedules-empty" data-testid="schedules-empty">
+          <div className="ic-dashed-card ic-schedules-empty ic-empty-state" data-testid="schedules-empty">
             <NoSchedulesIllustration size={84} />
             <div className="ic-dashed-title">{translate('schedules.noSchedulesYet')}</div>
             <p className="ic-dashed-desc">{translate('schedules.runACardOrTopicHourly')}</p>
-            <button type="button" className="ic-btn primary" onClick={openCreate} data-testid="btn-new-schedule">
-              <Plus size={14} />
-              {translate('schedules.newSchedule')}
-            </button>
+            <div className="ic-empty-actions">
+              <button type="button" className="ic-btn primary" onClick={openCreate} data-testid="btn-new-schedule">
+                <Plus size={14} />
+                {translate('schedules.newSchedule')}
+              </button>
+            </div>
           </div>
         ) : (
         <>

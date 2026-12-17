@@ -221,7 +221,7 @@ node scripts/readme-shots.mjs
 
 - **网络与登录**　默认只监听本机，登录默认关闭。首次使用时先设置用户名和密码，再打开「设置 → 安全与数据 → 登录保护 → 要求登录」。同一区域可修改密码、调整会话期限或注销所有会话，保存即生效。登录不能替代网络边界。局域网模式仍校验 Host 和 Origin，仅限可信网络，不要直接暴露到公网。详见[安全策略](SECURITY.md)。
 - **会话**　开启登录后，除 `POST /api/login`、`POST /api/logout` 和 `GET /api/auth/state` 外，`/api/*` 都需要有效的签名 Cookie，静态页面仍可公开访问。密码使用 scrypt 加盐哈希保存，同一 IP 和用户名连续失败 5 次锁定 60 秒。详见[登录实现](src/auth.mjs)。登录不会为明文 HTTP 增加传输加密。
-- **引擎与工具**　默认 `hermes-acp` 继承当前 Hermes profile（`HERMES_HOME`，默认 `~/.hermes`）的模型配置和全局 `mcp_servers`。内核另为每个会话注入独立的工具令牌，移除会话时吊销。开始任务前应检查引擎现有权限，Git 工作树只隔离代码改动。
+- **引擎与工具**　默认 `hermes-acp` 继承当前 Hermes profile（`HERMES_HOME`，默认 `~/.hermes`）的模型配置和全局 `mcp_servers`；若在 Agent 配置填写非空 `profile`，`hermes-acp` 会按对应 Hermes profile 启动独立子进程实现技能、记忆与全局 MCP 隔离。内核另为每个会话注入独立的工具令牌，移除会话时吊销。开始任务前应检查引擎现有权限，Git 工作树只隔离代码改动。
 - **本机数据**　每个数据目录由 `kernel.lock` 限制为单实例。`--data-dir` 和 `--init` 拒绝写入 `~/.hermes-web-ui/plugins/**`。请保护本机数据库和备份，尤其是启用外部通知后保存的通道凭据。
 
 ## 文档索引
