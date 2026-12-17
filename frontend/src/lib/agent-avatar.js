@@ -213,6 +213,19 @@ const roleKeys = {
   specialist: 'agents.specialist',
 }
 
+/** System role values the agent editor's role select offers (`custom` is the built-in assistant's role). */
+export const AGENT_ROLE_VALUES = Object.freeze(['chief', 'builder', 'reviewer', 'specialist', 'custom'])
+
+/**
+ * Value for the role select: a known role maps to itself, anything else to '' so the select shows an
+ * explicit "unknown role" placeholder. A value missing from the options would otherwise make the browser
+ * display the first option (the workspace lead) and misreport the agent's role.
+ */
+export function roleSelectValue(role) {
+  const v = String(role ?? '').trim()
+  return AGENT_ROLE_VALUES.includes(v) ? v : ''
+}
+
 export function defaultRoleLabel(role) {
   return Object.hasOwn(ROLE_LABELS, role) ? ROLE_LABELS[role] : ''
 }
