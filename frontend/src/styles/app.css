@@ -16482,6 +16482,232 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Board "To do" lane: "Scheduled" section pinned atop the lane + compact two-row schedule entries.
+ * 12px type floor, colour tokens only (no colour literals). Selectors carry an extra class / attribute so later
+ * same-specificity card rules (including the narrow-board media queries) cannot re-inflate the compact entries.
+ * ========================================================================== */
+.ic-todo-sched {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+/* A dashed rule under the section only when regular cards follow it. */
+.ic-kanban-col-body > .ic-todo-sched.has-regular-below {
+  margin-bottom: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-strong);
+}
+
+.ic-todo-sched-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ic-todo-sched-toggle:hover {
+  background: var(--surface-control-hover);
+  color: var(--text-primary);
+}
+
+.ic-todo-sched-toggle:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: -2px;
+}
+
+.ic-todo-sched-toggle > svg {
+  flex: none;
+}
+
+.ic-todo-sched-toggle-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-todo-sched-toggle > .ic-count-pill {
+  flex: none;
+  font-size: 12px;
+}
+
+.ic-todo-sched-chevron {
+  margin-left: auto;
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.ic-todo-sched.is-folded .ic-todo-sched-chevron {
+  transform: rotate(-90deg);
+}
+
+.ic-todo-sched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  /* Width tier for the second row (no position:fixed descendants here, so a container is safe). */
+  container: todo-sched / inline-size;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact[data-scheduled-compact="true"] {
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic {
+  background: var(--surface-row);
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic:hover {
+  background: var(--surface-control-hover);
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic.is-current {
+  border-color: var(--accent-border);
+}
+
+.ic-todo-card.is-scheduled-compact .ic-todo-sched-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 18px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact .ic-todo-sched-row > .ic-todo-card-num {
+  flex: none;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact .ic-todo-sched-row > .ic-todo-card-title {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-line-clamp: unset;
+}
+
+.ic-todo-card.is-scheduled-compact .ic-todo-sched-row.is-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ic-todo-sched-clock {
+  flex: none;
+  color: var(--text-accent);
+}
+
+.ic-todo-sched-when {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-todo-sched-more {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ic-todo-sched-topic-badge {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  color: var(--text-accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.ic-todo-sched-topic-name,
+.ic-todo-sched-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The topic name gives way first; the (short) project tag keeps its name as long as it can. */
+.ic-todo-sched-topic-name {
+  flex: 0 1000 auto;
+}
+
+.ic-todo-sched-project {
+  flex: 0 1 auto;
+}
+
+.ic-todo-sched-topic-name > svg {
+  flex: none;
+}
+
+.ic-todo-sched-topic-name > span,
+.ic-todo-sched-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-todo-sched-project {
+  margin-left: auto;
+  max-width: 45%;
+  min-width: 14px;
+}
+
+.ic-todo-sched-project > .ic-project-avatar {
+  flex: none;
+  font-size: 12px; /* a 14px avatar would otherwise draw its initial below the 12px floor */
+}
+
+/* Narrow lanes: the topic name and the project name step aside first (both stay in the tooltip) so the time keeps
+   its room; the project keeps its 14px avatar. In an extremely narrow lane the time itself ellipsizes too. */
+@container todo-sched (max-width: 239px) {
+  .ic-todo-sched-topic-name,
+  .ic-todo-sched-project-name,
+  .ic-todo-card[data-when-year="true"] .ic-todo-sched-project,
+  .ic-todo-card[data-when-year="true"] .ic-todo-sched-more {
+    display: none;
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

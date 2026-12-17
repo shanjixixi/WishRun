@@ -3273,6 +3273,7 @@ export default function WorkbenchView({
                 topicsById={topicsById}
                 activeTopicId={activeTopic?.id || ''}
                 onSelectTopic={handleCardTopic}
+                schedules={state?.schedules}
                 onOpenCreateTodo={onOpenCreateTodo}
                 onClearFilters={() => setBoardFilters({ ...DEFAULT_BOARD_FILTERS })}
                 doneMore={doneMore}
