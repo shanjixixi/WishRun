@@ -138,6 +138,7 @@ export function computeChiefInstructionsKey({ chief = null, settings = {}, proje
     projectKey,
     roster,
     mappings,
+    ...(!project && mappings.length ? [TOPIC_TRIAGE_RULES_TAG] : []),
   ])
   return sha256Hex(payload).slice(0, 24)
 }
@@ -163,6 +164,7 @@ export function buildChiefRulesUpdateNotice({ chief = null, settings = {}, proje
         const ownerName = resolveAgentName(p.ownerAgentId, agents)
         return `- ${p.id} ${sanitizeTurnText(p.displayName || p.name, 48)} (${p.mode || 'repo'}) | 专属主程=${p.ownerAgentId ? `${ownerName || p.ownerAgentId} (${p.ownerAgentId})` : '未绑定'} | 审查官=${p.reviewerAgentId || '默认'} | 自动合入=${p.autoMergeAfterReview ? '开' : '关'} | 部署人工放行=${p.requireHumanForDeploy !== false ? '开' : '关'}`
       }),
+      ...buildTopicTriageLines(topic),
     )
   }
   const owned = buildOwnedProjectsMap(projects)
@@ -343,12 +345,13 @@ export function buildChiefInstructions({
     parts.push(
       '',
       `## 项目与专属主程映射（全局构建并发上限=${maxConcurrent}）`,
-      '提示：为具体项目建卡时，`create_todo` 传对应 `project_id` 并省略 `agent_id` 即可自动路由给该项目专属主程；若本话题聚焦单一项目，可先调用 `set_topic_project`。',
+      '提示：为具体项目建卡时，`create_todo` 传对应 `project_id` 并省略 `agent_id` 即可自动路由给该项目专属主程。',
       ...allProjects.slice(0, 20).map(p => {
         const ownerName = p.ownerAgentId ? (agentNameById.get(p.ownerAgentId) || p.ownerAgentId) : ''
         const revName = p.reviewerAgentId ? (agentNameById.get(p.reviewerAgentId) || p.reviewerAgentId) : ''
         return `- ${p.id} ${sanitizeTurnText(p.displayName || p.name, 48)} (${p.mode || 'repo'}) | 专属主程=${p.ownerAgentId ? `${ownerName} (${p.ownerAgentId})` : '未绑定'} | 审查官=${revName || '默认'}${p.autoMergeAfterReview ? ' | 自动合入=开' : ''}${p.requireHumanForDeploy === false ? ' | 部署红线=关' : ''}`
       }),
+      ...buildTopicTriageLines(topic),
     )
   }
   if (topic) {
@@ -820,4 +823,20 @@ export function buildAutomatedWakePrompt({ trigger = 'update', todo, project = n
   }
   lines.push('', wakeGuidance({ trigger, todo, project }))
   return lines.join('\n')
+}
+
+// New topics start independent (no project). An unbound topic carries this three-way triage so the lead settles its
+// ownership on the first turn; the tag joins the instructions key of unbound topics, so topics created before it get
+// the rules once through the hot-update notice. It is a section of the project map, never a numbered rule.
+export const TOPIC_TRIAGE_RULES_TAG = 'topic-triage-v1'
+
+export function buildTopicTriageLines(topic = null) {
+  const topicId = topic?.id ? String(topic.id) : '<当前话题 ID>'
+  return [
+    `### 新话题归属三态分诊（本话题当前未归属任何项目；首回合派工或长答复前先判定，topic_id=${topicId}）`,
+    `- 态 1【明确指向单一项目】用户消息明确指向某一个项目（项目名、别名、仓库特征或其专属业务域）：先调用 \`set_topic_project(topic_id=${topicId}, project_id=<该项目 ID>, reason=<一句话依据>)\` 把话题归属过去，并在回复开头简短注明「已归属到【项目名】」，告知用户如不认同可在聊天头的归属胶囊一键改绑。`,
+    '- 态 2【跨项目讨论或非项目事务】涉及多个项目对比、全局治理，或与任何项目无关的日常沟通：保持独立（未归属），不要强行挂入某个项目；为具体项目建卡照常在 `create_todo` 传对应 `project_id`。',
+    `- 态 3【意图模糊、可能指向两个及以上项目】先调用 \`ask_user(topic_id=${topicId}, …)\` 列出候选项目请用户确认，得到答复后再 \`set_topic_project\`；不要猜测归属。`,
+    '- 已归属的话题，用户明确要求换项目或取消归属时同样用 `set_topic_project`（`project_id` 传空串 = 解除归属、保持独立）。',
+  ]
 }

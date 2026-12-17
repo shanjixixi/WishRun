@@ -16482,6 +16482,113 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Topic ownership pill in the chat header
+ * The pill sits in the chat header title area (never the global top bar); its project mark is the shared
+ * ProjectAvatar. The menu reuses the sidebar assignment popover (.ic-rail-pop / .ic-topic-assign-pop: fixed
+ * position, enter / exit motion, 40px phone rows). Semantic tokens only, every font-size at least 12px. Placed
+ * before the mobile touch targets block, which stays the last rule of this file.
+ * ========================================================================== */
+.ic-chat-header .ic-topic-owner-pill {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: min(168px, 42%);
+  height: 24px;
+  padding: 0 7px 0 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ic-chat-header .ic-topic-owner-pill > svg,
+.ic-chat-header .ic-topic-owner-pill > .ic-project-avatar {
+  flex: none;
+}
+
+.ic-chat-header .ic-topic-owner-pill[data-kind="project"] {
+  padding-left: 3px;
+  color: var(--text-primary);
+}
+
+.ic-chat-header .ic-topic-owner-pill[data-kind="missing"] {
+  border-color: var(--status-warn-border);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.ic-chat-header .ic-topic-owner-pill:hover {
+  background: var(--surface-control-hover);
+  color: var(--text-heading);
+}
+
+.ic-chat-header .ic-topic-owner-pill[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  color: var(--text-heading);
+}
+
+.ic-chat-header .ic-topic-owner-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-chat-header .ic-topic-owner-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Split layout and phones show the compact label; the focused chat layout on desktop has room for the full one. */
+.ic-chat-header .ic-topic-owner-label.is-full {
+  display: none;
+}
+
+@media (min-width: 861px) {
+  .ic-workbench.chat-only .ic-chat-header .ic-topic-owner-label.is-full {
+    display: inline;
+  }
+
+  .ic-workbench.chat-only .ic-chat-header .ic-topic-owner-label.is-compact {
+    display: none;
+  }
+}
+
+.ic-chat-header .ic-topic-owner-caret {
+  flex: none;
+  opacity: 0.7;
+}
+
+.ic-topic-owner-menu .ic-rail-pop-head {
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+@media (max-width: 860px) {
+  .ic-chat-header .ic-topic-owner-caret {
+    display: none;
+  }
+
+  /* Drawn size stays 24px; a transparent 40px-tall hit area keeps the touch floor without widening the row. */
+  .ic-chat-header .ic-topic-owner-pill::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 40px;
+    transform: translateY(-50%);
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

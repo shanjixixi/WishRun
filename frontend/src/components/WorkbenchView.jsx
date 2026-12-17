@@ -64,6 +64,7 @@ import { BrandHeroIllustration, NoCardsIllustration, NoTopicsIllustration } from
 import RepoBrowser from './RepoBrowser.jsx'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import MessageAttachments, { AttachmentTypeIcon } from './MessageAttachments.jsx'
+import TopicOwnershipPill from './TopicOwnershipPill.jsx'
 import {
   ATTACHMENT_ACCEPT,
   attachmentCopyLine,
@@ -229,6 +230,7 @@ export default function WorkbenchView({
   onStateUpdated,
   onLoadMoreTodos,
   notify,
+  onAssignTopic,
 }) {
   const WORKBENCH_SLOGAN = translate('brand.slogan')
   const [rightTab, setRightTab] = useState('board')
@@ -2000,6 +2002,11 @@ export default function WorkbenchView({
                     </span>
                   )}
                 </button>
+              )}
+              {/* Topic ownership pill (chat header only, never the global top bar): an unassigned topic reads
+                  「Unassigned · auto」 because the lead triages it; a click opens the project menu. */}
+              {activeTopic && !editingTitle && onAssignTopic && (
+                <TopicOwnershipPill topic={activeTopic} projects={state?.projects || []} onAssign={onAssignTopic} />
               )}
             </div>
 

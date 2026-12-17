@@ -3040,6 +3040,19 @@ export const zh = {
   'topicBrief.next': "下一步",
   'topicBrief.progress': "进展",
 
+  'topicOwnership.keepIndependent': "保持独立（不归属项目）",
+  'topicOwnership.missing': "原项目已不存在",
+  'topicOwnership.missingTitle': "本话题原归属的项目（{id}）已不存在，点击重新选择归属",
+  'topicOwnership.projectTitle': "本话题归属项目：{name}。点击改绑或取消归属",
+  'topicOwnership.unassigned': "未归属",
+  'topicOwnership.unassignedAuto': "未归属 · 自动判断",
+  'topicOwnership.unassignedTitle': "本话题尚未归属任何项目：大总管会在首回合按你的意图判断归属（明确指向单一项目时自动归属，跨项目或日常沟通保持独立，拿不准时先问你）。点击可手动选择",
+
+  'topicOwnershipPill.ariaLabel': "话题归属：{label}，点击更改",
+  'topicOwnershipPill.current': "当前归属",
+  'topicOwnershipPill.menuHead': "话题归属",
+  'topicOwnershipPill.menuLabel': "选择话题归属项目",
+
   'topicScope.activePendingDone': "进行中 {active} / 待你处理 {human} / 已完成 {done}",
   'topicScope.noProjectClickToAssign': "未归属任何项目，点击归属到项目",
   'topicScope.previousProjectMissingClickToReassign': "原归属项目已不存在，点击重新归属",

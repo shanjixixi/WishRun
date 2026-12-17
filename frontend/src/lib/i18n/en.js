@@ -3040,6 +3040,19 @@ export const en = {
   'topicBrief.next': "Next",
   'topicBrief.progress': "Progress",
 
+  'topicOwnership.keepIndependent': "Keep independent (no project)",
+  'topicOwnership.missing': "Project removed",
+  'topicOwnership.missingTitle': "The project this topic belonged to ({id}) no longer exists. Click to choose again",
+  'topicOwnership.projectTitle': "Topic project: {name}. Click to change or remove",
+  'topicOwnership.unassigned': "Unassigned",
+  'topicOwnership.unassignedAuto': "Unassigned · auto",
+  'topicOwnership.unassignedTitle': "This topic belongs to no project yet: the lead decides from your intent on its first turn (a clear single project is assigned automatically, cross-project or everyday chat stays independent, and it asks you when unsure). Click to choose yourself",
+
+  'topicOwnershipPill.ariaLabel': "Topic project: {label}. Click to change",
+  'topicOwnershipPill.current': "Current project",
+  'topicOwnershipPill.menuHead': "Topic project",
+  'topicOwnershipPill.menuLabel': "Choose the topic's project",
+
   'topicScope.activePendingDone': "Active {active} / Pending {human} / Done {done}",
   'topicScope.noProjectClickToAssign': "No project. Click to assign.",
   'topicScope.previousProjectMissingClickToReassign': "Previous project missing. Click to reassign.",

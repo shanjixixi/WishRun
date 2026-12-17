@@ -71,6 +71,7 @@ import AchievementCelebration from './components/AchievementCelebration.jsx'
 import WelcomeTransition from './components/WelcomeTransition.jsx'
 
 import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
+import { newTopicPayload, shouldFollowTopicProject } from './lib/topic-ownership.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -623,6 +624,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
   }, [applySnapshot, refreshState, notify, projects])
 
+  // The board follows the active topic once its ownership moves to a project (the lead's set_topic_project, or a
+  // change from the chat header pill / the sidebar) while that topic stays open. Switching topics, the first snapshot
+  // and un-assigning leave the board alone, so a project the user picked by hand is never pulled away.
+  const ownershipFollowRef = useRef({ topicId: '', projectId: '' })
+  useEffect(() => {
+    const next = { topicId: activeTopic?.id || '', projectId: String(activeTopic?.projectId || '') }
+    const prev = ownershipFollowRef.current
+    ownershipFollowRef.current = next
+    if (!shouldFollowTopicProject(prev, next)) return
+    if (projects.some(p => p.id === next.projectId)) setActiveProjectId(next.projectId)
+  }, [activeTopic?.id, activeTopic?.projectId, projects])
+
   // #77 Pin / unpin from the sidebar (user preference, stored in topics.pinned).
   const handlePinTopic = useCallback(async (topic, pinned) => {
     try {
@@ -658,9 +671,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
   const handleCreateTopic = async () => {
     try {
-      const res = await rpc('create-topic', {
-        projectId: activeProjectId || '',
-      })
+      // A new topic starts independent, whatever project is selected; the lead triages it on the first turn.
+      const res = await rpc('create-topic', { ...newTopicPayload() })
       if (res.state) applySnapshot(res.state)
       if (res.topic?.id) setActiveTopicId(res.topic.id)
       setView('workbench')
@@ -1157,6 +1169,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                         onStateUpdated={applySnapshot}
                         onLoadMoreTodos={() => setTodoLimit(n => n + TODO_PAGE_STEP)}
                         notify={notify}
+                        onAssignTopic={handleAssignTopic}
                       />
                     )}
                   </div>
