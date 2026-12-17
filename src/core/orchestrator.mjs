@@ -173,6 +173,17 @@ function isStallHeartbeat(type) {
   return STALL_HEARTBEAT_SET.has(bare) || bare.startsWith('transport.')
 }
 
+// How long a run has been waiting for its first output, for the zero-output fast-fail. Counted from the moment the
+// runtime sent session/prompt (prompt_started_at), not from the kernel's launch: a slow session/new (MCP start-up)
+// or model selection is not a silent model. While the runtime still reports run_phase 'initializing' this returns
+// -1 (never times out; those requests are bounded by the adapter's sessionNewMs / initializeMs, and silence by the
+// stall watchdog). A runtime without these fields keeps the previous launch-time clock.
+function zeroOutputElapsedMs(sess, entry, now) {
+  if (sess?.run_phase === 'initializing') return -1
+  const promptAt = sess?.run_phase === 'prompting' ? Number(sess.prompt_started_at) || 0 : 0
+  return Math.max(0, now - (promptAt || Number(entry?.startedAt || entry?.lastActivityAt || 0)))
+}
+
 function stripAcpSuffix(name) {
   return String(name || '').trim().replace(/-acp$/i, '')
 }
@@ -6422,7 +6433,7 @@ export function createOrchestrator({
       const effectiveWarnMs = openTools > 0 ? cfg.warnMs * STALL_TOOL_HEAL_FACTOR : cfg.warnMs
       const effectiveHealMs = openTools > 0 ? cfg.healMs * STALL_TOOL_HEAL_FACTOR : cfg.healMs
       const unknownStalled = entry.unknownSince > 0 && openTools === 0 && (now - entry.unknownSince) >= STALL_UNKNOWN_HEAL_MS && silentMs >= STALL_UNKNOWN_HEAL_MS
-      const zeroOutputElapsed = Math.max(0, now - Number(entry.startedAt || entry.lastActivityAt || 0))
+      const zeroOutputElapsed = zeroOutputElapsedMs(sess, entry, now)
       const zeroOutputTimedOut = Boolean(
         sess?.has_output === false
         && openTools === 0
@@ -6668,7 +6679,7 @@ export function createOrchestrator({
         tEntry.suspicious = false
       }
       const silentMs = Math.max(0, now - tEntry.lastActivityAt)
-      const topicZeroElapsed = Math.max(0, now - Number(tEntry.startedAt || tEntry.lastActivityAt || 0))
+      const topicZeroElapsed = zeroOutputElapsedMs(sess, tEntry, now)
       const topicZeroTimedOut = Boolean(sess?.has_output === false && topicZeroElapsed >= cfg.firstResponseMs)
       if (topicZeroTimedOut) {
         markWatchdogStopping(active.sessionId, 'topic', topicId, active.dispatchId)

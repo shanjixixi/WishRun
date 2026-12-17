@@ -409,7 +409,7 @@ export function createSessionRuntime({
   }
   const listeners = new Map() // sessionId -> Set<fn>
   let shuttingDown = false
-  const active = new Map() // sessionId -> { runId, startedAt, lastActivityAt, openTools, cancelled, adapter }
+  const active = new Map() // sessionId -> { runId, startedAt, promptStartedAt, lastActivityAt, openTools, cancelled, adapter }
   // A session/new response transfers ownership even if this turn never sends its first prompt.
   const ownedSessions = new Map() // sessionId -> adapter responsible for discard
   // #130: a Hermes turn still on record as in flight was never answered before the previous kernel ended (killed or
@@ -682,6 +682,10 @@ export function createSessionRuntime({
       ...publicSession(row),
       session: publicSession(row),
       run_started_at: run?.startedAt || 0,
+      // When the run sent session/prompt (0 = not yet). Before that the run is still creating / resuming the engine
+      // session and applying the model ('initializing'); those requests have their own timeouts (sessionNewMs …).
+      prompt_started_at: run?.promptStartedAt || 0,
+      run_phase: run ? (run.promptStartedAt ? 'prompting' : 'initializing') : 'idle',
       has_output: hasOutput,
       last_activity_at: run ? Math.max(run.lastActivityAt || 0, adapterAct) : 0,
       open_tools: run?.openTools || 0,
@@ -761,7 +765,7 @@ export function createSessionRuntime({
     const sessionId = run.session_id
     const startedAt = now()
     const state = {
-      runId: run.id, startedAt, lastActivityAt: startedAt, openTools: 0, cancelled: false, adapter: null,
+      runId: run.id, startedAt, promptStartedAt: 0, lastActivityAt: startedAt, openTools: 0, cancelled: false, adapter: null,
       interrupt: Promise.withResolvers(), finished: Promise.withResolvers(),
     }
     active.set(sessionId, state)
@@ -1000,6 +1004,7 @@ export function createSessionRuntime({
         outcome = RUN_STATUS.stopped
       } else {
         hydratedSessions.add(sessionId)
+        state.promptStartedAt = now()
         state.prompt = target.prompt(sessionId, text)
         const result = await Promise.race([state.prompt, state.interrupt.promise])
         rawResultUsage = normalizeUsage(result?.usage)
