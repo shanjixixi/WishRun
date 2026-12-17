@@ -6,6 +6,7 @@ export const zh = {
   'workbench.executor': "执行 Agent",
   'workbench.chiefName': "大总管",
   'workbench.executorNotice': "切换执行对象，上下文不共享",
+  'workbench.executorChiefInvalid': "{name}（总管不能作为执行 Agent，请切回首项）",
   'workbench.messageExecutor': "发送给 {name}",
   'knowledge.artifact': "产物文档",
   'knowledge.artifactsInfo': "按话题查看执行 Agent 生成的文件和文档。",

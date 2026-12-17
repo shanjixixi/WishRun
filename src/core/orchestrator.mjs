@@ -1533,14 +1533,28 @@ export function createOrchestrator({
     return dc ? { ...dc } : null
   }
 
-  function requireTopicExecutor(id) {
-    return requireAdhocAgent(id, '执行 Agent 不存在，请重新选择')
+  // The chief is the default orchestration mode of a topic (executorAgentId === ''). Selecting the chief agent itself as an
+  // independent executor would open a separate adhoc session for it with a rewritten system prompt, detached from the
+  // topic's normal chief context. Reject it: role === 'chief', or the topic's / the global chiefAgentId.
+  function assertNonChiefTopicExecutor(agent, topic) {
+    if (!agent) return agent
+    const chiefIds = [topic?.chiefAgentId, db.getSettings()?.chiefAgentId].filter(Boolean)
+    if (agent.role === 'chief' || chiefIds.includes(agent.id)) {
+      throw Object.assign(new Error('总管为默认编排模式，不能作为独立执行 Agent；切回总管请留空（选择首项「大总管」）'), {
+        code: 'AGENT_DISPATCH_FORBIDDEN', status: 400,
+      })
+    }
+    return agent
+  }
+
+  function requireTopicExecutor(id, topic) {
+    return assertNonChiefTopicExecutor(requireAdhocAgent(id, '执行 Agent 不存在，请重新选择'), topic)
   }
 
   function setTopicExecutor(topicId, agentId) {
     if (!db.getTopic(topicId)) throw Object.assign(new Error('话题不存在'), { status: 404 })
     if (agentId !== '') {
-      requireTopicExecutor(agentId)
+      requireTopicExecutor(agentId, db.getTopic(topicId))
       ensureTopicWorkspace(workspaceDir, topicId)
     }
     const topic = db.setTopicExecutor(topicId, agentId)
@@ -2015,11 +2029,13 @@ export function createOrchestrator({
     delete baseMeta.provisionalTitle
     const ordinary = role === 'user' && (!meta?.role || meta.role === 'user') && !replyToWaiting
       && !baseMeta.automatedWake && !baseMeta.trigger && !baseMeta.scheduleId && !collectMetaWakeIds(baseMeta).length
+    // An explicit chief executor is a bad request (400), checked before the executor-changed conflict (409).
+    if (ordinary && executorAgentId) assertNonChiefTopicExecutor(db.getAgent(executorAgentId), topic)
     if (ordinary && executorAgentId !== undefined && executorAgentId !== topic.executorAgentId) {
       throw Object.assign(new Error('执行对象已变化，请确认后重新发送'), { status: 409 })
     }
     if (ordinary && topic.executorAgentId) {
-      const agent = requireTopicExecutor(topic.executorAgentId)
+      const agent = requireTopicExecutor(topic.executorAgentId, topic)
       Object.assign(baseMeta, { role: 'executor', agentId: agent.id, agentName: agent.name, baseDir: topicWorkspace(workspaceDir, topic.id) })
     }
     const resolvedAttachments = resolveMessageAttachments(rawAttachments)

@@ -6,6 +6,7 @@ export const en = {
   'workbench.executor': "Executor",
   'workbench.chiefName': "Chief",
   'workbench.executorNotice': "Changing the recipient keeps each conversation separate.",
+  'workbench.executorChiefInvalid': "{name} (the lead can't be an executor — switch back to the first option)",
   'workbench.messageExecutor': "Message {name}",
   'knowledge.artifact': "Artifact document",
   'knowledge.artifactsInfo': "Browse files and documents created by agents, grouped by topic.",
