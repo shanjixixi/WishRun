@@ -2256,6 +2256,7 @@ export const zh = {
   'quota.refreshAll': "全部刷新",
   'quota.refreshFailed': "刷新失败：{rpcError}",
   'quota.refreshFailed2': "刷新失败",
+  'quota.paceAheadBadge': "{metric} · 消耗偏快",
   'quota.refreshFailedForAllMonitors': "全部刷新失败：{msg}",
   'quota.refreshed': "已刷新「{label}」",
   'quota.refreshedQuotaMonitors': "已刷新 {count} 个额度监控源",

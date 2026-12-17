@@ -496,7 +496,16 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
           })}
         </div>
       )}
-      {d.paceSummary && <div className="ic-quota-pace">{d.paceSummary}</div>}
+      {d.paceSummary && (
+        <div
+          className={`ic-quota-pace${d.paceAhead ? ' is-warn' : ''}`}
+          role={d.paceAhead ? 'status' : undefined}
+          data-testid={`quota-provider-pace-${d.id}`}
+        >
+          {d.paceAhead && <AlertTriangle size={13} strokeWidth={1.8} aria-hidden="true" />}
+          {d.paceSummary}
+        </div>
+      )}
       {d.stale && d.lastValidCheckedAt > 0 && (
         <div className="ic-quota-stale-hint">
           {translate('quota.lastValidSnapshot')}{formatShanghaiTime(d.lastValidCheckedAt, { includeSeconds: true })}{translate('punctuation.close')}

@@ -1,4 +1,4 @@
-import { kernelText, quotaName, quotaWindowName } from './i18n/kernel.js'
+import { isKernelPaceAhead, kernelText, quotaName, quotaWindowName } from './i18n/kernel.js'
 import { t as translate } from './i18n/index.js'
 // #78 Standalone 额度与用量 page helpers (no JSX, so `node --test` can import them).
 // Reads the same rows as the workbench quota strip (list-quota-providers / state.quotaProviders, see
@@ -6,6 +6,11 @@ import { t as translate } from './i18n/index.js'
 // (src/core/quota-engine.mjs probeSingleQuotaProvider). No new RPC: everything here is derived client-side.
 import { classifyHarnessFailure } from '../../../src/shared/failure-classifier.mjs'
 import { quotaSourceLabel, summarizeQuotaProvider } from './quota-strip.js'
+
+/** True when the raw kernel pace line (status.paceSummary, before translation) says consumption runs ahead. */
+export function isPaceAhead(rawPaceSummary) {
+  return isKernelPaceAhead(rawPaceSummary)
+}
 
 /** View id of the primary nav entry; the quota strip, pause banner and ⌘K all navigate here. */
 export const QUOTA_VIEW_ID = 'quota'
@@ -227,13 +232,17 @@ export function describeQuotaProvider(provider, probe = null, rpcError = '') {
       }
     })
     : []
+  // A card whose pace line warns that consumption runs ahead must not keep the green "ok" badge next to it: an
+  // otherwise-ok card reads "<metric> · pace ahead" in the warn tone. Problem / low / critical / unchecked cards keep theirs.
+  const paceAhead = !rpcError && !problem && isPaceAhead(status?.paceSummary)
+  const paceBadge = paceAhead && summary.tone === 'ok'
 
   return {
     id: String(p.id || p.provider || ''),
     name: String(quotaName(p) || p.provider || p.id || 'Provider'),
     meta: [p.provider, p.authMode || 'native', p.harness].filter(Boolean).join(' · '),
-    statusLabel: rpcError ? translate('quota.refreshFailed2') : summary.metric,
-    tone: rpcError ? 'danger' : summary.tone,
+    statusLabel: rpcError ? translate('quota.refreshFailed2') : (paceBadge ? translate('quota.paceAheadBadge', { metric: summary.metric }) : summary.metric),
+    tone: rpcError ? 'danger' : (paceBadge ? 'warn' : summary.tone),
     remainingText: hasStatus ? quotaRemainingText(status) : '—',
     resetAt: hasStatus ? quotaResetAt(status) : 0,
     checkedAt: firstPositive(status?.checkedAt, p.lastCheckedAt),
@@ -244,6 +253,7 @@ export function describeQuotaProvider(provider, probe = null, rpcError = '') {
     balanceDetail: String(kernelText(status?.balanceDetail) || ''),
     windows,
     paceSummary: String(kernelText(status?.paceSummary) || ''),
+    paceAhead,
     note: String(kernelText(status?.note) || ''),
     stale: Boolean(status?.stale),
     lastValidCheckedAt: firstPositive(status?.lastValidCheckedAt),

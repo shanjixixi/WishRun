@@ -2256,6 +2256,7 @@ export const en = {
   'quota.refreshAll': "Refresh all",
   'quota.refreshFailed': "Refresh failed · {rpcError}",
   'quota.refreshFailed2': "Refresh failed",
+  'quota.paceAheadBadge': "{metric} · pace ahead",
   'quota.refreshFailedForAllMonitors': "Refresh failed for all monitors · {msg}",
   'quota.refreshed': "Refreshed “{label}”",
   'quota.refreshedQuotaMonitors': "Refreshed {count} quota monitors",
