@@ -20,6 +20,7 @@ import {
 } from '../lib/schedule-view.js'
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
+import { usePresence } from '../lib/motion.js'
 
 const FREQ_LABELS = {
   get hourly() { return translate('schedules.hourly') },
@@ -33,6 +34,7 @@ export default function SchedulesView({ state, notify }) {
   const [schedules, setSchedules] = useState([])
   const [loading, setLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
+  const modalPresence = usePresence(modalOpen, 150, 'ic-modal-exit')
   const [editingId, setEditingId] = useState('')
   const [target, setTarget] = useState('card')
   const [topicId, setTopicId] = useState('')
@@ -113,6 +115,17 @@ export default function SchedulesView({ state, notify }) {
     setNote(sch.note || '')
     setModalOpen(true)
   }
+
+  useEffect(() => {
+    if (!modalOpen) return undefined
+    const onKey = e => {
+      if (e.key !== 'Escape' || saving) return
+      e.preventDefault()
+      setModalOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [modalOpen, saving])
 
   const applyPreset = preset => {
     setFrequency(preset.frequency)
@@ -355,9 +368,23 @@ export default function SchedulesView({ state, notify }) {
         )}
       </div>
 
-      {modalOpen && (
-        <div className="ic-backdrop" onClick={() => setModalOpen(false)}>
-          <div className="ic-modal" role="dialog" aria-modal="true" aria-label={editingId ? translate('schedules.editSchedule') : translate('schedules.newSchedule')} onClick={e => e.stopPropagation()}>
+      {modalPresence.mounted && (
+        <div
+          className={`ic-backdrop${modalPresence.closing ? ' is-closing' : ''}`}
+          data-presence={modalPresence.closing ? 'closing' : 'open'}
+          inert={modalPresence.closing ? true : undefined}
+          onClick={() => !saving && setModalOpen(false)}
+        >
+          <div
+            className={`ic-modal${modalPresence.closing ? ' is-closing' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingId ? translate('schedules.editSchedule') : translate('schedules.newSchedule')}
+            data-testid="schedule-modal"
+            data-presence={modalPresence.closing ? 'closing' : 'open'}
+            onAnimationEnd={modalPresence.onAnimationEnd}
+            onClick={e => e.stopPropagation()}
+          >
             <div className="ic-modal-head">
               <div className="ic-modal-title">
                 <CalendarClock size={16} />

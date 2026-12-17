@@ -3,12 +3,12 @@
 // 修复前的实现里这五条路径直接 activeBuilds.set，max=1 时 activeBuilds 会涨到 6，第一条断言即红。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { todoCardStub } from '../src/core/diff-budget.mjs'
 import { collectPendingApprovals } from '../frontend/src/lib/approvals.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -50,7 +50,7 @@ function createFakeRuntime() {
 }
 
 function setup(emitEvent) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k53-'))
+  const root = makeTempRoot('ic-k53-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),

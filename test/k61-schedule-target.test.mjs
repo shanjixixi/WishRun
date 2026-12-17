@@ -4,8 +4,7 @@
 // 旧代码（b00eb32）上本文件必红：createScheduleRunner / target / retryAfter / schedule_runs 均不存在。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -22,6 +21,7 @@ import {
   normalizeScheduleInput,
   scheduleBackoffMs,
 } from '../src/core/schedule-engine.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const MIN = 60 * 1000
@@ -53,7 +53,7 @@ function makeRuntime() {
 }
 
 async function setup({ quotaProbe = null, runtime = makeRuntime() } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k61-'))
+  const root = makeTempRoot('ic-k61-')
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, log: quiet, quotaProbe })
   const { project } = await engine.dispatchRpc('add-project', { name: 'k61', defaultBranch: 'main', ownerAgentId: 'agent-builder' })
   const db = engine.db
@@ -378,7 +378,7 @@ test('#61 卡级定时回归：旧调用方式（只传 todoId）行为不变—
 })
 
 test('#61 幂等迁移：旧 schedules 表（无 #61 列）打开后补列、旧行读作卡级/不重试，再开一次不变', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k61-mig-'))
+  const root = makeTempRoot('ic-k61-mig-')
   try {
     const dataDir = join(root, 'data')
     let engine = createCoreEngine({ dataDir, workspaceDir: join(root, 'ws'), log: quiet })

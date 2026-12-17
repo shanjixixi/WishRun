@@ -5,17 +5,17 @@
 //   - 「bare」「internal」「R13/R14 规则」是对照，新旧都绿（无原文时仍是 -32603；真内部错误不被改判）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createSessionRuntime, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
 import { classifyHarnessFailure } from '../src/shared/failure-classifier.mjs'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const AGENT = fileURLToPath(new URL('./fixtures/k91-replay-acp-agent.mjs', import.meta.url))
-const tempDir = p => mkdtempSync(join(process.env.TMPDIR || tmpdir(), p))
+const tempDir = p => makeTempRoot(p)
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const QUOTA_CODES = ['provider_quota_exceeded', 'provider_rate_limited']
 

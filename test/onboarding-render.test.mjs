@@ -8,12 +8,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, sleep, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const CHROMIUM = findChromium()
@@ -50,7 +51,7 @@ function startEnginelessKernel(root, port, mcpPort, { testContext = true } = {})
 }
 
 test('#108 kernel startup schedules one delayed check while the onboarding fixture stays offline', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-check-startup-'))
+  const root = makeTempRoot('ic-check-startup-')
   const [port, mcp, otherPort, otherMcp] = await freePorts(4)
   const fixture = startEnginelessKernel(join(root, 'fixture'), port, mcp)
   const normal = startEnginelessKernel(join(root, 'normal'), otherPort, otherMcp, { testContext: false })
@@ -76,7 +77,7 @@ test('#108 kernel startup schedules one delayed check while the onboarding fixtu
 renderTest('#71 engineless machine: first-launch wizard → demo project → board',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 90000 },
   async signal => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-k71-render-'))
+    const root = makeTempRoot('ic-k71-render-')
     const [port, mcpPort, debugPort] = await freePorts(3)
     const { proc: kernel, base } = startEnginelessKernel(root, port, mcpPort)
     let browser = null
@@ -200,7 +201,7 @@ renderTest('#71 engineless machine: first-launch wizard → demo project → boa
     } finally {
       unwatch()
       page?.close()
-      if (browser) { browser.proc.killTree?.(); await stop(browser.proc, 'SIGKILL') }
+      if (browser) await stop(browser.proc)
       await stop(kernel)
       rmSync(root, { recursive: true, force: true })
     }

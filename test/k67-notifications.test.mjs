@@ -4,8 +4,7 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -28,9 +27,10 @@ import {
   todoGateKind,
   unlockAudio,
 } from '../frontend/src/lib/notifications.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
-const tmp = () => mkdtempSync(join(tmpdir(), 'ic-k67-'))
+const tmp = () => makeTempRoot('ic-k67-')
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 afterEach(() => {

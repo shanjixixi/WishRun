@@ -1,9 +1,8 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -13,12 +12,13 @@ import { parseClaudeUsagePayload } from '../src/core/quota-engine.mjs'
 import { matchQuotaProvidersForAgent, quotaExhaustionFromProviders } from '../src/core/failover.mjs'
 import { evaluatePermissionPolicy } from '../src/harness/acp/adapter.mjs'
 import { formatCardLiveActivity } from '../frontend/src/lib/board-view.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
 function makeGitRepo() {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-p5-repo-'))
+  const dir = makeTempRoot('ic-p5-repo-')
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
   execFileSync('git', ['config', 'user.email', 'test@infinite-code.dev'], { cwd: dir, stdio: 'ignore' })
   execFileSync('git', ['config', 'user.name', 'IC Test'], { cwd: dir, stdio: 'ignore' })
@@ -114,7 +114,7 @@ function makeRealisticRuntime({ clock = () => Date.now(), emitStoppedOnStop = tr
 }
 
 test('Bug #1: real orchestrator liveActivity SSE & get-todo-detail match formatCardLiveActivity contract', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   let now = 1_700_000_000_000
   const rt = makeRealisticRuntime({ clock: () => now })
@@ -183,7 +183,7 @@ test('Bug #1: real orchestrator liveActivity SSE & get-todo-detail match formatC
 })
 
 test('Bug #2: Chief zero-output fast-fail cools route, preserves wakeIds, and fails over even when runtime.stop emits chat.run.stopped', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   let now = 1_700_000_000_000
   const runs = []
@@ -239,7 +239,7 @@ test('Bug #2: Chief zero-output fast-fail cools route, preserves wakeIds, and fa
 })
 
 test('Bug #3: Build zero-output fast-fail suppresses synthetic chat.run.stopped AND backs off if run genuinely completed during stop', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   let now = 1_700_000_000_000
   const runs = []
@@ -316,7 +316,7 @@ test('Bug #3: Build zero-output fast-fail suppresses synthetic chat.run.stopped 
 })
 
 test('Bug #4: messageTodo queued during active gate drains after settlingRuns clears and transitions review -> building properly', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   const runs = []
   const rt = makeRealisticRuntime({
@@ -391,7 +391,7 @@ test('Bug #4: messageTodo queued during active gate drains after settlingRuns cl
 })
 
 test('Bug #5: canceling last paused queue item clears queuePaused & sendTopicMessage returns top-level queuePaused', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   const rt = makeRealisticRuntime()
   const engine = createCoreEngine({
@@ -462,7 +462,7 @@ test('Bug #6: parseClaudeUsagePayload treats utilization=1 as 1% used (not 100% 
 })
 
 test('Bug #8 & #9: custom quota provider on empty DB preserves all 7 built-ins; regex-special provider name does not throw and only probes matched providers', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   const engine = createCoreEngine({ dataDir, workspaceDir: repoDir, runtime: null, adapters: new Map(), log: quiet })
   try {
@@ -507,7 +507,7 @@ test('Bug #8 & #9: custom quota provider on empty DB preserves all 7 built-ins; 
 })
 
 test('Bug #10: manage_memory knownMemory sync respects topic scope visibility and clears on archive/reject', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-p5-data-'))
+  const dataDir = makeTempRoot('ic-p5-data-')
   const repoDir = makeGitRepo()
   const engine = createCoreEngine({ dataDir, workspaceDir: repoDir, runtime: null, adapters: new Map(), log: quiet })
   try {

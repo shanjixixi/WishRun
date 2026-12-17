@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, openCoreDb } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const log = { info() {}, warn() {}, error() {} }
 async function setup(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-'))
   const core = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: root, log })
   await core.startupRecovery
   const { db, tools } = core

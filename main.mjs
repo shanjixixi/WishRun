@@ -138,6 +138,8 @@ const [
   { createHarnessAdapters, createHarnessRegistry, createProtocolAdapterBuilder, engineOf, protocolOf },
   { acquireDataDirLock },
   { createFaultLog, guardAsync, installProcessFaultHandlers },
+  { systemTempRoots },
+  { hygieneLayout },
 ] = await Promise.all([
   import('./src/shared/logger.mjs'),
   import('./src/shared/limits.mjs'),
@@ -153,6 +155,8 @@ const [
   import('./src/harness/registry.mjs'),
   import('./src/lock.mjs'),
   import('./src/shared/runtime-faults.mjs'),
+  import('./src/shared/temp-registry.mjs'),
+  import('./src/core/hygiene.mjs'),
 ])
 
 const isRpcMode = typeof args.rpc === 'string' && args.rpc.trim().length > 0
@@ -180,6 +184,10 @@ const hasExplicitHome = Boolean(strArg(process.env.INFINITE_CODE_HOME))
 const logsDir = dataDir !== resolve(DEFAULT_DATA_DIR) && !hasExplicitHome
   ? join(dataDir, 'logs')
   : join(KERNEL_HOME, 'logs')
+// #150 hygiene roots beyond the data dir (src/core/hygiene.mjs hygieneLayout): none for one-shot, engine-less and
+// node --test kernels; the per-user system temp roots only for the kernel on the canonical default data dir or with
+// INFINITE_CODE_HYGIENE_SYSTEM_TEMP=1, so a hand-started instance on its own INFINITE_CODE_HOME never sweeps the host.
+const hygieneRoots = hygieneLayout({ dataDir, kernelHome: KERNEL_HOME, isRpcMode, noEngine, systemRoots: systemTempRoots })
 
 // #48: no async failure may disappear or kill the kernel unobserved. Every guarded/forwarded rejection and
 // every process-level unhandledRejection is logged at ERROR with its full stack, appended to
@@ -341,6 +349,7 @@ core = createCoreEngine({
   log,
   schedulePollMs: isRpcMode ? 0 : 15000,
   logDir: logsDir, // #59: capacity view + daily rotation of the JSONL logs above
+  hygiene: hygieneRoots, // #150: startup + daily hygiene sweep, per-card temp cleanup
   // #52: reconciliation always runs (DB state is engine-independent; kernel.lock above guarantees no other process
   // owns these runs). The queue drains only when builds can really start and outlive this process.
   drainOnStartup: !isRpcMode && !noEngine,

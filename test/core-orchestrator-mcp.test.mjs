@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine, gitExec, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const runtimeIdle = runtime => () => !runtime || runtime.listSessions().every(s => !s.is_running)
 const failureSummary = events => events.failures.map(f => `${f.type}: ${f.error?.stack || f.error}`)
@@ -80,7 +80,7 @@ async function mcpPost(url, method, params = {}, id = 1) {
 }
 
 test('core integration: 39 native MCP tools over createMcpBridge + serial topics + full worktree build->gate->review->merge + failover + schedules', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-core-e2e-'))
+  const rootDir = makeTempRoot('ic-core-e2e-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -358,7 +358,7 @@ test('core integration: 39 native MCP tools over createMcpBridge + serial topics
 })
 
 test('core security & invariants: dep re-bootstrap before gate/rework, mandatory review merge gate, stale review detection, and event runId/stop robustness', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-core-invariants-'))
+  const rootDir = makeTempRoot('ic-core-invariants-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 

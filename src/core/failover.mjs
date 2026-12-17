@@ -1,7 +1,7 @@
 // Model failure classification and ordered fallback-chain cooldown manager for infinite-code.
 import { randomUUID } from 'node:crypto'
 import { MODEL_CONFIG_LIMITS, assertMaxLength, clampText } from './diff-budget.mjs'
-import { automaticQuotaProviders } from './quota-engine.mjs'
+import { automaticQuotaProviders, kimiRowProvider } from './quota-engine.mjs'
 import { HARNESS_FAILURE_RULES } from '../shared/failure-classifier.mjs'
 import { formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { ERRORS } from '../shared/errors.mjs'
@@ -459,6 +459,10 @@ export function createWrappedFailureProber({ probe, limit, windowMs, timeoutMs, 
 
 const QUOTA_PROVIDER_ALIASES = Object.freeze({
   kimi: ['kimi', 'moonshot'],
+  // #133 Hermes Kimi providers with their aliases (hermes_cli/auth.py _PROVIDER_ALIASES), matched as whole
+  // hyphenated words so a kimi-coding row never claims a kimi-coding-cn agent or the reverse.
+  'kimi-coding': ['kimi-coding', 'kimi-for-coding', 'kimi', 'moonshot'],
+  'kimi-coding-cn': ['kimi-coding-cn', 'kimi-cn', 'moonshot-cn'],
   grok: ['grok', 'xai'],
   deepseek: ['deepseek'],
   openrouter: ['openrouter'],
@@ -475,12 +479,15 @@ export function matchQuotaProvidersForAgent(agent, providers = []) {
     if (!p) return false
     const h = String(p.harness || '').trim()
     if (h) return harnesses.has(h)
-    const key = String(p.provider || '').trim().toLowerCase()
+    const raw = String(p.provider || '').trim().toLowerCase()
+    const regional = kimiRowProvider(raw)
+    const key = regional || raw
     const tokens = QUOTA_PROVIDER_ALIASES[key] || (key ? [key] : [])
     if (!tokens.length) return false
+    const edge = regional ? '[^a-z0-9-]' : '[^a-z0-9]'
     return hints.some(text => tokens.some(tok => {
       const escaped = String(tok).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`).test(text)
+      return new RegExp(`(?:^|${edge})${escaped}(?:$|${edge})`).test(text)
     }))
   })
 }

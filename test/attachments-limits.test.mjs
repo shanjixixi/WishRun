@@ -4,8 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
@@ -17,6 +16,7 @@ import { kernelText } from '../frontend/src/lib/i18n/kernel.js'
 import { t, writeLocale } from '../frontend/src/lib/i18n/index.js'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const MiB = 1024 * 1024
 const quietLog = () => ({ info() {}, warn() {}, error() {}, debug() {} })
@@ -104,7 +104,7 @@ test('#75 validator boundary: exactly 50 MiB accepted, +1 byte is 413 ATTACHMENT
 })
 
 test('#75 HTTP: 30 MB upload succeeds (201), 60 MB is 413 via Content-Length and via streamed body; nothing written for 60 MB', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-k75-limits-'))
+  const dataDir = makeTempRoot('ic-k75-limits-')
   const core = createCoreEngine({ dataDir, log: quietLog() })
   const srv = createStandaloneServer({ core, allowLan: true, log: quietLog() })
   const { port } = await srv.listen(0)

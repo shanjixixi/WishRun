@@ -6,7 +6,6 @@ import {
   AlertTriangle,
   Archive,
   ArrowDown,
-  ArrowUp,
   ArrowUpToLine,
   AtSign,
   Bell,
@@ -17,7 +16,6 @@ import {
   Folder,
   FolderGit2,
   ImagePlus,
-  KanbanSquare,
   Layers,
   ListPlus,
   LoaderCircle,
@@ -36,7 +34,10 @@ import {
   Upload,
   X,
 } from 'lucide-react'
+import { OrbitBoardIcon, SendLaunchIcon } from './Icons.jsx'
+import { usePresence } from '../lib/motion.js'
 import { formatEffortLabel, formatHarnessLabel } from '../lib/agent-avatar.js'
+import { stopReasonKey } from '../lib/stop-reasons.js'
 import { harnessState } from '../lib/harness-matrix.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import KanbanBoard, { BoardFilterButton, BoardFilterChips, ProgressRing } from './KanbanBoard.jsx'
@@ -126,6 +127,7 @@ import {
   activeFilterChips,
   boardHeadCompact,
   boardHeadNarrow,
+  boardLaneCounts,
   clampSplitChatWidth,
   filterBoardTodos,
   matchesBoardExpandKey,
@@ -279,6 +281,35 @@ export default function WorkbenchView({
   const pendingSends = useRef(new Set())
   const [sendingTopics, setSendingTopics] = useState([])
   const sending = sendingTopics.includes(activeTopic?.id)
+  const [sendPress, setSendPress] = useState('idle') // 'idle' | 'pressing' | 'rebounding'
+  const sendPressRef = useRef('idle')
+  const sendPressTimerRef = useRef(0)
+  const setSendPressMode = useCallback(mode => {
+    sendPressRef.current = mode
+    setSendPress(mode)
+  }, [])
+  const clearSendPressTimer = useCallback(() => {
+    if (sendPressTimerRef.current) {
+      clearTimeout(sendPressTimerRef.current)
+      sendPressTimerRef.current = 0
+    }
+  }, [])
+  const triggerSendRebound = useCallback(() => {
+    clearSendPressTimer()
+    setSendPressMode('rebounding')
+    sendPressTimerRef.current = setTimeout(() => {
+      sendPressTimerRef.current = 0
+      setSendPressMode('idle')
+    }, 260)
+  }, [clearSendPressTimer, setSendPressMode])
+  const pulseSendButton = useCallback(() => {
+    clearSendPressTimer()
+    setSendPressMode('pressing')
+    sendPressTimerRef.current = setTimeout(() => {
+      triggerSendRebound()
+    }, 85)
+  }, [clearSendPressTimer, setSendPressMode, triggerSendRebound])
+  useEffect(() => clearSendPressTimer, [clearSendPressTimer])
   const [stopping, setStopping] = useState(false)
   const [queueActionBusy, setQueueActionBusy] = useState(false)
   const pendingWithdrawals = useRef(Promise.resolve())
@@ -298,6 +329,10 @@ export default function WorkbenchView({
   const [expandedFailureGroups, setExpandedFailureGroups] = useState(() => new Set())
   // #56 context ring panel + manual compaction + long-text editor.
   const [ctxPanel, setCtxPanel] = useState(null) // null | { left, bottom, width }
+  const lastCtxPanelRef = useRef(null)
+  if (ctxPanel) lastCtxPanelRef.current = ctxPanel
+  const ctxPanelPresence = usePresence(Boolean(ctxPanel && activeTopic), 130, 'ic-pop-exit')
+  const shownCtxPanel = ctxPanel || lastCtxPanelRef.current
   const [compactInfo, setCompactInfo] = useState(null) // dry-run capability of compact-topic-session
   const [compactState, setCompactState] = useState({ busy: false, startedAt: 0, result: null, error: null })
   const [compactTick, setCompactTick] = useState(0)
@@ -310,7 +345,15 @@ export default function WorkbenchView({
   const ctxPanelRef = useRef(null)
   // #68 composer model picker
   const [modelPicker, setModelPicker] = useState(null) // null | { left, bottom, width, maxHeight }
+  const lastModelPickerRef = useRef(null)
+  if (modelPicker) lastModelPickerRef.current = modelPicker
+  const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 130, 'ic-pop-exit')
+  const shownModelPicker = modelPicker || lastModelPickerRef.current
   const [effortMenu, setEffortMenu] = useState(null) // null | { left, bottom }
+  const lastEffortMenuRef = useRef(null)
+  if (effortMenu) lastEffortMenuRef.current = effortMenu
+  const effortMenuPresence = usePresence(Boolean(effortMenu && activeTopic), 130, 'ic-pop-exit')
+  const shownEffortMenu = effortMenu || lastEffortMenuRef.current
   const [modelCatalog, setModelCatalog] = useState(null)
   const catalogRetryAfter = useRef(0)
   const [catalogRefreshing, setCatalogRefreshing] = useState(false)
@@ -425,6 +468,10 @@ export default function WorkbenchView({
   const boardFiltered = activeFilterChips(boardFilters, { todos: projectTodos, agents }).length > 0
   // #59: done/closed cards arrive a page at a time, so progress and 「加载更多」 read the kernel's counts.
   const progress = serverProgress(state, boardProjectId, projectTodos)
+  const ringCounts = useMemo(
+    () => boardLaneCounts({ todos: visibleTodos, progress, filtered: boardFiltered }),
+    [visibleTodos, progress, boardFiltered],
+  )
   const doneMore = useMemo(() => doneLaneMore(state, boardProjectId, projectTodos), [state, boardProjectId, projectTodos])
   // #80 Cards name the topic they came from; resolved against every live topic in get-state.
   const topicsById = useMemo(() => new Map((state?.topics || []).map(t => [t.id, t])), [state?.topics])
@@ -1061,6 +1108,12 @@ export default function WorkbenchView({
       notify?.(translate('workbench.contextIsBeingCompactedYourDraft'), 'info')
       return
     }
+    // Keep a valid button/keyboard press rebound playing smoothly even after submit sets sending/disabled.
+    if (sendPressRef.current === 'pressing' && !sendPressTimerRef.current) {
+      triggerSendRebound()
+    } else if (sendPressRef.current === 'idle') {
+      pulseSendButton()
+    }
 
     const plainSlash = readyAttachments.length === 0 && referencedCards.length === 0
     if (plainSlash && trimmed === '/new-card') {
@@ -1148,6 +1201,22 @@ export default function WorkbenchView({
       notify?.(String(err?.message || err), 'error')
     } finally {
       setStopping(false)
+    }
+  }
+
+  // #130: the user's confirmation that the engine turns behind this topic's unconfirmed stop have ended.
+  const handleConfirmTopicStopped = async () => {
+    if (!activeTopic || queueActionBusy) return
+    setQueueActionBusy(true)
+    try {
+      const res = await rpc('confirm-topic-stopped', { topicId: activeTopic.id })
+      if (res?.state) onStateUpdated?.(res.state)
+      else await refreshState()
+      notify?.(translate('workbench.topicStopConfirmed'), 'success')
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
+    } finally {
+      setQueueActionBusy(false)
     }
   }
 
@@ -1853,7 +1922,7 @@ export default function WorkbenchView({
             <MessagesSquare size={15} />{translate('agents.lead')}{liveRunning && <span className="ic-pulse-dot" />}
           </button>
           <button type="button" aria-pressed={phonePanel === 'board'} onClick={() => setPhonePanel('board')} data-testid="phone-board">
-            <KanbanSquare size={15} />{translate('workbench.taskBoard')}
+            <OrbitBoardIcon size={15} />{translate('workbench.taskBoard')}
             {progress.total > 0 && <span className="ic-mono">{progress.done}/{progress.total}</span>}
           </button>
         </nav>
@@ -1881,7 +1950,7 @@ export default function WorkbenchView({
           {cardDragOver && !dragActive && (
             <div className="ic-drop-overlay is-card" aria-live="polite" data-testid="card-drop-overlay">
               <div className="ic-drop-overlay-card">
-                <KanbanSquare size={26} />
+                <OrbitBoardIcon size={26} />
                 <strong>{translate('workbench.dropToReferenceThisCardIn')}</strong>
                 <span className="ic-hint">{translate('workbench.includeTheCardNumberAndTitle')}</span>
               </div>
@@ -2247,6 +2316,41 @@ export default function WorkbenchView({
           )}
           </div>
 
+          {/* #130: a topic session holds an unconfirmed stop; nothing is sent until the user confirms it ended. */}
+          {activeTopic?.stopUnconfirmed && (
+            <div className="ic-card" data-testid="topic-stop-unconfirmed" role="status"
+              style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)', margin: '0 12px 8px' }}>
+              <div className="ic-between" style={{ gap: '8px', alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                <div className="ic-card-title" style={{ color: 'var(--ic-warn)', minWidth: 0 }}>{translate('workbench.topicStopUnconfirmedTitle')}</div>
+                <button
+                  type="button"
+                  className="ic-btn primary sm"
+                  style={{ flexShrink: 0 }}
+                  data-testid="topic-confirm-stopped"
+                  disabled={queueActionBusy || !activeTopic.stopUnconfirmed.acknowledgeable}
+                  onClick={handleConfirmTopicStopped}
+                >
+                  <Check size={13} />
+                  {translate('workbench.topicConfirmStopped')}
+                </button>
+              </div>
+              <ul className="ic-hint" style={{ margin: '6px 0', paddingLeft: '18px' }}>
+                {(activeTopic.stopUnconfirmed.sessions || []).flatMap(s => (s.held || []).map(h => (
+                  <li key={`${s.sessionId}:${h.acpSessionId}`} data-testid="topic-stop-unconfirmed-session">
+                    {translate(stopReasonKey(h.reason))}
+                    {' · '}
+                    {translate(s.role === 'executor' ? 'workbench.topicStopExecutor' : 'workbench.topicStopChief')}
+                    {' '}
+                    <span className="ic-mono" style={{ display: 'inline-block', maxWidth: '100%', overflowWrap: 'anywhere' }}>{h.acpSessionId}</span>
+                  </li>
+                )))}
+              </ul>
+              <div className="ic-hint">
+                {translate(activeTopic.stopUnconfirmed.acknowledgeable ? 'workbench.topicStopUnconfirmedHint' : 'workbench.topicStopUnconfirmedPending')}
+              </div>
+            </div>
+          )}
+
           {/* Serial Steering Queue Strip (height-capped, wake-collapsed, pause/resume/clear controls) */}
           {(hasQueue || (!isPhone && activeTopic?.queuePaused)) && (() => {
             const queueList = Array.isArray(activeTopic.queue) ? activeTopic.queue : []
@@ -2276,7 +2380,7 @@ export default function WorkbenchView({
                       <button
                         type="button"
                         className="ic-btn sm primary"
-                        disabled={queueActionBusy}
+                        disabled={queueActionBusy || Boolean(activeTopic.stopUnconfirmed)}
                         onClick={handleResumeTopicQueue}
                         data-testid="btn-resume-topic-queue"
                       >
@@ -2434,7 +2538,7 @@ export default function WorkbenchView({
               <div className="ic-ref-card-tray" aria-label={translate('workbench.referencedCards')} data-testid="composer-ref-cards">
                 {referencedCards.map(c => (
                   <span key={c.id} className="ic-ref-card-chip" data-testid={`composer-ref-card-${c.id}`}>
-                    <KanbanSquare size={12} aria-hidden="true" />
+                    <OrbitBoardIcon size={12} aria-hidden="true" />
                     <span className="ic-mono">{c.number ? `#${c.number}` : c.id}</span>
                     <span className="ic-ref-card-chip-title" title={c.title}>{c.title}</span>
                     <button
@@ -2692,12 +2796,18 @@ export default function WorkbenchView({
                   if (composerExpanded) {
                     if (matchesExpandedSendKey(e)) {
                       e.preventDefault()
+                      if (!liveRunning && !switchingExecutor && !sending && !compactState.busy && uploadingCount === 0 && activeTopic && (input.trim() || readyAttachments.length > 0 || referencedCards.length > 0)) {
+                        pulseSendButton()
+                      }
                       handleSend()
                     }
                     return
                   }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
+                    if (!liveRunning && !switchingExecutor && !sending && !compactState.busy && uploadingCount === 0 && activeTopic && (input.trim() || readyAttachments.length > 0 || referencedCards.length > 0)) {
+                      pulseSendButton()
+                    }
                     handleSend()
                   }
                 }}
@@ -2800,31 +2910,76 @@ export default function WorkbenchView({
                         <span>{stopping ? translate('workbench.stopping') : translate('workbench.stop')}</span>
                       </button>
                     </>
-                  ) : (
-                    <button
-                      type="submit"
-                      className={`ic-send-btn ${activeTopic && (input.trim() || readyAttachments.length > 0 || referencedCards.length > 0) ? 'is-ready' : ''}`}
-                      aria-busy={sending}
-                      disabled={switchingExecutor || sending || compactState.busy || uploadingCount > 0 || !activeTopic || (!input.trim() && readyAttachments.length === 0 && referencedCards.length === 0)}
-                      aria-label={translate('workbench.send')}
-                      title={executorId ? translate('workbench.messageExecutor', { name: executorName }) : translate('workbench.sendToLeadEnter')}
-                      data-testid="btn-send-chat"
-                    >
-                      {sending ? <LoaderCircle size={15} className="ic-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
-                    </button>
-                  )}
+                  ) : (() => {
+                    const sendReady = Boolean(activeTopic && (input.trim() || readyAttachments.length > 0 || referencedCards.length > 0))
+                    const sendDisabled = switchingExecutor || sending || compactState.busy || uploadingCount > 0 || !sendReady
+                    const pressCls = sendPress === 'pressing'
+                      ? ' is-pressing'
+                      : sendPress === 'rebounding'
+                        ? ' is-rebounding'
+                        : ''
+                    const pressDataState = sendPress !== 'idle' ? sendPress : (sendDisabled ? 'disabled' : 'idle')
+                    return (
+                      <button
+                        type="submit"
+                        className={`ic-send-btn ${sendReady ? 'is-ready' : ''}${pressCls}`}
+                        aria-busy={sending}
+                        disabled={sendDisabled}
+                        aria-label={translate('workbench.send')}
+                        title={executorId ? translate('workbench.messageExecutor', { name: executorName }) : translate('workbench.sendToLeadEnter')}
+                        data-testid="btn-send-chat"
+                        data-press-state={pressDataState}
+                        onPointerDown={() => {
+                          if (sendDisabled) return
+                          clearSendPressTimer()
+                          setSendPressMode('pressing')
+                        }}
+                        onPointerUp={() => {
+                          if (sendPressRef.current === 'pressing') triggerSendRebound()
+                        }}
+                        onPointerCancel={() => {
+                          if (sendPressRef.current === 'pressing' && !sendPressTimerRef.current) setSendPressMode('idle')
+                        }}
+                        onPointerLeave={() => {
+                          if (sendPressRef.current === 'pressing' && !sendPressTimerRef.current) setSendPressMode('idle')
+                        }}
+                        onKeyDown={ev => {
+                          if (sendDisabled || ev.repeat || ev.nativeEvent?.isComposing) return
+                          if (ev.key === ' ' || ev.key === 'Enter') {
+                            clearSendPressTimer()
+                            setSendPressMode('pressing')
+                          }
+                        }}
+                        onKeyUp={ev => {
+                          if ((ev.key === ' ' || ev.key === 'Enter') && sendPressRef.current === 'pressing') {
+                            triggerSendRebound()
+                          }
+                        }}
+                        onBlur={() => {
+                          if (sendPressRef.current === 'pressing' && !sendPressTimerRef.current) setSendPressMode('idle')
+                        }}
+                      >
+                        <span className="ic-send-btn-glyph" aria-hidden="true">
+                          {sending ? <LoaderCircle size={15} className="ic-spin" /> : <SendLaunchIcon size={15} />}
+                        </span>
+                      </button>
+                    )
+                  })()}
                 </div>
               </div>
             </div>
           </form>
-          {effortMenu && activeTopic && effortChoices && (
+          {effortMenuPresence.mounted && shownEffortMenu && activeTopic && effortChoices && (
             <div
               ref={effortMenuRef}
-              className="ic-effort-menu"
+              className={`ic-effort-menu${effortMenuPresence.closing ? ' is-closing' : ''}`}
               role="menu"
               aria-label={translate('workbench.changeReasoningEffort')}
-              style={{ left: `${effortMenu.left}px`, bottom: `${effortMenu.bottom}px`, width: effortMenu.width, maxHeight: effortMenu.maxHeight }}
+              style={{ left: `${shownEffortMenu.left}px`, bottom: `${shownEffortMenu.bottom}px`, width: shownEffortMenu.width, maxHeight: shownEffortMenu.maxHeight }}
               data-testid="composer-effort-menu"
+              data-presence={effortMenuPresence.closing ? 'closing' : 'open'}
+              inert={effortMenuPresence.closing ? true : undefined}
+              onAnimationEnd={effortMenuPresence.onAnimationEnd}
             >
               <div className="ic-effort-menu-head">{translate('agents.reasoningEffort')}</div>
               {effortChoices.levels.length === 1 && <div className="ic-effort-menu-head">{translate('models.effortUnreported')}</div>}
@@ -2847,9 +3002,9 @@ export default function WorkbenchView({
               })}
             </div>
           )}
-          {modelPicker && activeTopic && chiefAgent && (
+          {modelPickerPresence.mounted && shownModelPicker && activeTopic && chiefAgent && (
             <ModelPicker
-              place={modelPicker}
+              place={shownModelPicker}
               panelRef={modelPickerRef}
               agent={chiefAgent}
               activeConfigId={pickerCurrentConfigId}
@@ -2863,16 +3018,21 @@ export default function WorkbenchView({
               busyId={modelSwitchBusy}
               onSelect={handleSelectModel}
               onClose={closeModelPicker}
+              closing={modelPickerPresence.closing}
+              onAnimationEnd={modelPickerPresence.onAnimationEnd}
             />
           )}
-          {ctxPanel && activeTopic && (
+          {ctxPanelPresence.mounted && shownCtxPanel && activeTopic && (
             <div
               ref={ctxPanelRef}
-              className="ic-ctx-panel"
+              className={`ic-ctx-panel${ctxPanelPresence.closing ? ' is-closing' : ''}`}
               role="dialog"
               aria-label={translate('workbench.contextCompaction')}
               data-testid="ctx-panel"
-              style={{ left: `${ctxPanel.left}px`, bottom: `${ctxPanel.bottom}px`, width: `${ctxPanel.width}px`, maxHeight: `${ctxPanel.maxHeight}px` }}
+              data-presence={ctxPanelPresence.closing ? 'closing' : 'open'}
+              inert={ctxPanelPresence.closing ? true : undefined}
+              onAnimationEnd={ctxPanelPresence.onAnimationEnd}
+              style={{ left: `${shownCtxPanel.left}px`, bottom: `${shownCtxPanel.bottom}px`, width: `${shownCtxPanel.width}px`, maxHeight: `${shownCtxPanel.maxHeight}px` }}
             >
               <div className="ic-ctx-panel-head">
                 <ContextRing model={ringModel} size={44} stroke={5} />
@@ -2943,15 +3103,14 @@ export default function WorkbenchView({
               </div>
             </div>
           )}
-          {previewAttachment && (
-            <ImageLightbox
-              src={previewAttachment.src}
-              alt={previewAttachment.alt}
-              metaText={previewAttachment.metaText}
-              onClose={() => setPreviewAttachment(null)}
-              notify={notify}
-            />
-          )}
+          <ImageLightbox
+            open={Boolean(previewAttachment)}
+            src={previewAttachment?.src || ''}
+            alt={previewAttachment?.alt || ''}
+            metaText={previewAttachment?.metaText || ''}
+            onClose={() => setPreviewAttachment(null)}
+            notify={notify}
+          />
         </section>
       )}
 
@@ -2993,9 +3152,9 @@ export default function WorkbenchView({
                 progress={progress}
                 filtered={boardFiltered}
               >
-                <KanbanSquare size={14} />
+                <OrbitBoardIcon size={14} />
                 <span>{translate('workbench.board')}</span>
-                <ProgressRing done={progress.done} total={progress.total} size={14} />
+                <ProgressRing done={progress.done} total={progress.total} counts={ringCounts} size={14} />
               </BoardSummaryTab>
               <button type="button" className={`ic-tab-btn ${rightTab === 'archived' ? 'active' : ''}`} onClick={() => setRightTab('archived')}>
                 <Archive size={14} />

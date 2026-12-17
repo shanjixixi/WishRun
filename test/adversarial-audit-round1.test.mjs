@@ -2,14 +2,14 @@
 // Each test was run on the pre-fix code first and failed there; see evidence/k73-adversarial-audit/.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { storeAttachment } from '../src/attachments.mjs'
 import { createAuthGate, LOGIN_RATE_LIMIT } from '../src/auth.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
 // 1x1 PNG (each test recolours one byte so the sha256 dedupe never merges two fixtures).
@@ -23,7 +23,7 @@ const DAY = 24 * 60 * 60 * 1000
 // ---- F1: memory_history is part of the "any text column anywhere" reference scan
 
 test('F1 direct: an attachment referenced only by memory_history counts as referenced', () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-r1-f1a-'))
+  const dataDir = makeTempRoot('ic-r1-f1a-')
   const core = createCoreEngine({ dataDir, log: quiet, startupRecovery: false, drainOnStartup: false })
   try {
     const att = storeAttachment({ db: core.db, dataDir, buffer: pngBytes(1), originalName: 'arch.png', claimedMime: 'image/png', scope: 'memory' }).attachment
@@ -40,7 +40,7 @@ test('F1 direct: an attachment referenced only by memory_history counts as refer
 })
 
 test('F1 retention: an expired attachment that an undoable memory edit still references survives, undo keeps a working image', () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-r1-f1b-'))
+  const dataDir = makeTempRoot('ic-r1-f1b-')
   const core = createCoreEngine({ dataDir, log: quiet, startupRecovery: false, drainOnStartup: false })
   try {
     const kept = storeAttachment({ db: core.db, dataDir, buffer: pngBytes(2), originalName: 'kept.png', claimedMime: 'image/png', scope: 'memory' }).attachment
@@ -67,7 +67,7 @@ test('F1 retention: an expired attachment that an undoable memory edit still ref
 })
 
 test('F1 HTTP: DELETE /api/attachments/<id> answers 409 while only memory_history references it', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-r1-f1c-'))
+  const dataDir = makeTempRoot('ic-r1-f1c-')
   const core = createCoreEngine({ dataDir, log: quiet, startupRecovery: false, drainOnStartup: false })
   const srv = createStandaloneServer({ core, log: quiet })
   const { port } = await srv.listen(0)

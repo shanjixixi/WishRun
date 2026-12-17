@@ -1,14 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHarnessRegistry } from '../src/harness/registry.mjs'
 import { normalizeModelTarget } from '../src/harness/acp/adapter.mjs'
 import { createHarnessDiscoveryService } from '../src/harness/model-discovery.mjs'
 import { hermesDefault } from '../src/harness/hermes-default.mjs'
 import { fileURLToPath } from 'node:url'
+import { fakeHermes, NO_PYTHON, ordinaryRow } from './helpers/fake-hermes-runtime.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 // Run the complete corpus in one Hermes process. CI without Hermes still
 // exercises the process boundary in harness-discovery.test.mjs.
@@ -90,32 +91,29 @@ for index, (text, expected, *excluded) in enumerate(json.load(sys.stdin)):
 })
 
 test('cache miss uses selected profile snapshot, never ACP, and degrades on timeout', {
-  skip: process.platform === 'win32',
+  skip: NO_PYTHON,
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'default-model-'))
+  const dir = makeTempRoot('ic-default-model-')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const profile = join(dir, 'profiles', 'team')
   mkdirSync(profile, { recursive: true })
   writeFileSync(join(dir, 'active_profile'), 'team')
   writeFileSync(join(dir, 'config.yaml'), 'model: wrong')
   writeFileSync(join(profile, 'config.yaml'), 'model: alpha\n')
-  const bin = join(dir, 'hermes')
-  const env = { HERMES_HOME: dir, INFINITE_CODE_HERMES_BIN: bin, ROOT: dir }
-  writeFileSync(bin, `#!/bin/sh
-case "$1" in
-  config) test "$2" = get && printf null ;;
-  --print-runtime-command)
-    test -z "$HANG" || exec /bin/sleep 5
+  // `runtime` marks a run of the default-model parser.
+  const bin = fakeHermes(dir, {
+    arms: '  config) test "$2" = get && printf null ;;',
+    defaultReply: `test -z "$HANG" || exec /bin/sleep 5
     /usr/bin/touch "$ROOT/runtime"
-    printf '["%s","-I","-c","bootstrap"]' "$ROOT/hermes" ;;
-  -I) read -r line
+    read -r line
     case "$line" in
       'model: alpha') printf '["example","alpha"]' ;;
       'model: {provider: auto, default: vendor/alpha}') printf '["auto","vendor/alpha"]' ;;
       'model: {provider: auto, default: vendor/alpha:free}') printf '["auto","vendor/alpha:free"]' ;;
-    esac ;;
-  *) /usr/bin/touch "$ROOT/unexpected"; exit 1 ;;
-esac`, { mode: 0o755 })
+    esac`,
+    unexpected: '/usr/bin/touch "$ROOT/unexpected"; exit 1',
+  })
+  const env = { HERMES_HOME: dir, INFINITE_CODE_HERMES_BIN: bin, ROOT: dir }
   const manifest = createHarnessRegistry().get('hermes-acp')
   const open = () => createHarnessDiscoveryService({ registry: { list: () => [manifest] }, dataDir: dir, home: dir, env })
   const svc = open()
@@ -124,7 +122,8 @@ esac`, { mode: 0o755 })
   const result = await probe()
   assert.equal(result.state, 'unknown')
   assert.deepEqual(result.models.map(m => [m.id, m.isDefault]), [['example:alpha', true]])
-  const select = m => normalizeModelTarget({ provider: m.provider, model: m.id })
+  // #132: the catalog entry itself (id + provider field) is what confirms its provider.
+  const select = m => normalizeModelTarget({ provider: m.provider, model: m.id }, { choices: [m] })
   assert.deepEqual(select(result.models[0]), { provider: 'example', model: 'alpha', displayId: 'example:alpha' })
   for (const id of ['vendor/alpha', 'vendor/alpha:free']) {
     await t.test(`auto preserves ${id} through refresh, merge and restart`, async () => {
@@ -144,9 +143,18 @@ esac`, { mode: 0o755 })
     })
   }
   rmSync(join(dir, 'runtime'))
-  writeFileSync(join(profile, 'provider_models_cache.json'), '{"example":{"models":["beta"]},"auto":{"models":["vendor/beta"]}}')
-  assert.deepEqual((await probe()).models.map(m => [m.id, m.provider]), [['vendor/beta', 'vendor'], ['example:beta', 'example']])
-  assert.equal(existsSync(join(dir, 'runtime')), false)
+  // #131 Like build_model_state, the current model is read even when rows Hermes would serve list
+  // models: restored when no row lists it, kept once with its default mark when one does.
+  writeFileSync(join(profile, 'config.yaml'), 'model: alpha\n')
+  const rows = models => writeFileSync(join(profile, 'provider_models_cache.json'), JSON.stringify({
+    example: ordinaryRow('example', models), auto: ordinaryRow('auto', ['vendor/beta']),
+  }))
+  const listed = async () => (await probe()).models.map(m => [m.id, m.provider, Boolean(m.isDefault)])
+  rows(['beta'])
+  assert.deepEqual(await listed(), [['example:alpha', 'example', true], ['vendor/beta', 'vendor', false], ['example:beta', 'example', false]])
+  assert.equal(existsSync(join(dir, 'runtime')), true)
+  rows(['alpha', 'beta'])
+  assert.deepEqual(await listed(), [['example:alpha', 'example', true], ['vendor/beta', 'vendor', false], ['example:beta', 'example', false]])
   assert.equal(await hermesDefault(bin, Buffer.from('model: alpha\n'), { env: { ...env, HANG: '1' }, timeoutMs: 80 }), undefined)
   assert.equal(existsSync(join(dir, 'unexpected')), false)
 })

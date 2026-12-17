@@ -119,3 +119,68 @@ export function hoverMatrix(css) {
   }
   return rows
 }
+
+// Control, badge, kbd, and secondary-button resting & hover surface contrast pairs actually rendered in app.css
+// (e.g. .ic-search-pill normal/hover, .ic-kbd, .ic-topbar-context .ic-badge.ic-mono, .ic-btn normal/hover).
+export const CONTROL_PAIRS = [
+  ['text-secondary', 'surface-control'],
+  ['text-secondary', 'surface-row'],
+  ['text-secondary', 'surface-raised'],
+  ['text-primary', 'surface-control'],
+  ['text-primary', 'surface-control-hover'],
+  ['text-primary', 'action-secondary'],
+  ['text-primary', 'action-secondary-hover'],
+]
+export function controlContrastMatrix(css) {
+  const parsed = parseTokens(css)
+  const rows = []
+  for (const { id } of PALETTES) {
+    for (const mode of ['light', 'dark']) {
+      const t = effectiveTokens(parsed, id, mode)
+      const page = toRgb(t['surface-base']).rgb
+      for (const [fg, bg] of CONTROL_PAIRS) {
+        const bgRgb = over(toRgb(t[bg]), page)
+        rows.push({ id, mode, pair: `${fg}/${bg}`, ratio: Number(contrast(over(toRgb(t[fg]), bgRgb), bgRgb).toFixed(2)) })
+      }
+    }
+  }
+  return rows
+}
+
+function resolveColorExpr(tokens, val) {
+  const v = String(val || '').trim()
+  const varM = v.match(/^var\(--([a-z0-9-]+)\)$/i)
+  if (varM) return resolveColorExpr(tokens, tokens[varM[1]])
+  const mixM = v.match(/^color-mix\(\s*in\s+srgb\s*,\s*(.+?)\s+([\d.]+)%\s*,\s*(.+)\)$/i)
+  if (mixM) {
+    const a = resolveColorExpr(tokens, mixM[1])
+    const p = Number(mixM[2]) / 100
+    const b = resolveColorExpr(tokens, mixM[3])
+    return { rgb: a.rgb.map((c, i) => c * p + b.rgb[i] * (1 - p)), a: a.a * p + b.a * (1 - p) }
+  }
+  return toRgb(v)
+}
+
+// WCAG 1.4.11 non-text contrast (>= 3.0:1) for ProgressRing / BoardSummary lane tokens on both normal
+// (surface-base / surface-panel) and active-selected tab (accent-soft) backgrounds across all palettes x modes.
+export const LANE_TOKENS = ['lane-todo', 'lane-active', 'lane-review', 'lane-done']
+export const LANE_BACKGROUNDS = ['surface-base', 'surface-panel', 'accent-soft']
+export function laneRingContrastMatrix(css) {
+  const parsed = parseTokens(css)
+  const rows = []
+  for (const { id } of PALETTES) {
+    for (const mode of ['light', 'dark']) {
+      const t = effectiveTokens(parsed, id, mode)
+      const page = toRgb(t['surface-base']).rgb
+      for (const lane of LANE_TOKENS) {
+        const fg = resolveColorExpr(t, t[lane])
+        for (const bg of LANE_BACKGROUNDS) {
+          const bgRgb = over(toRgb(t[bg]), page)
+          const fgRgb = over(fg, bgRgb)
+          rows.push({ id, mode, pair: `${lane}/${bg}`, ratio: Number(contrast(fgRgb, bgRgb).toFixed(3)) })
+        }
+      }
+    }
+  }
+  return rows
+}

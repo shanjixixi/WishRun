@@ -5,10 +5,10 @@
 // exist (RPC_NOT_FOUND), so every test here is red there.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -36,12 +36,13 @@ function fakeAdapter(compactImpl) {
   }
 }
 
-function setup({ adapter = null, noEngine = false, manifestOpts = {}, running = new Set() } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'k56-compact-'))
+function setup({ adapter = null, noEngine = false, manifestOpts = {}, running = new Set(), stopPending = new Set() } = {}) {
+  const root = makeTempRoot('ic-k56-compact-')
   const registryItems = {}
   const runtime = {
     getSession: () => ({ agent: manifestOpts.engine || 'hermes' }),
     isRunning: sid => running.has(String(sid)),
+    pendingCancellation: sid => (stopPending.has(String(sid)) ? { sessionId: sid } : null),
   }
   const events = []
   const engine = createCoreEngine({
@@ -60,6 +61,7 @@ function setup({ adapter = null, noEngine = false, manifestOpts = {}, running = 
   const harness = engine.db.getAgent(topic.chiefAgentId)?.harness || 'hermes-acp'
   registryItems[harness] = manifest(harness, manifestOpts)
   return {
+    root,
     engine,
     events,
     topic,
@@ -79,6 +81,47 @@ async function rejects(promise, code) {
   }
   assert.fail(`expected ${code}, the call resolved`)
 }
+
+// #130: /compact is a new prompt and a Hermes turn in flight until its reply. A topic whose session holds an unconfirmed
+// stop gets none, and neither the topic nor its project is deleted (rows first, refused runtime.remove() swallowed)
+// while a compaction runs.
+test('#130 压缩：话题会话有未确认停止时不发 /compact；压缩进行中删除话题与项目都在删库前被拒', async () => {
+  const release = Promise.withResolvers()
+  let hold = false // only the second half keeps a compaction open; a mutant that compacts in the first half fails fast
+  const adapter = fakeAdapter(async () => {
+    if (hold) await release.promise
+    return { command: '/compress', stopReason: 'end_turn' }
+  })
+  const stopPending = new Set()
+  const h = setup({ adapter, stopPending })
+  try {
+    h.withSession()
+    stopPending.add('sess-k56')
+    await assert.rejects(h.engine.dispatchRpc('compact-topic-session', { topicId: h.topic.id }), /尚未确认停止.*确认已停止/)
+    assert.equal(adapter.calls.length, 0, 'no /compact around the old turn')
+    stopPending.clear()
+
+    const repoPath = join(h.root, 'k130-p')
+    mkdirSync(repoPath)
+    const project = h.engine.db.createProject({ name: 'k130 压缩', repoPath, mode: 'workspace' })
+    const topic = h.engine.db.createTopic({ title: '压缩中', projectId: project.id })
+    h.engine.db.updateTopic(topic.id, { sessionId: 'sess-k130' })
+    hold = true
+    const compacting = h.engine.dispatchRpc('compact-topic-session', { topicId: topic.id })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(adapter.calls.map(c => c.sessionId), ['sess-k130'])
+    await assert.rejects(h.engine.orchestrator.deleteTopicSafely({ topicId: topic.id }), /正在压缩上下文/)
+    await assert.rejects(h.engine.orchestrator.deleteProjectSafely({ projectId: project.id }), /正在压缩上下文/)
+    assert.ok(h.engine.db.getTopic(topic.id), 'topic kept')
+    assert.ok(h.engine.db.getProject(project.id), 'project kept')
+    release.resolve()
+    await compacting
+    assert.equal((await h.engine.orchestrator.deleteTopicSafely({ topicId: topic.id })).deleted, true)
+  } finally {
+    release.resolve()
+    h.close()
+  }
+})
 
 test('#56 success: adapter.compact runs once, before/after figures come from the topic modelState + the usage_update of the compaction turn', async () => {
   const adapter = fakeAdapter(async (sid, _opts, self) => {
@@ -204,6 +247,28 @@ test('#116 手动压缩取消或异常结束时不写成功消息，不覆盖旧
   }
 })
 
+// #130 round 7: a Hermes gateway compaction given up at compactMs is held as an unconfirmed stop by the adapter before
+// the error surfaces. The message must send the user to the confirmation, not tell them to try again.
+test('#130 压缩超时且原回合转为未确认停止：提示先在话题中确认停止（不再说稍后重试），确认前不再压缩', async () => {
+  const stopPending = new Set()
+  const adapter = fakeAdapter(async sessionId => {
+    stopPending.add(String(sessionId)) // as the Hermes adapter does (prompt-abandoned), before ACP_TIMEOUT reaches the core
+    throw Object.assign(new Error('ACP request session/prompt timed out after 300000ms'), { code: 'ACP_TIMEOUT' })
+  })
+  adapter.gateway = true
+  const h = setup({ adapter, stopPending })
+  try {
+    h.withSession()
+    const err = await rejects(h.engine.dispatchRpc('compact-topic-session', { topicId: h.topic.id }), 'COMPACT_TIMEOUT')
+    assert.equal(err.status, 504)
+    assert.match(err.message, /^压缩超时：引擎在 compactMs=300000 ms 内没有完成（耗时 \d+ ms），该回合已转为未确认停止；请先在话题中「确认已停止」，确认前不会再压缩或发送$/)
+    assert.doesNotMatch(err.message, /稍后重试/)
+    assert.equal(err.stopUnconfirmed, true)
+    await assert.rejects(h.engine.dispatchRpc('compact-topic-session', { topicId: h.topic.id }), /尚未确认停止/)
+    assert.equal(adapter.calls.length, 1, 'no second /compact before the confirmation')
+  } finally { h.close() }
+})
+
 test('#56 timeout: ACP_TIMEOUT from adapter.compact → COMPACT_TIMEOUT (504) naming compactMs; the session guard is released', async () => {
   let mode = 'timeout'
   const adapter = fakeAdapter(async () => {
@@ -217,6 +282,9 @@ test('#56 timeout: ACP_TIMEOUT from adapter.compact → COMPACT_TIMEOUT (504) na
     assert.equal(err.status, 504)
     assert.match(err.message, /compactMs=300000/)
     assert.doesNotMatch(err.message, /进程已被结束|重新拉起会话/)
+    // No stop held behind the timeout (not a Hermes gateway turn): retrying is the right advice.
+    assert.match(err.message, /^压缩超时：引擎在 compactMs=300000 ms 内没有完成（耗时 \d+ ms），未更新上下文用量，请稍后重试$/)
+    assert.equal(err.stopUnconfirmed, false)
     assert.equal(h.engine.db.getTopic(h.topic.id).modelState.contextUsed, 170000, 'a failed compaction is not reported as done')
     assert.equal(adapter.listeners.size, 0)
     mode = 'ok'

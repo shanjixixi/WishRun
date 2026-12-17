@@ -6,8 +6,7 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -25,6 +24,7 @@ import {
 } from '../frontend/src/lib/quota-view.js'
 import { classifyHarnessFailure } from '../src/shared/failure-classifier.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const read = rel => zhSource(readFileSync(join(REPO, rel), 'utf8'))
@@ -39,7 +39,7 @@ test('#78 nav: quota is a primary nav item (after 知识库, before 设置) with
   const quotaItem = nav[1].match(/\{\s*id:\s*QUOTA_VIEW_ID[^}]*\}/)[0]
   assert.match(quotaItem, /label:\s*'额度与用量'/)
   assert.match(quotaItem, /shortLabel:\s*'额度'/)
-  assert.match(quotaItem, /icon:\s*Gauge/)
+  assert.match(quotaItem, /icon:\s*OrbitQuotaIcon/)
   assert.match(app, /import \{ QUOTA_VIEW_ID \} from '\.\/lib\/quota-view\.js'/)
   assert.match(app, /view === QUOTA_VIEW_ID \? \(\s*<QuotaView\b/)
   assert.match(app, /const SETTINGS_NAV = \{ id: 'settings'/)
@@ -154,7 +154,7 @@ const ON_QUOTA = `!!document.querySelector('[data-testid="quota-view"]') && !doc
 renderTest('#78 real render: every strip target, the rail, the mobile drawer and the settings link open 额度与用量',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 120000 },
   async signal => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-k78-'))
+    const root = makeTempRoot('ic-k78-')
     const [port, mcpPort, debugPort] = await freePorts(3)
     const { proc: kernel, dataDir, base } = startKernel({ repo: REPO, root, port, mcpPort })
     let browser = null
@@ -279,7 +279,7 @@ renderTest('#78 real render: every strip target, the rail, the mobile drawer and
     } finally {
       unwatch()
       page?.close()
-      await stop(browser?.proc, 'SIGKILL')
+      await stop(browser?.proc)
       await stop(kernel, 'SIGTERM')
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
     }

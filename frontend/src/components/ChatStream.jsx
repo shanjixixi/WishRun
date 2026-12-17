@@ -1,6 +1,7 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { Brain, CheckCircle2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, LoaderCircle, Wrench, XCircle } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, LoaderCircle, Wrench, XCircle } from 'lucide-react'
+import { OrbitThinkingIcon } from './Icons.jsx'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import {
   MESSAGE_CLAMP_PX,
@@ -336,7 +337,28 @@ export function ToolStrip({ tools, details = null }) {
 export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced = true, fallbackStartedAt = 0, collapsed, onToggle, showLabel = true, sender = null, toolDetails = null, children }) {
   const bodyId = useId()
   const bodyRef = useRef(null)
+  const rootElRef = useRef(null)
+  const setBlockNode = node => {
+    rootElRef.current = node
+    if (typeof blockRef === 'function') blockRef(node)
+    else if (blockRef && typeof blockRef === 'object') blockRef.current = node
+  }
   useHeightMotion(bodyRef, { open: !collapsed, collapsedPx: 0 })
+  useEffect(() => {
+    const el = rootElRef.current
+    if (!running || !el || typeof IntersectionObserver !== 'function') return undefined
+    const io = new IntersectionObserver(entries => {
+      const entry = entries[0]
+      if (!entry) return
+      if (entry.isIntersecting) delete el.dataset.offscreen
+      else el.dataset.offscreen = 'true'
+    }, { root: null, threshold: 0.01 })
+    io.observe(el)
+    return () => {
+      io.disconnect()
+      delete el.dataset.offscreen
+    }
+  }, [running])
   const startedAt = live?.startedAt || fallbackStartedAt || 0
   const [now, setNow] = useState(() => Date.now())
   const [thinkingOpen, setThinkingOpen] = useState(false)
@@ -367,7 +389,7 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
           : translate('chat.leadIsThinking', { name })
 
   return (
-    <div ref={blockRef} data-chat-id={live.runId || undefined} className={`ic-msg assistant ic-live-run ${collapsed ? 'is-collapsed' : ''}`} data-testid="live-run-block">
+    <div ref={setBlockNode} data-chat-id={live.runId || undefined} className={`ic-msg assistant ic-live-run ${running ? 'is-running' : ''} ${collapsed ? 'is-collapsed' : ''}`} data-testid="live-run-block">
       {showLabel && (
         <div className="ic-msg-meta">
           <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="live-run-avatar" />
@@ -407,7 +429,7 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
       >
         <div className="ic-live-body">
           {hasReasoning && (
-            <div className={`ic-thinking-box ${thinkingOpen ? 'is-open' : ''}`} data-testid="live-thinking-box">
+            <div className={`ic-thinking-box ${thinkingOpen ? 'is-open' : ''}${running && !live?.text ? ' is-thinking-live' : ''}`} data-testid="live-thinking-box">
               <button
                 type="button"
                 className="ic-thinking-trigger"
@@ -415,7 +437,7 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
                 aria-expanded={thinkingOpen}
                 data-testid="live-thinking-toggle"
               >
-                <Brain size={12} className={`ic-thinking-icon${running && !live?.text ? ' is-active' : ''}`} aria-hidden="true" />
+                <OrbitThinkingIcon size={13} className={`ic-thinking-icon${running && !live?.text ? ' is-active' : ''}`} />
                 <span className="ic-thinking-label">{running && !live?.text ? translate('chat.thinking') : translate('chat.reasoning')}</span>
                 <span className="ic-thinking-meta ic-mono">
                   {reasoning.length} {translate('chat.chars')}{Number.isFinite(elapsedMs) ? ` · ${formatDuration(elapsedMs)}` : ''}
@@ -432,8 +454,17 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
           <ToolStrip tools={tools} details={toolDetails} />
           {children}
           {running && (
-            <div className="ic-live-status" data-testid="live-run-status">
+            <div className="ic-live-status is-active" data-testid="live-run-status">
+              <span className="ic-thinking-orbit" aria-hidden="true">
+                <span className="ic-thinking-orbit-ring" />
+                <span className="ic-thinking-orbit-core" />
+              </span>
               <span className="ic-live-status-text">{statusLine}</span>
+              <span className="ic-thinking-cadence" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
             </div>
           )}
         </div>

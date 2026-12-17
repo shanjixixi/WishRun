@@ -12,25 +12,24 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
   Copy,
   Cpu,
   FolderGit2,
   FolderOpen,
   Info,
   LogOut,
-  BookOpen,
   Monitor,
-  Moon,
-  Palette,
   Plus,
   RefreshCw,
   Save,
   Shield,
   SlidersHorizontal,
-  Sun,
   Trash2,
   Undo2,
 } from 'lucide-react'
+import { LampMoonIcon, LampSunIcon, OrbitKnowledgeIcon, OrbitPaletteIcon } from './Icons.jsx'
+import { usePresence } from '../lib/motion.js'
 import { copyTextSafe, formatShanghaiTime, logoutAllSessions, rpc, saveAuthSettings } from '../lib/api.js'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-settings.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
@@ -66,19 +65,21 @@ import { QUOTA_VIEW_ID, quotaOverviewText, summarizeQuotaOverview } from '../lib
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import { formatBytes, loadMapsSummary, logFileRows, storageRows } from '../lib/storage-view.js'
 import HarnessMatrix from './HarnessMatrix.jsx'
+import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
 import {
   harnessState,
   isHarnessSelectable,
+  harnessVersionLabel,
   nextStepCommand,
   splitHarnessesByInstall,
   statusMeta,
 } from '../lib/harness-matrix.js'
 
 const TAB_ICONS = {
-  general: Palette,
+  general: OrbitPaletteIcon,
   agents: Cpu,
   projects: FolderGit2,
-  memory: BookOpen,
+  memory: OrbitKnowledgeIcon,
   notifications: Bell,
   security: Shield,
   diagnostics: SlidersHorizontal,
@@ -111,6 +112,7 @@ export function Switch({ checked, onChange, disabled = false, label, testId }) {
 /** Quiet inline ⓘ popover that keeps long technical context out of primary setting rows. */
 function FieldHint({ text, label = translate('common.description') }) {
   const [open, setOpen] = useState(false)
+  const hintPresence = usePresence(open, 125, 'ic-pop-exit')
   const wrapRef = useRef(null)
   useEffect(() => {
     if (!open) return undefined
@@ -136,8 +138,15 @@ function FieldHint({ text, label = translate('common.description') }) {
       >
         <Info size={12} strokeWidth={1.8} />
       </button>
-      {open && (
-        <span className="ic-field-hint-pop" role="tooltip">
+      {hintPresence.mounted && (
+        <span
+          className={`ic-field-hint-pop${hintPresence.closing ? ' is-closing' : ''}`}
+          role="tooltip"
+          data-testid="field-hint-pop"
+          data-presence={hintPresence.closing ? 'closing' : 'open'}
+          inert={hintPresence.closing ? true : undefined}
+          onAnimationEnd={hintPresence.onAnimationEnd}
+        >
           {text}
         </span>
       )}
@@ -676,6 +685,12 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
 
   return (
     <>
+      {/* #130: a connection check whose Hermes turn is unconfirmed holds further checks of that engine. */}
+      <MaintenanceStopNotice
+        items={(state?.maintenanceStopUnconfirmed || []).filter(item => String(item.kind).startsWith('probe:'))}
+        onStateUpdated={onStateUpdated}
+        notify={notify}
+      />
       <Section title={translate('settings.defaults')}>
         <Row title={translate('settings.defaultLead')} desc={translate('settings.coordinatorAssignedToNewTopics')}>
           <select
@@ -740,6 +755,7 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
         {installed.map(h => {
           const st = harnessState(h)
           const meta = statusMeta(st)
+          const version = harnessVersionLabel(h)
           const modelCount = Number(h.status?.modelCount || 0)
           const busy = probingId === h.id || Boolean(h.status?.probing)
           const next = nextStepCommand(h)
@@ -749,7 +765,7 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
               <div className="ic-engine-main">
                 <div className="ic-engine-title">
                   <span>{formatHarnessLabel(h.id, harnesses)}</span>
-                  {h.version && <span className="ic-engine-ver ic-mono">v{h.version}</span>}
+                  {version && <span className="ic-engine-ver ic-mono">{version}</span>}
                   <span className={`ic-badge ${meta.tone}`}>{busy ? translate('settings.scanning') : meta.label}</span>
                   {modelCount > 0 && <span className="ic-engine-models">{modelCount} {translate('settings.models')}</span>}
                 </div>
@@ -1147,6 +1163,7 @@ export default function SettingsView({
   onAddProject,
   onEditProject,
   onNavigate,
+  onOpenOnboarding,
   notify,
   auth = null,
   onAuthChanged,
@@ -1361,6 +1378,7 @@ export default function SettingsView({
           </>
         )}
 
+        <div key={activeTab} className="ic-tab-panel-anim" data-settings-panel={activeTab}>
         {activeTab === 'general' && (
           <>
             <Section title={translate('settings.appearance')}>
@@ -1371,8 +1389,8 @@ export default function SettingsView({
                 <div className="ic-tab-group" role="radiogroup" aria-label={translate('settings.theme')}>
                   {[
                     { id: 'system', label: translate('settings.system'), Icon: Monitor },
-                    { id: 'light', label: translate('settings.light'), Icon: Sun },
-                    { id: 'dark', label: translate('settings.dark'), Icon: Moon },
+                    { id: 'light', label: translate('settings.light'), Icon: LampSunIcon },
+                    { id: 'dark', label: translate('settings.dark'), Icon: LampMoonIcon },
                   ].map(({ id, label, Icon }) => (
                     <button
                       key={id}
@@ -1380,7 +1398,7 @@ export default function SettingsView({
                       role="radio"
                       aria-checked={themePref === id}
                       className={`ic-tab-btn ${themePref === id ? 'active' : ''}`}
-                      onClick={() => onChangeTheme?.(id)}
+                      onClick={e => onChangeTheme?.(id, e)}
                       data-testid={`theme-${id}`}
                     >
                       <Icon size={13} />
@@ -1442,6 +1460,25 @@ export default function SettingsView({
                   label={translate('settings.enableAutoForNewTopics')}
                   testId="switch-new-topic-autopilot-default"
                 />
+              </Row>
+            </Section>
+
+            {/* #146 The only way back into the setup guide once it is complete (it no longer sits in the top bar). */}
+            <Section title={translate('settings.onboardingSection')} testId="settings-onboarding-section">
+              <Row
+                title={translate('settings.reopenOnboarding')}
+                desc={translate('settings.reopenOnboardingDesc')}
+                testId="settings-onboarding-row"
+              >
+                <button
+                  type="button"
+                  className="ic-btn sm"
+                  onClick={() => onOpenOnboarding?.()}
+                  data-testid="settings-reopen-onboarding"
+                >
+                  <Compass size={13} />
+                  <span>{translate('settings.openOnboarding')}</span>
+                </button>
               </Row>
             </Section>
 
@@ -1669,6 +1706,7 @@ export default function SettingsView({
             </CollapsibleGroup>
           </>
         )}
+        </div>
 
         {dirtyKeys.length > 0 && (
           <div className="ic-set-savebar" role="status" data-testid="settings-savebar">

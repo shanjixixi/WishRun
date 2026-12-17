@@ -4,8 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fakeGhEnv } from './helpers/spawn-env.mjs'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createCoreEngine, gitExec, openCoreDb } from '../src/core/index.mjs'
@@ -18,6 +17,7 @@ import {
   normalizeProjectMode,
 } from '../src/core/project-setup.mjs'
 import { clearGithubRepoCache, listGithubRepos, redactSecrets } from '../src/core/github-cli.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const FAKE_TOKEN = 'gho_' + 'Zk60FakeTokenValue0123456789abcd'
 
@@ -76,7 +76,7 @@ async function initRepo(dir) {
 }
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k60-'))
+  const root = makeTempRoot('ic-k60-')
   const runtime = createFakeRuntime()
   const log = makeLog()
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log })
@@ -103,7 +103,7 @@ test('#60 mode: normalize / validate; default repo; workspace guard reads the st
 })
 
 test('#60 migration: pre-#60 projects table gains mode=repo (backfilled), reopening is idempotent; mode is fixed after creation', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k60-mig-'))
+  const root = makeTempRoot('ic-k60-mig-')
   try {
     const dataDir = join(root, 'data')
     const db1 = openCoreDb({ dataDir })
@@ -303,7 +303,7 @@ test('#60 repo project unchanged: local import needs git, creates worktree + bra
 })
 
 test('#60 helpers: test-command detection and manifest diff', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k60-h-'))
+  const root = makeTempRoot('ic-k60-h-')
   try {
     assert.equal(detectTestCommand(root), '')
     writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }))
@@ -331,7 +331,7 @@ function ghEnv(root, bin) {
 }
 
 test('#60 list-github-repos: logged-in gh → repos with search, pagination, short-TTL cache; only the 4 JSON fields leave', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k60-gh-'))
+  const root = makeTempRoot('ic-k60-gh-')
   clearGithubRepoCache()
   try {
     const counter = join(root, 'calls')
@@ -377,7 +377,7 @@ test('#60 list-github-repos: logged-in gh → repos with search, pagination, sho
 })
 
 test('#60 list-github-repos degrades: not installed / not logged in / timeout → ok:false + GH_* code, no stack, token redacted, logs carry no gho_', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k60-gh2-'))
+  const root = makeTempRoot('ic-k60-gh2-')
   clearGithubRepoCache()
   const log = makeLog()
   try {

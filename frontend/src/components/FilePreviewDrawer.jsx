@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import { copyText, formatFileSize } from '../lib/api.js'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { parseDelimitedPreview } from '../../../src/shared/local-file-kinds.mjs'
 
 function KindIcon({ kind, size = 16 }) {
@@ -170,13 +171,17 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
   }, [current?.metaUrl, reloadTick])
 
   const isOpen = Boolean(current)
+  const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 170, 'ic-drawer-exit')
+  const shownCurrent = useRetainedValue(current, isOpen)
+  const shownState = useRetainedValue(state, isOpen)
+
   useEffect(() => {
     if (!isOpen) return undefined
     closeRef.current?.focus?.()
     const onKey = e => {
       if (e.key !== 'Escape') return
       // Yield Escape to ImageLightbox (z-index 95) rendered above this drawer (z-index 82).
-      if (typeof document !== 'undefined' && document.querySelector('.ic-lightbox-backdrop')) return
+      if (typeof document !== 'undefined' && document.querySelector('.ic-lightbox-backdrop:not(.is-closing)')) return
       e.preventDefault()
       e.stopPropagation()
       onCloseRef.current?.()
@@ -185,19 +190,19 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
     return () => window.removeEventListener('keydown', onKey, true)
   }, [isOpen])
 
-  if (!current || typeof document === 'undefined') return null
+  if (!mounted || !shownCurrent || typeof document === 'undefined') return null
 
-  const meta = state.meta
-  const kind = meta?.kind || current.fileKind || 'binary'
-  const title = meta?.name || current.name || translate('preview.filePreview')
-  const displayPath = meta?.displayPath || current.localPath || current.url || ''
-  const hasModeToggle = state.status === 'ready' && (kind === 'markdown' || kind === 'csv' || kind === 'html')
+  const meta = shownState.meta
+  const kind = meta?.kind || shownCurrent.fileKind || 'binary'
+  const title = meta?.name || shownCurrent.name || translate('preview.filePreview')
+  const displayPath = meta?.displayPath || shownCurrent.localPath || shownCurrent.url || ''
+  const hasModeToggle = shownState.status === 'ready' && (kind === 'markdown' || kind === 'csv' || kind === 'html')
   const modeRenderedLabel = kind === 'csv' ? translate('preview.table') : kind === 'html' ? translate('preview.preview') : translate('preview.formatted')
-  const canCopyText = state.status === 'ready' && typeof meta?.text === 'string' && meta.text.length > 0
-  const canOpenTab = state.status === 'ready' && (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio' || kind === 'text' || kind === 'markdown' || kind === 'csv')
+  const canCopyText = shownState.status === 'ready' && typeof meta?.text === 'string' && meta.text.length > 0
+  const canOpenTab = shownState.status === 'ready' && (kind === 'image' || kind === 'pdf' || kind === 'video' || kind === 'audio' || kind === 'text' || kind === 'markdown' || kind === 'csv')
   const effectiveUrl = reloadTick > 0
-    ? `${current.url}${current.url.includes('?') ? '&' : '?'}retry=${reloadTick}`
-    : current.url
+    ? `${shownCurrent.url}${shownCurrent.url.includes('?') ? '&' : '?'}retry=${reloadTick}`
+    : shownCurrent.url
 
   const handleCopyPath = async () => {
     if (!displayPath) return
@@ -233,14 +238,21 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
   }
 
   const node = (
-    <div className="ic-drawer-backdrop ic-file-preview-backdrop" onClick={onClose}>
+    <div
+      className={`ic-drawer-backdrop ic-file-preview-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={onClose}
+    >
       <aside
-        className="ic-file-preview-drawer"
+        className={`ic-file-preview-drawer${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={translate('preview.filePreview2', { title })}
         data-testid="file-preview-drawer"
         data-file-kind={kind}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
         <header className="ic-file-preview-head">
@@ -263,15 +275,15 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
             <div className="ic-file-preview-title-col">
               <div className="ic-file-preview-title-row">
                 <strong className="ic-file-preview-name" title={title}>{title}</strong>
-                {(meta?.label || current.fileLabel) && (
-                  <span className="ic-badge">{kernelText(meta?.label || current.fileLabel)}</span>
+                {(meta?.label || shownCurrent.fileLabel) && (
+                  <span className="ic-badge">{kernelText(meta?.label || shownCurrent.fileLabel)}</span>
                 )}
                 {Number.isFinite(meta?.size) && (
                   <span className="ic-hint ic-mono">{formatFileSize(meta.size)}</span>
                 )}
-                {current.lineStart > 0 && (
+                {shownCurrent.lineStart > 0 && (
                   <span className="ic-badge ic-mono">
-                    L{current.lineStart}{current.lineEnd > current.lineStart ? `–${current.lineEnd}` : ''}
+                    L{shownCurrent.lineStart}{shownCurrent.lineEnd > shownCurrent.lineStart ? `–${shownCurrent.lineEnd}` : ''}
                   </span>
                 )}
               </div>
@@ -325,7 +337,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
             {canOpenTab && (
               <a
                 className="ic-btn sm ghost"
-                href={current.url}
+                href={shownCurrent.url}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={translate('preview.openInANewTabSame')}
@@ -334,8 +346,8 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                 <span>{translate('preview.newTab')}</span>
               </a>
             )}
-            {state.status === 'ready' && current.downloadUrl && (
-              <a className="ic-btn sm" href={current.downloadUrl} download={title} title={translate('preview.downloadOriginal')}>
+            {shownState.status === 'ready' && shownCurrent.downloadUrl && (
+              <a className="ic-btn sm" href={shownCurrent.downloadUrl} download={title} title={translate('preview.downloadOriginal')}>
                 <Download size={13} />
                 <span>{translate('preview.download')}</span>
               </a>
@@ -354,17 +366,17 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
         </header>
 
         <div className={`ic-file-preview-body ${kind === 'pdf' || (kind === 'html' && viewMode === 'rendered') ? 'is-flush' : ''}`}>
-          {state.status === 'loading' && (
+          {shownState.status === 'loading' && (
             <div className="ic-file-preview-state">
               <span className="ic-hint">{translate('preview.loadingFileFromServer')}</span>
             </div>
           )}
 
-          {state.status === 'error' && (
+          {shownState.status === 'error' && (
             <div className="ic-file-preview-state is-error" role="alert" data-testid="file-preview-error">
               <AlertTriangle size={22} aria-hidden="true" />
-              <strong>{state.reason === 'sensitive' ? translate('preview.sensitiveFileBlocked') : state.reason === 'not_found' ? translate('preview.fileNoLongerExists') : translate('preview.cannotReadFile')}</strong>
-              <p className="ic-hint">{kernelText(state.error)}</p>
+              <strong>{shownState.reason === 'sensitive' ? translate('preview.sensitiveFileBlocked') : shownState.reason === 'not_found' ? translate('preview.fileNoLongerExists') : translate('preview.cannotReadFile')}</strong>
+              <p className="ic-hint">{kernelText(shownState.error)}</p>
               {displayPath && <code className="ic-code-pre ic-file-preview-err-path">{displayPath}</code>}
               <div className="ic-row" style={{ gap: '8px' }}>
                 {displayPath && (
@@ -373,7 +385,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                     {translate('preview.copyPath2')}
                   </button>
                 )}
-                {state.reason !== 'sensitive' && state.reason !== 'outside_root' && (
+                {shownState.reason !== 'sensitive' && shownState.reason !== 'outside_root' && (
                   <button type="button" className="ic-btn sm" onClick={() => setReloadTick(n => n + 1)}>
                     <RefreshCw size={13} />
                     {translate('preview.retry')}
@@ -383,7 +395,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
             </div>
           )}
 
-          {state.status === 'ready' && (
+          {shownState.status === 'ready' && (
             <>
               {meta?.truncated && (
                 <div className="ic-file-preview-banner" role="note">
@@ -412,23 +424,23 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                     {renderMarkdown({
                       content: meta.text || '',
                       baseDir: meta.dirPath || '',
-                      projectId: meta.dirPath ? '' : (current.projectId || ''),
+                      projectId: meta.dirPath ? '' : (shownCurrent.projectId || ''),
                       onOpenFile: pushNextFile,
                     })}
                   </div>
                 ) : (
-                  <NumberedTextView text={meta.text} lineStart={current.lineStart} lineEnd={current.lineEnd} />
+                  <NumberedTextView text={meta.text} lineStart={shownCurrent.lineStart} lineEnd={shownCurrent.lineEnd} />
                 )
               )}
 
               {kind === 'csv' && (
                 viewMode === 'rendered'
                   ? <CsvTableView text={meta.text} ext={meta.ext} />
-                  : <NumberedTextView text={meta.text} lineStart={current.lineStart} lineEnd={current.lineEnd} />
+                  : <NumberedTextView text={meta.text} lineStart={shownCurrent.lineStart} lineEnd={shownCurrent.lineEnd} />
               )}
 
               {kind === 'text' && (
-                <NumberedTextView text={meta.text} lineStart={current.lineStart} lineEnd={current.lineEnd} />
+                <NumberedTextView text={meta.text} lineStart={shownCurrent.lineStart} lineEnd={shownCurrent.lineEnd} />
               )}
 
               {kind === 'html' && (
@@ -447,7 +459,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                     />
                   </div>
                 ) : (
-                  <NumberedTextView text={meta.text} lineStart={current.lineStart} lineEnd={current.lineEnd} />
+                  <NumberedTextView text={meta.text} lineStart={shownCurrent.lineStart} lineEnd={shownCurrent.lineEnd} />
                 )
               )}
 
@@ -495,8 +507,8 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                   <span className="ic-hint">
                     {[kernelText(meta?.label) || translate('preview.binaryFile'), Number.isFinite(meta?.size) ? formatFileSize(meta.size) : ''].filter(Boolean).join(' · ')} {translate('preview.formattedPreviewUnavailable')}
                   </span>
-                  {current.downloadUrl && (
-                    <a className="ic-btn primary" href={current.downloadUrl} download={title}>
+                  {shownCurrent.downloadUrl && (
+                    <a className="ic-btn primary" href={shownCurrent.downloadUrl} download={title}>
                       <Download size={14} />
                       {translate('preview.downloadOriginal')}
                     </a>

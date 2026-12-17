@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 // #78: the default home read roots are a fixed public list. Machine-local mounts (e.g. a NAS share) are opt-in
 // through `$INFINITE_CODE_HOME/read-roots` or `INFINITE_CODE_EXTRA_FILE_ROOTS`; nothing extra by default.
@@ -44,7 +45,7 @@ function probe({ home, kernelHome, env = {} }) {
 }
 
 function setup(t) {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-roots-')))
+  const root = realpathSync.native(makeTempRoot('ic-roots-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, 'home')
   for (const rel of [...DEFAULT_HOME_ROOTS, LOCAL_MOUNT, 'Music']) mkdirSync(join(home, rel), { recursive: true })

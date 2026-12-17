@@ -12,18 +12,56 @@
 //   FAKE_ACP_MODES        JSON availableModes returned by session/new (default: none)
 //   FAKE_ACP_PROMPT_ERROR_FILE  while this file exists, every ordinary session/prompt answers a JSON-RPC error whose
 //                         message is the file's content (models a provider refusing the turn, e.g. quota exhausted)
+//   FAKE_ACP_PROMPT_ANSWER_FILE  one shot: the next ordinary session/prompt is answered as the file's content says,
+//                         then the file is removed. `no-stop-reason` (success without a stopReason) and
+//                         `unknown-execution` (Hermes' JSON-RPC error for a turn whose outcome is unknown) leave the turn
+//                         on in the gateway: with FAKE_ACP_BUSY_FILE its session is marked busy (FAKE_ACP_HANG_STATE) as
+//                         for a "hang" prompt. `admitted-turn-failed` is Hermes' terminal error for an admitted turn that
+//                         failed; nothing stays busy.
 //   FAKE_ACP_BUSY_FILE    models a backend that outlives the process (Hermes' gateway): a "hang" prompt marks its
 //                         session busy in this file, session/cancel (from any process) clears it, and session/resume
 //                         of a busy session answers `session_busy` until then
+//   FAKE_ACP_GATEWAY      "1" → Hermes v1.0.4 semantics for the busy file: session/resume and session/load of a
+//                         session whose turn is still running or queued answer success (no running/pending state in
+//                         the reply; logged as `resume-while-busy`), and session/cancel only reaches the prompt this
+//                         process admitted itself — a cancel from another process leaves the gateway turn running
+//   FAKE_ACP_HANG_STATE   gateway state a "hang" prompt records next to its session id (default running; queued)
+//   FAKE_ACP_HANG_COMPACT "1" → /compact and /compress never answer (until session/cancel); with FAKE_ACP_BUSY_FILE
+//                         the session is marked busy like a "hang" prompt
+//   FAKE_ACP_HANG_SLASH_MODEL "1" → a /model slash prompt never answers and marks the session busy the same way
+//   FAKE_ACP_HANG_FILE    while this file exists, every ordinary session/prompt behaves like a "hang" prompt (for
+//                         callers whose prompt text the test does not choose: memory tidy-up, harness probes)
+//
+//   FAKE_ACP_PICKER       "1" → session/set_config_option also serves the model picker (FAKE_ACP_EFFORT=1 implies it):
+//                         a pick containing FAKE_ACP_REJECT_MODEL fails as Hermes' model_resolution_failed, one
+//                         containing FAKE_ACP_MISMATCH_MODEL changes nothing, one containing FAKE_ACP_DEFER_MODEL is
+//                         held for the next turn (Hermes' deferred-pick notice, nothing changes), and one containing
+//                         FAKE_ACP_GUARD_MODEL first raises Hermes' guarded-model card (model-confirm-*) and switches
+//                         only on "allow_once", else fails as model_switch_cancelled (the slash /model path likewise)
+//   FAKE_ACP_EFFORT_REPLY how set_config_option(reasoning_effort) answers: "list" (default) the option list, "empty"
+//                         `{}` with no update, "notify" `{}` after a config_option_update, "no-option" a list without
+//                         the effort option, "blank" a list whose effort currentValue is ""
+//   FAKE_ACP_EFFORT_STALE "1" → a set effort is not applied (the readback keeps the old level)
+//   FAKE_ACP_EFFORT_PROFILE  level a Hermes `default` reset reads back (the profile's level in force; default "default")
 //
 // Prompts: text containing "hang" never answers (until session/cancel); "perm" first asks session/request_permission
-// and echoes the chosen option; anything else echoes `pid=<pid> echo:<text>`.
+// and echoes the chosen option; "twoallow" / "qaperm" ask ordinary approvals with two allow_once options / with
+// question+choices tool arguments; "execperm" asks a Hermes exec approval (perm-check-*), "clarify" a Hermes clarify card
+// (two answers + Skip; "clarify-open" only Skip, "clarify-noskip" answers only), "modelwarn" Hermes' guarded-model card,
+// and "elicit" an elicitation/create form (Hermes clarify for a client that declared elicitation.form), each echoing
+// the answer; anything else echoes `pid=<pid> echo:<text>`.
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const logFile = process.env.FAKE_ACP_LOG || ''
 const busyFile = process.env.FAKE_ACP_BUSY_FILE || ''
-const isBusy = sid => busyFile && existsSync(busyFile) && readFileSync(busyFile, 'utf8') === sid
+const busyState = () => (busyFile && existsSync(busyFile) ? readFileSync(busyFile, 'utf8') : '').split(':')
+const isBusy = sid => Boolean(sid) && busyState()[0] === sid
+const gatewayMode = process.env.FAKE_ACP_GATEWAY === '1'
+// A gateway mounts a session even while its turn runs or queues; record that it did, for the tests' evidence.
+const mountedWhileBusy = (method, sid) => {
+  if (logFile) appendFileSync(logFile, JSON.stringify({ pid: process.pid, method: 'resume-while-busy', id: null, params: { via: method, sessionId: sid, state: busyState()[1] || 'running' }, result: null }) + '\n')
+}
 const caps = process.env.FAKE_ACP_CAPS ? JSON.parse(process.env.FAKE_ACP_CAPS) : { loadSession: false, sessionCapabilities: { resume: {} }, mcpCapabilities: {} }
 const send = frame => process.stdout.write(JSON.stringify(frame) + '\n')
 const update = (sessionId, u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } })
@@ -34,6 +72,27 @@ let nextOwnId = 1000
 const waiting = new Map() // our request id -> resolve
 const held = new Map() // sessionId -> prompt request id
 const sessionModels = new Map() // sessionId -> { currentModelId, currentEffort, availableModels }
+
+// A request to the client; `onResult` gets its result.
+function ask(method, params, onResult) {
+  const id = nextOwnId++
+  waiting.set(id, onResult)
+  send({ jsonrpc: '2.0', id, method, params })
+}
+// Hermes' guarded-model card (acp_adapter/gateway_server.py _model_confirmer): switch only on "allow_once".
+function confirmModel(sessionId, model, done) {
+  ask('session/request_permission', {
+    sessionId,
+    toolCall: {
+      toolCallId: `model-confirm-${nextOwnId}`, title: `Model Selection Warning: ${model}`, kind: 'other', status: 'pending',
+      rawInput: { model, provider: 'demo-provider', guards: ['cost'] },
+    },
+    options: [
+      { optionId: 'allow_once', kind: 'allow_once', name: 'Switch anyway' },
+      { optionId: 'deny', kind: 'reject_once', name: 'Cancel' },
+    ],
+  }, result => done(result?.outcome?.outcome === 'selected' && result.outcome.optionId === 'allow_once'))
+}
 
 function buildConfigOptions(st) {
   const opts = []
@@ -146,22 +205,58 @@ rl.on('line', line => {
     case 'session/set_config_option': {
       const sid = f.params?.sessionId
       const st = sessionModels.get(sid)
-      if (!st || process.env.FAKE_ACP_EFFORT !== '1') {
+      if (!st || (process.env.FAKE_ACP_EFFORT !== '1' && process.env.FAKE_ACP_PICKER !== '1')) {
         return send({ jsonrpc: '2.0', id: f.id, error: { code: -32601, message: 'set_config_option unsupported' } })
       }
-      if (f.params?.configId === 'reasoning_effort') {
-        st.currentEffort = String(f.params.value || 'default')
+      const rpcError = details => send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details } } })
+      const answer = () => {
+        const configOptions = buildConfigOptions(st)
+        update(sid, { sessionUpdate: 'config_option_update', configOptions })
+        reply({ configOptions })
       }
-      const configOptions = buildConfigOptions(st)
-      update(sid, { sessionUpdate: 'config_option_update', configOptions })
-      return reply({ configOptions })
+      if (f.params?.configId === 'model') {
+        const value = String(f.params.value || '')
+        const hit = name => process.env[name] && value.includes(process.env[name])
+        if (hit('FAKE_ACP_REJECT_MODEL')) return rpcError('model_resolution_failed')
+        if (hit('FAKE_ACP_MISMATCH_MODEL')) return answer()
+        if (hit('FAKE_ACP_DEFER_MODEL')) {
+          text(sid, `${value} applies from your next message.\n`)
+          return answer()
+        }
+        if (hit('FAKE_ACP_GUARD_MODEL')) {
+          return confirmModel(sid, value, ok => {
+            if (!ok) return rpcError('model_switch_cancelled')
+            st.currentModelId = value
+            answer()
+          })
+        }
+        st.currentModelId = value
+        return answer()
+      }
+      if (f.params?.configId === 'reasoning_effort') {
+        const value = String(f.params.value || 'default')
+        if (process.env.FAKE_ACP_EFFORT_STALE !== '1') {
+          st.currentEffort = value === 'default' ? (process.env.FAKE_ACP_EFFORT_PROFILE || 'default') : value
+        }
+        const mode = process.env.FAKE_ACP_EFFORT_REPLY || 'list'
+        if (mode === 'empty') return reply({})
+        if (mode === 'notify') {
+          update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
+          return reply({})
+        }
+        if (mode === 'no-option') return reply({ configOptions: buildConfigOptions(st).filter(o => o.id !== 'reasoning_effort') })
+        if (mode === 'blank') return reply({ configOptions: buildConfigOptions(st).map(o => o.id === 'reasoning_effort' ? { ...o, currentValue: '' } : o) })
+      }
+      return answer()
     }
     case 'session/resume':
-      if (isBusy(f.params.sessionId)) return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'session_busy' } } })
+      if (isBusy(f.params.sessionId) && gatewayMode) mountedWhileBusy('session/resume', f.params.sessionId)
+      else if (isBusy(f.params.sessionId)) return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'session_busy' } } })
       if (process.env.FAKE_ACP_RESUME_FAIL === '1') return fail('no such session')
       text(f.params.sessionId, 'HISTORY-REPLAY') // Hermes' resume replays history too (evidence/k6/20261209-k6-1-g13)
       return reply({})
     case 'session/load':
+      if (isBusy(f.params.sessionId) && gatewayMode) mountedWhileBusy('session/load', f.params.sessionId)
       // History replay, as the spec has load do: these belong to earlier turns, not to the current run.
       update(f.params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'old prompt' } })
       text(f.params.sessionId, 'HISTORY-REPLAY')
@@ -170,6 +265,8 @@ rl.on('line', line => {
     case 'session/cancel': {
       const ignore = process.env.FAKE_ACP_IGNORE_CANCEL
       if (ignore === 'always' || (ignore === 'owner' && held.has(f.params.sessionId))) return
+      // Hermes cancels only the admission this process holds; a foreign turn keeps running.
+      if (gatewayMode && !held.has(f.params.sessionId)) return
       if (isBusy(f.params.sessionId)) setTimeout(() => rmSync(busyFile, { force: true }), 300) // settles a moment later
       const id = held.get(f.params.sessionId)
       if (id !== undefined) {
@@ -186,6 +283,11 @@ rl.on('line', line => {
     case 'session/prompt': {
       const sid = f.params.sessionId
       const t = f.params.prompt.map(p => p.text || '').join('')
+      const hangBusy = () => {
+        held.set(sid, f.id)
+        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+      }
+      if (process.env.FAKE_ACP_HANG_SLASH_MODEL === '1' && /^\/model(?:\s|$)/.test(t.trim())) return hangBusy()
       if (process.env.FAKE_ACP_SLASH_MODEL === '1' && /^\/model(?:\s|$)/.test(t.trim())) {
         const st = sessionModels.get(sid) || { currentModelId: 'default:m0', currentEffort: 'default', availableModels: [] }
         const arg = t.trim().slice('/model'.length).trim()
@@ -198,6 +300,23 @@ rl.on('line', line => {
         const prov = mProv ? mProv[2].trim() : ''
         if (process.env.FAKE_ACP_REJECT_MODEL && bareModel.includes(process.env.FAKE_ACP_REJECT_MODEL)) {
           return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'model_resolution_failed' } } })
+        }
+        if (process.env.FAKE_ACP_GUARD_MODEL && bareModel.includes(process.env.FAKE_ACP_GUARD_MODEL)) {
+          return confirmModel(sid, bareModel, ok => {
+            if (!ok) {
+              text(sid, 'Model switch cancelled.\n')
+              return reply({ stopReason: 'end_turn' })
+            }
+            st.currentModelId = prov ? `${prov}:${bareModel}` : bareModel
+            sessionModels.set(sid, st)
+            update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
+            text(sid, `Model switched to: ${bareModel}\n${prov ? `Provider: ${prov}\n` : ''}`)
+            reply({ stopReason: 'end_turn' })
+          })
+        }
+        if (process.env.FAKE_ACP_DEFER_MODEL && bareModel.includes(process.env.FAKE_ACP_DEFER_MODEL)) {
+          text(sid, `${bareModel} applies from your next message.\n`)
+          return reply({ stopReason: 'end_turn' })
         }
         if (process.env.FAKE_ACP_MISMATCH_MODEL && bareModel.includes(process.env.FAKE_ACP_MISMATCH_MODEL)) {
           // Pretend to succeed without changing currentModelId (must be caught by readback!)
@@ -213,19 +332,88 @@ rl.on('line', line => {
       }
       if (/^\/(?:compact|compress)(?:\s|$)/i.test(t.trim())) {
         update(sid, { sessionUpdate: 'compaction_update', status: 'in_progress' })
-        if (process.env.FAKE_ACP_HANG_COMPACT === '1') {
-          held.set(sid, f.id)
-          return
-        }
+        if (process.env.FAKE_ACP_HANG_COMPACT === '1') return hangBusy()
         update(sid, { sessionUpdate: 'compaction_update', status: 'completed' })
         text(sid, `compacted:${t.trim()}`)
         return reply({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } })
+      }
+      const answerFile = process.env.FAKE_ACP_PROMPT_ANSWER_FILE
+      if (answerFile && existsSync(answerFile)) {
+        const answer = readFileSync(answerFile, 'utf8').trim()
+        rmSync(answerFile, { force: true })
+        const rpcError = details => send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details } } })
+        if (answer === 'admitted-turn-failed') return rpcError('admitted_turn_failed')
+        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+        text(sid, 'working on it')
+        if (answer === 'no-stop-reason') return reply({})
+        return rpcError('unknown_execution: do not resend accepted input; a turn in this session was lost when the gateway restarted and its outcome is unknown')
       }
       const promptErrorFile = process.env.FAKE_ACP_PROMPT_ERROR_FILE
       if (promptErrorFile && existsSync(promptErrorFile)) {
         return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: readFileSync(promptErrorFile, 'utf8') } })
       }
-      if (t.includes('hang')) { held.set(sid, f.id); if (busyFile) writeFileSync(busyFile, sid); text(sid, 'working on it'); return }
+      if (t.includes('hang') || (process.env.FAKE_ACP_HANG_FILE && existsSync(process.env.FAKE_ACP_HANG_FILE))) {
+        held.set(sid, f.id)
+        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+        text(sid, 'working on it')
+        return
+      }
+      const echo = label => result => {
+        const o = result?.outcome
+        text(sid, `${label}:${o ? (o.outcome === 'selected' ? o.optionId : o.outcome) : `${result?.action}${result?.content ? JSON.stringify(result.content) : ''}`}`)
+        reply({ stopReason: 'end_turn' })
+      }
+      if (t.includes('execperm')) {
+        // Hermes' dangerous-command approval (acp_adapter/permissions.py).
+        return ask('session/request_permission', {
+          sessionId: sid,
+          toolCall: { toolCallId: 'perm-check-1', title: 'list files: ls', kind: 'execute', status: 'pending', rawInput: { command: 'ls', description: 'list files' } },
+          options: [
+            { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'allow_session', kind: 'allow_always', name: 'Allow for session' },
+            { optionId: 'allow_always', kind: 'allow_always', name: 'Allow always' },
+            { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+          ],
+        }, echo('permission'))
+      }
+      if (t.includes('twoallow')) {
+        // An ordinary command approval of another engine that offers two allow_once grants.
+        return ask('session/request_permission', {
+          sessionId: sid,
+          toolCall: { toolCallId: 'call-2a', title: 'Bash: ls', kind: 'execute', rawInput: { command: 'ls' } },
+          options: [
+            { optionId: 'run-a', kind: 'allow_once', name: 'Run' },
+            { optionId: 'run-b', kind: 'allow_once', name: 'Run in sandbox' },
+            { optionId: 'no', kind: 'reject_once', name: 'Deny' },
+          ],
+        }, echo('permission'))
+      }
+      if (t.includes('qaperm')) {
+        // An ordinary tool approval whose arguments happen to be a question and choices (a survey tool).
+        return ask('session/request_permission', {
+          sessionId: sid,
+          toolCall: { toolCallId: 'call-qa', title: 'post_poll', kind: 'other', rawInput: { question: 'Lunch?', choices: ['a', 'b'] } },
+          options: [{ optionId: 'allow_once', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
+        }, echo('permission'))
+      }
+      if (t.includes('clarify')) {
+        // Hermes' clarify card for a client without form elicitation (acp_adapter/elicitation.py).
+        const choices = t.includes('clarify-open') ? [] : ['Use PostgreSQL', 'Use SQLite']
+        const options = choices.map((name, i) => ({ optionId: `choice-${i}`, kind: 'allow_once', name }))
+        if (!t.includes('clarify-noskip')) options.push({ optionId: 'skip', kind: 'reject_once', name: 'Skip' })
+        return ask('session/request_permission', {
+          sessionId: sid,
+          toolCall: { toolCallId: 'clarify-p1', title: 'Which database?', kind: 'other', status: 'pending', rawInput: { question: 'Which database?', choices } },
+          options,
+        }, echo('clarify'))
+      }
+      if (t.includes('modelwarn')) return confirmModel(sid, 'demo:7b', ok => { text(sid, `modelwarn:${ok ? 'switched' : 'kept'}`); reply({ stopReason: 'end_turn' }) })
+      if (t.includes('elicit')) {
+        return ask('elicitation/create', {
+          sessionId: sid, mode: 'form', message: 'Which database?',
+          requestedSchema: { type: 'object', properties: { answer: { type: 'string', enum: ['Use PostgreSQL', 'Use SQLite'] } }, required: ['answer'] },
+        }, echo('elicitation'))
+      }
       if (t.includes('perm')) {
         const id = nextOwnId++
         waiting.set(id, result => {

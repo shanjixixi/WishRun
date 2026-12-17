@@ -4,10 +4,10 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const read = rel => zhSource(readFileSync(join(root, rel), 'utf8'))
@@ -192,7 +192,7 @@ const esbuildPath = join(root, 'frontend/node_modules/esbuild/lib/main.js')
 const canSsr = existsSync(esbuildPath) && existsSync(join(root, 'frontend/node_modules/react-dom/server.js'))
 test('#57 SSR ProjectAvatar markup (initial, colours, size, folder fallback)', { skip: !canSsr && 'frontend/node_modules not installed' }, async () => {
   const esbuild = await import(pathToFileURL(esbuildPath).href)
-  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'k57-ssr-'))
+  const dir = makeTempRoot('ic-k57-ssr-')
   try {
     const entry = join(dir, 'entry.jsx')
     writeFileSync(entry, `

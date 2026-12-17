@@ -3,16 +3,16 @@
 // 前端纯函数 scopeTopics 直接 import。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
 import { pinnedFirst, scopeTopics } from '../frontend/src/lib/topic-scope.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
-const tmp = () => mkdtempSync(join(tmpdir(), 'ic-k77-'))
+const tmp = () => makeTempRoot('ic-k77-')
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const pinnedCol = raw => raw.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('topics') WHERE name = 'pinned'").get().n
 

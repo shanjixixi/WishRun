@@ -46,6 +46,8 @@ import { formatModelDisplayName } from '../lib/workbench-ui.js'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
 import RunLogPanel from './RunLogPanel.jsx'
+import { stopReasonKey } from '../lib/stop-reasons.js'
+import { usePresence } from '../lib/motion.js'
 
 function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, notify }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
@@ -132,6 +134,10 @@ export default function TodoDetailDrawer({
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
 
   const detailSeqRef = useRef(0)
+  const isOpen = Boolean(todoId)
+  const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 180, 'ic-drawer-exit')
+  const lastTodoRef = useRef(null)
+  if (todo && todo.id === todoId) lastTodoRef.current = todo
 
   const loadDetail = useCallback(async () => {
     if (!todoId) return
@@ -158,9 +164,11 @@ export default function TodoDetailDrawer({
     setNote('')
     setConfirmDelete(false)
     setDiffExpandSignal(null)
+    if (!todoId) return undefined
+    setTodo(prev => (prev?.id === todoId ? prev : null))
     loadDetail()
     return () => { detailSeqRef.current += 1 }
-  }, [loadDetail])
+  }, [todoId, loadDetail])
 
   // A snapshot can omit archived or paginated cards. Confirm disappearance with the detail RPC.
   const previouslyMissing = useRef(missingFromSnapshot)
@@ -216,7 +224,7 @@ export default function TodoDetailDrawer({
     return () => window.removeEventListener('keydown', onKey)
   }, [todoId, onClose])
 
-  if (!todoId) return null
+  if (!mounted) return null
 
   const runAction = async (action, extra = {}) => {
     setBusyAction(action)
@@ -247,6 +255,8 @@ export default function TodoDetailDrawer({
       notify?.(translate('card.actionComplete', { action }), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
+      // A refused stop leaves the card held; show why and the confirm_stopped entry without reopening.
+      if (action === 'cancel_build' || action === 'confirm_stopped') await loadDetail()
     } finally {
       setBusyAction('')
     }
@@ -309,10 +319,23 @@ export default function TodoDetailDrawer({
         : null
 
   return (
-    <div className="ic-drawer-backdrop" onClick={onClose}>
-      <aside className="ic-drawer" role="dialog" aria-modal="true" aria-label={translate('card.cardDetails')} onClick={e => e.stopPropagation()}>
+    <div
+      className={`ic-drawer-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={onClose}
+    >
+      <aside
+        className={`ic-drawer${closing ? ' is-closing' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={translate('card.cardDetails')}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="ic-modal-head">
-          <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="ic-drawer-head-main">
             <div className="ic-row" style={{ marginBottom: '4px' }}>
               <span className="ic-badge ic-mono">#{todo?.number || '…'}</span>
               <span className={`ic-badge ${phaseMeta.tone}`}>{phaseMeta.label}</span>
@@ -327,7 +350,7 @@ export default function TodoDetailDrawer({
                 </span>
               )}
               {todo?.branchName && (
-                <span className="ic-badge ic-mono">
+                <span className="ic-badge ic-mono ic-drawer-branch" title={todo.branchName}>
                   <GitBranch size={11} />
                   {todo.branchName}
                 </span>
@@ -534,14 +557,14 @@ export default function TodoDetailDrawer({
             <div className="ic-modal-body" style={{ flex: 1 }}>
               {/* Pending Question Card */}
               {openQuestion && reply?.round === round && (
-                <div key={round} className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
+                <div key={round} className="ic-card ic-question-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                   <div className="ic-card-title">{translate('card.decisionNeeded')}{openQuestion.title || translate('card.confirmNextSteps')}</div>
                   {openQuestion.why && <div style={{ fontSize: '12.5px' }}>{openQuestion.why}</div>}
                   {openQuestion.recommendation && (
                     <div className="ic-hint">{translate('card.suggestedPlan')}{openQuestion.recommendation}</div>
                   )}
                   {Array.isArray(openQuestion.options) && openQuestion.options.length > 0 && (
-                    <div className="ic-row">
+                    <div className="ic-row ic-question-options">
                       {openQuestion.options.map((opt, idx) => {
                         const oid = typeof opt === 'string' ? `opt-${idx + 1}` : (opt.id || `opt-${idx + 1}`)
                         const label = typeof opt === 'string' ? opt : (opt.label || oid)
@@ -549,7 +572,7 @@ export default function TodoDetailDrawer({
                           <button
                             key={oid}
                             type="button"
-                            className={`ic-btn sm ${reply.optionId === oid ? 'primary' : ''}`}
+                            className={`ic-btn sm ic-question-option${reply.optionId === oid ? ' primary' : ''}`}
                             onClick={() => setReply({ ...reply, optionId: oid })}
                           >
                             {label}
@@ -580,7 +603,7 @@ export default function TodoDetailDrawer({
 
               {/* Plan confirmation Card */}
               {todo.phase === 'confirm' && todo.plan && !openQuestion && (
-                <div className="ic-card" style={{ borderColor: 'var(--ic-accent-border)' }}>
+                <div className="ic-card ic-plan-card" style={{ borderColor: 'var(--ic-accent-border)' }}>
                   <div className="ic-card-head">
                     <div className="ic-card-title">{translate('card.planAwaitingApproval')}</div>
                     <button
@@ -620,6 +643,39 @@ export default function TodoDetailDrawer({
                     <button type="button" className="ic-btn" disabled={Boolean(busyAction)} onClick={() => runAction('request_changes', { note: note || translate('card.reviseAndResubmitThePlan') })}>
                       {translate('card.requestChanges')}
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {todo.stopUnconfirmed && (
+                <div className="ic-card" data-testid="todo-stop-unconfirmed" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
+                  <div className="ic-between" style={{ gap: '8px', alignItems: 'flex-start' }}>
+                    <div className="ic-card-title" style={{ color: 'var(--ic-warn)', minWidth: 0 }}>{translate('card.stopUnconfirmedTitle')}</div>
+                    <button
+                      type="button"
+                      className="ic-btn primary sm"
+                      style={{ flexShrink: 0 }}
+                      data-testid="todo-confirm-stopped"
+                      disabled={Boolean(busyAction) || !todo.stopUnconfirmed.acknowledgeable}
+                      onClick={() => runAction('confirm_stopped')}
+                    >
+                      <CheckCircle2 size={13} />
+                      {translate('card.confirmStopped')}
+                    </button>
+                  </div>
+                  <ul className="ic-hint" style={{ margin: '6px 0', paddingLeft: '18px' }}>
+                    {(todo.stopUnconfirmed.sessions || []).flatMap(s => (s.held || []).map(h => (
+                      <li key={`${s.sessionId}:${h.acpSessionId}`} data-testid="todo-stop-unconfirmed-session">
+                        {translate(stopReasonKey(h.reason))}
+                        {' · '}
+                        {translate(s.role === 'review' ? 'card.stopUnconfirmedReview' : 'card.stopUnconfirmedBuild')}
+                        {' '}
+                        <span className="ic-mono">{h.acpSessionId}</span>
+                      </li>
+                    )))}
+                  </ul>
+                  <div className="ic-hint">
+                    {translate(todo.stopUnconfirmed.acknowledgeable ? 'card.stopUnconfirmedHint' : 'card.stopUnconfirmedPending')}
                   </div>
                 </div>
               )}
@@ -784,7 +840,7 @@ export default function TodoDetailDrawer({
                         )}
                       </span>
                       {isReviewing && buildModelInfo?.fullModel && (
-                        <span className="ic-hint ic-mono" style={{ fontSize: '11px' }}>
+                        <span className="ic-hint ic-mono" style={{ fontSize: '12px' }}>
                           {translate('card.buildModel')}{buildModelInfo.fullModel}
                         </span>
                       )}

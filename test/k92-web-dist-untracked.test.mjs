@@ -3,10 +3,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const ENSURE_URL = new URL('../scripts/ensure-web-dist.mjs', import.meta.url)
@@ -16,7 +16,7 @@ const T_OLD = new Date('2026-01-01T00:00:00Z')
 const T_NEW = new Date('2026-06-01T00:00:00Z')
 
 function makeRepo({ dist = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'k92-'))
+  const root = makeTempRoot('ic-k92-')
   const files = {
     'frontend/src/App.jsx': 'export default 1\n',
     'frontend/src/lib/x.js': 'export const x = 1\n',
@@ -59,7 +59,7 @@ test('#92 .gitignore ignores web/dist/ and frontend/node_modules but not web/log
   const gi = readFileSync(join(ROOT, '.gitignore'), 'utf8')
   assert.ok(gi.split('\n').map(l => l.trim()).includes('web/dist/'), '.gitignore has a web/dist/ line')
   assert.doesNotMatch(gi, /only prebuilt web\/dist\/ is committed/)
-  const dir = mkdtempSync(join(tmpdir(), 'k92-gi-'))
+  const dir = makeTempRoot('ic-k92-gi-')
   try {
     execFileSync('git', ['init', '-q', dir])
     copyFileSync(join(ROOT, '.gitignore'), join(dir, '.gitignore'))

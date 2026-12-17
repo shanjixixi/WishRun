@@ -2,18 +2,20 @@
 // Runs strictly zero-token probes (never dispatches a chat prompt), watches credential changes
 // for external login auto-activation, and persists discovered catalogs atomically under dataDir.
 import { execCli, killTree, spawnCli } from './cli-process.mjs'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { probeDirectory, releaseSession } from './acp/session-cleanup.mjs'
 import {
-  authSnapshotFor, codexModelFields, detectSpecFor,
-  readDiscoveryFile, resolveHermesDiscoveryHome, resolveNativeBinary,
+  authSnapshotFor, codexModelFields, detectSpecFor, hermesProfileId,
+  readDiscoveryFile, resolveHermesDiscoveryHome, resolveHermesProfile, resolveNativeBinary,
 } from './detect-specs.mjs'
+import { hermesBinaryId } from './hermes-version.mjs'
 import { hermesDefault } from './hermes-default.mjs'
-import { discoverHermesCustom } from './hermes-custom-models.mjs'
+import { hermesCacheRows } from './hermes-cache-rows.mjs'
+import { AUTHORITATIVE_STATUSES, discoverHermesCustom, HERMES_STALE_SERVE_S } from './hermes-custom-models.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions, launchOf } from './status.mjs'
 import { acpBaseModels, dshAccountDefault } from './acp/model-options.mjs'
 import { modelEfforts, normalizeEfforts } from '../shared/reasoning-effort.mjs'
@@ -21,7 +23,14 @@ import { VERSION } from '../shared/version.mjs'
 
 export { probeDirectory }
 
-const CACHE_VERSION = 2
+// #131 Version 3 adds per-endpoint confirmation records for Hermes (`named`). Builds before it accept
+// version 2 only, so a rollback ignores this file and revalidates the Hermes local catalog from scratch
+// instead of merging back rows these records retired. That is a full cold rescan of every harness (their
+// cached catalogs, reported efforts and runtime rows are dropped too), run against the pre-#131 build for a
+// non-Hermes entry and for a Hermes entry with `named` records. A version 2 file is still read on upgrade, its
+// Hermes local rows revalidated first.
+const CACHE_VERSION = 3
+const LEGACY_CACHE_VERSION = 2
 const DEFAULT_PROBE_TIMEOUT_MS = 12_000
 const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000
 const DEFAULT_WATCH_INTERVAL_MS = 20_000
@@ -432,32 +441,50 @@ async function discoverCodexAppServer(bin, meta, { cwd, env, home, timeoutMs, si
 
 // Hermes persists session/new even if the client immediately disconnects.
 // The CLI config reader and named /models requests need no ACP session.
-async function discoverHermesLocal(meta, bin, base, { hermesRows, selectCustom, readDefault }, options) {
+async function discoverHermesLocal(meta, bin, base, { selectCustom, readDefault, readRows }, options) {
   const models = []
-  const [custom, fallback] = await Promise.all([
+  const rows = readRows?.() ?? {}
+  // #131 Like build_model_state, the configured current model is always read: it stays beside every
+  // listing, keeps its default mark when a row also lists it, and is restored when none does.
+  const [custom, judged, fallback] = await Promise.all([
     selectCustom ? discoverHermesCustom(bin, base, selectCustom, options) : null,
+    hermesCacheRows(bin, base, rows, options),
     readDefault ? hermesDefault(bin, readDefault(), options) : null,
   ])
+  // #131 Only rows the installed Hermes would serve now count. Each judged row is reported with its
+  // verdict, or 'unknown' with its stored write time when Hermes could not judge them.
+  const ordinary = judged ? [...judged].filter(([, ids]) => ids) : []
+  const cacheRows = new Map(Object.keys(rows).map(key => [key, judged
+    ? { status: judged.get(key) ? 'served' : 'rejected' }
+    : { status: 'unknown', at: typeof rows[key]?.at === 'number' ? rows[key].at : NaN }]))
+  const named = custom?.named ?? new Map()
+  // #131 Like build_model_state, an authoritatively empty named catalog removes every row of its
+  // provider, including a canonical row of the same name and the current model.
+  const empty = new Set([...named].filter(([, p]) => p.status === 'empty').map(([slug]) => slug))
+  const emptied = provider => Boolean(provider) && (empty.has(provider.toLowerCase()) || empty.has('custom:' + provider.toLowerCase()))
   if (fallback) {
     const [source, name] = fallback
     const provider = source.toLowerCase() === 'auto' ? '' : source
     const id = provider ? `${provider}:${name}` : name
-    models.push(normalizeDiscoveredModel({ id, provider, name, autoProvider: !provider, isDefault: true }, meta))
+    if (!emptied(provider)) models.push(normalizeDiscoveredModel({ id, provider, name, autoProvider: !provider, isDefault: true }, meta))
   }
-  for (const [source, ids] of [...hermesRows, ...(custom?.rows ?? [])]) {
+  for (const [source, ids] of [...ordinary, ...(custom?.rows ?? [])]) {
     // Hermes resolves "auto" at runtime. A literal prefix would pin the model to it.
     const provider = source.toLowerCase() === 'auto' ? '' : source
+    if (emptied(provider)) continue
     for (const model of ids) {
       const id = provider ? `${provider}:${model}` : model
       models.push(normalizeDiscoveredModel({ id, provider, name: model }, meta))
     }
   }
+  const incomplete = [...named.values()].some(p => !AUTHORITATIVE_STATUSES.has(p.status)) || !judged
   return {
-    models: dedupeModels(models), failedProviders: custom?.failed,
+    models: dedupeModels(models), namedProviders: named, cacheRows,
     configFailed: Boolean(custom?.configFailed),
-    revalidateHermes: Boolean(custom?.revalidate || custom?.configFailed),
-    reason: custom?.configFailed || custom?.failed.size
-      ? '自定义供应商目录刷新不完整，保留已知模型，登录状态待会话验证'
+    // Ordinary rows age out on Hermes' clock even when no file changes.
+    revalidateHermes: Boolean(custom?.revalidate || custom?.configFailed || cacheRows.size),
+    reason: custom?.configFailed || incomplete
+      ? (judged ? '自定义供应商' : 'Hermes ') + '目录刷新不完整，保留已知模型，登录状态待会话验证'
       : '已读取 Hermes 模型目录，登录状态待会话验证',
   }
 }
@@ -634,9 +661,13 @@ export async function probeHarnessCatalog(manifest, {
   hermesRows,
   selectCustom,
   readDefault,
+  readRows,
+  confirmed = {},
   manual = false,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   signal,
+  now = Date.now(),
+  clock = () => Date.now(),
 } = {}) {
   const metaInfo = manifest?._meta?.['infinite-code'] || {}
   const harness = String(manifest?.id || '').trim()
@@ -668,8 +699,8 @@ export async function probeHarnessCatalog(manifest, {
       const local = { ok: Boolean(base), state: 'unknown', stage: 'local', binaryPath: native.path }
       if (!base) return { ...local, models, reason: '所选 Hermes profile 无效或不存在，未读取模型目录' }
       const snapshot = hermesRows === undefined
-        ? authSnapshotFor(manifest, { env, home, cwd, hermesHome: base }) : { hermesRows, selectCustom, readDefault }
-      const catalog = await discoverHermesLocal(meta, native.path, base, snapshot, { cwd: probeCwd, env, timeoutMs, signal })
+        ? authSnapshotFor(manifest, { env, home, cwd, hermesHome: base }) : { selectCustom, readDefault, readRows }
+      const catalog = await discoverHermesLocal(meta, native.path, base, snapshot, { cwd: probeCwd, env, timeoutMs, signal, now, clock, confirmed })
       return { ...local, ...catalog }
     } else if (strategy === 'cursor-models') {
       const { stdout } = await execText(native.path, ['--list-models'], { cwd: probeCwd, env, timeoutMs: effectiveTimeoutMs, signal })
@@ -704,6 +735,138 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+// #131 Rows of a named provider that stopped answering are kept for at most Hermes' stale window,
+// counted from the last scan that confirmed them.
+export const HERMES_STALE_RETAIN_MS = HERMES_STALE_SERVE_S * 1000
+
+function hermesSlug(modelId) {
+  return modelId.startsWith('custom:') ? modelId.split(':', 2).join(':') : ''
+}
+
+const IDENTITY = /^[a-f0-9]{32}$/
+
+/**
+ * #131 Per named provider bookkeeping persisted with the Hermes entry: the aggregate identity of its
+ * entries (`key`), the start of the window of kept rows that no entry claims (`since`) and, per endpoint
+ * identity, the model IDs last confirmed for it and when (`entries[key] = { ids, at }`, ms). Unknown
+ * shapes read as empty.
+ */
+export function namedRecords(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out = {}
+  for (const [slug, rec] of Object.entries(value)) {
+    if (!/^custom:[\w.-]+$/.test(slug) || !rec || typeof rec !== 'object' || Array.isArray(rec)) continue
+    const entries = {}
+    const raw = rec.entries && typeof rec.entries === 'object' && !Array.isArray(rec.entries) ? rec.entries : {}
+    for (const [key, e] of Object.entries(raw)) {
+      if (IDENTITY.test(key) && Number.isFinite(e?.at) && Array.isArray(e.ids)) entries[key] = { ids: e.ids.filter(id => typeof id === 'string'), at: e.at }
+    }
+    out[slug] = {
+      ...(typeof rec.key === 'string' && IDENTITY.test(rec.key) && { key: rec.key }),
+      ...(Number.isFinite(rec.since) && { since: rec.since }),
+      entries,
+    }
+  }
+  return out
+}
+
+/**
+ * #131 Which previous rows a same-profile local scan keeps beside its own catalog, and the named
+ * provider records it leaves behind.
+ * - Named provider, per entry: a complete or authoritatively empty listing confirms its IDs and keeps
+ *   nothing older. The confirmation is dated when that result was in hand (the entry's `confirmedAt`,
+ *   else `doneAt`, when the scan returned), never when the scan began: a row Hermes wrote while the
+ *   request was in flight is older than the listing that answered after it. Windows still use `now`.
+ *   A failed or partial entry keeps the IDs last confirmed for the same endpoint identity until the
+ *   stale window ends, unless Hermes wrote a newer row for it, which then stands as its confirmation.
+ *   Rows no entry ever claimed (session reports, caches before #131) follow the whole
+ *   provider: kept while it is not authoritative, its identity is unchanged, the window lasts and some
+ *   failing entry has no newer row. An authoritatively empty entry keeps no row of its provider at all,
+ *   whatever the other entries sharing its slug did. An unreadable configuration keeps every record and its rows.
+ * - Ordinary row: the installed Hermes judges it on every scan, so a row it no longer serves is never
+ *   carried over. Only IDs that sessions reported keep the general rule. While Hermes cannot judge,
+ *   carried rows also end with Hermes' stale window counted from the row's own write time.
+ * - Other rows survive only while the local files and installation are unchanged, or as reports of this
+ *   installation made before its first local scan.
+ */
+export function retainHermesRows({ prev, previous, listed, named, cacheRows = new Map(), configFailed, unchanged, runtimeFirst, runtimeIds, now, doneAt = now }) {
+  const kept = []
+  const staleIds = []
+  const before = namedRecords(prev.named)
+  const records = {}
+  const live = at => now - at < HERMES_STALE_RETAIN_MS
+  const general = id => unchanged || (runtimeFirst && runtimeIds.has(id))
+  if (configFailed) {
+    // The configuration names no provider, so every known identity and window stays as it was.
+    for (const [slug, rec] of Object.entries(before)) {
+      records[slug] = { ...rec, entries: Object.fromEntries(Object.entries(rec.entries).filter(([, e]) => live(e.at))) }
+    }
+  } else {
+    for (const [slug, provider] of named) {
+      const entries = {}
+      for (const e of provider.entries) {
+        const confirmed = before[slug]?.entries[e.key]
+        if (AUTHORITATIVE_STATUSES.has(e.status)) entries[e.key] = { ids: e.ids, at: Number.isFinite(e.confirmedAt) ? e.confirmedAt : doneAt }
+        else if (e.rowNewer) entries[e.key] = { ids: e.ids, at: e.rowAt * 1000 }
+        // Carried unchanged: the same object marks a confirmation whose IDs this scan may keep.
+        else if (confirmed && live(confirmed.at)) entries[e.key] = confirmed
+      }
+      records[slug] = { key: provider.key, entries }
+    }
+  }
+  function keepNamed(slug, provider, id) {
+    // An authoritatively empty entry empties its whole provider, even beside a failing entry of the same
+    // slug whose last confirmation is still live: Hermes drops the slug for it.
+    if (!configFailed && provider?.status === 'empty') return false
+    const name = id.slice(slug.length + 1)
+    const rec = before[slug]
+    const owners = Object.keys(rec?.entries || {}).filter(key => rec.entries[key].ids.includes(name))
+    if (owners.length) return owners.some(key => records[slug]?.entries[key] === rec.entries[key])
+    if (provider && AUTHORITATIVE_STATUSES.has(provider.status)) return false
+    // Unknown owners come from caches written before #131.
+    if (provider && rec?.key !== undefined && rec.key !== provider.key) return false
+    // Rows only sessions reported were never confirmed by a scan. Their window starts now.
+    const since = rec?.since ?? (prev.stage === 'runtime' ? now : prev.checkedAt)
+    if (!live(since)) return false
+    // Hermes listed every failing endpoint after this window began.
+    const failing = provider?.entries.filter(e => !AUTHORITATIVE_STATUSES.has(e.status)) ?? []
+    if (failing.length && failing.every(e => e.rowAt !== undefined && e.rowAt * 1000 > since)) return false
+    records[slug] = { entries: {}, ...records[slug], since }
+    return true
+  }
+  // The ordinary row a model ID came from, by the longest matching provider prefix.
+  const rowOf = id => [...cacheRows.keys()].filter(key => key.toLowerCase() !== 'auto' && id.startsWith(key + ':'))
+    .sort((a, b) => b.length - a.length).map(key => cacheRows.get(key))[0]
+  for (const model of previous) {
+    if (listed.has(model.id)) continue
+    const slug = hermesSlug(model.id)
+    const provider = slug ? named.get(slug) : undefined
+    if (provider || (slug && configFailed)) {
+      if (keepNamed(slug, provider, model.id)) {
+        staleIds.push(model.id)
+        kept.push(model)
+      }
+      continue
+    }
+    const row = rowOf(model.id)
+    const keep = !row ? general(model.id)
+      : row.status === 'unknown' ? general(model.id) && Number.isFinite(row.at) && live(row.at * 1000)
+        : runtimeIds.has(model.id) && general(model.id)
+    if (keep) kept.push(model)
+  }
+  return { kept, staleIds, named: records }
+}
+
+/**
+ * #137 Whether a Hermes runtime catalog report may be recorded. The cached installation may keep reporting, even
+ * while its command is missing mid-upgrade. Any other installation, including one reporting into an empty or
+ * other-profile cache, must be the one installed now. A report that names no installation is not checked.
+ */
+export function acceptRuntimeReport(prev, report, currentBinaryId) {
+  const reported = String(report?.binaryId || '')
+  return !reported || reported === String(prev?.binaryId || '') || reported === String(currentBinaryId || '')
+}
+
 export function createHarnessDiscoveryService({
   dataDir,
   registry = null,
@@ -725,6 +888,55 @@ export function createHarnessDiscoveryService({
   const cachePath = dataDir ? join(dataDir, 'model-catalog-cache.json') : ''
   const entries = new Map() // harnessId -> { state, reason, stage, checkedAt, authFingerprint, binaryPath, models }
   const probes = new Map() // One admission state per harness, shared by every caller.
+  const hermesEfforts = new Map() // Profile hash -> choices reported by a real session.
+  // #133 The one Hermes profile selection of this service (environment, home, workspace and launch arguments).
+  // The catalog, its profile guard, and the orchestrator's quota reads and error hints all use it.
+  function selectedHermes(manifest) {
+    return resolveHermesProfile({ env, home, cwd: workspaceDir, args: launchOf(manifest).args })
+  }
+  function currentProfile(manifest) {
+    return hermesProfileId(selectedHermes(manifest)?.home ?? null)
+  }
+
+  // Persist the populated picker view, but never merge inherited choices as model facts.
+  function explicitModels(entry) {
+    if (!entry?.inheritedIds?.length) return entry?.models || []
+    const inherited = new Set(entry.inheritedIds)
+    return entry.models.map(model => {
+      if (!inherited.has(model.id)) return model
+      const { reasoningEfforts, ...own } = model
+      return own
+    })
+  }
+
+  function currentProfileId(id) {
+    const manifest = manifestFor(id)
+    return manifest ? currentProfile(manifest) : ''
+  }
+
+  // Single profile-boundary invariant: inherited efforts are visible only for the
+  // profile currently selected by Hermes. Explicit per-model efforts survive.
+  function applyShared(id, entry) {
+    const hermes = id === 'hermes-acp'
+    const currentId = hermes ? currentProfileId(id) : ''
+    const models = explicitModels(entry)
+    if (hermes && (!currentId || entry.profileId !== currentId)) {
+      return { ...entry, models, inheritedIds: [] }
+    }
+    const shared = hermes ? hermesEfforts.get(currentId) : undefined
+    if (!shared) return { ...entry, models, inheritedIds: [] }
+    const inheritedIds = []
+    const applied = models.map(model => {
+      if (model.reasoningEfforts?.length) return model
+      inheritedIds.push(model.id)
+      return { ...model, reasoningEfforts: shared }
+    })
+    return { ...entry, models: applied, inheritedIds }
+  }
+
+  function normalizeEntry(id, entry) {
+    return applyShared(id, entry)
+  }
   const minInterval = Number.isSafeInteger(minReprobeIntervalMs) && minReprobeIntervalMs > 0
     ? minReprobeIntervalMs : DEFAULT_MIN_REPROBE_INTERVAL_MS
   const abortController = new AbortController()
@@ -735,22 +947,41 @@ export function createHarnessDiscoveryService({
   if (cachePath && existsSync(cachePath)) {
     try {
       const raw = JSON.parse(readFileSync(cachePath, 'utf8'))
-      if (raw?.version === CACHE_VERSION && raw.entries && typeof raw.entries === 'object') {
+      const legacy = raw?.version === LEGACY_CACHE_VERSION
+      if ((legacy || raw?.version === CACHE_VERSION) && raw.entries && typeof raw.entries === 'object') {
+        for (const [key, values] of Object.entries(raw.hermesEfforts || {})) {
+          const levels = normalizeEfforts(values)
+          if (/^[a-f0-9]{64}$/.test(key) && levels.length) hermesEfforts.set(key, levels)
+        }
         for (const [id, rec] of Object.entries(raw.entries)) {
           if (!rec || typeof rec !== 'object' || !manifests().some(m => m.id === id)) continue
           const models = Array.isArray(rec.models)
             ? dedupeModels(rec.models.map(m => normalizeDiscoveredModel(m, { harness: id })).filter(Boolean))
             : []
-          entries.set(id, {
+          const hermes = id === 'hermes-acp'
+          if (hermes && models.length && !/^[a-f0-9]{64}$/.test(rec.profileId || '')) continue
+          const inheritedIds = hermes && Array.isArray(rec.inheritedIds) ? rec.inheritedIds : []
+          entries.set(id, normalizeEntry(id, {
             state: String(rec.state || 'unknown'),
             reason: String(rec.reason || ''),
             stage: String(rec.stage || 'cache'),
             checkedAt: Number(rec.checkedAt || 0),
             authFingerprint: String(rec.authFingerprint || ''),
             binaryPath: String(rec.binaryPath || ''),
-            profileId: /^[a-f0-9]{64}$/.test(rec.profileId || '') ? rec.profileId : '',
-            models,
-          })
+            ...(hermes && {
+              binaryId: String(rec.binaryId || ''),
+              // #131 A version 2 entry predates the identity and age checks of its local rows. Naming no
+              // local scan makes the next one revalidate every row, keeping only session reports.
+              localBinaryId: rec.binaryId && !legacy ? String(rec.localBinaryId ?? rec.binaryId) : '',
+              localIds: Array.isArray(rec.localIds) ? rec.localIds : [],
+              // Older caches name no reporting installation. Their first local scan revalidates every row.
+              runtimeIds: Array.isArray(rec.runtimeIds) ? rec.runtimeIds : [],
+              staleIds: Array.isArray(rec.staleIds) ? rec.staleIds : [],
+              named: legacy ? {} : namedRecords(rec.named),
+            }),
+            profileId: hermes ? String(rec.profileId || '') : '',
+            models: explicitModels({ models, inheritedIds }),
+          }))
         }
       }
     } catch (err) {
@@ -761,7 +992,7 @@ export function createHarnessDiscoveryService({
   function persist() {
     if (!cachePath || disposed) return
     try {
-      writeJsonAtomic(cachePath, { version: CACHE_VERSION, updatedAt: clock(), entries: Object.fromEntries(entries) })
+      writeJsonAtomic(cachePath, { version: CACHE_VERSION, updatedAt: clock(), hermesEfforts: Object.fromEntries(hermesEfforts), entries: Object.fromEntries(entries) })
     } catch (err) {
       log?.warn?.('[discovery] failed writing model-catalog-cache.json', { error: String(err?.message || err) })
     }
@@ -780,20 +1011,34 @@ export function createHarnessDiscoveryService({
     const native = resolveNativeBinary(manifest, { env, home, fallbackCommand: l.command })
     // Use the same directory for the fingerprint and the local read.
     const hermesHome = native.found && native.spec?.discovery === 'hermes-local'
-      ? resolveHermesDiscoveryHome({ env, home, cwd: workspaceDir, args: l.args }) : undefined
-    const { fingerprint: fp, hermesRows, selectCustom, readDefault } = native.found
+      ? (selectedHermes(manifest)?.home ?? null) : undefined
+    const { fingerprint: fp, hermesRows, selectCustom, readDefault, readRows } = native.found
       ? authSnapshotFor(manifest, { env, home, cwd: workspaceDir, hermesHome }) : { fingerprint: '' }
-    const profileId = hermesHome ? createHash('sha256').update(hermesHome).digest('hex') : ''
-    return { found: native.found, path: native.path || '', command: native.command, fp, hermesHome, profileId, hermesRows, selectCustom, readDefault, key: `${native.found ? 1 : 0}:${native.path || ''}:${fp}` }
+    const profileId = hermesProfileId(hermesHome)
+    const binaryId = native.found && manifest.id === 'hermes-acp' ? hermesBinaryId(native.path) : ''
+    return { binaryId, found: native.found, path: native.path || '', command: native.command, fp, hermesHome, profileId, hermesRows, selectCustom, readDefault, readRows, key: `${native.found ? 1 : 0}:${native.path || ''}:${binaryId}:${fp}` }
+  }
+
+  // '' while the command is missing, for example mid-upgrade.
+  function installedBinaryId(manifest) {
+    return hermesBinaryId(resolveNativeBinary(manifest, { env, home, fallbackCommand: launchOf(manifest).command }).path)
   }
 
   function getEntry(harnessId) {
-    return entries.get(String(harnessId || '')) || null
+    const id = String(harnessId || '')
+    const rec = entries.get(id)
+    if (!rec) return null
+    if (id !== 'hermes-acp') return rec
+    const normalized = normalizeEntry(id, rec)
+    if (summarySignature(normalized) === summarySignature(rec)
+      && JSON.stringify(normalized.inheritedIds) === JSON.stringify(rec.inheritedIds)) return rec
+    entries.set(id, normalized)
+    return normalized
   }
 
   function summarySignature(rec) {
     if (!rec) return ''
-    return `${rec.state}|${rec.reason}|${JSON.stringify((rec.models || []).map(m => [m.id, m.reasoningEfforts]))}`
+    return `${rec.binaryId || ''}|${rec.localBinaryId || ''}|${rec.state}|${rec.reason}|${JSON.stringify((rec.models || []).map(m => [m.id, m.reasoningEfforts]))}`
   }
 
   function probeState(id) {
@@ -825,15 +1070,17 @@ export function createHarnessDiscoveryService({
     const id = manifest.id
     const state = probeState(id)
     const obs = observe(manifest)
-    state.lastObserved ??= obs.key
-    const changed = state.lastObserved !== obs.key
     const prev = getEntry(id)
+    state.lastObserved ??= obs.key
+    // A watch-only restart must also revalidate a pre-upgrade cache once.
+    const changed = state.lastObserved !== obs.key || (watch && state.lastProbeAt === undefined
+      && prev && obs.binaryId && prev.localBinaryId !== obs.binaryId)
     const now = clock()
     if (!changed) {
       clearPending(state)
-      // A named endpoint can change with no local edits. Let expired local
-      // entries through the normal in-flight, throttle and cache checks.
-      const expiredCustom = obs.selectCustom && state.revalidateHermes !== false
+      // A named endpoint can change with no local edits, and an ordinary row ages out on Hermes' clock.
+      // Let expired local entries through the normal in-flight, throttle and cache checks.
+      const expiredCustom = (obs.selectCustom || obs.hermesRows?.length) && state.revalidateHermes !== false
         && prev?.stage === 'local' && now - prev.checkedAt >= cacheTtlMs
       if (watch && !expiredCustom) return null
     }
@@ -865,6 +1112,7 @@ export function createHarnessDiscoveryService({
 
     if (!changed && manual && state.lastManualAt !== undefined && now - state.lastManualAt < MANUAL_DEBOUNCE_MS) return null
     if (!changed && !manual && !revalidate && prev && prev.binaryPath === obs.path && prev.authFingerprint === obs.fp
+      && (prev.localBinaryId || '') === obs.binaryId
       && now - prev.checkedAt < cacheTtlMs
       && ((prev.state !== 'unknown' && (prev.state !== 'available' || prev.models.length > 0)) || prev.stage === 'version' || prev.stage === 'preview' || prev.stage === 'local')) {
       if (prev.stage === 'local') state.hermesHome = obs.hermesHome
@@ -888,47 +1136,85 @@ export function createHarnessDiscoveryService({
 
   async function runProbe(manifest, obs, now, manual) {
     const id = manifest.id
+    // #131 Each named endpoint's last local confirmation in this profile, so an older Hermes row cannot
+    // bring back what a later listing removed.
+    const started = getEntry(id)
+    const confirmed = id === 'hermes-acp' && started?.profileId === obs.profileId ? started.named || {} : {}
     const res = await discoverFn(manifest, {
       manual, cwd: workspaceDir, env, home, hermesHome: obs.hermesHome, hermesRows: obs.hermesRows, selectCustom: obs.selectCustom, readDefault: obs.readDefault,
-      timeoutMs, signal: abortController.signal,
+      readRows: obs.readRows, confirmed, timeoutMs, signal: abortController.signal, now, clock,
     })
+    // #131 Confirmations date from when results were in hand; scan windows and TTL keep `now`.
+    const doneAt = clock()
     if (disposed) return null
+    if (id === 'hermes-acp' && currentProfile(manifest) !== obs.profileId) return getEntry(id)
     const prev = getEntry(id)
+    const hermes = id === 'hermes-acp'
+    // Do not overwrite a newer runtime report with a probe started before the upgrade.
+    if (hermes && prev?.binaryId && prev.binaryId !== obs.binaryId && installedBinaryId(manifest) !== obs.binaryId) return prev
+    const sameProfile = hermes && prev && prev.profileId === obs.profileId
+    const previous = hermes && !sameProfile ? [] : explicitModels(prev)
+    const localIds = new Set(sameProfile ? prev.localIds : [])
+    // IDs reported by processes of prev.binaryId, whether or not a local scan also lists them.
+    // They never move to another installation, even when its local scan lists the same IDs.
+    const runtimeIds = new Set(sameProfile && prev.binaryId === obs.binaryId ? prev.runtimeIds : [])
+    let staleIds = []
+    let named = sameProfile ? prev.named || {} : {}
     const engine = String(manifest._meta?.['infinite-code']?.engine || id.replace(/-acp$/i, ''))
     let models = dedupeModels((res?.models || []).map(m => normalizeDiscoveredModel(m, { harness: id, engine })).filter(Boolean))
-    if ((res?.state === 'error' || res?.stage === 'preview') && prev?.models?.length) models = prev.models
+    if ((res?.state === 'error' || res?.stage === 'preview') && previous.length) {
+      models = previous
+      if (hermes) staleIds = previous.map(m => m.id)
+    }
     // A local read may lack effort levels and models learned during real sessions.
     if (res?.stage === 'local') {
       const state = probeState(id)
-      if (res.ok && prev?.models?.length) {
-        if ((prev.stage === 'runtime' && (!prev.profileId || prev.profileId === obs.profileId)) || (prev.authFingerprint === obs.fp && (!prev.profileId || prev.profileId === obs.profileId))) {
-          models = dedupeModels([...models, ...prev.models])
-        } else if (obs.profileId && prev.profileId === obs.profileId) {
+      const sampled = models.map(m => m.id)
+      named = {}
+      if (res.ok && obs.profileId) {
+        if (sameProfile) {
           // A changed local catalog invalidates old rows, not session choices for surviving IDs.
-          const efforts = new Map(prev.models.map(m => [m.id, m.reasoningEfforts]))
+          const efforts = new Map(previous.map(m => [m.id, m.reasoningEfforts]))
           for (const model of models) {
             const levels = efforts.get(model.id)
             if (levels?.length) model.reasoningEfforts ??= levels
           }
-          // Local files may also change during an outage. Never cross profiles.
-          const stale = prev.models.filter(m => m.id.startsWith('custom:')
-            && (res.configFailed || res.failedProviders?.has(m.id.split(':', 2).join(':'))))
-          models = dedupeModels([...models, ...stale])
         }
+        // Another profile keeps nothing, but this scan still records its own confirmations.
+        const kept = retainHermesRows({
+          prev: sameProfile ? prev : {}, previous, runtimeIds, now, doneAt, listed: new Set(sampled),
+          named: res.namedProviders instanceof Map ? res.namedProviders : new Map(),
+          cacheRows: res.cacheRows instanceof Map ? res.cacheRows : new Map(),
+          configFailed: Boolean(res.configFailed),
+          unchanged: sameProfile && prev.localBinaryId === obs.binaryId && prev.authFingerprint === obs.fp,
+          // A new process can report before the first local scan of that installation.
+          runtimeFirst: sameProfile && prev.binaryId === obs.binaryId && prev.localBinaryId !== obs.binaryId,
+        })
+        staleIds = kept.staleIds
+        named = kept.named
+        models = dedupeModels([...models, ...kept.kept], { preferFirstEfforts: true })
+      }
+      if (res.ok) {
+        localIds.clear()
+        for (const modelId of [...sampled, ...staleIds]) localIds.add(modelId)
       }
       state.hermesHome = obs.hermesHome
       state.revalidateHermes = res.revalidateHermes
     }
-    const next = {
+    const next = normalizeEntry(id, {
       state: String(res?.state || (res?.ok ? 'available' : 'error')),
       reason: String(res?.reason || ''),
       stage: String(res?.stage || 'discovery'),
       checkedAt: now,
       authFingerprint: obs.fp,
       binaryPath: String(res?.binaryPath || obs.path || ''),
-      ...(res?.stage === 'local' && obs.profileId ? { profileId: obs.profileId } : {}),
+      ...(hermes && {
+        binaryId: obs.binaryId, localBinaryId: obs.binaryId, localIds: [...localIds], staleIds, named,
+        runtimeIds: [...runtimeIds].filter(modelId => models.some(m => m.id === modelId)),
+      }),
+      ...(obs.profileId ? { profileId: obs.profileId } : {}),
       models,
-    }
+    })
     entries.set(id, next)
     persist()
     if (summarySignature(prev) !== summarySignature(next)) {
@@ -1017,29 +1303,61 @@ export function createHarnessDiscoveryService({
         const engine = String(m?._meta?.['infinite-code']?.engine || id.replace(/-acp$/i, ''))
         if (id !== filter && engine !== filter && engine !== filterBase) continue
       }
-      if (Array.isArray(rec.models)) out.push(...rec.models)
+      if (getEntry(id)) out.push(...rec.models)
     }
     return dedupeModels(out)
   }
 
-  function recordExternalModels(harnessId, engine, rawModels) {
+  function recordExternalModels(harnessId, engine, rawModels, report = {}) {
     const id = String(harnessId || '').trim()
-    if (!id || !Array.isArray(rawModels) || !rawModels.length) return
+    if (disposed || !id || !Array.isArray(rawModels)) return
+    const hermes = id === 'hermes-acp'
+    const profileId = hermes ? currentProfile(manifestFor(id)) : ''
+    if (hermes && report.profileId !== undefined && (!profileId || report.profileId !== profileId)) return
+    const cached = getEntry(id)
+    const prev = hermes && report.profileId && cached?.profileId !== profileId ? null : cached
+    // One gate before any effort, catalog or cache update.
+    if (hermes && !acceptRuntimeReport(prev, report, report.binaryId ? installedBinaryId(manifestFor(id)) : '')) return
+    const binaryId = (hermes && report.binaryId) || prev?.binaryId || ''
+    const replaced = hermes && report.binaryId && prev && binaryId !== prev.binaryId
+    const hasShared = Object.hasOwn(report, 'sharedEfforts')
+    const shared = profileId && hasShared ? normalizeEfforts(report.sharedEfforts) : null
+    const previousShared = profileId ? hermesEfforts.get(profileId) : undefined
+    const sharedChanged = hasShared && JSON.stringify(shared || []) !== JSON.stringify(previousShared || [])
+    if (sharedChanged) {
+      if (shared?.length) hermesEfforts.set(profileId, shared)
+      else hermesEfforts.delete(profileId)
+    }
     const normalized = dedupeModels(rawModels.map(m => normalizeDiscoveredModel(m, { harness: id, engine })).filter(Boolean))
-    if (!normalized.length) return
-    const prev = entries.get(id)
-    const merged = dedupeModels([...(prev?.models || []), ...normalized], { preferFirstEfforts: true })
-    if (prev && summarySignature(prev) === summarySignature({ ...prev, models: merged })) return
-    entries.set(id, {
+    if (!normalized.length && !sharedChanged && !replaced) return
+    // Keep local rows until their own scan completes, without letting the new
+    // process make the previous installation's local snapshot look fresh.
+    const localIds = new Set(prev?.localIds)
+    let previous = explicitModels(prev)
+    if (replaced) previous = previous.filter(m => localIds.has(m.id))
+    // A new installation starts its own runtime set. Its rows survive the local scan that follows.
+    const runtimeIds = new Set(replaced ? [] : prev?.runtimeIds)
+    for (const model of normalized) runtimeIds.add(model.id)
+    const merged = dedupeModels([...previous, ...normalized], { preferFirstEfforts: !hermes })
+    const next = normalizeEntry(id, {
       state: prev?.state || 'unknown',
       reason: prev?.reason || '',
       stage: prev?.stage || 'runtime',
       checkedAt: prev?.checkedAt || 0,
       authFingerprint: prev?.authFingerprint || '',
       binaryPath: prev?.binaryPath || '',
-      ...(prev?.profileId ? { profileId: prev.profileId } : {}),
+      ...(hermes && {
+        binaryId, localBinaryId: prev?.localBinaryId || '',
+        localIds: [...localIds], runtimeIds: [...runtimeIds], staleIds: prev?.staleIds || [], named: prev?.named || {},
+      }),
+      ...(profileId ? { profileId } : {}),
       models: merged,
     })
+    // A known row can still gain runtime ownership without changing the picker.
+    if (!sharedChanged && prev && summarySignature(prev) === summarySignature(next)
+      && JSON.stringify(prev.inheritedIds) === JSON.stringify(next.inheritedIds)
+      && JSON.stringify(prev.runtimeIds) === JSON.stringify(next.runtimeIds)) return
+    entries.set(id, next)
     persist()
   }
 
@@ -1061,5 +1379,8 @@ export function createHarnessDiscoveryService({
     getCachedModels,
     recordExternalModels,
     isProbing: id => Boolean(probes.get(String(id || ''))?.inFlight),
+    // #133 { home, name } of the Hermes profile the catalog reads now, or null (unknown). Without a registered
+    // hermes-acp manifest the launch carries no profile flag.
+    hermesProfile: () => selectedHermes(manifestFor('hermes-acp')),
   }
 }

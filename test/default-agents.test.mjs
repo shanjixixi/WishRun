@@ -1,11 +1,11 @@
 // #71 默认四角色：新库种入总管 / 主程 / 审查官 / 日常助理，已有库不重复种入。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DB_FILENAME, DEFAULT_BUILTIN_AGENT_IDS, openCoreDb } from '../src/core/db.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const EXPECTED = [
   ['agent-chief', 'chief'],
@@ -15,7 +15,7 @@ const EXPECTED = [
 ]
 
 function withDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-k71-agents-'))
+  const dir = makeTempRoot('ic-k71-agents-')
   try { return fn(dir) } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 

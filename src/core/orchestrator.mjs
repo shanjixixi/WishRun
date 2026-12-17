@@ -5,7 +5,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { resolveAttachmentFilePath } from '../attachments.mjs'; import { isSensitiveLocalPath, materializeLocalImagesInMarkdown } from '../local-files.mjs'
 import { ERROR_CODES } from '../shared/errors.mjs'
@@ -24,13 +23,15 @@ import { buildReplyLengthMeta } from '../shared/reply-length.mjs'; import { crea
 import { effortFailure, effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { VERSION } from '../shared/version.mjs'; import { BRAND_NAME } from '../shared/brand.mjs'
 import { normalizeModelTarget } from '../harness/acp/adapter.mjs'
-import { harnessStatus } from '../harness/status.mjs'
+import { harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
+import { cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
 import { createHarnessDiscoveryService, dedupeModels, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
-import { acpStopFailure, applyModelConfig } from '../session-runtime.mjs'
+import { UNCONFIRMED_STOP_HINT, UNCONFIRMED_TOPIC_STOP_HINT, acpStopFailure, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
 import { openCoreDb } from './db.mjs'
 import { createWebhookNotifier } from './webhook-notify.mjs'
-import { DEFAULT_LOG_ROTATE_BYTES, rotateLogFiles } from './log-retention.mjs'
+import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
+import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
 import {
   MAX_DELIVERABLE_TEXT_CHARS,
   MAX_LAST_ERROR_CHARS,
@@ -215,6 +216,13 @@ export function createOrchestrator({
   logRotateBytes = DEFAULT_LOG_ROTATE_BYTES,
   harnessAutoProbe = false,
   discoverHarnessFn = undefined,
+  // #150 hygiene roots beyond the data dir: { tempRoots, reportRoots, backupDirs, startupDelayMs } (main.mjs fills
+  // them for a production layout; tests pass their own temp dirs). startupDelayMs < 0 / absent = no startup sweep.
+  hygiene = null,
+  // #133 Host environment and home for local discovery: the Hermes profile selection shared by the model catalog,
+  // quota/credential reads and Hermes error hints. Absent = process.env / os.homedir().
+  discoveryEnv = undefined,
+  discoveryHome = undefined,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
   const db = openCoreDb({ dataDir, workspaceDir, defaultHarness })
@@ -237,15 +245,17 @@ export function createOrchestrator({
     workspaceDir,
     log,
     clock,
+    env: discoveryEnv,
+    home: discoveryHome,
     enabled: Boolean(harnessAutoProbe && adapters && registry),
     ...(typeof discoverHarnessFn === 'function' ? { discoverFn: discoverHarnessFn } : {}),
     onChange: ({ harnessId } = {}) => {
+      if (harnessId === 'hermes-acp') adapterForEngine('hermes')?.checkHermesInstall?.()
       try {
         emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() })
       } catch {}
     },
   })
-
   // Runtime tracking maps (all keyed by entity id or run id)
   const activeTopicRuns = new Map() // topicId -> { runId, sessionId, agentId, configId, text, dispatchId }
   const activeBuilds = new Map() // todoId -> { runId, sessionId, agentId, configId, withPlan, instructions, dispatchId }
@@ -320,11 +330,52 @@ export function createOrchestrator({
     return true
   }
 
+  // #130: every engine session a topic speaks through (its chief session, each executor session, the turn in
+  // charge). While any of them has an unconfirmed stop the topic holds: messages queue, nothing drains or fails over,
+  // and no fresh session is opened around the old turn, until the stop is confirmed (confirmTopicStopped).
+  function topicSessionIds(topic) {
+    if (!topic) return []
+    return [...new Set([topic.sessionId, activeTopicRuns.get(topic.id)?.sessionId, ...Object.values(topic.executorSessions || {})]
+      .filter(Boolean))]
+  }
+
+  function topicStopPending(topic) {
+    return topicSessionIds(topic).some(sid => runtime?.pendingCancellation?.(sid))
+  }
+
+  function assertTopicStopConfirmed(topic, message = '话题的上一回合尚未确认停止') {
+    if (topicStopPending(topic)) {
+      throw Object.assign(new Error(`${message}，请先在话题中「确认已停止」`), { status: 409 })
+    }
+  }
+
+  // Why a topic's engine sessions cannot be removed yet: an unconfirmed stop, or a manual compaction (a Hermes turn on
+  // record as in flight until its reply). Checked before any row goes, so a refused runtime.remove() is never swallowed
+  // after the topic and its way back are gone.
+  function topicRemovalBlock(topic) {
+    if (topicStopPending(topic)) return '的上一回合尚未确认停止，请先在话题中「确认已停止」'
+    if (topicSessionIds(topic).some(sid => compactingSessions.has(sid))) return '正在压缩上下文，请等压缩结束'
+    return ''
+  }
+
   function occupiedBuildSlots() {
     const ids = new Set(activeBuilds.keys())
     for (const id of reservingBuilds) ids.add(id)
     for (const id of activeGates.keys()) ids.add(id)
+    for (const id of heldStopBuilds()) ids.add(id)
     return ids.size
+  }
+
+  // #130: a card whose build session still has an unconfirmed stop keeps its build slot even when no in-memory owner
+  // is left (a released owner, a question, a path this file forgot): its original turn may still be running against
+  // the worktree. Released by the same confirmation that releases the stop. Normally empty, so this costs nothing.
+  function heldStopBuilds() {
+    const ids = []
+    for (const sid of runtime?.pendingStopSessions?.() || []) {
+      const todo = db.getTodoBySessionId(sid)
+      if (todo?.sessionId === sid) ids.push(todo.id)
+    }
+    return ids
   }
 
   function isTrackedBuild(todoId) {
@@ -411,9 +462,22 @@ export function createOrchestrator({
     emit('core.todo.activity', { todoId: key, liveActivity: liveActivityView(key) })
   }
 
+  // #133 Quota and credential reads use the Hermes profile the model catalog reads: same resolver, same inputs.
+  function quotaProbeOptions() {
+    return {
+      ...(discoveryEnv ? { env: discoveryEnv } : {}),
+      ...(discoveryHome ? { home: discoveryHome } : {}),
+      hermesProfile: discovery.hermesProfile(),
+    }
+  }
+
   function readRecentHermesErrorHint(now = clock(), harness = '') {
     if (!String(harness || '').toLowerCase().includes('hermes')) return ''
-    const logPath = hermesErrorLogPath || join(homedir(), '.hermes', 'logs', 'errors.log')
+    // #133 Hermes writes errors.log under the selected profile (hermes_logging: <HERMES_HOME>/logs). An unknown
+    // selection gives no hint rather than another profile's log.
+    const profileHome = hermesErrorLogPath ? '' : discovery.hermesProfile()?.home
+    const logPath = hermesErrorLogPath || (profileHome ? join(profileHome, 'logs', 'errors.log') : '')
+    if (!logPath) return ''
     try {
       if (!existsSync(logPath)) return ''
       const st = statSync(logPath)
@@ -1004,6 +1068,7 @@ export function createOrchestrator({
             probing: discovery.isProbing(m.id),
           }),
         })
+        requestHarnessVersion(m, items[items.length - 1].status)
       }
     }
     if (!items.length && adapters) {
@@ -1013,6 +1078,15 @@ export function createOrchestrator({
       }
     }
     return items
+  }
+
+  // #158 Installed version of a CLI launched from this host: one background `--version` per binary (cli-version.mjs),
+  // gated like the catalog probes (never with --no-engine or in a one-shot --rpc process); the rows are re-sent once
+  // an answer changes what they show.
+  function requestHarnessVersion(manifest, status) {
+    const target = harnessAutoProbe && adapters && !shuttingDown ? cliVersionTarget(manifest, status) : null
+    const read = target && requestCliVersion(target.id, target.path, { args: target.args, env: discoveryEnv || process.env })
+    read?.then(changed => { if (changed && !shuttingDown) emit('core.harnesses.updated', { harnessId: target.id, harnesses: listAvailableHarnesses() }) }, () => {})
   }
 
   function readLastAssistantReply(sessionId) {
@@ -1407,6 +1481,8 @@ export function createOrchestrator({
   // failover, reconnect and stop, even when the user changes the selector mid-turn.
   function launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId }) {
     const rt = ensureRuntimeAvailable()
+    // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
+    assertTopicStopConfirmed(topic)
     const agent = requireTopicExecutor(meta.agentId)
     const { config } = pickStartConfig({
       agent, preferredConfigId: overrideConfigId, explicit: Boolean(overrideConfigId),
@@ -1459,6 +1535,8 @@ export function createOrchestrator({
   function launchTopicTurn(topic, text, { overrideConfigId = '', freshSession = false, meta = {}, logged = true, messageId = '' } = {}) {
     if (meta.role === 'executor') return launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId })
     const rt = ensureRuntimeAvailable()
+    // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
+    assertTopicStopConfirmed(topic)
     const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
     const cooldowns = chief ? db.listCooldownsForAgent(chief.id) : []
     const directCfg = !overrideConfigId ? resolveTopicDirectConfig(topic) : null
@@ -1745,6 +1823,8 @@ export function createOrchestrator({
     if (shuttingDown || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId)) return null
     const topic = db.getTopic(topicId)
     if (!topic || topic.running || topic.queuePaused || topic.archived) return null
+    // #130: queued messages wait for an unconfirmed stop instead of going out on a fresh session.
+    if (topicStopPending(topic)) return null
     // Peek first. An unavailable engine must leave the exact same rows, IDs and order for manual retry.
     const batch = []
     let size = 0
@@ -1840,7 +1920,9 @@ export function createOrchestrator({
       ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
     }
 
+    // #130: with an unconfirmed stop on any of the topic's sessions a message queues until confirmStopped.
     const mustQueue = activeTopicRuns.has(topic.id) || topic.running || topic.queuePaused || stoppingTopics.has(topic.id)
+      || topicStopPending(topic)
     if (mustQueue && !mergedMeta.automatedWake && text.length > MAX_TOPIC_MESSAGE_CHARS) {
       throw Object.assign(new Error(`排队消息超过 ${MAX_TOPIC_MESSAGE_CHARS} 字符，请分段发送或添加文档附件`), { status: 400 })
     }
@@ -1968,6 +2050,7 @@ export function createOrchestrator({
     if (stoppingTopics.has(topicId) || topic.running || topic.archived) {
       throw Object.assign(new Error('请先等待话题空闲或恢复归档话题'), { status: 409 })
     }
+    assertTopicStopConfirmed(topic)
     const updated = db.updateTopic(topic.id, { queuePaused: false })
     emit('core.topic.queue.resumed', { topicId: topic.id, topic: updated })
     const launched = await drainTopicQueue(topic.id)
@@ -2744,7 +2827,7 @@ export function createOrchestrator({
       const harnesses = [...new Set(normalizeModelConfigs(agent?.modelConfigs, agent || {}).map(c => c.harness))]
       return { recovered: false, detail: `没有与 ${harnesses.join('/')} 对应的额度监控源` }
     }
-    const probes = await probeAllQuotaProviders(matchedProviders)
+    const probes = await probeAllQuotaProviders(matchedProviders, quotaProbeOptions())
     const isVerifiedHealthy = p => {
       if (!p || p.status !== 'ok') return false
       if (p.exhausted === true || p.pace?.status === 'exhausted') return false
@@ -3510,6 +3593,7 @@ export function createOrchestrator({
           actor: caller,
         })
         unlockDependentTodos(finished)
+        hygieneService.scheduleCard(todo, 'merged')
         emit('core.todo.merged', { todo: finished, merge: mergeRes, mergedSkills })
         const watchTopicId = db.getTodoWatch(finished.id)?.topicId || finished.topicId
         const activeTopic = watchTopicId ? activeTopicRuns.get(watchTopicId) : null
@@ -3562,6 +3646,7 @@ export function createOrchestrator({
       actor: caller,
     })
     unlockDependentTodos(finished)
+    hygieneService.scheduleCard(todo, 'completed')
     emit('core.todo.completed', { todo: finished })
     return { ok: true, todo: finished }
   }
@@ -3593,6 +3678,103 @@ export function createOrchestrator({
     if (activeBuilds.get(todo.id)?.recoveringStop || activeReviews.get(todo.id)?.recoveringStop || pendingCardStop(todo)) {
       throw Object.assign(new Error('上一回合尚未确认停止，请稍后再试'), { status: 409 })
     }
+  }
+
+  // Card view of stops no engine evidence can confirm any more: why, which engine session to check, and whether the
+  // user can release it with confirm_stopped. null while nothing is held (a stop still in its grace is not shown).
+  function unconfirmedStopView(todo) {
+    if (!runtime?.stopStatus) return null
+    const sessions = []
+    for (const [role, sessionId] of [['build', todo.sessionId], ['review', todo.reviewSessionId]]) {
+      if (!sessionId || sessions.some(s => s.sessionId === sessionId)) continue
+      const status = runtime.stopStatus(sessionId)
+      if (status.pending && status.held.length) sessions.push({ role, sessionId, acknowledgeable: status.acknowledgeable, held: status.held })
+    }
+    if (!sessions.length) return null
+    return {
+      acknowledgeable: sessions.every(s => s.acknowledgeable),
+      reason: sessions.map(s => unconfirmedStopText(s)).join('；'),
+      hint: UNCONFIRMED_STOP_HINT,
+      sessions,
+    }
+  }
+
+  // The user's explicit confirmation (todo-action confirm_stopped) that the engine turns behind this card's
+  // unconfirmed stops have ended. It is the only release for a stop that no engine evidence can confirm (a reconnect
+  // or resume of the same session never does). Nothing is sent to the engine. Deferred terminal events and the boot
+  // recovery observe the released stops and settle exactly as a confirmed stop would.
+  async function confirmStopped({ todoId }) {
+    const todo = db.getTodo(todoId)
+    if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    const view = unconfirmedStopView(todo)
+    if (!view) throw Object.assign(new Error('没有需要人工确认的停止'), { status: 409 })
+    const refused = view.sessions.find(s => !s.acknowledgeable)
+    if (refused) {
+      const why = runtime.isRunning?.(refused.sessionId) ? '会话仍在本地运行，请先停止再确认' : '取消仍在等待原回合应答，请稍后再确认'
+      throw Object.assign(new Error(why), { status: 409 })
+    }
+    const released = []
+    for (const { sessionId } of view.sessions) {
+      const res = runtime.acknowledgeStop(sessionId)
+      if (!res?.ok) throw Object.assign(new Error(res?.error || '确认停止失败'), { status: 409 })
+      released.push(sessionId)
+    }
+    db.appendTodoTimeline(todoId, `用户确认原回合已在引擎侧结束（人工确认，不是引擎回报），已解除停止占位：${view.reason}`)
+    // Boot recovery may still hold the card's slot for a stop the previous kernel left; release it here too.
+    for (const owners of [activeBuilds, activeReviews]) {
+      const owner = owners.get(todoId)
+      if (owner?.recoveringStop && released.includes(owner.sessionId)) releaseInterruptedStop(owners, todoId, getAutonomy(), clock())
+    }
+    await drainTodoQueue()
+    return { ok: true, released, todo: db.getTodo(todoId) }
+  }
+
+  // #130: the topic side of unconfirmedStopView / confirmStopped, over the chief and executor sessions of a topic.
+  function topicStopView(topic) {
+    if (!runtime?.stopStatus || !topic) return null
+    const sessions = []
+    for (const sessionId of topicSessionIds(topic)) {
+      const status = runtime.stopStatus(sessionId)
+      if (!status.pending || !status.held.length) continue
+      const agentId = Object.keys(topic.executorSessions || {}).find(id => topic.executorSessions[id] === sessionId) || ''
+      sessions.push({ role: agentId ? 'executor' : 'chief', agentId, sessionId, acknowledgeable: status.acknowledgeable, held: status.held })
+    }
+    if (!sessions.length) return null
+    return {
+      acknowledgeable: sessions.every(s => s.acknowledgeable),
+      reason: sessions.map(s => unconfirmedStopText(s)).join('；'),
+      hint: UNCONFIRMED_TOPIC_STOP_HINT,
+      sessions,
+    }
+  }
+
+  // The user's explicit confirmation that the engine turns behind a topic's unconfirmed stops have ended. Nothing is
+  // sent to the engine. A held terminal event settles once (failover included), then queued messages go out.
+  async function confirmTopicStopped({ topicId }) {
+    const topic = db.getTopic(String(topicId || ''))
+    if (!topic) throw Object.assign(new Error(`Topic not found: ${topicId}`), { status: 404 })
+    const view = topicStopView(topic)
+    if (!view) throw Object.assign(new Error('没有需要人工确认的停止'), { status: 409 })
+    const refused = view.sessions.find(s => !s.acknowledgeable)
+    if (refused) {
+      const why = runtime.isRunning?.(refused.sessionId) ? '会话仍在本地运行，请先停止再确认' : '取消仍在等待原回合应答，请稍后再确认'
+      throw Object.assign(new Error(why), { status: 409 })
+    }
+    const released = []
+    for (const { sessionId } of view.sessions) {
+      const res = runtime.acknowledgeStop(sessionId)
+      if (!res?.ok) throw Object.assign(new Error(res?.error || '确认停止失败'), { status: 409 })
+      released.push(sessionId)
+    }
+    const message = db.appendTopicMessage(topic.id, {
+      role: 'system',
+      content: `用户确认原回合已在引擎侧结束（人工确认，不是引擎回报），已解除停止占位：${view.reason}`,
+      meta: { kind: 'stop_confirmed' },
+    })
+    emit('core.topic.message', { topicId: topic.id, message })
+    emit('core.topic.updated', { topicId: topic.id })
+    await drainTopicQueue(topic.id)
+    return { ok: true, released, topic: db.getTopic(topic.id) }
   }
 
   async function askUser({ todoId = '', topicId = '', title = '需要决策', why = '', recommendation = '', options = [] }) {
@@ -4123,6 +4305,7 @@ export function createOrchestrator({
       ...clear,
       timeline: [...(todo.timeline || []), { at: Date.now(), event: (reason || (report?.removed.length ? '已取消构建并清理工作树' : '已取消构建')) + discardNote }],
     })
+    hygieneService.scheduleCard(todo, discard ? 'discarded' : 'cancelled')
     return { ok: true, todo: updated, ...(report ? { discard: report } : {}) }
   }
 
@@ -4241,6 +4424,7 @@ export function createOrchestrator({
     activeReviews.delete(todo.id)
     const result = db.deleteTodoCascade(todo.id)
     if (result.deleted) {
+      hygieneService.scheduleCard(cur, 'deleted')
       removeWorkspaceBaseline({ dataDir, todoId: todo.id })
       for (const sid of sidsToRetire) {
         retireCardSession(sid)
@@ -4270,6 +4454,22 @@ export function createOrchestrator({
     }
 
     const todos = db.listTodos({ projectId: pid, includeArchived: true })
+    // #130: an unconfirmed stop on any session of the project (a topic's chief or executor session, a card's build or
+    // review session) keeps the whole project, checked before anything is stopped or deleted: removing the rows first
+    // and swallowing a refused runtime.remove() would drop the record and the only way back to it. Checked again once
+    // the runs below are stopped, before any worktree or row is removed.
+    const assertNothingHeld = () => {
+      for (const topic of db.listTopics({ projectId: pid, includeArchived: true })) {
+        const why = topicRemovalBlock(topic)
+        if (why) throw Object.assign(new Error(`话题「${topic.title}」${why}，已保留项目、会话和工作树`), { status: 409 })
+      }
+      const heldCard = db.listTodos({ projectId: pid, includeArchived: true })
+        .find(t => [t.sessionId, t.reviewSessionId].some(sid => sid && runtime?.pendingCancellation?.(sid)))
+      if (heldCard) {
+        throw Object.assign(new Error(`任务卡 #${heldCard.number} 的上一回合尚未确认停止，已保留项目、会话和工作树，请先在任务卡上「确认已停止」`), { status: 409 })
+      }
+    }
+    assertNothingHeld()
     // Queued cards first so no cancel can pull another card of this project out of the queue.
     const active = todos
       .filter(needsStopBeforeDelete)
@@ -4298,6 +4498,7 @@ export function createOrchestrator({
     }
 
     if (stoppedTopics.some(s => !s.ok)) throw new Error('话题未确认停止，已保留项目、会话和工作树')
+    assertNothingHeld()
     // Only worktrees under this kernel's own worktreesRoot are removed; a card whose worktreePath points elsewhere
     // (e.g. migrated from the legacy plugin) is skipped untouched, its branch included.
     const worktrees = { removed: [], skipped: [], keptBranches: [], failed: [] }
@@ -4339,7 +4540,8 @@ export function createOrchestrator({
     )
     const result = db.deleteProjectCascade(pid)
     if (result.deleted) {
-      for (const todoId of allTodosById.keys()) {
+      for (const [todoId, t] of allTodosById) {
+        hygieneService.scheduleCard(t, 'project-deleted')
         removeWorkspaceBaseline({ dataDir, todoId })
       }
       for (const sid of cardSidsToRetire) {
@@ -4360,6 +4562,9 @@ export function createOrchestrator({
     if (cur && (cur.running || activeTopicRuns.has(cur.id))) {
       throw Object.assign(new Error('话题正在运行，停止或结束后再删除'), { status: 409 })
     }
+    // #130: checked before the rows go; a refused runtime.remove() afterwards would lose the topic and the record.
+    const blocked = cur ? topicRemovalBlock(cur) : ''
+    if (blocked) throw Object.assign(new Error(`话题${blocked}，已保留话题和会话`), { status: 409 })
     const res = db.deleteTopic(tid)
     if (res.deleted && cur) {
       for (const sid of [cur.sessionId, ...Object.values(cur.executorSessions)].filter(Boolean)) {
@@ -4410,6 +4615,7 @@ export function createOrchestrator({
       actor: caller,
     })
     unlockDependentTodos(updated)
+    hygieneService.scheduleCard(todo, 'completed')
     emit('core.todo.completed', { todo: updated })
     return { ok: true, todo: updated }
   }
@@ -4430,6 +4636,7 @@ export function createOrchestrator({
       actor: caller,
       idempotencyKey: `${updated.id}:closed:${updated.updatedAt}`,
     })
+    hygieneService.scheduleCard(todo, 'closed')
     return { ok: true, todo: updated }
   }
 
@@ -4484,7 +4691,10 @@ export function createOrchestrator({
     clock,
     probe: typeof quotaExhaustionProbe === 'function'
       ? quotaExhaustionProbe
-      : ({ agent }) => quotaExhaustionFromProviders({ agent, providers: db.listQuotaProviders(), defaults: DEFAULT_QUOTA_PROVIDERS, probeAll: probeAllQuotaProviders }),
+      : ({ agent }) => quotaExhaustionFromProviders({
+        agent, providers: db.listQuotaProviders(), defaults: DEFAULT_QUOTA_PROVIDERS,
+        probeAll: list => probeAllQuotaProviders(list, quotaProbeOptions()),
+      }),
   })
 
   // #91: resolveFailureDiagnosis + the bounded probe. Returns { failure, probe } (probe = trace or null). A trace
@@ -4624,6 +4834,7 @@ export function createOrchestrator({
       workJournal: db.listWorkJournal({ todoId: todo.id, limit: 8 }),
       journalPending: db.listPendingWorkJournal(todo.id).length > 0,
       projectMode: project?.mode || 'repo',
+      stopUnconfirmed: unconfirmedStopView(todo),
     }
     return { todoId: todo.id, todo: fitTodoDetail(enriched) }
   }
@@ -4879,19 +5090,41 @@ export function createOrchestrator({
     if (!isCompleted && !isFailed && !isStopped) return
     // A local stop completes the caller, not necessarily the engine. Retain the same owner,
     // slot and run id until the adapter confirms the stop, even after a bounded wait fails.
-    const pending = isStopped && sessionId && runtime?.pendingCancellation?.(sessionId)
+    // #130: the same holds for a local failure that left an unconfirmed stop behind (the viewing process died under a
+    // running gateway turn, a turn given up locally): the owner of a card's build/review run or of a topic's chief or
+    // executor turn, its worktree, slot and queue stay until the original turn's reply or the user's acknowledgement,
+    // then this very event settles once. Until then nothing fails over, wakes, drains a queue or opens a fresh session.
+    // A failure the original turn answered itself (max_tokens, refusal, a JSON-RPC error; for Hermes only its terminal
+    // admitted_turn_failed) has no held stop and settles as before. A Hermes answer that does not prove the turn ended
+    // (no valid stopReason, a lost link, an unknown outcome) leaves a held stop (reply-unverified) and is held here.
+    const heldFailure = isFailed && sessionId && Boolean(runtime?.stopStatus?.(sessionId)?.held?.length)
+    const pending = (isStopped || heldFailure) && sessionId && runtime?.pendingCancellation?.(sessionId)
     if (pending) {
       for (const owners of [activeTopicRuns, activeBuilds, activeReviews]) {
         for (const [id, active] of owners) {
           if (active.sessionId !== sessionId || (active.runId && runId && active.runId !== runId)) continue
           const { dispatchId } = active
+          if (heldFailure && !active.heldFailureNoted) {
+            active.heldFailureNoted = true
+            const status = runtime.stopStatus(sessionId)
+            if (owners === activeTopicRuns) {
+              const message = db.appendTopicMessage(id, {
+                role: 'system',
+                content: `会话异常结束，但原回合未确认结束，保留本轮与待发消息，暂停切换备用模型、自动唤醒和队列发送：${unconfirmedStopText(status)}。${UNCONFIRMED_TOPIC_STOP_HINT}`,
+                meta: { ...active.executor, kind: 'stop_unconfirmed' },
+              })
+              emit('core.topic.message', { topicId: id, message })
+            } else {
+              db.appendTodoTimeline(id, `${owners === activeReviews ? '独立审查' : '构建'}会话异常结束，但原回合未确认结束，保留任务、工作树与并发名额，暂停结算、续跑与重派：${unconfirmedStopText(status)}。${UNCONFIRMED_STOP_HINT}`)
+            }
+          }
           pending.then(() => {
             if (owners.get(id)?.dispatchId === dispatchId) return handleRuntimeEvent(event)
           }).catch(err => log?.warn?.('[core] deferred stop failed', err))
           return
         }
       }
-      return
+      if (isStopped) return
     }
     if (sessionId) unsettledSessions.delete(sessionId)
 
@@ -5923,7 +6156,7 @@ export function createOrchestrator({
         return { ok: false, error: String(res.error || res.message || '宿主返回 ok:false').slice(0, 160) }
       }
       const settled = await runtime.waitForStop?.(sessionId)
-      if (settled === false) return { ok: false, pending: true, error: '引擎停止超时，仍保留当前运行，请稍后再试' }
+      if (settled === false) return { ok: false, pending: true, error: unconfirmedStopError(sessionId) }
       if (settled == null && runtime.isRunning?.(sessionId)) {
         const ended = await waitSessionsEnded([sessionId], 400)
         if (!ended) unsettledSessions.add(sessionId)
@@ -5934,6 +6167,15 @@ export function createOrchestrator({
     } finally {
       if (timer) clearTimeout(timer)
     }
+  }
+
+  // A stop waiting can no longer confirm (process exited, previous kernel, both graces passed) says why and what the
+  // user can do; one still inside its grace keeps the plain timeout text.
+  function unconfirmedStopError(sessionId) {
+    const status = runtime?.stopStatus?.(sessionId)
+    if (!status?.held?.length) return '引擎停止超时，仍保留当前运行，请稍后再试'
+    const timedOut = status.held.every(h => h.reason === 'cancel-unanswered')
+    return `${timedOut ? '引擎停止超时，仍保留当前运行' : '引擎未确认停止，已保留任务和工作树'}：${unconfirmedStopText(status)}。${UNCONFIRMED_STOP_HINT}`
   }
 
   function currentWatchdogConfig() {
@@ -6421,6 +6663,9 @@ export function createOrchestrator({
   function interruptOrphanedRun(todo, { code, reason }) {
     const cur = db.getTodo(todo.id)
     if (!cur || !INTERRUPTIBLE_PHASES.includes(cur.phase)) return null
+    // #130: a run with an unconfirmed stop is not orphaned: it keeps its card, worktree and slot until confirmation
+    // (boot restores its owner first; the watchdog's orphan scan and any later caller land here).
+    if ([cur.sessionId, cur.reviewSessionId].some(sid => sid && runtime?.pendingCancellation?.(sid))) return null
     const fromPhase = cur.phase
     const failEvent = fromPhase === 'merging' ? 'MERGE_FAILED' : 'BUILD_FAILED'
     const toPhase = canTransition(fromPhase, failEvent) ? transitionPhase(fromPhase, failEvent) : 'failed'
@@ -6554,11 +6799,18 @@ export function createOrchestrator({
         settleTopicModelSelection(topic.id, { running: false, activeRunId: '' }) // #68 promote a pending model choice
         const pendingQueue = db.listTopicQueue(topic.id).length
         if (wasRunning) {
-          const queueNote = pendingQueue > 0 ? `队列中仍有 ${pendingQueue} 条待处理消息，下一轮结束后按序继续。` : ''
+          // #130: a turn this kernel cannot confirm stopped (its in-flight record became an unconfirmed stop) keeps the
+          // topic holding: new messages only queue until the user confirms. Say so instead of "ready to send".
+          const stopUnconfirmed = topicStopPending(topic)
+          const queueNote = pendingQueue > 0
+            ? `队列中仍有 ${pendingQueue} 条待处理消息，${stopUnconfirmed ? '确认后按序发送' : '下一轮结束后按序继续'}。`
+            : ''
           db.appendTopicMessage(topic.id, {
             role: 'system',
-            content: `上次运行已随内核中断（未正常收尾），话题已恢复为可发送状态。${queueNote}`,
-            meta: { kind: 'run_interrupted', reason: 'kernel_restart', previousRunId: topic.activeRunId || '', pendingQueue },
+            content: stopUnconfirmed
+              ? `上次运行已随内核中断（未正常收尾），原回合的停止仍待确认：新消息只进队列，请先在话题中「确认已停止」。${queueNote}`
+              : `上次运行已随内核中断（未正常收尾），话题已恢复为可发送状态。${queueNote}`,
+            meta: { kind: 'run_interrupted', reason: 'kernel_restart', previousRunId: topic.activeRunId || '', pendingQueue, stopUnconfirmed },
           })
         }
         reset.push({ topicId: topic.id, wasRunning, previousRunId: topic.activeRunId || '', pendingQueue })
@@ -6606,7 +6858,10 @@ export function createOrchestrator({
                 }).catch(err => log?.warn?.('[core] stop recovery failed', err))
               }
             }
-            if (report) db.appendTodoTimeline(todoId, '内核重启后网关尚未确认停止，保留任务和工作树，暂停自动续跑')
+            if (report) {
+              const status = runtime.stopStatus?.(owner.sessionId)
+              db.appendTodoTimeline(todoId, `内核重启后无法确认原回合已结束，保留任务和工作树，暂停自动续跑${status?.held?.length ? `：${unconfirmedStopText(status)}` : ''}。${UNCONFIRMED_STOP_HINT}`)
+            }
             return
           }
           releaseInterruptedStop(owners, todoId, a, now, report)
@@ -6803,8 +7058,11 @@ export function createOrchestrator({
     return topicId ? db.getTopic(topicId) : null
   }
 
+  // #130: a topic whose previous turn is unconfirmed is not idle either. Its messages only queue until the user
+  // confirms, so an automatic wake there would only use up its attempts.
   function chiefIdle(topic) {
-    return Boolean(topic && !activeTopicRuns.has(topic.id) && !stoppingTopics.has(topic.id) && !topic.running && !topic.queuePaused)
+    return Boolean(topic && !activeTopicRuns.has(topic.id) && !stoppingTopics.has(topic.id) && !topic.running && !topic.queuePaused
+      && !topicStopPending(topic))
   }
 
   function hasOpenWake(todoId) {
@@ -7352,6 +7610,50 @@ export function createOrchestrator({
   const LOG_ROTATE_BYTES = Math.max(1, Math.floor(Number(logRotateBytes)) || DEFAULT_LOG_ROTATE_BYTES)
   let maintenanceInFlight = false
 
+  // #150 hygiene: logs (rotation + hard cap), backups, orphan worktrees, owned temp dirs; per-card temp cleanup on
+  // terminal transitions. Cards listed by activeTodoIds are never cleaned; `preparing` pauses the orphan worktree pass.
+  const hygieneService = createHygieneService({
+    db, dataDir, workspaceDir, logDir, logRotateBytes: LOG_ROTATE_BYTES, log, clock,
+    tempRoots: hygiene?.tempRoots || [],
+    reportRoots: hygiene?.reportRoots || [],
+    backupDirs: hygiene?.backupDirs || [],
+    // Live runs + the active phases. Not the finalization / cancel locks: the card being finalized or cancelled is
+    // exactly the one scheduling its cleanup (it runs after the caller returns), and its new phase is not active.
+    // activeWorktrees: their worktree paths, so no sweep (startup / daily / manual) removes temp dirs registered there.
+    getActivity: () => {
+      const ids = new Set([
+        ...activeBuilds.keys(), ...activeReviews.keys(), ...activeGates.keys(), ...preparingRuns.keys(),
+        ...reservingBuilds, ...reservingReviews.keys(),
+      ])
+      const worktrees = []
+      for (const id of ids) {
+        const wt = db.getTodo(id)?.worktreePath
+        if (wt) worktrees.push(wt)
+      }
+      for (const r of db.listTodoRunStates({ phases: ['queued', 'building', 'reviewing', 'merging'] })) {
+        ids.add(r.id)
+        if (r.worktreePath) worktrees.push(r.worktreePath)
+      }
+      return { preparing: preparingRuns.size > 0 || reservingBuilds.size > 0, activeTodoIds: ids, activeWorktrees: worktrees }
+    },
+  })
+  const HYGIENE_STARTUP_MIN_GAP_MS = 60 * 60 * 1000
+  let hygieneStartupTimer = null
+  function scheduleStartupHygiene() {
+    const delay = Number(hygiene?.startupDelayMs)
+    if (!Number.isFinite(delay) || delay < 0 || shuttingDown) return
+    hygieneStartupTimer = setTimeout(() => {
+      hygieneStartupTimer = null
+      if (shuttingDown) return
+      // A restart loop must not turn into a sweep loop.
+      const lastAt = Number(db.getKv('hygiene.last', null)?.at || 0)
+      if (lastAt && clock() - lastAt < HYGIENE_STARTUP_MIN_GAP_MS) return
+      void hygieneService.sweep({ reason: 'startup' })
+        .catch(err => log?.warn?.('[core] startup hygiene failed', { error: String(err?.message || err) }))
+    }, delay)
+    hygieneStartupTimer.unref?.()
+  }
+
   function runTopicAutoArchive({ now = clock(), dryRun = false, force = false } = {}) {
     const s = db.getSettings()
     const days = s.topicAutoArchiveDays
@@ -7405,18 +7707,25 @@ export function createOrchestrator({
         retention = { error: String(err?.message || err) }
       }
       // Kernel JSONL logs only ever grow (≈7 MB/day of ACP frames in production): rotate by size, one generation kept.
-      let logs
+      // #150: the rotation is the first step of the hygiene sweep (+ hard cap, backups, orphan worktrees, temp dirs).
+      let swept
       try {
-        logs = rotateLogFiles({ dir: logDir, maxBytes: LOG_ROTATE_BYTES, retentionDays: db.getSettings().retentionDays, now })
+        swept = compactHygieneReport(await hygieneService.sweep({ reason: 'daily', now }))
       } catch (err) {
-        logs = { error: String(err?.message || err) }
+        swept = { error: String(err?.message || err) }
       }
+      // #150: another sweep (manual / startup) was still running, so the daily one did not happen. Recording the day as
+      // done would throttle it for 24 h: leave the record alone, the next poll runs maintenance again.
+      if (swept?.reason === 'in-flight') return { ran: false, reason: 'hygiene-in-flight', at: now }
       const report = {
         at: now,
         ms: Date.now() - started,
         topicArchive: { ...topicArchive, archived: (topicArchive.archived || []).length },
         retention,
-        logs,
+        logs: swept?.logs || { skipped: swept?.reason || swept?.error || 'not-run' },
+        hygiene: swept?.ran
+          ? { reason: swept.reason, dryRun: swept.dryRun, totals: swept.totals, ms: swept.ms }
+          : { error: swept?.error || swept?.reason || 'not-run' },
       }
       db.setKv(MAINTENANCE_KV, report)
       return { ran: true, ...report }
@@ -7744,6 +8053,11 @@ export function createOrchestrator({
       const active = activeTopicRuns.get(id)
       return active?.executor ? { executorRun: { ...active.executor, sessionId: active.sessionId, runId: active.runId } } : {}
     }
+    // #130: present only while one of the topic's sessions holds an unconfirmed stop.
+    const stopState = t => {
+      const stopUnconfirmed = topicStopView(t)
+      return stopUnconfirmed ? { stopUnconfirmed } : {}
+    }
     const withWindow = (t, limit) => {
       const { messages, total } = db.listTopicMessages(t.id, { limit })
       return {
@@ -7752,7 +8066,7 @@ export function createOrchestrator({
         messages,
         messagesOmitted: Math.max(0, total - messages.length),
         messagesWindow: 'full',
-        ...queueView(t.id), ...executorState(t.id),
+        ...queueView(t.id), ...executorState(t.id), ...stopState(t),
       }
     }
     const full = view.full === true
@@ -7809,7 +8123,7 @@ export function createOrchestrator({
           messages: last ? [last] : [],
           messagesOmitted: Math.max(0, total - (last ? 1 : 0)),
           messagesWindow: 'tail',
-          ...queueView(t.id), ...executorState(t.id),
+          ...queueView(t.id), ...executorState(t.id), ...stopState(t),
         }
       }
       const slim = t => ({
@@ -7857,6 +8171,8 @@ export function createOrchestrator({
       harnesses: listAvailableHarnesses(),
       activeBuilds: [...activeBuilds.keys()],
       activeReviews: [...activeReviews.keys()],
+      // #130: maintenance sessions (memory tidy-up, harness probes) whose engine turn is unconfirmed; [] when none.
+      maintenanceStopUnconfirmed: maintenanceStopView(),
       // #75: live quota pauses (one per paused agent): reason, agent, pausedAt, untilMs (ETA), queuedCount.
       quotaPauses: quotaGateSnapshot(),
       updatedAt: Date.now(),
@@ -7940,7 +8256,7 @@ export function createOrchestrator({
       for (const m of manifests) {
         const engine = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
         const adp = adapterForEngine(engine)
-        if (Array.isArray(adp?.models) && adp.models.length) {
+        if (!adp?.onHermesCatalog && Array.isArray(adp?.models) && adp.models.length) {
           discovery.recordExternalModels(m.id, engine, adp.models)
           if (!harnessFilter || m.id === harnessFilter || engine === harnessFilter || engine === filterBase) {
             for (const raw of adp.models) {
@@ -7991,13 +8307,36 @@ export function createOrchestrator({
     const adapter = adapterForEngine(engine)
     const pre = harnessStatus({ manifest, adapter, noEngine: !adapters })
     if (!adapter || (pre.state === 'not-installed' && !pre.canProbePackage)) return { id: manifest.id, status: pre, harnesses: listAvailableHarnesses() }
+    // #130: on a Hermes gateway the probe turn is a maintenance turn like a tidy-up (adapter-only session, its record
+    // kept in the core): while the previous probe's turn is unconfirmed, no new probe session or prompt.
+    const maintenanceKind = `probe:${manifest.id}`
+    const gatewayProbe = Boolean(adapter.gateway)
+    if (gatewayProbe) {
+      // #130 round 9: a probe of this kind on its way to its prompt (session opening, record written, prompt not yet
+      // in flight) shows nowhere else; a second probe would take its record and send a second prompt.
+      const starting = probesStarting.get(maintenanceKind)
+      if (starting) throw Object.assign(new Error(`另一次连接检测正在进行（会话 ${starting}），请等它结束后再检测`), { status: 409 })
+      const held = heldMaintenanceTurn(maintenanceKind)
+      if (held) {
+        throw Object.assign(new Error(`上一次连接检测的引擎回合仍在运行或尚未确认停止（会话 ${held.sessionId}）：运行中请等它结束；已停止待确认时，请先在设置页「确认已停止」再检测`), { status: 409 })
+      }
+    }
     const sid = `probe-${manifest.id}-${Date.now()}`
+    if (gatewayProbe) probesStarting.set(maintenanceKind, sid)
     let timer = null
     try {
       const det = await adapter.detect?.()
       if (det?.installed !== false && adapter.checkKernelMcp?.() !== false && typeof adapter.createSession === 'function') {
-        await adapter.createSession({ sessionId: sid, cwd: probeDirectory(workspaceDir), mcpServers: [] })
+        const opened = await adapter.createSession({ sessionId: sid, cwd: probeDirectory(workspaceDir), mcpServers: [] })
         if (typeof adapter.prompt === 'function') {
+          // On record before the prompt goes out, with the engine session it goes to (a new session answers with its
+          // ACP id); a failed write throws here, before anything is sent.
+          if (gatewayProbe) {
+            const acpSessionId = opened?.sessionId && String(opened.sessionId) !== sid ? String(opened.sessionId) : ''
+            watchMaintenanceSends(adapter)
+            maintenanceSends.set(sid, acpSessionId)
+            beginMaintenanceTurn(maintenanceKind, { sessionId: sid, engine, via: 'adapter', acpSessionId })
+          }
           const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`probe prompt exceeded ${RUN_TIMEOUT_MS} ms`)), RUN_TIMEOUT_MS) })
           try {
             await Promise.race([adapter.prompt(sid, 'Connectivity check from infinite-code. Reply with the single word OK. Do not call tools, do not touch files.'), late])
@@ -8016,9 +8355,17 @@ export function createOrchestrator({
       log?.warn?.('[core] probe-harness failed', { harness: manifest.id, error: String(err?.message || err).slice(0, 300) })
     } finally {
       clearTimeout(timer)
+      maintenanceSends.delete(sid)
+      if (probesStarting.get(maintenanceKind) === sid) probesStarting.delete(maintenanceKind)
       try { await adapter.discardSession?.(sid, { probe: true }) } catch {}
+      // The adapter keeps a discarded session's stops; while one is unconfirmed the record stays (with what the adapter
+      // can tell about it, for the next kernel).
+      if (gatewayProbe) {
+        const held = adapter.heldStops?.(sid) || []
+        settleMaintenanceTurn(maintenanceKind, sid, { heldAt: clock(), ...(held[0]?.acpSessionId ? { acpSessionId: held[0].acpSessionId } : {}) })
+      }
     }
-    if (Array.isArray(adapter.models) && adapter.models.length) {
+    if (!adapter.onHermesCatalog && Array.isArray(adapter.models) && adapter.models.length) {
       discovery.recordExternalModels(manifest.id, engine, adapter.models)
     }
     const finalStatus = harnessStatus({
@@ -8042,10 +8389,11 @@ export function createOrchestrator({
         return getStateSnapshot(payload)
       case 'get-diagnostics':
         return getDiagnostics()
-      case 'get-model-catalog':
-        return getModelCatalog(payload)
+      case 'get-model-catalog': return getModelCatalog(payload)
       case 'refresh-harnesses': {
         const target = String(payload.id || payload.harness || '').trim()
+        if (!target || target === 'hermes' || target === 'hermes-acp') clearHarnessVersionCache()
+        refreshCliVersions(target ? (registry?.get?.(target) || registry?.byEngine?.(target))?.id || target : '')
         const catalog = await getModelCatalog({ harness: target, refresh: payload.force !== false }, true)
         return { ...catalog, harnesses: listAvailableHarnesses(), state: getStateSnapshot() }
       }
@@ -8058,9 +8406,17 @@ export function createOrchestrator({
           retentionDays: db.getSettings().retentionDays,
           wakeLogCount: db.listWakeLog(500).length,
           attachmentCount: db.countAttachments(),
+          hygiene: hygieneService.status().last,
         }
       case 'run-retention-cleanup':
         return db.runRetentionCleanup(payload)
+      // #150: status (last sweep, recent card cleanups, config, roots); a manual sweep is a dry run unless dryRun:false.
+      case 'get-hygiene-status':
+        return hygieneService.status()
+      case 'run-hygiene-sweep':
+        return compactHygieneReport(await hygieneService.sweep({ dryRun: payload.dryRun !== false, reason: 'manual' }))
+      case 'save-hygiene-config':
+        return { config: hygieneService.saveConfig(payload.config && typeof payload.config === 'object' ? payload.config : payload) }
 
       // Projects & read-only repo inspection
       case 'add-project':
@@ -8234,6 +8590,10 @@ export function createOrchestrator({
       }
       case 'stop-topic-run':
         return stopTopicRun(payload.topicId)
+      case 'confirm-topic-stopped':
+        return { ...(await confirmTopicStopped({ topicId: payload.topicId || payload.id })), state: getStateSnapshot() }
+      case 'confirm-maintenance-stopped':
+        return { ...confirmMaintenanceStopped(payload), state: getStateSnapshot() }
       case 'resume-topic-queue':
         return resumeTopicQueue(payload.topicId)
       case 'clear-topic-queue':
@@ -8346,6 +8706,9 @@ export function createOrchestrator({
           case 'cancel_build':
             await cancelBuild({ todoId, discard: Boolean(payload.discard) })
             break
+          case 'confirm_stopped':
+            await confirmStopped({ todoId })
+            break
           case 'complete':
             await completeTodo({ todoId, caller: 'user', force: Boolean(payload.force) })
             break
@@ -8452,28 +8815,28 @@ export function createOrchestrator({
           ensureStoredQuotaProviders()
         }
         const storedRow = targetId ? db.getQuotaProvider(targetId) : null
-        const provider = storedRow || payload
-        const rawProbe = await probeSingleQuotaProvider(provider)
-        const probe = mergeQuotaProbeResult(storedRow?.status, rawProbe)
-        let updated = storedRow
-        if (storedRow) {
-          updated = db.saveQuotaProvider({ id: storedRow.id, status: probe, lastCheckedAt: probe.checkedAt })
+        const rawProbe = await probeSingleQuotaProvider(storedRow || payload, quotaProbeOptions())
+        if (!storedRow) return { probe: rawProbe }
+        const current = db.saveQuotaProbeResultIfCurrent(storedRow, rawProbe, mergeQuotaProbeResult)
+        if (!current) return { probe: null }
+        return {
+          probe: current.status,
+          provider: sanitizeQuotaProviderForUi(current),
         }
-        return { probe, ...(updated ? { provider: sanitizeQuotaProviderForUi(updated) } : {}) }
       }
       case 'refresh-all-quotas': {
         const stored = ensureStoredQuotaProviders()
-        const rawProbes = await probeAllQuotaProviders(stored)
+        const rawProbes = await probeAllQuotaProviders(stored, quotaProbeOptions())
         const byId = new Map(stored.map(r => [r.id, r]))
         const probes = []
         const providers = []
         for (const raw of rawProbes) {
-          const prevRow = byId.get(raw.id)
-          const merged = mergeQuotaProbeResult(prevRow?.status, raw)
-          probes.push(merged)
-          if (prevRow) {
-            providers.push(sanitizeQuotaProviderForUi(db.saveQuotaProvider({ id: prevRow.id, status: merged, lastCheckedAt: merged.checkedAt })))
-          }
+          const snapshot = byId.get(raw.id)
+          if (!snapshot) continue
+          const current = db.saveQuotaProbeResultIfCurrent(snapshot, raw, mergeQuotaProbeResult)
+          if (!current) continue
+          probes.push(current.status)
+          providers.push(sanitizeQuotaProviderForUi(current))
         }
         return { probes, providers }
       }
@@ -8539,6 +8902,184 @@ export function createOrchestrator({
     }
   }
 
+  // ── #130: maintenance turns (memory tidy-up, harness probes) ─────────────────────────────────────────────────
+  // Each opens a temporary engine session outside any card or topic. On a Hermes gateway its turn can outlive a
+  // timeout, its process or this kernel, and nothing on the wire then proves it ended. So it is on record (kv_state,
+  // one entry per kind) before its prompt goes out, and while that record is held the next turn of the same kind opens
+  // no session and sends no prompt. Only the turn's own terminal evidence or the user's confirmation
+  // (confirm-maintenance-stopped) clears it. Writing the record fails closed: no record, no prompt.
+  const MAINTENANCE_TURNS_KV = 'maintenance_turns'
+  const maintenanceBootId = randomBytes(6).toString('hex')
+  const MAINTENANCE_STOP_HINT = '请先在引擎侧确认该会话已没有运行或排队的回合，再点「确认已停止」；确认前不会再开新的维护会话或发送请求。'
+
+  function maintenanceTurns() {
+    const map = db.getKv(MAINTENANCE_TURNS_KV, {})
+    return map && typeof map === 'object' ? { ...map } : {}
+  }
+
+  function writeMaintenanceTurns(map) {
+    if (Object.keys(map).length) db.setKv(MAINTENANCE_TURNS_KV, map)
+    else db.deleteKv(MAINTENANCE_TURNS_KV)
+  }
+
+  function maintenanceRecord(kind) {
+    const rec = maintenanceTurns()[kind]
+    return rec?.sessionId ? rec : null
+  }
+
+  // Throws when the record cannot be written; the caller has sent nothing yet. An adapter-only session (probe) also
+  // records the engine session its prompt goes to: after a kernel crash that is all the user can check it against.
+  function beginMaintenanceTurn(kind, { sessionId, engine, via, acpSessionId = '' }) {
+    if (via === 'adapter') adapterMaintenance.add(String(sessionId))
+    writeMaintenanceTurns({
+      ...maintenanceTurns(),
+      [kind]: {
+        kind, sessionId: String(sessionId), engine: String(engine || ''), via, bootId: maintenanceBootId, startedAt: clock(),
+        ...(acpSessionId ? { acpSessionId: String(acpSessionId) } : {}),
+      },
+    })
+  }
+
+  // An adapter-only maintenance turn may go only to the engine session on its record. The adapter asks its listeners
+  // right before writing session/prompt (the in-flight record, fail closed); if the session was reopened in between
+  // (the process went away after it was opened), the turn would run where the record does not point, so it is
+  // refused and nothing is sent. Sessions not listed here are not this check's concern.
+  const maintenanceSends = new Map() // kernel session id -> recorded engine session id
+  const adapterMaintenance = new Set() // this kernel's adapter-only maintenance sessions still on record
+  // #130 round 9: probe kind -> kernel session id, from the probe's start until its prompt is on the adapter's in-flight
+  // record (or the probe ends). From there the in-flight record, then the stop, show the turn (maintenanceTurnPending).
+  const probesStarting = new Map()
+  const maintenanceWatched = new WeakSet()
+  function watchMaintenanceSends(adapter) {
+    if (typeof adapter?.onStopChange !== 'function' || maintenanceWatched.has(adapter)) return
+    maintenanceWatched.add(adapter)
+    adapter.onStopChange(({ sessionId }) => {
+      const sid = String(sessionId || '')
+      if (adapterMaintenance.has(sid)) finishLateMaintenance(adapter, sid)
+      if (!maintenanceSends.has(sid)) return true
+      const recorded = maintenanceSends.get(sid)
+      if ((adapter.inflightGatewayPrompts?.() || []).some(t => t.kernelId === sid && t.acpId === recorded)) {
+        for (const [kind, starting] of probesStarting) if (starting === sid) probesStarting.delete(kind)
+      }
+      return (adapter.inflightGatewayPrompts?.() || []).every(t => t.kernelId !== sid || t.acpId === recorded)
+    })
+  }
+
+  // #130 round 7: the original turn's own reply (late, after both cancel graces) or the user's acknowledgement just
+  // released the adapter's stop. A record that was held (heldAt: the probe ended with its stop unconfirmed) is finished
+  // on record right here, so a restart does not report it again. A record without heldAt is a turn still in flight
+  // (its prompt about to go out, or sent and not yet answered); an empty pendingCancellation proves nothing there.
+  function finishLateMaintenance(adapter, sid) {
+    try {
+      const rec = Object.values(maintenanceTurns())
+        .find(r => r?.sessionId === sid && r.via === 'adapter' && r.bootId === maintenanceBootId)
+      if (!rec?.heldAt || adapter.pendingCancellation?.(sid)) return
+      finishMaintenanceTurn(rec)
+    } catch (err) {
+      log?.warn?.('[core] maintenance late finish failed', { sessionId: sid, error: String(err?.message || err) })
+    }
+  }
+
+  // A runtime session (tidy-up) answers from the runtime's records, a stop restored from the previous kernel included.
+  // An adapter-only session (probe) can be judged only by the adapter that ran it: one left by a previous kernel stays.
+  function maintenanceTurnPending(rec) {
+    if (rec.via === 'runtime') return Boolean(runtime?.pendingCancellation?.(rec.sessionId) || runtime?.isRunning?.(rec.sessionId))
+    if (rec.bootId !== maintenanceBootId) return true
+    // #130 round 9: a prompt still in flight has no stop yet (an empty pendingCancellation proves nothing there); only
+    // its own reply or a stop record follows it.
+    const adapter = adapterForEngine(rec.engine)
+    if ((adapter?.inflightGatewayPrompts?.() || []).some(t => t.kernelId === rec.sessionId)) return true
+    return Boolean(adapter?.pendingCancellation?.(rec.sessionId))
+  }
+
+  function finishMaintenanceTurn(rec) {
+    adapterMaintenance.delete(rec.sessionId)
+    const map = maintenanceTurns()
+    if (map[rec.kind]?.sessionId === rec.sessionId) {
+      delete map[rec.kind]
+      writeMaintenanceTurns(map)
+    }
+    if (rec.via !== 'runtime') return
+    try { runtime?.remove?.(rec.sessionId) } catch (err) {
+      log?.warn?.('[core] maintenance session remove failed', { kind: rec.kind, sessionId: rec.sessionId, error: String(err?.message || err) })
+    }
+  }
+
+  // The held record of this kind, or null once its turn has ended (its record and session are cleared on the way).
+  function heldMaintenanceTurn(kind) {
+    const rec = maintenanceRecord(kind)
+    if (!rec) return null
+    if (maintenanceTurnPending(rec)) return rec
+    finishMaintenanceTurn(rec)
+    return null
+  }
+
+  // After a maintenance turn returned: its record and session go only when nothing is left unconfirmed.
+  function settleMaintenanceTurn(kind, sessionId, extra = {}) {
+    const rec = maintenanceRecord(kind)
+    if (rec?.sessionId !== sessionId) return
+    if (!maintenanceTurnPending(rec)) return finishMaintenanceTurn(rec)
+    if (Object.keys(extra).length) writeMaintenanceTurns({ ...maintenanceTurns(), [kind]: { ...rec, ...extra } })
+  }
+
+  // get-state: maintenance turns whose stop is unconfirmed (a running one is not listed).
+  function maintenanceStopView() {
+    const items = []
+    for (const rec of Object.values(maintenanceTurns())) {
+      if (!rec?.sessionId) continue
+      let held = []
+      let acknowledgeable = false
+      if (rec.via === 'runtime') {
+        const status = runtime?.stopStatus?.(rec.sessionId)
+        if (!status?.pending) continue
+        held = status.held
+        acknowledgeable = status.acknowledgeable
+      } else if (rec.bootId !== maintenanceBootId) {
+        held = [{ acpSessionId: rec.acpSessionId || '', reason: rec.heldAt ? 'kernel-restart' : 'kernel-crash', since: rec.heldAt || rec.startedAt }]
+        acknowledgeable = true
+      } else {
+        const adapter = adapterForEngine(rec.engine)
+        if (!adapter?.pendingCancellation?.(rec.sessionId)) continue
+        held = adapter.heldStops?.(rec.sessionId) || []
+        acknowledgeable = held.length > 0
+      }
+      items.push({
+        kind: rec.kind, sessionId: rec.sessionId, engine: rec.engine, startedAt: rec.startedAt,
+        acknowledgeable, held, reason: unconfirmedStopText({ held }), hint: MAINTENANCE_STOP_HINT,
+      })
+    }
+    return items
+  }
+
+  // The user's confirmation that the engine turn behind a held maintenance session has ended. The exact session ID
+  // must match the record; nothing is sent to the engine. Then the record goes and the next turn of that kind may run.
+  function confirmMaintenanceStopped({ kind = '', sessionId = '' } = {}) {
+    const rec = maintenanceRecord(String(kind || ''))
+    if (!rec) throw Object.assign(new Error('没有需要人工确认的维护会话'), { status: 409 })
+    if (String(sessionId || '') !== rec.sessionId) throw Object.assign(new Error('会话 ID 与待确认的维护会话不一致'), { status: 409 })
+    if (rec.via === 'runtime') {
+      const res = runtime?.acknowledgeStop?.(rec.sessionId)
+      if (!res?.ok) throw Object.assign(new Error(res?.error || '确认停止失败'), { status: 409 })
+      if (res.pending) throw Object.assign(new Error('取消仍在等待原回合应答，请稍后再确认'), { status: 409 })
+    } else if (rec.bootId === maintenanceBootId) {
+      // #130 round 9: only a stop the probe ended with (heldAt), no longer in flight, that the adapter holds
+      // unconfirmed. A turn still running, a probe not yet wound up, or a cancel inside its graces is not confirmable.
+      const adapter = adapterForEngine(rec.engine)
+      const inFlight = (adapter?.inflightGatewayPrompts?.() || []).some(t => t.kernelId === rec.sessionId)
+      const stopped = Boolean(adapter?.pendingCancellation?.(rec.sessionId))
+      const held = stopped ? adapter.heldStops?.(rec.sessionId) || [] : []
+      if (!rec.heldAt || inFlight || !held.length) {
+        const why = inFlight || !rec.heldAt ? '该连接检测仍在运行或尚未收尾，请等它结束后再确认'
+          : stopped ? '取消仍在等待原回合应答，请稍后再确认' : '该连接检测没有待确认的停止，可直接重新检测'
+        throw Object.assign(new Error(why), { status: 409 })
+      }
+      adapter.acknowledgeStop?.(rec.sessionId)
+    }
+    finishMaintenanceTurn(rec)
+    emit('core.maintenance.stop.confirmed', { kind: rec.kind, sessionId: rec.sessionId })
+    return { ok: true, kind: rec.kind, sessionId: rec.sessionId }
+  }
+
   async function tidyMemories({ projectId = '', dryRun = false, planId = '', agentId = '', timeoutMs = 90_000 } = {}) {
     if (tidyMemoriesInFlight) {
       throw makeRpcError('记忆整理正在运行中，请稍候完成后再试', ERROR_CODES.RPC_BAD_INPUT, 409)
@@ -8583,16 +9124,28 @@ export function createOrchestrator({
       cooldowns: chief ? db.listCooldownsForAgent(chief.id) : [],
     })
     const engine = resolveRuntimeEngine(pick.config.harness)
+    // #130: a previous tidy-up turn still unconfirmed keeps its session; no second session or prompt beside it.
+    const held = heldMaintenanceTurn('tidy')
+    if (held) {
+      throw makeRpcError(`上一次记忆整理的引擎回合尚未确认停止（会话 ${held.sessionId}），已保留该会话；请先在记忆页「确认已停止」再整理`, ERROR_CODES.RPC_BAD_INPUT, 409)
+    }
     tidyMemoriesInFlight = true
     let tempSid = ''
+    // Appended to a failed result when the turn is left unconfirmed (its session and record are kept).
+    const heldNote = () => (tempSid && runtime?.pendingCancellation?.(tempSid)
+      ? `；引擎未确认停止，已保留整理会话 ${tempSid}，确认前不会再发起整理（记忆页「确认已停止」）`
+      : '')
     try {
       const session = rt.createSession({
         title: 'Tidy-up memories (subtractive)',
         agent: engine,
         cwd: workspaceDir,
         modelConfig: { ...pick.config, disableMcp: true },
+        role: 'tidy',
       })
       tempSid = session.id
+      // On record before the prompt goes out; a failed write throws here, before anything is sent.
+      beginMaintenanceTurn('tidy', { sessionId: tempSid, engine, via: 'runtime' })
       const prompt = buildTidyUpPrompt(snapshots)
       const budgetMs = Math.max(500, Number(timeoutMs) || 90_000)
       let timer = null
@@ -8610,10 +9163,12 @@ export function createOrchestrator({
       }
       if (timedOut) {
         try { await rt.stop?.(tempSid) } catch {}
-        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理超时（${Math.round(budgetMs / 1000)}s），未修改任何记忆` }
+        // The cancel graces decide: confirmed (the session goes) or held (it stays, on record, until confirmed).
+        try { await rt.waitForStop?.(tempSid) } catch {}
+        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理超时（${Math.round(budgetMs / 1000)}s），未修改任何记忆${heldNote()}` }
       }
       if (run?.status !== 'completed') {
-        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理未完成（${run?.error || run?.status || '未知状态'}），未修改任何记忆` }
+        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理未完成（${run?.error || run?.status || '未知状态'}），未修改任何记忆${heldNote()}` }
       }
       const reply = readLastAssistantReply(tempSid)
       const check = validateTidyUpOps(reply, snapshots)
@@ -8662,8 +9217,12 @@ export function createOrchestrator({
       }
     } finally {
       tidyMemoriesInFlight = false
-      if (tempSid) {
-        try { rt.remove?.(tempSid) } catch {}
+      if (tempSid && maintenanceRecord('tidy')?.sessionId === tempSid) settleMaintenanceTurn('tidy', tempSid)
+      else if (tempSid && !runtime?.pendingCancellation?.(tempSid)) {
+        // Never put on record (the write failed): nothing was sent.
+        try { rt.remove?.(tempSid) } catch (err) {
+          log?.warn?.('[core] tidy session remove failed', { sessionId: tempSid, error: String(err?.message || err) })
+        }
       }
     }
   }
@@ -8684,6 +9243,10 @@ export function createOrchestrator({
       clearInterval(watchdogTimer)
       watchdogTimer = null
     }
+    if (hygieneStartupTimer) {
+      clearTimeout(hygieneStartupTimer)
+      hygieneStartupTimer = null
+    }
   }
 
   function dispose() {
@@ -8702,8 +9265,9 @@ export function createOrchestrator({
     reservingBuilds.clear()
     reservingReviews.clear()
     unsettledSessions.clear()
-    try { discovery.dispose() } catch {}
+    try { unsubscribeCatalog?.(); discovery.dispose() } catch {}
     try { abortController.abort() } catch {}
+    hygieneService.close()
     db.close()
   }
 
@@ -8781,6 +9345,8 @@ export function createOrchestrator({
       hasSession: Boolean(sessionId),
     }
     if (input?.dryRun) return { dryRun: true, ...capability, before }
+    // #130: /compact is a new prompt; it does not go out around a turn that may still run in the gateway.
+    assertTopicStopConfirmed(topic, '话题的上一回合尚未确认停止，暂不能压缩')
 
     if (!target.supported) {
       throw compactError(`无法压缩：${target.reason}`, { code: 'COMPACT_UNSUPPORTED', status: 409, reason: target.reason })
@@ -8815,9 +9381,14 @@ export function createOrchestrator({
       const msg = String(err?.message || err)
       emit('core.topic.compact.failed', { topicId, sessionId, durationMs, error: msg.slice(0, 300) })
       if (err?.code === 'ACP_TIMEOUT') {
+        // #130: a Hermes gateway turn given up here may still run; the adapter has already held it as an unconfirmed
+        // stop. Then "try again" is wrong: the next compaction or message is refused until the user confirms.
+        const stopHeld = Boolean(runtime?.pendingCancellation?.(sessionId))
         throw compactError(
-          `压缩超时：引擎在 compactMs=${target.compactMs ?? '?'} ms 内没有完成（耗时 ${durationMs} ms），未更新上下文用量，请稍后重试`,
-          { code: 'COMPACT_TIMEOUT', status: 504, durationMs },
+          `压缩超时：引擎在 compactMs=${target.compactMs ?? '?'} ms 内没有完成（耗时 ${durationMs} ms），${stopHeld
+            ? '该回合已转为未确认停止；请先在话题中「确认已停止」，确认前不会再压缩或发送'
+            : '未更新上下文用量，请稍后重试'}`,
+          { code: 'COMPACT_TIMEOUT', status: 504, durationMs, stopUnconfirmed: stopHeld },
         )
       }
       if (/ACP session not created/i.test(msg)) {
@@ -8942,7 +9513,9 @@ export function createOrchestrator({
       }
       const resolvedHarness = matchedManifest ? matchedManifest.id : rawHarness
       index = configs.findIndex(c => c.harness === resolvedHarness && c.model === model && effortValue(c.effort) === effort)
-      const rawProvider = String(input.provider || (model.includes(':') ? model.split(':')[0] : '')).trim()
+      // #132 Only the catalog's own provider field: a colon in the id may belong to the model (`demo:7b`); the adapter
+      // resolves a provider-less id against what the engine advertises.
+      const rawProvider = String(input.provider || '').trim()
       const provider = model.startsWith('[') || (rawProvider && model.toLowerCase().startsWith(`${rawProvider.toLowerCase()}/`)) ? '' : rawProvider
       if (index < 0) {
         directConfig = {
@@ -9118,6 +9691,12 @@ export function createOrchestrator({
     requestChanges,
     messageTodo,
     cancelBuild,
+    confirmStopped,
+    confirmTopicStopped,
+    confirmMaintenanceStopped,
+    probeHarness,
+    deleteTopicSafely,
+    deleteProjectSafely,
     completeTodo,
     closeTodo,
     reopenTodo,
@@ -9145,8 +9724,12 @@ export function createOrchestrator({
     getStateSnapshot,
     tickMaintenance,
     runTopicAutoArchive,
+    runHygieneSweep: opts => hygieneService.sweep(opts),
+    flushCardHygiene: () => hygieneService.flushCards(),
     getDiagnostics,
     getModelCatalog,
+    // #133 The selected Hermes profile { home, name } (null = unknown), e.g. for local quota-source detection.
+    hermesProfile: () => discovery.hermesProfile(),
     dispatchRpc,
     handleRuntimeEvent,
     workspaceDir,
@@ -9159,6 +9742,11 @@ export function createOrchestrator({
   // #52: exactly once per orchestrator instance, synchronously before any watchdog/schedule tick can fire.
   // Deliberately not exposed as a callable: re-running it inside a live process would fail cards that are running.
   orchestrator.startupRecovery = runStartupRecovery()
+  // #150: one hygiene sweep after start-up reconciliation (delayed, skipped within an hour of the previous sweep).
+  void orchestrator.startupRecovery.then(scheduleStartupHygiene, scheduleStartupHygiene)
+  const unsubscribeCatalog = adapterForEngine('hermes')?.onHermesCatalog?.(report => {
+    discovery.recordExternalModels('hermes-acp', 'hermes', report.models, report)
+  })
   discovery.start()
   return orchestrator
 }

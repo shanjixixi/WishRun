@@ -67,12 +67,36 @@ export interface HarnessAdapter {
   compact?(sessionId: string, opts?: { instruction?: string }): Promise<PromptResult & { command: string }>
   cancel(sessionId: string, opts?: { graceMs?: number }): Promise<void>
   /** Bounded cancellation result. An abandoned request still owns its card and workspace. */
-  waitForCancellation?(sessionId: string): Promise<'replied' | 'exited' | 'verified' | 'abandoned'>
-  /** Resolves on a turn reply, local engine exit, or verified gateway stop. Hermes requires verification after exit. */
+  waitForCancellation?(sessionId: string): Promise<'replied' | 'exited' | 'acknowledged' | 'abandoned'>
+  /**
+   * Resolves on the original turn's reply, a local engine exit, or the user's acknowledgement. A Hermes gateway turn
+   * outlives its process: after exit only the acknowledgement confirms it (session/resume success never does).
+   */
   pendingCancellation?(sessionId: string): Promise<unknown> | null
-  /** Carry unresolved gateway identities across kernel shutdown without retaining MCP endpoints. */
+  /** Unresolved gateway stop identities, persisted by the runtime without retaining MCP endpoints. */
   unconfirmedGatewayStops?(): Array<{ kernelId: string; acpId: string }>
-  confirmGatewayStop?(o: { sessionId: string; acpSessionId: string; cwd: string; mcpServers: McpServerRef[] }): Promise<boolean>
+  /** True for an engine whose turns run in a gateway that outlives the process (Hermes): its stops can be held. */
+  readonly gateway?: boolean
+  /** Hermes turns whose session/prompt went out and whose own reply has not come back (in-flight records). */
+  inflightGatewayPrompts?(): Array<{ kernelId: string; acpId: string }>
+  /**
+   * Called synchronously when a stop record or an in-flight Hermes turn is created (cancel, a turn in flight when
+   * the process died or was given up locally, shutdown, a session/prompt about to be sent) or released (the original
+   * turn's reply, acknowledgeStop), so the runtime persists it at once. The listener returns false when it could not
+   * persist the change; a Hermes turn whose in-flight record did not persist is then not sent (fail closed).
+   * Returns unsubscribe.
+   */
+  onStopChange?(fn: (e: { sessionId: string; acpSessionId: string }) => boolean | void): () => void
+  /** Hold a stop persisted by the previous kernel; nothing on the wire can confirm it. */
+  holdRestoredStop?(o: { sessionId: string; acpSessionId: string; cwd: string; mcpServers: McpServerRef[]; reason?: 'kernel-restart' | 'kernel-crash' }): void
+  /**
+   * Stops that waiting can no longer confirm: process exited, previous kernel (stopped, or killed with the turn in
+   * flight), a turn given up locally (timeout, failed write), a turn answered without a terminal answer (no valid
+   * stopReason, an error other than Hermes' admitted_turn_failed), or both cancel graces passed (Hermes only).
+   */
+  heldStops?(sessionId: string): Array<{ acpSessionId: string; reason: 'process-exited' | 'kernel-restart' | 'kernel-crash' | 'prompt-abandoned' | 'reply-unverified' | 'cancel-unanswered'; since: number }>
+  /** The user states those turns have ended. Sends nothing to the engine; returns what was released. */
+  acknowledgeStop?(sessionId: string, o?: { acpSessionId?: string }): { acknowledged: number; pending: number }
   /** Stop admitting prompts and await active turns up to the cancellation grace before disposal. */
   cancelActivePrompts?(): Promise<void>
   onUpdate(fn: (e: HarnessEvent) => void): () => void

@@ -2,8 +2,7 @@
 // get-state exposure, configurable threshold advisory (without auto-compaction), and unknown handling.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAcpAdapter, extractSessionModelMeta } from '../src/harness/acp/adapter.mjs'
@@ -23,6 +22,7 @@ import {
   parseContextWindow as frontendParseContextWindow,
   resolveModelContextWindow,
 } from '../frontend/src/lib/api.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {} }
@@ -218,7 +218,7 @@ test('context-window threshold calculation: configurable X%, exact boundary, unk
 })
 
 test('end-to-end ACP session creation persists contextWindow in model_state_json, exposes in get-state, survives restart, and warns without auto-compacting', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-33-ctx-'))
+  const rootDir = makeTempRoot('ic-33-ctx-')
   const dataDir = join(rootDir, 'data')
   const acpLog = join(rootDir, 'acp-frames.log')
 
@@ -376,7 +376,7 @@ test('end-to-end ACP session creation persists contextWindow in model_state_json
 })
 
 test('unknown context window persists as null (never 0) and reports status=unknown in get-state', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-33-unk-'))
+  const rootDir = makeTempRoot('ic-33-unk-')
   const dataDir = join(rootDir, 'data')
 
   const adapter = createAcpAdapter({
@@ -437,7 +437,7 @@ test('unknown context window persists as null (never 0) and reports status=unkno
 })
 
 test('prompt turn usage.inputTokens alone never populates contextUsed or triggers threshold warning', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-33-input-tokens-'))
+  const rootDir = makeTempRoot('ic-33-input-tokens-')
   const dataDir = join(rootDir, 'data')
 
   const adapter = createAcpAdapter({
@@ -508,7 +508,7 @@ test('prompt turn usage.inputTokens alone never populates contextUsed or trigger
 })
 
 test('switching models or ACP sessions clears stale contextUsed and contextUpdatedAt to prevent false alerts', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-33-switch-'))
+  const rootDir = makeTempRoot('ic-33-switch-')
   const dataDir = join(rootDir, 'data')
 
   const adapter = createAcpAdapter({

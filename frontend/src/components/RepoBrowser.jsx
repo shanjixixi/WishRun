@@ -249,7 +249,7 @@ export default function RepoBrowser({ project, notify }) {
                 onClick={() => openCommitDiff(c.sha)}
               >
                 <div className="ic-row" style={{ width: '100%', justifyContent: 'space-between' }}>
-                  <span className="ic-mono" style={{ fontSize: '11.5px', color: 'var(--ic-accent)' }}>
+                  <span className="ic-mono" style={{ fontSize: '12px', color: 'var(--ic-accent)' }}>
                     <GitCommitHorizontal size={12} style={{ verticalAlign: 'middle' }} /> {c.shortSha}
                   </span>
                   <span className="ic-hint">{formatShanghaiTime(c.timestamp)}</span>

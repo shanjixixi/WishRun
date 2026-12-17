@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   classifyModelFailure,
@@ -29,6 +28,7 @@ import {
   probeSingleQuotaProvider,
   summarizeLocalTokenUsage,
 } from '../src/core/quota-engine.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 test('failover: classifies switchable model faults vs non-switchable guards and enforces cooldown chains', () => {
   assert.equal(classifyModelFailure('insufficient_quota: plan limit reached').category, 'quota_spent')
@@ -138,7 +138,7 @@ test('quota-engine: secret masking, payload parsing, credential probing, and tok
   assert.equal(pace.status, 'on_pace')
 
   // Probe credential file inside isolated fake home
-  const fakeHome = mkdtempSync(join(tmpdir(), 'ic-quota-home-'))
+  const fakeHome = makeTempRoot('ic-quota-home-')
   try {
     mkdirSync(join(fakeHome, '.codex'), { recursive: true })
     writeFileSync(join(fakeHome, '.codex', 'auth.json'), JSON.stringify({ email: 'dev@infinite-code.dev', plan_type: 'plus' }))

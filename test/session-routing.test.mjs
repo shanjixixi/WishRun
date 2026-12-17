@@ -2,8 +2,7 @@
 // and defaultAgent propagation across createSessionRuntime and createAgentProvider.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   createSessionRuntime,
@@ -15,8 +14,9 @@ import {
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createAgentProvider, createHarnessAdapters, createHarnessRegistry } from '../src/harness/registry.mjs'
 import { HERMES_ACP_MANIFEST } from '../src/adapters/hermes-acp.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
-const tempDir = () => mkdtempSync(join(tmpdir(), 'ic-k63-'))
+const tempDir = () => makeTempRoot('ic-k63-')
 const silentLog = () => {
   const lines = []
   const rec = level => (message, data) => lines.push({ level, message, data })

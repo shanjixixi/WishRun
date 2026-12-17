@@ -2,9 +2,8 @@
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path'
 import { findExecutable, pathDirs } from './cli-process.mjs'
-import { hermesHomes } from '../core/credential-paths.mjs'
 import { modelEfforts } from '../shared/reasoning-effort.mjs'
 
 function isRegularFile(p) {
@@ -41,31 +40,47 @@ export function codexModelFields(entry) {
   }
 }
 
-function hermesModelId(model) {
+export function hermesModelId(model) {
   return typeof model === 'string' && /^\w[\w./:@+\[\]-]*$/.test(model) && !model.includes('://')
 }
+
+const ORDINARY_ROW = /^(?:custom:)?[\w.-]+$/i
 
 export function hermesProviderRows(cache) {
   // Custom endpoint cache keys can contain a URL and credential fingerprint.
   return Object.keys(cache).sort()
-    .filter(k => /^(?:custom:)?[\w.-]+$/i.test(k) && Array.isArray(cache[k]?.models))
+    .filter(k => ORDINARY_ROW.test(k) && Array.isArray(cache[k]?.models))
     .map(k => [k, cache[k].models.filter(hermesModelId)])
 }
 
-// Keep endpoint keys private to this snapshot. Never guess between different
-// credentials sharing a URL, or include endpoint rows in the stable digest.
-function customModelSelector(cache) {
-  const byUrl = new Map()
-  for (const [key, row] of Object.entries(cache)) {
-    const match = /^custom:(https?:\/\/[^#]+)#(.+)$/i.exec(key)
-    if (!match || !Array.isArray(row?.models)) continue
-    const url = match[1].replace(/\/+$/, '').toLowerCase()
-    const fp = match[2]
-    byUrl.set(url, byUrl.has(url) || (row.fp && row.fp !== fp) ? null : { fp, models: row.models })
-  }
-  return (url, ids) => {
-    const row = byUrl.get(url.toLowerCase())
-    return (ids ?? row?.models ?? []).filter(id => hermesModelId(id) && !(row && id.includes(row.fp)))
+// #131 Every ordinary (provider slug) row exactly as stored, for the installed Hermes to judge. Never
+// listed directly: a row counts only with the credential identity and age Hermes itself would accept.
+function ordinaryRows(cache) {
+  return Object.fromEntries(Object.keys(cache).sort().filter(k => ORDINARY_ROW.test(k)).map(k => [k, cache[k]]))
+}
+
+const NAMED_ROW = /^custom:(https?:\/\/[^#]+)#.+$/i
+
+// #131 Named endpoint rows change when Hermes refreshes them. Hash their IDs, owner and kind, never the
+// write time Hermes stamps on every refresh. The digest is the only thing that leaves this snapshot.
+function namedRowsDigestInput(cache) {
+  return Object.keys(cache).sort().filter(k => NAMED_ROW.test(k) && Array.isArray(cache[k]?.models))
+    .map(k => [k, cache[k].fp ?? null, cache[k].native_catalog === true, cache[k].models])
+}
+
+// #131 Hermes keys a named endpoint row by its URL and the fingerprint of the credentials, API mode and
+// headers in use (hermes_cli/models.py cached_fetch_api_models). Only the row of that exact identity
+// is the endpoint's cache, and only in the shape Hermes accepts (_cache_entry_valid): matching fp,
+// numeric write time, and models, which may be empty only in a native catalog.
+function customRowLookup(cache) {
+  return (url, fp) => {
+    if (!fp || !url) return null
+    const row = cache[`custom:${url.toLowerCase()}#${fp}`]
+    if (!row || typeof row !== 'object' || row.fp !== fp || !Array.isArray(row.models)) return null
+    if (typeof row.at !== 'number' || !Number.isFinite(row.at)) return null
+    const native = row.native_catalog === true
+    if (!row.models.length && !native) return null
+    return { at: row.at, native, models: row.models.filter(id => hermesModelId(id) && !id.includes(fp)) }
   }
 }
 
@@ -80,7 +95,11 @@ function fingerprintContent(name, bytes) {
     }
     if (name === 'provider_models_cache.json') {
       const hermesRows = hermesProviderRows(value)
-      return { content: JSON.stringify(hermesRows), hermesRows, selectCustom: customModelSelector(value) }
+      const named = namedRowsDigestInput(value)
+      const content = JSON.stringify(named.length ? [hermesRows, named] : hermesRows)
+      // A plain object is the only shape Hermes reads rows from.
+      const rows = value && typeof value === 'object' && !Array.isArray(value) ? ordinaryRows(value) : {}
+      return { content, hermesRows, selectCustom: customRowLookup(value), readRows: () => rows }
     }
     const content = JSON.stringify(value, (key, v) => {
       if (VOLATILE_AUTH_FIELDS.has(key)) return undefined
@@ -220,12 +239,18 @@ function hermesLocation(base) {
   return null
 }
 
+// #133 The Hermes root used when HERMES_HOME is unset. Hermes treats spaces in the non-Windows data directory
+// suffix literally; on Windows the root lives under (redirectable) LOCALAPPDATA.
+export function hermesDefaultRoot({ env = process.env, home = homedir(), platform = process.platform } = {}) {
+  if (platform !== 'win32') return home + '/.hermes' + (env.HERMES_DATA_DIR_SUFFIX ?? '')
+  const local = env.LOCALAPPDATA?.trim() || win32.join(home, 'AppData', 'Local')
+  return win32.join(local, `hermes${env.HERMES_DATA_DIR_SUFFIX?.trim() || ''}`)
+}
+
 function hermesBase({ env, home, platform, cwd }) {
   let path = env.HERMES_HOME?.trim()
   if (!path) {
-    // Hermes treats spaces in the non-Windows data directory suffix literally.
-    path = platform === 'win32' ? hermesHomes({ env, home, platform })[0]
-      : home + '/.hermes' + (env.HERMES_DATA_DIR_SUFFIX ?? '')
+    path = hermesDefaultRoot({ env, home, platform })
   } else {
     // Hermes expands variables once, then the home prefix. Avoid join/resolve
     // until we can check whether folding a link followed by .. changes its target.
@@ -248,10 +273,22 @@ function hermesBase({ env, home, platform, cwd }) {
   return base
 }
 
+export function hermesProfileId(base) {
+  return base ? createHash('sha256').update(base).digest('hex') : ''
+}
+
 // Mirror the Hermes CLI's profile selection without running it or changing the
 // process environment. An explicit profile directory pins the selection, but
 // HERMES_HOME pointing at a root still follows that root's active_profile.
-export function resolveHermesDiscoveryHome({ env = process.env, home = homedir(), platform = process.platform, cwd = tmpdir(), args = [] }) {
+export function resolveHermesDiscoveryHome(opts) {
+  return resolveHermesProfile(opts)?.home ?? null
+}
+
+// #133 The one Hermes profile resolver. Model discovery, quota/credential reads, the orchestrator and its error
+// hints all take the selected home from here: { home, name } ('default' for the root), or null when the
+// selection is invalid, stale or escapes its root. null means unknown: callers never fall back to another
+// profile or the root.
+export function resolveHermesProfile({ env = process.env, home = homedir(), platform = process.platform, cwd = tmpdir(), args = [] } = {}) {
   let location
   try {
     const base = hermesBase({ env, home, platform, cwd })
@@ -260,6 +297,7 @@ export function resolveHermesDiscoveryHome({ env = process.env, home = homedir()
   } catch { return null }
   if (!location) return null
   const { root, pinned } = location
+  const atRoot = { home: root, name: 'default' }
   let name
   for (const [i, arg] of args.entries()) {
     if (arg === '--') break
@@ -274,14 +312,14 @@ export function resolveHermesDiscoveryHome({ env = process.env, home = homedir()
     } catch (err) {
       if (err?.code !== 'ENOENT') return null
     }
-    if (!name) return root
+    if (!name) return atRoot
   }
   // A pinned path selects a named directory, never an alias for the root.
   const spelling = name === undefined ? pinned : undefined
   if (name === undefined) name = pinned.toLowerCase()
   else {
     name = name.trim().toLowerCase()
-    if (name === 'default') return root
+    if (name === 'default') return atRoot
   }
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || ['default', 'hermes', 'test', 'tmp', 'root', 'sudo'].includes(name)) return null
 
@@ -297,7 +335,7 @@ export function resolveHermesDiscoveryHome({ env = process.env, home = homedir()
     const real = realpathSync.native(selected)
     if (!sameDirectory(profile, statSync(real, { bigint: true }))
       || !sameDirectory(parent, statSync(dirname(real), { bigint: true }))) return null
-    return markers.some(file => isRegularFile(join(real, file))) ? real : null
+    return markers.some(file => isRegularFile(join(real, file))) ? { home: real, name } : null
   } catch {
     return null
   }
@@ -563,10 +601,11 @@ export function authSnapshotFor(manifest, { env = process.env, home = homedir(),
     // A missing or unreadable cache is also a completed sample. Never retry by path.
     const cache = samples.find(s => s.hermesRows)
     const config = samples.find(s => s.configBytes)?.configBytes
-    const selectCustom = config?.length ? cache?.selectCustom ?? customModelSelector({}) : null
-    // Keep the bytes private and tied to this fingerprint, even across async probes.
-    const readDefault = config?.length && !cache?.hermesRows.some(([, ids]) => ids.length) ? () => config : null
-    return { fingerprint, hermesRows: cache?.hermesRows ?? [], selectCustom, readDefault }
+    const selectCustom = config?.length ? cache?.selectCustom ?? customRowLookup({}) : null
+    // Keep the bytes and rows private and tied to this fingerprint, even across async probes. Discovery
+    // always reads the configured default, like build_model_state's current-model row.
+    const readDefault = config?.length ? () => config : null
+    return { fingerprint, hermesRows: cache?.hermesRows ?? [], selectCustom, readDefault, readRows: cache?.readRows ?? (() => ({})) }
   }
   return { fingerprint: stamps }
 }

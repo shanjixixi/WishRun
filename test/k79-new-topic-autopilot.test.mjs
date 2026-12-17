@@ -2,15 +2,15 @@
 // 断言打真实入口：真 openCoreDb（关库重开验迁移幂等）、真 createCoreEngine.dispatchRpc（与前端同一 RPC 名）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
-const tmp = () => mkdtempSync(join(tmpdir(), 'ic-k79-'))
+const tmp = () => makeTempRoot('ic-k79-')
 const dist = db => Object.fromEntries(
   db.prepare('SELECT autopilot, COUNT(*) AS n FROM topics GROUP BY autopilot ORDER BY autopilot').all().map(r => [r.autopilot, r.n]),
 )

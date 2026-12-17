@@ -14,7 +14,7 @@ import {
   canonicalPath,
   isInsideStudioPlugins,
 } from '../src/config.mjs'
-import { DB_FILENAME, DEFAULT_BUILTIN_AGENT_IDS, openCoreDb } from '../src/core/db.mjs'
+import { DB_FILENAME, DEFAULT_BUILTIN_AGENT_IDS, DEFAULT_CHIEF_AGENT_ID, normalizeQuotaAutoRefreshMin, openCoreDb } from '../src/core/db.mjs'
 import { flushAndExit } from '../src/cli/exit.mjs'
 import {
   DIFF_JSON_BUDGET,
@@ -89,6 +89,12 @@ export const ACCENT_HEX_MAP = Object.freeze({
 })
 
 const DEFAULT_ACCENT_HEX = '#3b82f6'
+
+// #138: the target injects only these memory scopes. The legacy 'chief' scope (read by the chief alone)
+// has no counterpart, so those rows become the chief agent's own memories.
+const LEGACY_CHIEF_MEMORY_SCOPE = 'chief'
+const TARGET_MEMORY_SCOPES = new Set(['global', 'project', 'agent'])
+const MAX_REPORTED_SCOPE_CHARS = 64
 
 const KNOWN_MESSAGE_ROLES = new Set([
   'user',
@@ -188,6 +194,54 @@ function getTableColumns(db, tableName) {
 function countTableRows(db, tableName) {
   if (!tableExists(db, tableName)) return 0
   return Number(db.prepare(`SELECT COUNT(*) AS n FROM "${tableName}"`).get()?.n || 0)
+}
+
+// #138: the chief the kernel will resolve once this run is written, by the rule of db.mjs
+// repairLegacyChiefMemoryScope: the agent whose id (never its name) is settings.chief_agent_id, else the first
+// role=chief agent in listAgents order (is_builtin DESC, created_at ASC). Built from the target as it is before
+// the run (an absent target, or an empty agents table, = what openCoreDb seeds) plus the agents / settings rows
+// this run writes, so a dry-run and the real run name the same chief. '' = the target ends up with no chief.
+function resolveTargetChiefId({ targetDb, writesAgents, writesSettings, srcAgentsRows, migratedChiefId, pruneSeededBuiltins, now }) {
+  const agents = new Map()
+  const targetAgents = targetDb && tableExists(targetDb, 'agents')
+    ? targetDb.prepare('SELECT * FROM agents ORDER BY rowid').all()
+    : []
+  for (const r of targetAgents) {
+    agents.set(String(r.id), { role: String(r.role || ''), isBuiltin: Number(r.is_builtin || 0), createdAt: Number(r.created_at || 0) })
+  }
+  if (!agents.size) {
+    for (const id of DEFAULT_BUILTIN_AGENT_IDS) {
+      agents.set(id, { role: id === DEFAULT_CHIEF_AGENT_ID ? 'chief' : '', isBuiltin: 1, createdAt: 0 })
+    }
+  }
+  const targetSettings = targetDb && tableExists(targetDb, 'settings')
+    ? targetDb.prepare('SELECT * FROM settings WHERE id = 1').get()
+    : null
+  let settingsChief = targetSettings ? String(targetSettings.chief_agent_id || '').trim() : DEFAULT_CHIEF_AGENT_ID
+
+  if (writesAgents) {
+    const sourceIds = new Set()
+    for (const row of srcAgentsRows) {
+      const id = String(row.id)
+      sourceIds.add(id)
+      agents.set(id, {
+        role: String(row.role || 'builder').trim() || 'builder',
+        isBuiltin: id === migratedChiefId ? 1 : 0,
+        createdAt: Number(row.created_at || now),
+      })
+    }
+    if (pruneSeededBuiltins) {
+      for (const seedId of DEFAULT_BUILTIN_AGENT_IDS) {
+        if (!sourceIds.has(seedId)) agents.delete(seedId)
+      }
+    }
+  }
+  if (writesSettings) settingsChief = migratedChiefId
+
+  if (settingsChief && agents.has(settingsChief)) return settingsChief
+  const ordered = [...agents].map(([id, a], i) => ({ id, ...a, i }))
+    .sort((a, b) => b.isBuiltin - a.isBuiltin || a.createdAt - b.createdAt || a.i - b.i)
+  return ordered.find(a => a.role === 'chief')?.id || ''
 }
 
 function quoteIdent(name) {
@@ -449,6 +503,11 @@ export function migrateFromLegacy(rawOptions = {}) {
   const skipped = []
   const skippedSeen = new Set()
   const engineFallbacks = []
+  // #138: how memory scopes were normalised (legacy 'chief' -> the chief the target resolves after this run,
+  // see resolveTargetChiefId) and which values stayed unrecognised. chiefDeferred = chief rows kept as 'chief'
+  // because the target has no chief; the kernel's open-time repair moves them once one exists.
+  const memoryScopes = { chiefAgentId: '', sourceChiefId: '', chiefMappedToAgent: 0, chiefDeferred: 0, unknown: [] }
+  const warnings = []
   const quotaSecretsSummary = []
   const tableStats = {}
   const budgetMetrics = {
@@ -524,6 +583,8 @@ export function migrateFromLegacy(rawOptions = {}) {
     const sourceChiefByRole = srcAgentsRows.find(a => a.role === 'chief')?.id || ''
     const migratedChiefId = sourceChiefFromSettings || sourceChiefByRole || 'agent-chief'
     const hasMigratedChief = Boolean(sourceChiefFromSettings || sourceChiefByRole)
+    // Shared by the prune below and resolveTargetChiefId, so the prediction matches what the agents step does.
+    const pruneSeededBuiltins = !targetExistedBefore && srcAgentsRows.length > 0 && hasMigratedChief
 
     const projectBranchById = new Map()
     for (const p of srcProjectsRows) {
@@ -539,6 +600,17 @@ export function migrateFromLegacy(rawOptions = {}) {
     }
 
     const now = Date.now()
+    // #138 Read before any write: the dry-run and the real run both start from the untouched target.
+    memoryScopes.sourceChiefId = migratedChiefId
+    memoryScopes.chiefAgentId = resolveTargetChiefId({
+      targetDb: writeDb,
+      writesAgents: selectedSet.has('agents'),
+      writesSettings: selectedSet.has('settings') && Boolean(srcSettingsRow),
+      srcAgentsRows,
+      migratedChiefId,
+      pruneSeededBuiltins,
+      now,
+    })
     const inTx = !opts.dryRun && Boolean(writeDb)
     if (inTx) writeDb.exec('BEGIN')
 
@@ -660,7 +732,7 @@ export function migrateFromLegacy(rawOptions = {}) {
         }
 
         // Prune freshly-seeded placeholder DEFAULT_BUILTINS on brand-new DB so target agents match source cleanly
-        if (!opts.dryRun && !targetExistedBefore && writeDb && srcAgentsRows.length > 0 && hasMigratedChief) {
+        if (!opts.dryRun && writeDb && pruneSeededBuiltins) {
           for (const seedId of DEFAULT_BUILTIN_AGENT_IDS) {
             if (!sourceAgentIds.has(seedId)) {
               writeDb.prepare('DELETE FROM agents WHERE id = ?').run(seedId)
@@ -721,6 +793,7 @@ export function migrateFromLegacy(rawOptions = {}) {
             charter: clampText(String(srcSettingsRow.charter || ''), MAX_CHARTER_CHARS),
             memory_enabled: 1,
             onboarding_completed: srcSettingsRow.onboarding_completed ? 1 : 0,
+            quota_auto_refresh_min: normalizeQuotaAutoRefreshMin(srcSettingsRow.quota_auto_refresh_min),
             retention_days: 30,
             updated_at: Number(srcSettingsRow.updated_at || now),
           }
@@ -730,7 +803,7 @@ export function migrateFromLegacy(rawOptions = {}) {
 
         const mappedSrcCols = new Set([
           'chief_agent_id', 'max_concurrent_builds', 'default_clone_root',
-          'charter', 'onboarding_completed', 'updated_at',
+          'charter', 'onboarding_completed', 'quota_auto_refresh_min', 'updated_at',
         ])
         recordSourceOnlyColumns(srcCols, mappedSrcCols, 'settings', {
           user_id: 'Studio 多租户字段，目标为单例 id=1',
@@ -738,7 +811,6 @@ export function migrateFromLegacy(rawOptions = {}) {
           chief_authority_json: '目标 settings 表无 chief_authority_json 列',
           session_isolation_mode: 'Studio 会话隔离模式已下线，目标无此列',
           session_category_name: 'Studio 会话分类名，目标无此列',
-          quota_auto_refresh_min: '目标 settings 表无 quota_auto_refresh_min 列',
           confirm_unreviewed_merge: '目标 settings 表无 confirm_unreviewed_merge 列',
           github_pat: '敏感凭据且目标 settings 表无 github_pat 列（不打印）',
         }, skipped, skippedSeen, tableSkipped)
@@ -817,14 +889,33 @@ export function migrateFromLegacy(rawOptions = {}) {
         const stat = initStat('memories', srcRows.length)
         const tableSkipped = new Set()
         const missingTargetCols = new Set()
+        const unknownScopeCounts = new Map()
 
         for (const row of srcRows) {
           const createdAt = Number(row.created_at || now)
           const updatedAt = Number(row.updated_at || createdAt)
+          const sourceScope = String(row.scope || 'global').trim() || 'global'
+          let scope = sourceScope
+          let scopeId = String(row.scope_id || '').trim()
+          if (sourceScope === LEGACY_CHIEF_MEMORY_SCOPE) {
+            if (memoryScopes.chiefAgentId) {
+              // The chief the target resolves after this run (not blindly the source chief id: with --only the
+              // source agents / settings may never reach the target).
+              scope = 'agent'
+              scopeId = memoryScopes.chiefAgentId
+              memoryScopes.chiefMappedToAgent += 1
+            } else {
+              // No chief to own them: never a dangling agent id. Kept as 'chief' for the open-time repair.
+              memoryScopes.chiefDeferred += 1
+            }
+          } else if (!TARGET_MEMORY_SCOPES.has(sourceScope)) {
+            // Kept verbatim (never dropped, never widened to global); counted so the report can say so.
+            unknownScopeCounts.set(sourceScope, (unknownScopeCounts.get(sourceScope) || 0) + 1)
+          }
           const mapped = {
             id: String(row.id),
-            scope: String(row.scope || 'global').trim() || 'global',
-            scope_id: String(row.scope_id || '').trim(),
+            scope,
+            scope_id: scopeId,
             category: String(row.category || 'general').trim() || 'general',
             title: clampText(String(row.title || '').trim() || String(row.id), MAX_MEMORY_TITLE_CHARS),
             content: clampText(String(row.content || ''), MAX_MEMORY_CONTENT_CHARS),
@@ -838,6 +929,28 @@ export function migrateFromLegacy(rawOptions = {}) {
           }
           const res = upsertRow(writeDb, 'memories', ['id'], mapped, targetCols, missingTargetCols, { dryRun: opts.dryRun })
           stat[res] += 1
+        }
+
+        if (memoryScopes.chiefDeferred) {
+          warnings.push({
+            table: 'memories',
+            field: 'scope',
+            value: LEGACY_CHIEF_MEMORY_SCOPE,
+            count: memoryScopes.chiefDeferred,
+            reason: '迁移后目标库没有可用总管：这些记忆保留 chief 作用域，不写入悬空的 Agent ID；内核打开数据库且已有总管时会自动改为该总管的 agent 作用域',
+          })
+        }
+        memoryScopes.unknown = [...unknownScopeCounts]
+          .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+          .map(([value, count]) => ({ scope: clampText(value, MAX_REPORTED_SCOPE_CHARS), count }))
+        for (const u of memoryScopes.unknown) {
+          warnings.push({
+            table: 'memories',
+            field: 'scope',
+            value: u.scope,
+            count: u.count,
+            reason: '未识别的记忆作用域：原值保留，目标只注入 global / project / agent，需人工改作用域后才会进入会话',
+          })
         }
 
         const mappedSrcCols = new Set([
@@ -1487,6 +1600,8 @@ export function migrateFromLegacy(rawOptions = {}) {
     limitTodos: opts.limitTodos,
     tables: selectedTables.map(t => tableStats[t]),
     engineFallbacks,
+    memoryScopes,
+    warnings,
     quotaSecretsSummary,
     budgetMetrics,
     skipped,
@@ -1536,6 +1651,22 @@ export function formatHumanReport(report) {
     for (const f of report.engineFallbacks) {
       const loc = f.scope === 'modelConfig' ? `modelConfig:${f.configId || '?'}` : 'agent'
       lines.push(`  - [${loc}] ${f.agentId} (${f.name}): ${f.originalEngine} -> ${f.mappedHarness}`)
+    }
+  }
+
+  lines.push('')
+  lines.push('记忆作用域 (memoryScopes):')
+  lines.push(`  - chief -> agent:${report.memoryScopes.chiefAgentId || '(无可用总管)'}: ${report.memoryScopes.chiefMappedToAgent} 条 (源库总管 ${report.memoryScopes.sourceChiefId})`)
+  lines.push(`  - chief 暂留待内核修复: ${report.memoryScopes.chiefDeferred} 条`)
+  lines.push(`  - 未识别作用域: ${report.memoryScopes.unknown.reduce((n, u) => n + u.count, 0)} 条 (${report.memoryScopes.unknown.length} 种，见告警)`)
+
+  lines.push('')
+  lines.push(`告警 (warnings: ${report.warnings.length}):`)
+  if (!report.warnings.length) {
+    lines.push('  (无)')
+  } else {
+    for (const w of report.warnings) {
+      lines.push(`  - ${w.table}.${w.field}=${w.value} x${w.count}: ${w.reason}`)
     }
   }
 

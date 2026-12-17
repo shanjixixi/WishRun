@@ -5,13 +5,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const MAIN_PATH = fileURLToPath(new URL('../main.mjs', import.meta.url))
 const FIXTURE = new URL('./fixtures/k48-throwing-runtime-event.mjs', import.meta.url).href
@@ -57,7 +57,7 @@ function recordingLog() {
 }
 
 test('#48 real main.mjs: a rejecting handleRuntimeEvent does not kill the kernel and is logged with stack + exposed in get-diagnostics', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'ic-k48-main-'))
+  const home = makeTempRoot('ic-k48-main-')
   const port = await freePort()
   const mcpPort = await freePort()
   let out = ''
@@ -124,7 +124,7 @@ test('#48 real main.mjs: a rejecting handleRuntimeEvent does not kill the kernel
 })
 
 test('#48 session-runtime: an emitPluginEvent that returns a rejecting promise is logged, never an unhandledRejection', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-k48-emit-'))
+  const dir = makeTempRoot('ic-k48-emit-')
   const log = recordingLog()
   const runtime = createSessionRuntime({
     dataDir: dir,
@@ -149,7 +149,7 @@ test('#48 session-runtime: an emitPluginEvent that returns a rejecting promise i
 })
 
 test('#48 session-runtime: a queued pump that hits a closed database is logged, never an unhandledRejection', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-k48-pump-'))
+  const dir = makeTempRoot('ic-k48-pump-')
   const log = recordingLog()
   const runtime = createSessionRuntime({ dataDir: dir, adapters: new Map(), log })
   try {

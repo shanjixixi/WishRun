@@ -1,13 +1,13 @@
 // Contract face 7/7 — native core engine wall-clock schedule polling & 120 s handle budget.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../../src/core/index.mjs'
 import { computeNextRunAt, normalizeScheduleInput } from '../../src/core/schedule-engine.mjs'
 import { RUN_TIMEOUT_MS } from '../../src/shared/limits.mjs'
 import { silentLog, waitFor } from './helpers.mjs'
+import { makeTempRoot } from '../helpers/temp-dir.mjs'
 
 test('scheduler: RUN_TIMEOUT_MS is pinned at the 120 s structural handle budget', () => {
   assert.equal(RUN_TIMEOUT_MS, 120000)
@@ -41,7 +41,7 @@ test('scheduler: normalizeScheduleInput & computeNextRunAt compute valid wall-cl
 })
 
 test('scheduler: core engine schedulePollMs ticks due schedules without overlap and dispose stops polling', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-sched-contract-'))
+  const dir = makeTempRoot('ic-sched-contract-')
   const events = []
   const core = createCoreEngine({
     dataDir: dir,

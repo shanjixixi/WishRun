@@ -2,24 +2,29 @@
 // fixes G8 / G13 / G14. G13 and G14 run against a real child process (test/fixtures/fake-acp-agent.mjs).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 import {
   IGNORED_SESSION_UPDATES, MAPPED_SESSION_UPDATES, SESSION_UPDATE_KINDS, TOOL_CALL_STATUSES, mapSessionUpdate,
 } from '../src/harness/acp/map-update.mjs'
-import { createAcpAdapter, normalizeMcpServer, resolveAcpManifest, selectPermissionOption, DEFAULT_TIMEOUTS } from '../src/harness/acp/adapter.mjs'
+import {
+  createAcpAdapter, normalizeMcpServer, resolveAcpManifest, selectPermissionOption, DEFAULT_TIMEOUTS,
+  classifyPermissionRequest, resolveModelTarget, normalizeModelTarget, modelMatchesTarget,
+} from '../src/harness/acp/adapter.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { dirname } from 'node:path'
 import { HERMES_ACP_MANIFEST, createHermesAcpAdapter, mapSessionUpdate as reexported } from '../src/adapters/hermes-acp.mjs'
-import { createSessionRuntime, PLUGIN_EVENTS, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
+import { applyModelConfig, createSessionRuntime, PLUGIN_EVENTS, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
 import { createAcpClient as createRealClient } from '../src/acp/client.mjs'
 
 const fixture = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
 const SCHEMA = JSON.parse(readFileSync(fixture('acp-schema-v1.36.1.json'), 'utf8'))
 const AGENT = fixture('fake-acp-agent.mjs')
-const tempDir = () => mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'infinite-code-acp-'))
+// #150: registered temp roots (pid + worktree), so an aborted run leaves something the hygiene sweep can reclaim.
+const tempDir = () => makeTempRoot('infinite-code-acp-')
 const quiet = () => {
   const lines = []
   const push = level => (message, data) => lines.push({ level, message: String(message), data })
@@ -312,6 +317,206 @@ test('G13 (L5): kill -9 during a run → that run fails exactly once, the orphan
     assert.equal(second.indexOf('session/cancel') >= 0 && second.indexOf('session/cancel') < second.indexOf('session/resume'), true, `cancel before resume: ${second}`)
     assert.ok(second.filter(mm => mm === 'session/resume').length >= 2, 'first resume hit session_busy and was retried')
     assert.ok(!second.includes('session/new'), 'the session was restored, not replaced')
+  } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+// ── #130: a restore is not a stop ──────────────────────────────────────────────────────────────────────────────
+// Hermes v1.0.4 mounts a session on session/resume (or load) even while its turn still runs or queues in the
+// gateway, and a session/cancel from another process never reaches that turn. FAKE_ACP_GATEWAY=1 models exactly that.
+
+const gatewayManifest = (timeouts = {}) => manifest({ meta: { engine: 'hermes', timeouts } })
+const terminalsOf = (rt, id) => rt.events.filter(e => e.run_id === id && TERMINAL_PLUGIN_EVENTS.includes(e.type))
+
+// Another client of the same fake gateway. Its pid is logged like any other process's frames.
+async function otherClientResume(dir, env, sessionId) {
+  const probe = createRealClient({ command: process.execPath, args: [AGENT], cwd: dir, env, log: quiet() })
+  try {
+    await probe.start()
+    await probe.initialize()
+    return { pid: probe.pid, result: await probe.request('session/resume', { sessionId, cwd: dir, mcpServers: [] }, { timeoutMs: 3000 }) }
+  } finally { await probe.dispose() }
+}
+
+for (const state of ['running', 'queued']) {
+  test(`#130 G13 Hermes: kill -9 while the gateway turn is ${state} → that run and the queued one fail once each, the session stays reserved although resume would succeed; acknowledged → the same session resumes with the same MCP server`, async () => {
+    const dir = tempDir()
+    const agentLog = join(dir, 'agent.jsonl')
+    const busyFile = join(dir, 'busy')
+    const env = { FAKE_ACP_LOG: agentLog, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_GATEWAY: '1', ...(state === 'queued' ? { FAKE_ACP_HANG_STATE: 'queued' } : {}) }
+    const adapter = createAcpAdapter({ manifest: gatewayManifest(), log: quiet(), env })
+    const rt = await runtimeWith(adapter)
+    const sid = rt.session.id
+    try {
+      const hung = rt.runtime.run(sid, 'hang here')
+      await waitFor(() => existsSync(busyFile), { label: 'gateway turn admitted' })
+      const queued = rt.runtime.run(sid, 'after the crash')
+      assert.equal(queued.status, 'queued')
+      const [acpId, recorded = 'running'] = readFileSync(busyFile, 'utf8').split(':')
+      assert.equal(recorded, state)
+      const pid1 = adapter.pid
+      process.kill(pid1, 'SIGKILL')
+      await waitFor(() => terminalsOf(rt, queued.run_id).length, { label: 'queued run terminal' })
+      assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.failed])
+      assert.match(terminalsOf(rt, hung.run_id)[0].error, /ACP process exited/)
+      assert.deepEqual(terminalsOf(rt, queued.run_id).map(e => e.type), [PLUGIN_EVENTS.failed])
+      assert.match(terminalsOf(rt, queued.run_id)[0].error, /未确认停止/)
+      const status = rt.runtime.stopStatus(sid)
+      assert.deepEqual(status.held.map(h => [h.acpSessionId, h.reason]), [[acpId, 'process-exited']])
+      assert.equal(status.acknowledgeable, true)
+      await rt.runtime.stop(sid)
+      assert.equal(await rt.runtime.waitForStop(sid), false)
+      // Nothing went out on the old session: the adapter spawned no replacement to cancel, resume or replace it.
+      assert.deepEqual(readLog(agentLog).filter(f => f.pid !== pid1), [])
+      // The counterexample: the gateway would answer another client's resume with success right now.
+      const probe = await otherClientResume(dir, env, acpId)
+      assert.deepEqual(probe.result, {})
+      assert.deepEqual(readLog(agentLog).filter(f => f.method === 'resume-while-busy').map(f => [f.pid, f.params.sessionId, f.params.state]), [[probe.pid, acpId, state]])
+      assert.ok(rt.runtime.pendingCancellation(sid), 'a successful resume proves nothing')
+      const refused = await rt.runtime.run(sid, 'still refused', { wait: true })
+      assert.equal(refused.status, 'failed')
+      assert.match(refused.error, /未确认停止/)
+      assert.equal(readLog(agentLog).filter(f => f.method === 'session/prompt').length, 1)
+      // The turn ends in the gateway; the user checks it there and confirms.
+      writeFileSync(busyFile, '')
+      assert.ok(rt.runtime.pendingCancellation(sid), 'an idle gateway is not reported to WishRun either')
+      assert.equal(rt.runtime.acknowledgeStop(sid, { acpSessionId: 'someone-else' }).ok, false)
+      assert.deepEqual(rt.runtime.acknowledgeStop(sid), { ok: true, acknowledged: 1, pending: false })
+      assert.deepEqual(readLog(agentLog).filter(f => f.pid !== pid1 && f.pid !== probe.pid), [], 'the acknowledgement sends nothing')
+      const after = await rt.runtime.run(sid, 'after ack', { wait: true })
+      assert.equal(after.status, 'completed')
+      const frames = readLog(agentLog)
+      const pid2 = adapter.pid
+      const created = frames.find(f => f.pid === pid1 && f.method === 'session/new')
+      const resumed = frames.filter(f => f.pid === pid2 && f.method === 'session/resume')
+      assert.equal(resumed.length, 1)
+      assert.equal(resumed[0].params.sessionId, acpId)
+      assert.deepEqual(resumed[0].params.mcpServers, created.params.mcpServers, 'same MCP server re-mounted')
+      assert.equal(resumed[0].params.mcpServers[0].url, `http://127.0.0.1:9/mcp/tok-${sid}`)
+      assert.ok(!frames.some(f => f.pid === pid2 && (f.method === 'session/new' || f.method === 'session/cancel')))
+      for (const id of [hung.run_id, queued.run_id, refused.run_id, after.run_id]) assert.equal(terminalsOf(rt, id).length, 1, `one terminal for ${id}`)
+    } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
+  })
+}
+
+// Crash a gateway turn and return what the tests below build on: the held ACP id and the dead process's pid.
+async function crashGatewayTurn(rt, adapter, busyFile) {
+  const hung = rt.runtime.run(rt.session.id, 'hang here')
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), { label: 'gateway turn admitted' })
+  const [acpId] = readFileSync(busyFile, 'utf8').split(':')
+  const pid = adapter.pid
+  process.kill(pid, 'SIGKILL')
+  await waitFor(() => terminalsOf(rt, hung.run_id).length, { label: 'crashed run terminal' })
+  assert.deepEqual(rt.runtime.stopStatus(rt.session.id).held.map(h => [h.acpSessionId, h.reason]), [[acpId, 'process-exited']])
+  return { acpId, pid }
+}
+
+test('#130 Hermes: shutting down a replacement process cancels only its own turns, never a session held from the exited one', async () => {
+  const dir = tempDir()
+  const agentLog = join(dir, 'agent.jsonl')
+  const busyFile = join(dir, 'busy')
+  const adapter = createAcpAdapter({ manifest: gatewayManifest({ cancelMs: 300 }), log: quiet(), env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_GATEWAY: '1' } })
+  const rt = await runtimeWith(adapter)
+  try {
+    const { acpId, pid } = await crashGatewayTurn(rt, adapter, busyFile)
+    const other = rt.runtime.createSession({ title: 'other', cwd: rt.dataDir })
+    rt.runtime.run(other.id, 'hang elsewhere')
+    await waitFor(() => readLog(agentLog).some(f => f.pid !== pid && f.method === 'session/prompt'), { label: 'other turn on the replacement' })
+    const pid2 = adapter.pid
+    const otherAcp = readLog(agentLog).find(f => f.pid === pid2 && f.method === 'session/prompt').params.sessionId
+    await rt.runtime.shutdown()
+    const cancels = readLog(agentLog).filter(f => f.method === 'session/cancel').map(f => [f.pid, f.params.sessionId])
+    assert.deepEqual(cancels, [[pid2, otherAcp]])
+    assert.ok(adapter.unconfirmedGatewayStops().some(s => s.kernelId === rt.session.id && s.acpId === acpId), 'still carried to the next kernel')
+  } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('#130 Hermes: after acknowledgement a refused resume opens a new session without cancelling the old one; a busy answer keeps it instead', async () => {
+  for (const refusal of ['not-found', 'busy']) {
+    const dir = tempDir()
+    const agentLog = join(dir, 'agent.jsonl')
+    const busyFile = join(dir, 'busy')
+    // Without FAKE_ACP_GATEWAY the fake answers resume of a busy session with session_busy (positive evidence).
+    const env = { FAKE_ACP_LOG: agentLog, FAKE_ACP_BUSY_FILE: busyFile, ...(refusal === 'not-found' ? { FAKE_ACP_RESUME_FAIL: '1' } : {}) }
+    const adapter = createAcpAdapter({ manifest: gatewayManifest({ reattachRetries: 1, reattachRetryMs: 10 }), log: quiet(), env })
+    const rt = await runtimeWith(adapter)
+    const sid = rt.session.id
+    try {
+      const { acpId, pid } = await crashGatewayTurn(rt, adapter, busyFile)
+      if (refusal === 'not-found') writeFileSync(busyFile, '')
+      assert.equal(rt.runtime.acknowledgeStop(sid).ok, true)
+      const next = await rt.runtime.run(sid, 'after ack', { wait: true })
+      const pid2 = adapter.pid
+      const later = readLog(agentLog).filter(f => f.pid !== pid)
+      assert.ok(later.some(f => f.method === 'session/resume' && f.params.sessionId === acpId))
+      assert.deepEqual(later.filter(f => f.method === 'session/cancel'), [], 'no cancel for a session this process never prompted')
+      if (refusal === 'not-found') {
+        assert.equal(next.status, 'completed')
+        assert.equal(later.filter(f => f.method === 'session/new').length, 1)
+        continue
+      }
+      assert.equal(next.status, 'failed')
+      assert.match(next.error, /busy|Internal error/)
+      assert.deepEqual(later.filter(f => f.method === 'session/new' || f.method === 'session/prompt'), [], 'a busy session is neither replaced nor prompted')
+      writeFileSync(busyFile, '')
+      assert.equal((await rt.runtime.run(sid, 'gateway idle now', { wait: true })).status, 'completed')
+      const prompted = readLog(agentLog).filter(f => f.pid === adapter.pid && f.method === 'session/prompt').map(f => f.params.sessionId)
+      assert.deepEqual(prompted, [acpId], 'the same session resumed once the gateway released it')
+      assert.ok(pid2 > 0)
+    } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
+  }
+})
+
+test('#130 Hermes: an unanswered cancel holds the session; acknowledgement is refused during the grace, the late original reply confirms it once', async () => {
+  const dir = tempDir()
+  const agentLog = join(dir, 'agent.jsonl')
+  const adapter = createAcpAdapter({ manifest: gatewayManifest({ cancelMs: 150 }), log: quiet(), env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_CANCEL_DELAY_MS: '700' } })
+  const rt = await runtimeWith(adapter)
+  const other = rt.runtime.createSession({ title: 'busy', cwd: rt.dataDir })
+  try {
+    // Another turn keeps the shared process busy, so it is not recycled after the second grace.
+    const busy = rt.runtime.run(other.id, 'hang to keep the process busy')
+    const sid = rt.session.id
+    const hung = rt.runtime.run(sid, 'hang here')
+    await waitFor(() => readLog(agentLog).filter(f => f.method === 'session/prompt').length === 2, { label: 'both turns sent' })
+    const pid = adapter.pid
+    await rt.runtime.stop(sid)
+    assert.deepEqual(rt.runtime.stopStatus(sid).held, [])
+    assert.deepEqual(rt.runtime.acknowledgeStop(sid), { ok: false, acknowledged: 0, error: '会话仍在本地运行，请先停止再确认' })
+    assert.equal(await rt.runtime.waitForStop(sid), false)
+    assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped])
+    assert.deepEqual(rt.runtime.stopStatus(sid).held.map(h => h.reason), ['cancel-unanswered'])
+    assert.equal(rt.runtime.stopStatus(sid).acknowledgeable, true)
+    await rt.runtime.pendingCancellation(sid)
+    assert.equal(rt.runtime.pendingCancellation(sid), null)
+    assert.equal(adapter.pid, pid, 'the original process answered')
+    assert.deepEqual(rt.runtime.acknowledgeStop(sid), { ok: true, acknowledged: 0 })
+    await new Promise(r => setTimeout(r, 50))
+    assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped], 'no second terminal')
+    const next = await rt.runtime.run(sid, 'next', { wait: true })
+    assert.equal(next.status, 'completed')
+    await rt.runtime.stop(other.id)
+    await waitFor(() => terminalsOf(rt, busy.run_id).length, { label: 'busy turn ended' })
+  } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('#130 Hermes: a completed turn and a cancel answered within its grace hold nothing and need no acknowledgement', async () => {
+  const dir = tempDir()
+  const agentLog = join(dir, 'agent.jsonl')
+  const adapter = createAcpAdapter({ manifest: gatewayManifest({ cancelMs: 2000 }), log: quiet(), env: { FAKE_ACP_LOG: agentLog } })
+  const rt = await runtimeWith(adapter)
+  const sid = rt.session.id
+  try {
+    const done = await rt.runtime.run(sid, 'plain turn', { wait: true })
+    assert.equal(done.status, 'completed')
+    assert.equal(rt.runtime.pendingCancellation(sid), null)
+    assert.deepEqual(rt.runtime.stopStatus(sid), { pending: false, running: false, held: [], acknowledgeable: false })
+    const hung = rt.runtime.run(sid, 'hang here')
+    await waitFor(() => readLog(agentLog).filter(f => f.method === 'session/prompt').length === 2, { label: 'turn sent' })
+    await rt.runtime.stop(sid)
+    assert.equal(await rt.runtime.waitForStop(sid), true, 'the original cancelled reply is the evidence')
+    assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped])
+    assert.equal(rt.runtime.pendingCancellation(sid), null)
+    assert.equal((await rt.runtime.run(sid, 'again', { wait: true })).status, 'completed')
   } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -1231,4 +1436,394 @@ test('#32 exitGraceMs: waits for stdin-EOF self-exit flush before signaling, and
     await stuckAdapter.dispose()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// ── #132 Hermes interaction semantics: questions and warnings, model ids, effort readback ───────────────────────────
+
+// An adapter on the fake agent with Hermes' engine (or `engine`); `say` prompts and returns the agent's reply text,
+// `sent` lists every frame the agent received (FAKE_ACP_LOG).
+async function fake132(env = {}, { role = 'chief', permission, engine = 'hermes' } = {}) {
+  const dir = tempDir()
+  const frames = join(dir, 'agent.jsonl')
+  const log = quiet()
+  const adapter = createAcpAdapter({ manifest: manifest({ meta: { engine } }), log, permission, env: { FAKE_ACP_LOG: frames, ...env } })
+  const events = []
+  adapter.onUpdate(e => events.push(e))
+  await adapter.createSession({ sessionId: 's132', cwd: dir, mcpServers: [], sessionRole: role })
+  const say = async text => {
+    const from = events.length
+    await adapter.prompt('s132', text)
+    return events.slice(from).filter(e => e.type === 'text.delta').map(e => e.text).join('')
+  }
+  const sent = () => readLog(frames)
+  const statuses = () => events.filter(e => e.type === 'status').map(e => e.message)
+  const cleanup = async () => { await adapter.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  return { adapter, events, log, say, sent, statuses, cleanup }
+}
+
+test('#132 classifyPermissionRequest: a Hermes clarify card or model warning is not an approval; Hermes approvals and recorded cards stay approvals', () => {
+  const answers = [
+    { optionId: 'choice-0', kind: 'allow_once', name: 'Use PostgreSQL' },
+    { optionId: 'choice-1', kind: 'allow_once', name: 'Use SQLite' },
+    { optionId: 'skip', kind: 'reject_once', name: 'Skip' },
+  ]
+  const clarify = { toolCallId: 'clarify-p1', title: 'Which database?', kind: 'other', rawInput: { question: 'Which database?', choices: ['Use PostgreSQL', 'Use SQLite'] } }
+  // The audit's reproduction: the policy primitive alone takes the first answer, so it must never see this card.
+  assert.equal(selectPermissionOption(answers, 'allow').optionId, 'choice-0')
+  assert.equal(classifyPermissionRequest(clarify), 'clarify')
+  assert.equal(classifyPermissionRequest({ toolCallId: 'clarify-p2', kind: 'other', rawInput: { question: 'Anything else?', choices: [] } }), 'clarify', 'open question: Skip only')
+  assert.equal(classifyPermissionRequest({ toolCallId: 'q1', kind: 'other', rawInput: { question: 'Which?', choices: ['a'] } }), 'clarify', 'by its raw input')
+  const warning = { toolCallId: 'model-confirm-0a1b2c', title: 'Model Selection Warning: demo:7b', kind: 'other', rawInput: { model: 'demo:7b', provider: 'ollama', guards: ['cost'] } }
+  assert.equal(classifyPermissionRequest(warning), 'model-confirm')
+  assert.equal(classifyPermissionRequest({ ...warning, toolCallId: 'w2' }), 'model-confirm', 'by its raw input')
+  // Hermes' own approvals (acp_adapter/permissions.py, edit_approval.py), and no guessing from options.
+  assert.equal(classifyPermissionRequest({ toolCallId: 'perm-check-1', kind: 'execute', rawInput: { command: 'ls', description: 'list' } }), 'approval')
+  assert.equal(classifyPermissionRequest({ toolCallId: 'edit-1', kind: 'edit', rawInput: { tool: 'write_file', arguments: { question: 'q', choices: [] } } }), 'approval')
+  assert.equal(classifyPermissionRequest({ toolCallId: 'x1', kind: 'other' }), 'approval', 'two allow_once options are not read as answers')
+  assert.equal(classifyPermissionRequest({ toolCallId: 'x2', kind: 'execute', rawInput: { question: 'Which?', choices: ['a'], command: 'ls' } }), 'approval', 'raw input counts only on a kind:other card')
+  assert.equal(classifyPermissionRequest({}), 'approval')
+  assert.equal(classifyPermissionRequest(undefined), 'approval')
+  // The recorded permission requests of real engines (test/fixtures/recorded: kimi review and devin cards; no Hermes
+  // card is recorded there) never look like a Hermes question or warning either.
+  const root = fixture('recorded')
+  let n = 0
+  for (const file of readdirSync(root, { recursive: true }).filter(f => f.endsWith('.jsonl'))) {
+    for (const line of readFileSync(join(root, file), 'utf8').split('\n').filter(Boolean)) {
+      const row = JSON.parse(line)
+      const frame = row.frame ?? row
+      if (frame?.method !== 'session/request_permission') continue
+      n++
+      assert.equal(classifyPermissionRequest(frame.params.toolCall), 'approval', `${file}: ${frame.params.toolCall?.toolCallId}`)
+    }
+  }
+  assert.ok(n >= 8, `recorded permission requests replayed: ${n}`)
+})
+
+test('#132 only Hermes cards are classified: other engines keep the policy for two allow_once options or question/choices arguments', async () => {
+  for (const role of ['chief', 'reviewer']) {
+    const other = await fake132({}, { engine: 'fake', role })
+    try {
+      assert.equal(await other.say('twoallow please'), 'permission:run-a', `${role}: a command approval with two allow_once grants`)
+      assert.equal(await other.say('qaperm please'), role === 'reviewer' ? 'permission:deny' : 'permission:allow_once', `${role}: question/choices arguments are tool input`)
+      assert.equal(other.statuses().some(s => /\[clarify\]|\[model-confirm\]/.test(s)), false)
+    } finally { await other.cleanup() }
+  }
+  const hermes = await fake132()
+  try {
+    assert.equal(await hermes.say('twoallow please'), 'permission:run-a', 'Hermes: options alone never make a question')
+  } finally { await hermes.cleanup() }
+})
+
+test('#132 Hermes clarify card: never an answer — Skip in every role, cancelled when the card offers no Skip', async () => {
+  for (const role of ['chief', 'builder', 'reviewer']) {
+    const h = await fake132({}, { role })
+    try {
+      assert.equal(await h.say('clarify please'), 'clarify:skip', `${role}: the explicit Skip, not choice-0`)
+      assert.equal(await h.say('clarify-open please'), 'clarify:skip', `${role}: open question`)
+      assert.equal(await h.say('clarify-noskip please'), 'clarify:cancelled', `${role}: no Skip offered → cancelled (Hermes records skipped)`)
+      assert.equal(h.statuses().filter(s => /^permission (skipped \(reject_once\)|cancelled) \[clarify\] — 澄清问题需要用户本人作答，WishRun 不代选答案，已显式跳过: Which database\?$/.test(s)).length, 3)
+      assert.ok(h.log.lines.some(l => l.level === 'info' && l.message.startsWith('[acp] permission skipped (reject_once) [clarify]')))
+    } finally { await h.cleanup() }
+  }
+  const strict = await fake132({}, { permission: 'reject' })
+  try {
+    assert.equal(await strict.say('clarify please'), 'clarify:skip', 'a reject policy skips too, never denies by answering')
+  } finally { await strict.cleanup() }
+})
+
+test('#132 Hermes model warning is cancelled in every role; exec and edit approvals keep the role policy', async () => {
+  for (const role of ['chief', 'builder', 'reviewer']) {
+    const h = await fake132({}, { role })
+    try {
+      assert.equal(await h.say('modelwarn please'), 'modelwarn:kept', `${role}: Cancel, never "Switch anyway"`)
+      assert.ok(h.statuses().some(s => /^permission rejected \(reject_once\) \[model-confirm\] — 模型警告需要用户本人确认，WishRun 不代为同意/.test(s)))
+      // Ordinary approvals are unchanged: allow → allow_once; the reviewer may run a read-only command, not edit.
+      assert.equal(await h.say('execperm please'), 'permission:allow_once', `${role}: exec approval`)
+      assert.equal(await h.say('perm please'), role === 'reviewer' ? 'permission:opt-deny' : 'permission:opt-once', `${role}: edit approval`)
+    } finally { await h.cleanup() }
+  }
+  const strict = await fake132({}, { permission: 'reject' })
+  try {
+    assert.equal(await strict.say('execperm please'), 'permission:deny', 'a reject policy still rejects approvals')
+  } finally { await strict.cleanup() }
+})
+
+test('#132 Hermes declares form elicitation and declines elicitation/create; other engines do not declare it', async () => {
+  const h = await fake132()
+  try {
+    const init = h.sent().find(r => r.method === 'initialize')
+    assert.deepEqual(init.params.clientCapabilities, { elicitation: { form: {} }, fs: { readTextFile: false, writeTextFile: false }, terminal: false })
+    assert.equal(await h.say('elicit please'), 'elicitation:decline', 'declined, never accepted with content')
+    assert.deepEqual(h.sent().filter(r => r.method === null && r.result && 'action' in r.result).map(r => r.result), [{ action: 'decline' }])
+    assert.ok(h.statuses().some(s => /^elicitation declined \[clarify\] — 澄清问题需要用户本人作答，WishRun 不代答，已显式跳过: Which database\?$/.test(s)))
+  } finally { await h.cleanup() }
+  const other = await fake132({}, { engine: 'fake' })
+  try {
+    const init = other.sent().find(r => r.method === 'initialize')
+    assert.deepEqual(init.params.clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false })
+    assert.equal(await other.say('elicit please'), 'elicitation:decline', 'an agent that asks anyway gets no answer either')
+  } finally { await other.cleanup() }
+})
+
+// Hermes picker rows (acp_adapter/model_catalog.py): `<provider label> · <model>`, a named endpoint's row `<model>`.
+const CHOICES_132 = [
+  { id: 'openrouter:base-model', name: 'OpenRouter · base-model' },
+  { id: 'custom:ollama:demo:7b', name: 'Ollama · demo:7b' },
+  { id: 'lmstudio:demo:7b', name: 'LM Studio · demo:7b' },
+  { id: 'custom:acme:deepseek/x', name: 'deepseek/x' },
+]
+
+test('#132 resolveModelTarget: a colon splits only at a confirmed provider, so demo:7b stays a model', () => {
+  // The audit's reproduction: provider=ollama, model=demo:7b used to become provider=demo, model=7b.
+  assert.deepEqual(normalizeModelTarget({ provider: 'ollama', model: 'demo:7b' }), { provider: 'ollama', model: 'demo:7b', displayId: 'ollama:demo:7b' })
+  assert.deepEqual(normalizeModelTarget({ model: 'demo:7b' }), { provider: '', model: 'demo:7b', displayId: 'demo:7b' })
+  assert.deepEqual(normalizeModelTarget({ model: 'vendor/alpha:free' }), { provider: '', model: 'vendor/alpha:free', displayId: 'vendor/alpha:free' })
+  const choices = [
+    ...CHOICES_132,
+    { id: 'anthropic:claude-opus-5', provider: 'anthropic' }, // a catalog entry names its provider
+    { id: 'custom:acme:eu:m2', provider: 'custom:acme:eu' }, // beside custom:acme (CHOICES_132)
+  ]
+  const r = (provider, model) => resolveModelTarget({ provider, model }, { choices })
+  const t = (provider, model, source, choice = '') => ({ provider, model, displayId: `${provider}:${model}`, source, choice })
+  // Full encoding and split fields of one advertised choice.
+  assert.deepEqual(r('', 'custom:ollama:demo:7b'), t('custom:ollama', 'demo:7b', 'choice', 'custom:ollama:demo:7b'))
+  assert.deepEqual(r('custom:ollama', 'demo:7b'), t('custom:ollama', 'demo:7b', 'choice', 'custom:ollama:demo:7b'))
+  assert.deepEqual(r('lmstudio', 'demo:7b'), t('lmstudio', 'demo:7b', 'choice', 'lmstudio:demo:7b'))
+  const bare = (model, choice = '') => ({ provider: '', model, displayId: model, source: 'bare', choice })
+  // Explicit fields not advertised as such: kept exactly.
+  assert.deepEqual(r('ollama', 'demo:7b'), t('ollama', 'demo:7b', 'explicit'))
+  // A model that repeats its field is self-encoded: split only at a confirmed provider, else whole (round 2). This is
+  // also what rows stored before #132 look like: set-topic-model guessed the field from the model's first colon.
+  assert.deepEqual(r('anthropic', 'anthropic:claude-x'), t('anthropic', 'claude-x', 'encoded'))
+  assert.deepEqual(r('ollama', 'ollama:demo:7b'), bare('ollama:demo:7b'))
+  assert.deepEqual(r('demo', 'demo:7b'), bare('demo:7b'), 'a guessed provider demo is not made the provider')
+  assert.deepEqual(r('custom', 'custom:example:demo:7b'), bare('custom:example:demo:7b'))
+  // Named custom endpoints: the advertised name; the longest advertised custom prefix.
+  assert.deepEqual(r('', 'custom:acme:deepseek/x'), t('custom:acme', 'deepseek/x', 'choice', 'custom:acme:deepseek/x'))
+  assert.deepEqual(r('', 'custom:acme:eu:m3'), t('custom:acme:eu', 'm3', 'encoded'))
+  assert.deepEqual(r('', 'custom:acme:m3'), t('custom:acme', 'm3', 'encoded'))
+  // The legacy `custom:<name>/<model>` (migrated rows) once `custom:<name>`, or its colon spelling, is advertised.
+  assert.deepEqual(r('', 'custom:acme/deepseek/x'), t('custom:acme', 'deepseek/x', 'encoded', 'custom:acme:deepseek/x'))
+  assert.deepEqual(resolveModelTarget({ model: 'custom:demo-gw/agy/m' }, { choices: [{ id: 'custom:demo-gw:agy/m', name: 'M' }] }),
+    t('custom:demo-gw', 'agy/m', 'encoded', 'custom:demo-gw:agy/m'))
+  assert.deepEqual(r('custom', 'acme/deepseek/x'), t('custom:acme', 'deepseek/x', 'explicit', 'custom:acme:deepseek/x'))
+  assert.deepEqual(resolveModelTarget({ provider: 'custom', model: 'qwen:7b' }, { choices: [{ id: 'custom:qwen:7b', provider: 'custom:qwen' }] }),
+    t('custom:qwen', '7b', 'choice', 'custom:qwen:7b'), 'a named endpoint the engine advertises')
+  // Unconfirmed `custom:<name>`, colon or slash: no endpoint is made up (Hermes, hermes_cli/models.py parse_model_input,
+  // reads the rest as the model of the bare `custom` endpoint when <name> is not configured).
+  for (const options of [{}, { choices }]) {
+    const n = (provider, model) => resolveModelTarget({ provider, model }, options)
+    assert.deepEqual(n('', 'custom:example:demo:7b'), bare('custom:example:demo:7b'))
+    assert.deepEqual(n('', 'custom:example/demo:7b'), bare('custom:example/demo:7b'))
+    assert.deepEqual(n('openai', 'custom:example:demo:7b'), bare('custom:example:demo:7b'), 'a stale field is dropped, nothing synthesised')
+    assert.deepEqual(n('custom', 'example:demo:7b'), t('custom', 'example:demo:7b', 'explicit'))
+    assert.deepEqual(n('custom', 'example/demo:7b'), t('custom', 'example/demo:7b', 'explicit'))
+    // A field naming the endpoint is a declaration, not a guess.
+    assert.deepEqual(n('custom:example', 'custom:example/demo:7b'), t('custom:example', 'demo:7b', 'explicit'))
+    assert.deepEqual(n('example', 'custom:example:demo:7b'), t('custom:example', 'demo:7b', 'explicit'))
+  }
+  // A confirmed provider prefix overrides a stale field; an unconfirmed one is part of the model.
+  assert.deepEqual(r('openai', 'anthropic:claude-sonnet-5'), t('anthropic', 'claude-sonnet-5', 'encoded'))
+  assert.deepEqual(r('openai', 'demo:7b'), t('openai', 'demo:7b', 'explicit'))
+  // Model tags and variants without a provider stay whole.
+  assert.deepEqual(r('', 'qwen3.5:4b'), bare('qwen3.5:4b'))
+})
+
+test('#132 modelMatchesTarget: the same model under another provider is not the target', () => {
+  const choices = CHOICES_132
+  assert.equal(modelMatchesTarget('ollama:demo:7b', { provider: 'ollama', model: 'demo:7b' }), true)
+  assert.equal(modelMatchesTarget('custom:ollama:demo:7b', { provider: 'ollama', model: 'demo:7b' }, { choices }), true, 'Hermes treats ollama and custom:ollama as one provider')
+  assert.equal(modelMatchesTarget('lmstudio:demo:7b', { provider: 'ollama', model: 'demo:7b' }, { choices }), false)
+  assert.equal(modelMatchesTarget('custom:ollama:demo:7b', { model: 'lmstudio:demo:7b' }, { choices }), false)
+  assert.equal(modelMatchesTarget('lmstudio:demo:7b', { model: 'lmstudio:demo:7b' }, { choices }), true)
+  assert.equal(modelMatchesTarget('demo:7b', { provider: 'ollama', model: 'demo:7b' }), false, 'a readback without the provider does not confirm it')
+  assert.equal(modelMatchesTarget('7b', { provider: 'ollama', model: 'demo:7b' }), false)
+  assert.equal(modelMatchesTarget('custom:ollama:demo:7b', { model: 'demo:7b' }), true, 'a bare tag: whichever provider Hermes resolved it on')
+  // Round 2: only ollama ≡ custom:ollama; a named custom endpoint and the canonical provider of the same name differ,
+  // both ways, with and without the session's choices.
+  for (const options of [{}, { choices }]) {
+    assert.equal(modelMatchesTarget('ollama:demo:7b', { provider: 'custom:ollama', model: 'demo:7b' }, options), true)
+    assert.equal(modelMatchesTarget('openrouter:demo', { provider: 'custom:openrouter', model: 'demo' }, options), false)
+    assert.equal(modelMatchesTarget('custom:openrouter:demo', { provider: 'openrouter', model: 'demo' }, options), false)
+    assert.equal(modelMatchesTarget('acme:deepseek/x', { provider: 'custom:acme', model: 'deepseek/x' }, options), false)
+    assert.equal(modelMatchesTarget('custom:acme:deepseek/x', { provider: 'acme', model: 'deepseek/x' }, options), false)
+  }
+})
+
+test('#132 applyModelConfig: a canonical readback does not count as the same-named custom endpoint, so the switch runs', async () => {
+  const stub = current => {
+    const calls = []
+    return {
+      calls,
+      id: 'stub',
+      getSessionModel: () => ({ currentModelId: current, currentEffort: '', models: [], contextWindow: null }),
+      async setModel(_sid, cfg) {
+        calls.push(cfg)
+        const id = cfg.provider ? `${cfg.provider}:${cfg.model}` : cfg.model
+        return { ok: true, rejected: false, unsupported: false, currentModelId: id, model: { ok: true }, effort: { ok: true, skipped: true } }
+      },
+    }
+  }
+  for (const [current, provider, model] of [['openrouter:demo', 'custom:openrouter', 'demo'], ['custom:openrouter:demo', 'openrouter', 'demo']]) {
+    const adapter = stub(current)
+    const res = await applyModelConfig(adapter, 's', { provider, model })
+    assert.equal(res.skipped, false, `${current} is not ${provider}:${model}`)
+    assert.equal(res.applied, true)
+    assert.equal(adapter.calls.length, 1, 'setModel was called')
+  }
+  // ollama and custom:ollama are one provider: already there, no switch.
+  const same = stub('custom:ollama:demo:7b')
+  const res = await applyModelConfig(same, 's', { provider: 'ollama', model: 'demo:7b' })
+  assert.equal(res.skipped, true)
+  assert.equal(same.calls.length, 0)
+})
+
+const MODELS_132 = JSON.stringify({
+  currentModelId: 'openrouter:base-model', currentEffort: 'medium',
+  availableModels: CHOICES_132.map(({ id, name }) => ({ modelId: id, name })),
+})
+
+test('#132 Hermes setModel: picker values go through Hermes\' own picker, explicit pairs through /model --provider, tags stay whole', async () => {
+  const h = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_PICKER: '1', FAKE_ACP_SLASH_MODEL: '1' })
+  const picks = () => h.sent().filter(r => r.method === 'session/set_config_option' && r.params.configId === 'model').map(r => r.params.value)
+  const slashes = () => h.sent().filter(r => r.method === 'session/prompt').map(r => r.params.prompt.map(p => p.text).join(''))
+  try {
+    for (const [cfg, value] of [
+      [{ model: 'custom:ollama:demo:7b' }, 'custom:ollama:demo:7b'], // full encoding, as advertised
+      [{ provider: 'lmstudio', model: 'demo:7b' }, 'lmstudio:demo:7b'], // split fields of an advertised choice
+      [{ model: 'custom:acme:deepseek/x' }, 'custom:acme:deepseek/x'], // named endpoint
+      [{ model: 'qwen3.5:4b' }, 'qwen3.5:4b'], // a bare tag: Hermes splits nothing it does not know
+    ]) {
+      const res = await h.adapter.setModel('s132', cfg)
+      assert.equal(res.ok, true, JSON.stringify(cfg))
+      assert.equal(res.currentModelId, value)
+      assert.equal(picks().at(-1), value, 'sent to the picker exactly as resolved')
+    }
+    assert.deepEqual(slashes(), [], 'no /model for picker values')
+    // An explicit (provider, model) pair Hermes does not list: /model keeps the tag, the provider stays ollama.
+    const res = await h.adapter.setModel('s132', { provider: 'ollama', model: 'demo:7b' })
+    assert.equal(res.ok, true)
+    assert.equal(res.currentModelId, 'ollama:demo:7b')
+    assert.deepEqual(slashes(), ['/model demo:7b --provider ollama'])
+    assert.deepEqual(h.events.filter(e => e.type === 'text.delta'), [], 'no internal reply becomes run output')
+  } finally { await h.cleanup() }
+})
+
+test('#132 Hermes setModel: unconfirmed custom values and rows stored before #132 go whole to Hermes\' picker, no endpoint made up', async () => {
+  const h = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_PICKER: '1', FAKE_ACP_SLASH_MODEL: '1' })
+  const picks = () => h.sent().filter(r => r.method === 'session/set_config_option' && r.params.configId === 'model').map(r => r.params.value)
+  const slashes = () => h.sent().filter(r => r.method === 'session/prompt').map(r => r.params.prompt.map(p => p.text).join(''))
+  try {
+    for (const [cfg, value] of [
+      [{ model: 'custom:example:demo:7b' }, 'custom:example:demo:7b'], // custom:example is not advertised
+      [{ model: 'custom:example/demo:7b' }, 'custom:example/demo:7b'], // nor its legacy slash spelling
+      [{ provider: 'demo', model: 'demo:7b' }, 'demo:7b'], // a row whose provider was guessed from the colon
+      [{ provider: 'custom', model: 'custom:example:demo:7b' }, 'custom:example:demo:7b'], // same, custom family
+      [{ model: 'custom:acme/deepseek/x' }, 'custom:acme:deepseek/x'], // legacy slash of an advertised endpoint
+    ]) {
+      const res = await h.adapter.setModel('s132', cfg)
+      assert.equal(res.ok, true, JSON.stringify(cfg))
+      assert.equal(picks().at(-1), value, `${JSON.stringify(cfg)}: Hermes gets the value to split`)
+      assert.equal(res.currentModelId, value)
+    }
+    assert.deepEqual(slashes(), [], 'never /model <rest> --provider <made-up endpoint>')
+    // An explicit bare `custom` field keeps its model as written: /model --provider custom, no custom:example endpoint
+    const res = await h.adapter.setModel('s132', { provider: 'custom', model: 'example:demo:7b' })
+    assert.equal(res.ok, true)
+    assert.deepEqual(slashes(), ['/model example:demo:7b --provider custom'])
+  } finally { await h.cleanup() }
+})
+
+test('#132 Hermes setModel: a refused, deferred or guarded pick is not applied, through the picker and through /model', async () => {
+  const h = await fake132({
+    FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_PICKER: '1', FAKE_ACP_SLASH_MODEL: '1',
+    FAKE_ACP_REJECT_MODEL: 'broken', FAKE_ACP_DEFER_MODEL: 'later', FAKE_ACP_GUARD_MODEL: 'pricey',
+  })
+  const paths = name => [[{ model: `custom:acme:${name}` }, 'picker'], [{ provider: 'ollama', model: `${name}:1b` }, '/model']]
+  try {
+    for (const [cfg, path] of paths('broken')) {
+      const res = await h.adapter.setModel('s132', cfg)
+      assert.equal(res.rejected, true, path)
+      assert.match(res.reason, /^ModelRejected: model_resolution_failed$/, path)
+    }
+    for (const [cfg, path] of paths('later')) {
+      const res = await h.adapter.setModel('s132', cfg)
+      assert.equal(res.rejected, true, path)
+      assert.equal(res.model.deferred, true, path)
+      assert.match(res.reason, /^模型切换已延后到下一轮（Hermes 会话仍有回合在运行），本轮未确认生效：期望 .+，实际 openrouter:base-model$/, path)
+    }
+    for (const [cfg, path] of paths('pricey')) {
+      const res = await h.adapter.setModel('s132', cfg)
+      assert.equal(res.rejected, true, path)
+      assert.match(res.reason, /；模型警告需要用户本人确认，WishRun 未代为同意（Model Selection Warning: (custom:acme:)?pricey(:1b)?）$/, path)
+      assert.equal(h.adapter.getSessionModel('s132').currentModelId, 'openrouter:base-model', `${path}: model unchanged`)
+    }
+    assert.deepEqual(h.sent().filter(r => r.method === null && r.result?.outcome).map(r => r.result.outcome.optionId), ['deny', 'deny'], 'the warning was answered Cancel, never "Switch anyway"')
+    assert.deepEqual(h.events.filter(e => e.type === 'text.delta'), [], 'the deferred notice is not run output')
+  } finally { await h.cleanup() }
+})
+
+test('#132 Hermes without the model picker falls back to /model; a bare tag is sent whole', async () => {
+  const h = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_SLASH_MODEL: '1' })
+  try {
+    const res = await h.adapter.setModel('s132', { model: 'qwen3.5:4b' })
+    assert.equal(res.ok, true)
+    assert.equal(res.currentModelId, 'qwen3.5:4b')
+    assert.equal(h.sent().filter(r => r.method === 'session/set_config_option').length, 1, 'the picker was tried first')
+    assert.deepEqual(h.sent().filter(r => r.method === 'session/prompt').map(r => r.params.prompt[0].text), ['/model qwen3.5:4b'])
+  } finally { await h.cleanup() }
+})
+
+test('#132 effort is applied only on a readback of this request; the sent level is reported unknown', async () => {
+  const cases = [
+    // [label, env, requested, status, currentEffort, confirmedEffort, readback, reason]
+    ['readback in the reply', {}, 'high', 'applied', 'high', 'high', 'confirmed'],
+    ['readback by config_option_update', { FAKE_ACP_EFFORT_REPLY: 'notify' }, 'high', 'applied', 'high', 'high', 'confirmed'],
+    ['no reply list', { FAKE_ACP_EFFORT_REPLY: 'empty' }, 'high', 'failed', '', '', 'missing', /^effort high 未生效（未回读确认：引擎回包没有推理档位的当前值）$/],
+    ['no effort option', { FAKE_ACP_EFFORT_REPLY: 'no-option' }, 'high', 'failed', '', '', 'missing', /未回读确认/],
+    ['empty current value', { FAKE_ACP_EFFORT_REPLY: 'blank' }, 'high', 'failed', '', '', 'missing', /未回读确认/],
+    ['old value read back', { FAKE_ACP_EFFORT_STALE: '1' }, 'high', 'failed', 'medium', '', 'mismatch', /^effort high 未生效（回读为 medium）$/],
+    ['default hands back the profile level', { FAKE_ACP_EFFORT_PROFILE: 'low' }, 'default', 'applied', 'low', 'low', 'confirmed'],
+    ['none', {}, 'none', 'applied', 'none', 'none', 'confirmed'],
+    // A route may send another level (Hermes: Kimi K3 medium → high); only the session level is visible.
+    ['a level the route may map', {}, 'xhigh', 'applied', 'xhigh', 'xhigh', 'confirmed'],
+  ]
+  for (const [label, env, effort, status, current, confirmed, readback, reason] of cases) {
+    const h = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_EFFORT: '1', ...env })
+    try {
+      const res = await applyModelConfig(h.adapter, 's132', { effort })
+      assert.equal(res.effortStatus, status, label)
+      assert.equal(res.currentEffort, current, label)
+      assert.equal(res.confirmedEffort, confirmed, label)
+      assert.equal(res.effortReadback, readback, label)
+      assert.equal(res.wireEffortStatus, 'unknown', label)
+      if (reason) assert.match(res.effortReason, reason, label)
+      const sets = () => h.sent().filter(r => r.method === 'session/set_config_option' && r.params.configId === 'reasoning_effort').map(r => r.params.value)
+      assert.deepEqual(sets(), [effort], `${label}: sent as requested, no level list of our own`)
+      // (A reply list without the effort option replaces the session's list, so that case has no control left.)
+      if (status !== 'applied' && env.FAKE_ACP_EFFORT_REPLY !== 'no-option') {
+        await applyModelConfig(h.adapter, 's132', { effort })
+        assert.equal(sets().length, 2, `${label}: an unconfirmed level is not the session's, the next run sets it again`)
+      }
+    } finally { await h.cleanup() }
+  }
+  // `default` is Hermes' reset; another engine must read back the value it was given.
+  const other = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_EFFORT: '1', FAKE_ACP_EFFORT_PROFILE: 'low' }, { engine: 'fake' })
+  try {
+    const res = await applyModelConfig(other.adapter, 's132', { effort: 'default' })
+    assert.equal(res.effortStatus, 'failed')
+    assert.equal(res.effortReadback, 'mismatch')
+  } finally { await other.cleanup() }
+})
+
+test('#132 effort is not reported applied when the model switch failed first', async () => {
+  const h = await fake132({ FAKE_ACP_MODELS: MODELS_132, FAKE_ACP_EFFORT: '1', FAKE_ACP_SLASH_MODEL: '1', FAKE_ACP_REJECT_MODEL: 'broken' })
+  try {
+    const res = await applyModelConfig(h.adapter, 's132', { provider: 'ollama', model: 'broken:1b', effort: 'high' })
+    assert.equal(res.rejected, true)
+    assert.equal(res.effortStatus, 'failed')
+    assert.equal(res.effortReason, 'effort high 未生效（模型切换未生效，未设置推理档位）')
+    assert.equal(res.confirmedEffort, '')
+    assert.equal(h.sent().filter(r => r.method === 'session/set_config_option' && r.params.configId === 'reasoning_effort').length, 0)
+  } finally { await h.cleanup() }
 })

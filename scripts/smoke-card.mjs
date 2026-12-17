@@ -7,7 +7,7 @@
 //   node scripts/smoke-card.mjs [--harness <id|engine>] [--reviewer-harness <id|engine>]
 //                               [--timeout 1800] [--autopilot] [--keep] [--evidence-dir <dir>]
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -20,6 +20,7 @@ import { createHermesAcpAdapter } from '../src/adapters/hermes-acp.mjs'
 import { META_KEY } from '../src/harness/manifest.mjs'
 import { createHarnessAdapters, createHarnessRegistry, createProtocolAdapterBuilder, engineOf } from '../src/harness/registry.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
+import { makeRegisteredTemp, unregisterTemp } from '../src/shared/temp-registry.mjs'
 import { createLogger } from '../src/shared/logger.mjs'
 import { RUN_TIMEOUT_MS } from '../src/shared/limits.mjs'
 import { KERNEL_HOME, STUDIO_PLUGINS_ROOT, isInsideStudioPlugins } from '../src/config.mjs'
@@ -289,8 +290,10 @@ export async function runSmokeCard(argv = process.argv.slice(2)) {
   }
   const { targetManifest, reviewerManifest, targetEngine, reviewerEngine } = resolved
 
-  const dataDir = mkdtempSync(join(tmpdir(), 'infinite-code-card-'))
-  const workspaceRoot = mkdtempSync(join(tmpdir(), 'infinite-code-card-ws-'))
+  // #150: registered (this process as holder); --keep unregisters them: kept dirs are then only reported, never removed by name.
+  const repoDir = fileURLToPath(new URL('..', import.meta.url))
+  const dataDir = makeRegisteredTemp('infinite-code-card-', { worktree: repoDir })
+  const workspaceRoot = makeRegisteredTemp('infinite-code-card-ws-', { worktree: repoDir })
   const demoRepo = join(workspaceRoot, 'demo-repo')
   const frameLog = join(KERNEL_HOME, 'logs', 'card-acp-frames.jsonl')
   const callLog = join(KERNEL_HOME, 'logs', 'card-mcp-calls.jsonl')
@@ -620,6 +623,8 @@ export async function runSmokeCard(argv = process.argv.slice(2)) {
       try { rmSync(dataDir, { recursive: true, force: true }) } catch {}
       try { rmSync(workspaceRoot, { recursive: true, force: true }) } catch {}
     } else {
+      unregisterTemp(dataDir)
+      unregisterTemp(workspaceRoot)
       log.info(`[card] kept dataDir=${dataDir} demo=${demoRepo}`)
     }
   }

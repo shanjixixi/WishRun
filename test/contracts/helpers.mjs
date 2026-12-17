@@ -4,12 +4,12 @@
 // mirroring main.mjs so assertions exercise the exact serial queue, terminal-once, connect stream,
 // and business event contracts without any legacy plugin host shell.
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createEventBus } from '../../src/events.mjs'
 import { createSessionRuntime } from '../../src/session-runtime.mjs'
 import { RUN_TIMEOUT_MS } from '../../src/shared/limits.mjs'
+import { makeTempRoot } from '../helpers/temp-dir.mjs'
 
 export const silentLog = () => {
   const lines = []
@@ -83,7 +83,7 @@ export function makeHeldAdapter({ usage = { inputTokens: 10, outputTokens: 2, to
 
 /** Build a contract test harness directly around createSessionRuntime + createEventBus. */
 export function makeContractKernel(opts = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-contract-'))
+  const dir = makeTempRoot('ic-contract-')
   const adapter = opts.adapter || makeHeldAdapter(opts)
   const log = silentLog()
   const root = new AbortController()

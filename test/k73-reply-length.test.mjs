@@ -3,8 +3,7 @@
 // HTTP JSON-RPC、真 createStandaloneServer；运行时用内存假 runtime（只记录 prompt，结束由测试触发）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
@@ -23,6 +22,7 @@ import {
 import { parseCharCountTitle } from '../frontend/src/lib/doc-ref.js'
 import { parseInlineTokens } from '../frontend/src/lib/markdown.js'
 import { buildSettingsPatch, draftsFromSettings, DRAFT_SAVE_KEYS } from '../frontend/src/lib/settings-view.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -64,7 +64,7 @@ function createFakeRuntime() {
 }
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k73-'))
+  const root = makeTempRoot('ic-k73-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),

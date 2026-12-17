@@ -1,9 +1,8 @@
 // #86 简报写入侧软预算：BRIEF_SOFT_LIMITS / findOversizedBriefFields + update_topic_brief oversized 提示
-// + 总管与 worker 执行纪律「话题简报要短」。覆盖真实 createCoreEngine + createMcpBridge HTTP JSON-RPC 与真实会话 prompt。
+// + 总管执行准则「话题简报要短」（#139 起 worker 改为「简报由总管维护」）。覆盖真实 createCoreEngine + createMcpBridge HTTP JSON-RPC 与真实会话 prompt。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   BRIEF_SOFT_LIMITS,
@@ -14,6 +13,7 @@ import {
 import {
   BRIEF_DISCIPLINE_RULE,
   REPLY_DISCIPLINE_HEADING,
+  WORKER_BRIEF_RULE,
   buildChiefInstructions,
   buildWorkerPrompt,
 } from '../src/core/prompts.mjs'
@@ -24,6 +24,7 @@ import {
   findOversizedBriefFields as indexFindOversizedBriefFields,
 } from '../src/core/index.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -177,7 +178,7 @@ test('#86 diff-budget: BRIEF_SOFT_LIMITS exported & frozen, clampBrief 2000/2001
 })
 
 test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 39', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k86-mcp-'))
+  const root = makeTempRoot('ic-k86-mcp-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),
@@ -318,25 +319,27 @@ test('#86 prompts: Chief and Worker prompts carry the brief-length discipline ru
   assert.ok(chiefRulesIdx >= 0 && chiefBriefIdx > chiefRulesIdx && replyHeadingIdx > chiefBriefIdx, 'Chief rule sits inside 执行准则 before 回复长度纪律')
   assert.match(chiefText, /话题简报要短.*goal ≤200 字.*progress ≤400 字.*next ≤100 字.*save_document/)
 
+  // #139: update_topic_brief is Chief-only, so worker prompts carry WORKER_BRIEF_RULE instead of the brief rule.
   for (const kind of ['code', 'research', 'content', 'deploy', 'ops']) {
     const workerText = buildWorkerPrompt({
       todo: { number: 86, title: '简报软预算', kind, projectId: 'p1', worktreePath: kind === 'code' ? '/tmp/wt' : '' },
       project: { id: 'p1', name: 'infinite-code', defaultBranch: 'main', testCommand: 'npm test' },
     })
     const disciplineIdx = workerText.indexOf('## 执行纪律')
-    const workerBriefIdx = workerText.indexOf(BRIEF_DISCIPLINE_RULE)
-    assert.ok(disciplineIdx >= 0 && workerBriefIdx > disciplineIdx, `worker (${kind}) rule sits under ## 执行纪律`)
-    assert.match(workerText, /话题简报要短.*goal ≤200 字.*progress ≤400 字.*next ≤100 字.*save_document/)
+    const workerBriefIdx = workerText.indexOf(WORKER_BRIEF_RULE)
+    assert.ok(disciplineIdx >= 0 && workerBriefIdx > disciplineIdx, `worker (${kind}) brief note sits under ## 执行纪律`)
+    assert.equal(workerText.includes(BRIEF_DISCIPLINE_RULE), false, `worker (${kind}) is not told to call update_topic_brief`)
   }
   const planPrompt = buildWorkerPrompt({
     todo: { number: 86, title: '方案模式', kind: 'code', projectId: 'p1' },
     project: { id: 'p1', name: 'infinite-code' },
     withPlan: true,
   })
-  assert.ok(planPrompt.includes(BRIEF_DISCIPLINE_RULE), 'plan mode worker prompt also includes brief discipline')
+  assert.ok(planPrompt.includes(WORKER_BRIEF_RULE), 'plan mode worker prompt carries the worker brief note')
+  assert.equal(planPrompt.includes(BRIEF_DISCIPLINE_RULE), false, 'plan mode worker prompt drops the Chief brief rule')
 
   // Real session launch checks via createCoreEngine: Chief turn + Worker build turn
-  const root = mkdtempSync(join(tmpdir(), 'ic-k86-prompt-'))
+  const root = makeTempRoot('ic-k86-prompt-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),
@@ -365,7 +368,8 @@ test('#86 prompts: Chief and Worker prompts carry the brief-length discipline ru
     await engine.orchestrator.startBuild({ todoId: todo.id })
     const workerRun = runtime.runs.at(-1)
     assert.ok(workerRun && workerRun.run_id !== chiefRun.run_id, 'Worker session started')
-    assert.ok(workerRun.prompt.includes(BRIEF_DISCIPLINE_RULE), 'real Worker session prompt includes brief rule')
+    assert.ok(workerRun.prompt.includes(WORKER_BRIEF_RULE), 'real Worker session prompt carries the worker brief note')
+    assert.equal(workerRun.prompt.includes(BRIEF_DISCIPLINE_RULE), false, 'real Worker session prompt is not told to call update_topic_brief')
   } finally {
     engine.dispose?.()
     rmSync(root, { recursive: true, force: true })

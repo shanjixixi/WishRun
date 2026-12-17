@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, SNAPSHOT_BUDGET } from '../src/core/index.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-mcp-list-'))
+  const root = makeTempRoot('ic-mcp-list-')
   const core = createCoreEngine({
     dataDir: join(root, 'data'), workspaceDir: join(root, 'workspace'),
     startupRecovery: false, drainOnStartup: false,

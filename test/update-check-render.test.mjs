@@ -1,12 +1,12 @@
 // Real settings/RPC round-trip while the manual GitHub response is held back.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { VERSION } from '../src/shared/version.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, sleep, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
 const [major, minor, patch] = VERSION.split('.')
@@ -26,7 +26,7 @@ async function shot(page, name) {
 renderTest('#108 saving new-topic AUTO during manual refresh preserves the result and both release links',
   { skip: binary ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 60000 },
   async signal => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-update-render-'))
+    const root = makeTempRoot('ic-update-render-')
     const response = Promise.withResolvers()
     let requests = 0
     const core = createCoreEngine({
@@ -157,7 +157,7 @@ async function openClients(root, port, browsers, pages) {
 renderTest('#108 two clients reconcile snapshots, focus, delayed first SSE subscription and a committed 400',
   { skip: binary ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 60000 },
   async signal => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-update-clients-'))
+    const root = makeTempRoot('ic-update-clients-')
     let requests = 0
     let latestTag = newerTag
     // First exercise missed events, then connect the real broadcast path used in main.mjs.
@@ -376,7 +376,7 @@ for (const source of ['get-state', 'save-settings']) {
   renderTest(`#108 connected clients reconcile ${source} before delayed off/on SSE events`,
     { skip: binary ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 60000 },
     async signal => {
-      const root = mkdtempSync(join(tmpdir(), 'ic-update-order-'))
+      const root = makeTempRoot('ic-update-order-')
       let requests = 0
       let server
       const core = createCoreEngine({

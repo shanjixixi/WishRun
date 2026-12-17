@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { BookOpen, Plus, RefreshCw, Wand2 } from 'lucide-react'
+import { BookOpen, Plus, RefreshCw } from 'lucide-react'
+import { OrbitSparkIcon } from './Icons.jsx'
 import { t } from '../lib/i18n/index.js'
 import { rpc, formatShanghaiTime } from '../lib/api.js'
 import { memoryOwnerKey, resolveMemoryOwner, paginate } from '../lib/kb-governance.js'
@@ -146,7 +147,7 @@ export default function MemorySettings({ state, notify }) {
         </button>
         <button className="ic-btn sm" onClick={refresh} aria-label={t('agents.refresh')}><RefreshCw size={14} /></button>
         <button className="ic-btn sm" disabled={busy || !!editing} onClick={() => write({ exact: true }, true)}>
-          <Wand2 size={14} />{t('memory.tidy')}
+          <OrbitSparkIcon size={14} />{t('memory.tidy')}
         </button>
         <button className="ic-btn sm primary" disabled={!!editing} onClick={() => edit({
           scope: projectId ? 'project' : 'global', scopeId: projectId, title: '', content: '', category: 'convention',

@@ -2,21 +2,21 @@
 // manifest as a file (harnesses/hermes-acp/harness.json), agents.list driven by the registry, and G11.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TIMEOUT_KEYS, validateHarnessManifest, pinnedVersion } from '../src/harness/manifest.mjs'
 import { createHarnessRegistry, createAgentProvider, HARNESSES_DIR } from '../src/harness/registry.mjs'
 import { resolveAcpManifest } from '../src/harness/acp/adapter.mjs'
 import { HERMES_ACP_MANIFEST, hermesManifest } from '../src/adapters/hermes-acp.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const silentLog = () => {
   const lines = []
   const rec = level => (message, data) => lines.push({ level, message, data })
   return { lines, info: rec('info'), warn: rec('warn'), error: rec('error') }
 }
-const tempDir = () => mkdtempSync(join(tmpdir(), 'ic-k62-'))
+const tempDir = () => makeTempRoot('ic-k62-')
 
 // The K6-1 code constant, copied verbatim from src/adapters/hermes-acp.mjs@1ddb73c before it moved to a file.
 const K61_HERMES_CONSTANT = {

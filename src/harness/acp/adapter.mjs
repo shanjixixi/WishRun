@@ -6,7 +6,8 @@
 // Fixed in K6-1:
 //   G8  session/update mapping covers ACP v1's 19 kinds (./map-update.mjs)
 //   G13 agent process exit → session table cleared, client = null, next call respawns; known sessions come back via
-//       session/resume or session/load (when the agent advertises it) with mcpServers re-sent
+//       session/resume or session/load (when the agent advertises it) with mcpServers re-sent; a restore is never
+//       evidence that an earlier turn stopped (a Hermes gateway turn in flight is held unconfirmed, holdGatewayStop)
 //   G14 session/request_permission answered by a configurable allow/reject policy, logged and emitted as status;
 //       the other permission control plane, session/set_mode, is the manifest's `mode` (applied when offered)
 // Also: mcpServers are normalised to the ACP McpServer shape before they go out (headers/env as [{name,value}],
@@ -20,7 +21,8 @@ import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
-import { detectSpecFor, resolveNativeBinary, windowsLaunchCommand } from '../detect-specs.mjs'
+import { hermesBinaryId, hermesInstallVersion } from '../hermes-version.mjs'
+import { detectSpecFor, hermesProfileId, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand } from '../detect-specs.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions } from '../status.mjs'
 import { acpBaseModels, dshAccountDefault, splitAcpVariant } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
@@ -50,6 +52,10 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   reattachRetryMs: 1000,
 })
 const META_KEY = 'infinite-code'
+// The stopReason values of the ACP session/prompt response (protocol schema).
+const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
+// Hermes slash commands its `hermes acp` process answers through `session.mutate`, admitting no gateway turn.
+const HERMES_LOCAL_COMMAND = /^\/(?:model|compress)(?:\s|$)/
 
 const manifestError = (id, msg) => Object.assign(new Error(`harness manifest ${id || '?'}: ${msg}`), { code: 'HARNESS_MANIFEST_INVALID' })
 
@@ -168,23 +174,77 @@ export function selectPermissionOption(options, policy) {
   return null
 }
 
+/**
+ * #132 What a session/request_permission asks for. Hermes raises the one ACP card for three things
+ * (acp_adapter/gateway_server.py): an approval of a tool call (permissions.py, edit_approval.py: one allow option per
+ * grant scope, then deny), a clarify question when the client declared no form elicitation (elicitation.py: one
+ * `allow_once` per offered answer, then Skip as `reject_once`) and the warning of a guarded model pick
+ * (`_model_confirmer`: "Switch anyway" / Cancel). Only an approval is a grant the role policy may give. Taking the
+ * first allow option of the other two answers the user's question, or accepts the warning, in the user's place.
+ * Read from Hermes' own structure only: the ids it gives these cards, or the raw input of a `kind: other` card
+ * (Hermes' approvals carry `{command, description}` or `{tool, arguments}`). Hermes shapes, so the adapter applies this
+ * to Hermes alone; another engine's cards stay approvals, whatever their options or tool arguments look like.
+ * @returns {'approval'|'clarify'|'model-confirm'}
+ */
+export function classifyPermissionRequest(toolCall = {}) {
+  const id = typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : ''
+  const raw = toolCall?.rawInput && typeof toolCall.rawInput === 'object' && !Array.isArray(toolCall.rawInput) ? toolCall.rawInput : {}
+  const other = toolCall?.kind === undefined || toolCall?.kind === null || toolCall?.kind === 'other'
+  if (id.startsWith('model-confirm-') || (other && Object.hasOwn(raw, 'model') && Array.isArray(raw.guards))) return 'model-confirm'
+  if (id.startsWith('clarify-') || (other && typeof raw.question === 'string' && Array.isArray(raw.choices))) return 'clarify'
+  return 'approval'
+}
+
 const SUBAGENT_TOOL_RE = /\b(delegate_task|spawn_agent|spawn_subagent|invoke_subagent|dispatch_agent|create_subagent|subagent|agent_spawn|multi_agent)\b|^(?:task|agent)(?:\s|$|:)/i
 const FILE_OR_EXEC_KINDS = new Set(['read', 'edit', 'write', 'delete', 'move', 'patch', 'search', 'fetch', 'execute', 'think'])
 const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch', 'think'])
 const REVIEWER_WRITE_KINDS = new Set(['edit', 'write', 'delete', 'move', 'patch'])
-const REVIEWER_WRITE_RE = /\b(write_file|edit_file|replace_file|create_file|delete_file|apply_patch|str_replace|notebook_edit|multi_edit|patch_file)\b|\b(?:rm\s+-[a-z]*[rf]|git\s+(?:add|commit|push|reset|checkout\s+--|clean|merge|rebase|cherry-pick)|sed\s+-i|tee\s+)/i
+// #145: `merge` excludes only the exact read-only subcommand `git merge-base`; merge, merge-tree, merge-file stay writes.
+const REVIEWER_WRITE_RE = /\b(write_file|edit_file|replace_file|create_file|delete_file|apply_patch|str_replace|notebook_edit|multi_edit|patch_file)\b|\b(?:rm\s+-[a-z]*[rf]|git\s+(?:add|commit|push|reset|checkout\s+--|clean|merge(?!-base(?![\w-]))|rebase|cherry-pick)|sed\s+-i|tee\s+)/i
+// #145: the kernel's own MCP tools registered with `readOnly: true` (src/core/mcp-tools.mjs), addressed by the exact
+// qualified name `mcp__<server>__<tool>` that agents such as kimi put in the tool title. Write tools of the same server
+// (ask_user, propose_memory, ...) are not listed and stay rejected for reviewers. test/acp-permissions.test.mjs checks
+// every entry against the live registry and the server name against MCP_SERVER_NAME.
+export const KERNEL_MCP_SERVER_NAME = 'infinite-code'
+export const REVIEWER_KERNEL_MCP_READ_TOOLS = Object.freeze([
+  'list_projects', 'inspect_project_repo', 'list_agents', 'list_todos', 'get_todo_conversation', 'get_todo_detail',
+  'get_todo_diff', 'get_system_config', 'list_memories', 'get_memory', 'list_schedules',
+])
+const KERNEL_MCP_READ_TOOL_SET = new Set(REVIEWER_KERNEL_MCP_READ_TOOLS)
+const KERNEL_MCP_QUALIFIED_RE = new RegExp(`^mcp__${KERNEL_MCP_SERVER_NAME}__([a-z_]+)$`)
+
+// Every identity field the call carries (name, toolName, tool, rawInput.tool, title; absent = undefined/null) must be
+// the same exact string naming one read-only kernel tool. A non-string, blank or padded value, any disagreement, or
+// no identity at all returns '' (the reviewer path then fails closed). Only this allow path reads every field; the
+// role guards keep their first-truthy `toolName`.
+const KERNEL_MCP_IDENTITY_FIELDS = Object.freeze([
+  c => c?.name, c => c?.toolName, c => c?.tool, c => c?.rawInput?.tool, c => c?.title,
+])
+function kernelReadOnlyMcpTool(toolCall) {
+  const ids = KERNEL_MCP_IDENTITY_FIELDS.map(read => read(toolCall)).filter(v => v !== undefined && v !== null)
+  if (!ids.length || ids.some(v => typeof v !== 'string' || v !== ids[0])) return ''
+  const tool = KERNEL_MCP_QUALIFIED_RE.exec(ids[0])?.[1] || ''
+  return KERNEL_MCP_READ_TOOL_SET.has(tool) ? tool : ''
+}
 
 /**
  * Role guards for tools the agent submits to session/request_permission:
  *  - `builder` / `reviewer`: hard-reject subagent spawning / delegation tools to prevent runaway nested agent trees.
- *  - `reviewer`: reject writes and calls with insufficient information for the read-only check.
+ *  - `reviewer`: reject writes and calls with insufficient information for the read-only check. Besides read-only
+ *    kinds it allows `execute` with a known command that does not match the write rules, and the kernel's read-only
+ *    MCP tools named exactly by every identity field the call carries (kind absent or `other`).
+ * `streamedCommand` is the command parsed from the agent's streamed tool arguments (see mergePermissionToolCall). It is
+ * consulted only when the call declares no rawInput / input / command of its own.
  */
 export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {} } = {}) {
   const role = String(sessionRole || 'chief').trim().toLowerCase()
   const toolName = String(toolCall?.name || toolCall?.toolName || toolCall?.tool || toolCall?.rawInput?.tool || '').trim()
   const title = String(toolCall?.title || '').trim()
   const kind = typeof toolCall?.kind === 'string' ? toolCall.kind.trim().toLowerCase() : ''
-  const command = toolCall?.rawInput?.command ?? toolCall?.input?.command ?? toolCall?.command
+  const declared = ['rawInput', 'input', 'command'].some(key => toolCall?.[key] !== undefined && toolCall?.[key] !== null)
+  const command = declared
+    ? toolCall?.rawInput?.command ?? toolCall?.input?.command ?? toolCall?.command
+    : toolCall?.streamedCommand
   const cmd = typeof command === 'string' ? command.trim() : ''
   if (role === 'builder' || role === 'reviewer') {
     const checkTitleForSubagent = !FILE_OR_EXEC_KINDS.has(kind)
@@ -198,14 +258,18 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
     }
   }
   if (role === 'reviewer' && !READ_ONLY_KINDS.has(kind)) {
+    const pass = basis => ({ effectivePolicy: policy, reason: policy === 'allow' ? `独立审查只读放行：${basis}` : '' })
     const hay = [toolName, title, cmd].filter(Boolean).join(' ')
     if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay)) {
       return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
     }
+    const mcpTool = (kind === '' || kind === 'other') ? kernelReadOnlyMcpTool(toolCall) : ''
+    if (mcpTool) return pass(`内核只读 MCP 工具 ${mcpTool}`)
     // A benign display title cannot establish the tool kind or the command to be executed.
     if (kind !== 'execute' || !cmd) {
       return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，无法确认工具类型或执行命令' }
     }
+    return pass('命令未命中写操作规则')
   }
   return { effectivePolicy: policy, reason: '' }
 }
@@ -298,8 +362,27 @@ export function createAcpAdapter({
   const sessions = new Map() // kernel sessionId -> { cwd, models, currentModelId, currentEffort, configOptions, availableCommands, mcpServers, acpSessionId }
   const prompts = new Set() // In-flight wire requests, including compact and internal slash commands
   const stops = new Set() // Cancellation deadlines are bounded. Ownership lasts until confirmed stop.
+  // Told synchronously whenever a stop record or an in-flight Hermes turn is created or released (onStopChange), so
+  // the runtime persists both the moment they exist instead of at shutdown.
+  const stopListeners = new Set()
+  // #130: Hermes turns whose session/prompt went out and whose own reply has not come back. The record goes only with
+  // that reply, or by becoming an unconfirmed stop (releasePrompt) when this process gives the turn up.
+  const gatewayTurns = new Set()
   const epochs = new Map() // A cancel invalidates even operations still awaiting their first session lookup.
   const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
+  // #130 round 8: what proves a Hermes gateway turn ended. Hermes runs the turn in its gateway, and the answer to its
+  // session/prompt settles it only when it is a terminal answer: a stopReason the protocol defines, or the error
+  // Hermes raises from its terminal branch for an admitted turn that failed (`admitted_turn_failed`,
+  // acp_adapter/gateway_server.py). Its other errors (the link to the gateway lost, a turn whose outcome is unknown),
+  // any other JSON-RPC error and a success without a valid stopReason leave the turn possibly running or queued: a
+  // numeric error code proves nothing by itself. One kind of request admits no gateway turn at all: Hermes answers
+  // /model and /compress itself, as `session.mutate` calls of its local command table, before any prompt.submit
+  // (acp_adapter/gateway_commands.py ROUTES, gateway_server.py prompt). An error answering one of those (`local`) is
+  // that request's terminal answer; a success still needs its stopReason, and no answer at all still holds. Other ACP
+  // agents run the turn in their own process; any answer settles it, as before.
+  const terminalAnswer = ({ result, error } = {}, local = false) => !gateway
+    || (error ? local || error.data?.details === 'admitted_turn_failed' : ACP_STOP_REASONS.has(result?.stopReason))
+  const streamedArgs = m.engine === 'kimi' // #145: permission checks may read the command from streamed tool arguments
   const byAcpId = new Map() // ACP sessionId -> kernel sessionId (updates arrive keyed by the ACP id)
   const detached = new Map() // kernel sessionId -> { acpSessionId, cwd, mcpServers, prompting } of sessions whose process died (G13)
   const muted = new Set() // ACP session ids whose history session/load is replaying; not part of any run
@@ -321,6 +404,18 @@ export function createAcpAdapter({
   let agentInfo = null
   let agentCapabilities = null
   let lastModels = []
+  const catalogListeners = new Set()
+  let profileId = ''
+  let lastCatalog = null
+  function reportCatalog(models, configOptions, owner = null) {
+    if (!gateway || retiring) return
+    const option = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
+    const sharedEfforts = option ? normalizeEfforts(flattenAcpConfigOptions(option.options)) : undefined
+    if (!models.length && !option) return
+    if (owner && (owner.profileId !== profileId || owner.generation !== generation)) return
+    lastCatalog = { binaryId, profileId: owner?.profileId || profileId, models, ...(option ? { sharedEfforts } : {}) }
+    for (const fn of catalogListeners) { try { fn(lastCatalog) } catch { log.warn?.('[acp] catalog listener failed') } }
+  }
   let isolation = null
   // #58 availability as measured by this process (src/harness/status.mjs): unknown until a session opens.
   let health = { state: 'unknown', reason: '', stage: '', at: 0 }
@@ -334,8 +429,10 @@ export function createAcpAdapter({
 
   function applyConfigOptions(sess, configOptions) {
     const modelOpt = configOptions.find(o => o && (o.id === 'model' || o.category === 'model'))
-    const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'))
+    const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
     sess.configOptions = configOptions
+    sess.configUpdates = (sess.configUpdates || 0) + 1 // #132 setModel: did a readback arrive while its request ran
+    if (gateway) reportCatalog([], configOptions, sess.catalogOwner)
     if (modelOpt?.currentValue) {
       sess.currentModelId = String(modelOpt.currentValue)
       sess.contextWindow = resolveModelContextWindow(sess.models?.length ? sess.models : lastModels, sess.currentModelId)
@@ -353,6 +450,12 @@ export function createAcpAdapter({
   // prompt) can resume them, drop the client and clear agentInfo so detect() re-probes instead of reporting a dead
   // engine as installed.
   function onClientExit(gen, err, restarting = false) {
+    // Hermes keeps a turn in its gateway after the viewing process dies. Every turn this process still
+    // carried gets a stop identity, so its kernel session stays reserved without terminal evidence. A replacement
+    // (restarting) is no exception: the turns of the process being replaced outlive it just the same.
+    if (gateway && gen === generation) {
+      for (const turn of prompts) if (turn.kernelId) turn.stop ??= trackStop(turn.kernelId, turn.entry)
+    }
     if (!restarting) finishProcessStops(gen, 'exited')
     if (gen !== generation || !client) return
     for (const turn of prompts) releasePrompt(turn, 'exiting')
@@ -381,6 +484,26 @@ export function createAcpAdapter({
     const sessionRole = sess.sessionRole
     const toolCall = mergePermissionToolCall(sess.toolCalls, params.toolCall || {})
     const title = String(toolCall.title || toolCall.kind || toolCall.toolCallId || 'tool').slice(0, 120)
+    // #132 A Hermes question for the user or model warning is never answered from the role policy: the kernel has no
+    // way to put it in front of the user while the request waits, so it takes the card's own explicit "no" (Skip /
+    // Cancel), or answers cancelled when the card offers none. Hermes reads either as skipped / not confirmed. Other
+    // engines keep the policy for every card.
+    const asks = gateway ? classifyPermissionRequest(toolCall) : 'approval'
+    if (asks !== 'approval') {
+      const option = selectPermissionOption(params?.options, 'reject')
+      const reason = asks === 'clarify'
+        ? '澄清问题需要用户本人作答，WishRun 不代选答案，已显式跳过'
+        : '模型警告需要用户本人确认，WishRun 不代为同意，已取消切换'
+      const decision = `${option ? `${asks === 'clarify' ? 'skipped' : 'rejected'} (${option.kind})` : 'cancelled'} [${asks}] — ${reason}`
+      if (asks === 'model-confirm') {
+        const raw = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {}
+        sess.modelWarning = { title, model: String(raw.model || ''), provider: String(raw.provider || '') }
+      }
+      log.info?.(`[acp] permission ${decision}: ${title}`, { harness: m.id, asks, sessionRole, sessionId: acpSessionId, optionId: option?.optionId ?? null })
+      if (acpSessionId) emitFor(acpSessionId, { type: 'status', phase: 'working', message: `permission ${decision}: ${title}` })
+      if (!option) return { outcome: { outcome: 'cancelled' } }
+      return { outcome: { outcome: 'selected', optionId: option.optionId ?? option.id ?? option.kind } }
+    }
     const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({ sessionRole, policy, toolCall })
     const option = selectPermissionOption(params?.options, effectivePolicy)
     const decision = option
@@ -392,9 +515,25 @@ export function createAcpAdapter({
     return { outcome: { outcome: 'selected', optionId: option.optionId ?? option.id ?? option.kind } }
   }
 
-  function makeClient(envForChild, gen) {
+  // #132 ACP form elicitation (Hermes asks its clarify questions this way once the client declares `elicitation.form`,
+  // acp_adapter/elicitation.py). Nothing here can show the form to the user while the request waits, so the answer is
+  // always an explicit decline (cancel when the session is not ours or is stopping); Hermes records the question as
+  // skipped. Never `accept`: any content would be an answer the user did not give.
+  function answerElicitation(params, gen) {
+    const acpSessionId = String(params?.sessionId || '')
+    const sess = sessions.get(byAcpId.get(acpSessionId))
+    const ours = Boolean(sess) && gen === generation && !draining && ![...stops].some(s => s.gen === gen && s.acpId === acpSessionId)
+    const question = String(params?.message || '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'question'
+    const action = ours ? 'decline' : 'cancel'
+    const decision = `${action === 'decline' ? 'declined' : 'cancelled'} [clarify] — 澄清问题需要用户本人作答，WishRun 不代答，已显式跳过`
+    log.info?.(`[acp] elicitation ${decision}: ${question}`, { harness: m.id, sessionId: acpSessionId, mode: String(params?.mode || '') })
+    if (ours) emitFor(acpSessionId, { type: 'status', phase: 'working', message: `elicitation ${decision}: ${question}` })
+    return { action }
+  }
+
+  function makeClient(envForChild, gen, command) {
     return clientFactory({
-      command: windowsLaunchCommand(manifest, m.command, { ...process.env, ...envForChild }),
+      command: command || windowsLaunchCommand(manifest, m.command, { ...process.env, ...envForChild }),
       args: [...m.args],
       cwd,
       env: envForChild,
@@ -413,7 +552,8 @@ export function createAcpAdapter({
         const kid = byAcpId.get(acpSessionId)
         const sess = kid ? sessions.get(kid) : null
         if (sess && gen === generation && (kind === 'tool_call' || kind === 'tool_call_update')) {
-          mergePermissionToolCall(sess.toolCalls, update, kind === 'tool_call')
+          const reviewer = String(sess.sessionRole || '').trim().toLowerCase() === 'reviewer'
+          mergePermissionToolCall(sess.toolCalls, update, kind === 'tool_call', streamedArgs && reviewer)
         }
         const early = () => {
           if (!earlyState.has(acpSessionId)) earlyState.set(acpSessionId, { commands: new Set() })
@@ -426,7 +566,7 @@ export function createAcpAdapter({
           }
         }
         if (kind === 'config_option_update' && Array.isArray(update?.configOptions)) {
-          const effortOpt = update.configOptions.find(o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'))
+          const effortOpt = update.configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
           const modelOpt = update.configOptions.find(o => o && (o.id === 'model' || o.category === 'model'))
           if (sess) applyConfigOptions(sess, update.configOptions)
           else early().configOptions = update.configOptions
@@ -468,6 +608,7 @@ export function createAcpAdapter({
       async onRequest(method, params) {
         if (gen === generation) activity++
         if (method === 'session/request_permission') return answerPermission(params, gen)
+        if (method === 'elicitation/create') return answerElicitation(params, gen)
         if (method === 'fs/read_text_file' || method === 'fs/write_text_file') {
           throw Object.assign(new Error('kernel does not grant fs capability'), { code: 'UNSUPPORTED' })
         }
@@ -483,12 +624,29 @@ export function createAcpAdapter({
     isolation = prepared?.isolation || { enabled: false }
     const gen = ++generation
     const baseEnv = childEnv(prepared)
+    let command
+    if (gateway) {
+      // Bind reports to the process, even if active_profile changes while it runs.
+      const child = m.envAllowlist ? baseEnv : { ...process.env, ...baseEnv }
+      const nextId = hermesProfileId(resolveHermesDiscoveryHome({ env: child, cwd, args: m.args }))
+      launchEnv = baseEnv
+      command = hermesCommand()
+      const nextBinary = hermesBinaryId(command)
+      if (nextId !== profileId || nextBinary !== binaryId) { lastModels = []; lastCatalog = null }
+      binaryId = nextBinary
+      retiring = false
+      profileId = nextId
+    }
     if (m.engine === 'dsh') hasDshApiKey = Boolean(baseEnv.DEEPSEEK_API_KEY ?? (m.envAllowlist ? '' : process.env.DEEPSEEK_API_KEY))
-    const c = makeClient(extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv, gen)
+    const c = makeClient(extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv, gen, command)
     client = c
     try {
       await c.start()
-      const result = await c.initialize(undefined, { timeoutMs: m.timeouts.initializeMs })
+      // #132 Hermes sends clarify as `elicitation/create` only to a client that declares form elicitation; otherwise it
+      // raises a permission card. Declared for Hermes, answered by answerElicitation.
+      const result = await c.initialize(undefined, gateway
+        ? { timeoutMs: m.timeouts.initializeMs, capabilities: { elicitation: { form: {} } } }
+        : { timeoutMs: m.timeouts.initializeMs })
       if (disposed || gen !== generation || client !== c) throw new Error(`${m.id}: ACP client closed during initialize`)
       // dsh's ACP plugin reports its own version (0.0.1), independently of the CLI package.
       // Ask the same native executable. Keep the handshake version if the CLI has no --version.
@@ -557,26 +715,30 @@ export function createAcpAdapter({
 
   const sessionBusy = err => /busy/i.test(`${err?.message} ${JSON.stringify(err?.data ?? '')}`)
 
-  async function restoreRpc(method, params, retryBusy, deadline = Infinity) {
+  async function restoreRpc(method, params, retryBusy) {
     const owner = client
     for (let attempt = 0; ; attempt++) {
-      const remaining = deadline - Date.now()
       if (owner !== client) throw new Error('ACP client changed during session restore')
-      if (remaining <= 0) throw new Error('Gateway stop confirmation deadline elapsed')
       try {
-        return await requestRpc(method, params, { timeoutMs: Math.min(m.timeouts.loadMs, remaining) })
+        return await requestRpc(method, params, { timeoutMs: m.timeouts.loadMs })
       } catch (err) {
         if (!retryBusy || attempt >= m.timeouts.reattachRetries || !sessionBusy(err)) throw err
-        await sleep(Math.min(m.timeouts.reattachRetryMs, Math.max(0, deadline - Date.now())))
+        await sleep(m.timeouts.reattachRetryMs)
       }
     }
   }
 
   // G13: bring back a session whose process died: resume first, then load; any history either replays is muted. Both re-send mcpServers (docs/02 §1). null → caller opens a new session.
   async function reattach(kernelId, prev, sessionCwd, mcpServers) {
-    // A turn that was running when the process died may live on in the agent's backend (Hermes: the host gateway
-    // keeps it and answers resume with `session_busy`, evidence/k6/20261209-k6-1-g13). Cancel it first, so the
-    // dead run cannot keep working next to the next one, then give the backend a moment to settle it.
+    // A turn that was running when the process died may live on in the agent's backend. A generic agent answers
+    // resume with `session_busy` until it settles (evidence/k6/20261209-k6-1-g13); cancel it first, so the dead run
+    // cannot keep working next to the next one. A gateway (Hermes) is never sent this cancel: the new process owns
+    // none of the session's admissions, so it cannot stop the turn, and the session may belong to another client.
+    // Its prompting turns are held as unconfirmed stops (onClientExit) and never reach here.
+    if (gateway && prev.prompting) {
+      detached.set(kernelId, prev)
+      throw new Error('上一回合尚未确认停止')
+    }
     if (prev.prompting) {
       try { client.notify('session/cancel', { sessionId: prev.acpSessionId }) } catch {}
       log.info?.(`[acp] ${m.id}: cancelled the turn orphaned by the restart (session ${kernelId})`)
@@ -596,11 +758,14 @@ export function createAcpAdapter({
       } catch (err) {
         if (err?.code === 'ACP_TIMEOUT') {
           log.error?.(`[acp] ${m.id}: ${method} timed out after ${m.timeouts.loadMs} ms for ${kernelId}`, { error: String(err?.message || err) })
-          await cleanupTimedOutClient(`${method} timed out`, prev.acpSessionId, { duringOpen: true })
+          // A gateway session restored by another process may belong to another client: never cancel it blindly.
+          await cleanupTimedOutClient(`${method} timed out`, gateway ? null : prev.acpSessionId, { duringOpen: true })
           detached.set(kernelId, prev)
           throw err
         }
-        if (gateway && prev.prompting && sessionBusy(err)) {
+        // A busy answer is positive evidence that a turn still runs in the gateway: keep the session as it is
+        // instead of falling through to load, retiring it or replacing it with session/new.
+        if (gateway && sessionBusy(err)) {
           detached.set(kernelId, prev)
           throw err
         }
@@ -730,7 +895,8 @@ export function createAcpAdapter({
 
   function notifyActiveCancellations() {
     const ids = new Set([...prompts].map(turn => turn.entry.acpSessionId))
-    for (const s of stops) if (s.gen === generation || s.exited) ids.add(s.acpId)
+    // Only this process's own turns. A stop held from an exited process is never cancelled by a replacement.
+    for (const s of stops) if (s.gen === generation && !s.exited) ids.add(s.acpId)
     for (const id of ids) abandonAcpSession(id)
   }
 
@@ -764,7 +930,8 @@ export function createAcpAdapter({
         detached.delete(kernelId)
         const back = await reattach(kernelId, prev, workdir, servers)
         if (back) opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
-        else await retireAcpSession(prev.acpSessionId)
+        // This process sent nothing into a session it could not restore; a gateway gets no cancel for it.
+        else await retireAcpSession(prev.acpSessionId, false, gateway)
       }
       if (!opened) opened = await newSession(workdir, servers)
       // Tool-list self-check. session/new must be followed by a fresh tools/list; after resume/load an earlier
@@ -790,7 +957,7 @@ export function createAcpAdapter({
               notes.push('MCP tools were not listed; agent restarted and session restored')
               restored = true
             } else {
-              await retireAcpSession(prev.acpSessionId)
+              await retireAcpSession(prev.acpSessionId, false, gateway)
             }
           }
           if (!restored) {
@@ -804,7 +971,7 @@ export function createAcpAdapter({
               : 'MCP tools were not listed; agent restarted and session reopened')
           }
         } else {
-          if (opened.how !== 'new') await retireAcpSession(opened.acpSessionId)
+          if (opened.how !== 'new') await retireAcpSession(opened.acpSessionId, false, gateway)
           opened = await newSession(workdir, servers)
           if (!(await waitListed(kernelId, opened.since))) {
             await retireAcpSession(opened.acpSessionId)
@@ -836,9 +1003,11 @@ export function createAcpAdapter({
         availableCommands: new Set(early?.commands || []),
         mcpServers: servers,
         sessionRole: String(sessionRole || prev?.sessionRole || 'chief'),
+        catalogOwner: { profileId, generation },
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         acpSessionId,
       }
+      if (gateway) reportCatalog(modelMeta.catalogModels || modelMeta.models, modelMeta.configOptions, entry.catalogOwner)
       if (early?.configOptions) applyConfigOptions(entry, early.configOptions)
       if (m.engine === 'dsh' && opened.how === 'new' && !modelConfig?.model && !modelConfig?.provider) {
         const opt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
@@ -906,7 +1075,16 @@ export function createAcpAdapter({
 
   async function finishStop(stop, outcome) {
     if (!stop || !stops.has(stop) || stop.cleaning) return
-    if (outcome === 'abandoned') return stop.settled.resolve(outcome)
+    if (outcome === 'abandoned') {
+      // Both graces passed without the original reply. It may still come. A Hermes gateway turn can also outlive this
+      // process, so until then the user may acknowledge it (#130). Any other agent keeps the #114/#116 behavior: the
+      // stop waits for the reply, the process exit or the idle recycle, and is not offered for acknowledgement.
+      if (gateway) {
+        stop.unconfirmed = true
+        stop.reason ||= 'cancel-unanswered'
+      }
+      return stop.settled.resolve(outcome)
+    }
     clearTimeout(stop.observer)
     // Claim the old wire ID before calling the transport. Duplicate replies and
     // client exits must not complete this stop while retirement is still pending.
@@ -919,69 +1097,50 @@ export function createAcpAdapter({
       }
     }
     stops.delete(stop)
+    stopChanged(stop)
+    retireIfIdle()
     stop.settled.resolve(outcome)
     stop.confirmed.resolve(outcome)
+  }
+
+  function stopChanged(stop) {
+    recordChanged(stop.kernelId, stop.acpId)
+  }
+
+  // False when a listener could not persist the change (it returned false or threw).
+  function recordChanged(kernelId, acpSessionId) {
+    let persisted = true
+    for (const fn of stopListeners) {
+      try {
+        if (fn({ sessionId: kernelId, acpSessionId }) === false) persisted = false
+      } catch (err) {
+        persisted = false
+        log.warn?.('[acp] stop listener failed', { error: String(err?.message || err) })
+      }
+    }
+    return persisted
   }
 
   function finishProcessStops(gen, outcome) {
     for (const stop of stops) {
       if (stop.gen !== gen || stop.exited || stop.cleaning) continue
-      if (gateway && outcome === 'exited') {
-        stop.exited = true
-        verifyGatewayStop(stop)
-      } else finishStop(stop, outcome)
+      if (gateway && outcome === 'exited') holdGatewayStop(stop, 'process-exited')
+      else finishStop(stop, outcome)
     }
   }
 
-  // G13: Hermes owns the turn in the gateway. Only a successful resume of this exact
-  // session proves it is no longer busy. Never fall through to load or session/new.
-  function verifyGatewayStop(stop) {
-    if (stop.probe) return stop.probe
-    const { entry, kernelId, acpId } = stop
-    const budget = Math.min(10000, Math.max(1000, m.timeouts.cancelMs))
-    const deadline = Date.now() + budget
-    let timer, owner
-    opening++
-    // Defer until onClientExit has detached the old generation. Repeated stop attempts
-    // can retry a failed probe without ever releasing the original confirmation.
-    const probe = Promise.resolve().then(async () => {
-      if (draining || disposed) return 'abandoned'
-      await start()
-      if (draining || disposed || !stops.has(stop) || stop.probe !== confirmation) return 'abandoned'
-      owner = client
-      abandonAcpSession(acpId)
-      if (!canResume()) return 'abandoned'
-      muted.add(acpId)
-      await restoreRpc('session/resume', {
-        sessionId: acpId, cwd: entry.cwd || cwd || process.cwd(), mcpServers: entry.mcpServers,
-      }, true, deadline)
-      return 'verified'
-    })
-    // One budget covers reconnect, busy retries and the reply. Only the winner may
-    // restore ownership, even if a transport delivers its response after the deadline.
-    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('abandoned'), budget) })
-    const confirmation = Promise.race([probe, timeout]).catch(err => {
-      log.warn?.('[acp] gateway stop unconfirmed', { sessionId: kernelId, error: String(err?.message || err) })
-      return 'abandoned'
-    }).then(outcome => {
-      clearTimeout(timer)
-      opening--
-      observeIdleStops()
-      if (owner === client) muted.delete(acpId)
-      stop.probe = null
-      if (owner !== client || disposed || !stops.has(stop)) outcome = 'abandoned'
-      if (outcome === 'verified') {
-        detached.delete(kernelId)
-        if (!stop.discarded) {
-          sessions.set(kernelId, entry)
-          byAcpId.set(acpId, kernelId)
-        }
-      }
-      finishStop(stop, outcome)
-      return outcome
-    })
-    stop.probe = confirmation
-    return confirmation
+  // G13: Hermes owns the turn in its gateway, not in the `hermes acp` process. Once that process is gone the
+  // original prompt can never answer, and nothing else on the wire proves the turn ended: session/resume and
+  // session/load mount the session even while its turn is running or queued (Hermes v1.0.4 reports no
+  // running/pending state in the reply), and session/cancel from another process reaches only that process's own
+  // admissions. So the stop stays unconfirmed until the original reply arrives or the user acknowledges it
+  // (acknowledgeStop). No probe, cancel or resume is sent on its behalf.
+  function holdGatewayStop(stop, reason) {
+    stop.exited = true
+    stop.unconfirmed = true
+    stop.reason = reason
+    clearTimeout(stop.observer)
+    stop.settled.resolve('abandoned')
   }
 
   function sessionStops(sessionId) {
@@ -992,11 +1151,39 @@ export function createAcpAdapter({
     const outcomes = await Promise.all(sessionStops(sessionId).map(s => {
       // The second grace may already have resolved settled as abandoned.
       if (s.cleaning) return s.confirmed.promise
-      return s.exited ? verifyGatewayStop(s) : s.settled.promise
+      return s.settled.promise
     }))
     if (outcomes.includes('abandoned')) return 'abandoned'
-    if (outcomes.includes('verified')) return 'verified'
+    if (outcomes.includes('acknowledged')) return 'acknowledged'
     return outcomes.includes('exited') ? 'exited' : 'replied'
+  }
+
+  // The user's explicit statement that the turns behind this kernel session's unconfirmed stops have ended. Only
+  // stops that can no longer be confirmed by waiting qualify (process exited, restored from a previous kernel, or
+  // both cancel graces passed); one still inside its grace keeps waiting for the original reply. Nothing is sent to
+  // the engine and nothing is closed or deleted there: the session may still be in use. A reply arriving later
+  // finds no stop and produces no second result.
+  function acknowledgeStop(sessionId, { acpSessionId = '' } = {}) {
+    const kernelId = String(sessionId)
+    const held = sessionStops(kernelId).filter(s => s.unconfirmed && !s.cleaning && (!acpSessionId || s.acpId === acpSessionId))
+    for (const stop of held) finishStop(stop, 'acknowledged')
+    // The next run restores context through session/resume, now that the turn is known to have ended. A stop
+    // restored from a previous kernel was discarded with that kernel and opens a new session instead.
+    const resumable = held.findLast(s => s.exited && !s.discarded)
+    if (resumable && !sessionStops(kernelId).length && !sessions.has(kernelId)) {
+      const prev = detached.get(kernelId)
+      const entry = resumable.entry || {}
+      detached.set(kernelId, prev?.acpSessionId === resumable.acpId
+        ? { ...prev, prompting: false }
+        : { acpSessionId: resumable.acpId, cwd: entry.cwd, mcpServers: entry.mcpServers || [], sessionRole: entry.sessionRole || 'chief', prompting: false })
+    }
+    return { acknowledged: held.length, pending: sessionStops(kernelId).length }
+  }
+
+  // Unconfirmed stops of a kernel session, for the operator: why, since when, which engine session to check.
+  function heldStops(sessionId) {
+    return sessionStops(sessionId).filter(s => s.unconfirmed)
+      .map(({ acpId, reason, since }) => ({ acpSessionId: acpId, reason: reason || 'cancel-unanswered', since }))
   }
 
   function releasePrompt(turn, outcome) {
@@ -1006,7 +1193,23 @@ export function createAcpAdapter({
       return
     }
     clearTimeout(turn.timer)
-    if (outcome === 'replied') activity++
+    if (outcome === 'replied' || outcome === 'unverified') activity++
+    // #130 round 8: answered, but not with a terminal answer (terminalAnswer): the gateway turn may still run or queue,
+    // and no other reply follows on this request. Held like a turn given up locally, under its own reason.
+    if (outcome === 'unverified') {
+      if (!turn.stop && turn.kernelId) turn.stop = trackStop(turn.kernelId, turn.entry)
+      if (turn.stop) holdGatewayStop(turn.stop, 'reply-unverified')
+      outcome = 'abandoned'
+    }
+    // #130: a Hermes turn given up here without its own reply (a local timeout such as /compact past compactMs or an
+    // internal /model, a failed write, the process going away) may still run in the gateway. It becomes an unconfirmed
+    // stop, on record, before its in-flight record goes and before any timeout cleanup recycles the process; only the
+    // original reply or the user's acknowledgement releases it, never a later resume.
+    if (gateway && outcome !== 'replied' && !turn.stop && turn.kernelId) {
+      turn.stop = trackStop(turn.kernelId, turn.entry)
+      holdGatewayStop(turn.stop, 'prompt-abandoned')
+    }
+    if (gatewayTurns.delete(turn)) recordChanged(turn.kernelId, turn.entry.acpSessionId)
     if (outcome !== 'exiting') finishStop(turn.stop, outcome)
     if (outcome !== 'exiting') observeIdleStops()
   }
@@ -1015,19 +1218,43 @@ export function createAcpAdapter({
   // second timer and must never be delivered to a replacement session.
   async function requestPrompt(entry, text, opts) {
     if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
-    const request = Promise.resolve(client.request('session/prompt', {
-      sessionId: entry.acpSessionId, prompt: [{ type: 'text', text: String(text) }],
-    }, opts))
     const abort = Promise.withResolvers()
-    const turn = { entry, kernelId: byAcpId.get(entry.acpSessionId), request, reject: abort.reject, timer: null }
+    const turn = { entry, kernelId: byAcpId.get(entry.acpSessionId), request: null, reject: abort.reject, timer: null,
+      local: gateway && HERMES_LOCAL_COMMAND.test(String(text).trim()) }
+    // #130: on record before the frame is written, so a kernel killed right after sending still knows the turn.
+    // Fail closed: a turn that could not be put on record is not sent at all.
+    if (gateway && turn.kernelId) {
+      gatewayTurns.add(turn)
+      if (!recordChanged(turn.kernelId, entry.acpSessionId)) {
+        gatewayTurns.delete(turn)
+        recordChanged(turn.kernelId, entry.acpSessionId)
+        throw new Error('无法记录在飞回合（写入数据库失败或与登记的引擎会话不一致），未发送请求')
+      }
+    }
+    let request
+    try {
+      request = turn.request = Promise.resolve(client.request('session/prompt', {
+        sessionId: entry.acpSessionId, prompt: [{ type: 'text', text: String(text) }],
+      }, opts))
+    } catch (err) {
+      // Nothing went out.
+      if (gatewayTurns.delete(turn)) recordChanged(turn.kernelId, entry.acpSessionId)
+      throw err
+    }
     prompts.add(turn)
     request.then(
-      () => releasePrompt(turn, 'replied'),
-      err => releasePrompt(turn, Number.isInteger(err?.code) ? 'replied' : 'abandoned'),
+      result => releasePrompt(turn, terminalAnswer({ result }) ? 'replied' : 'unverified'),
+      err => releasePrompt(turn, !Number.isInteger(err?.code) ? 'abandoned' : terminalAnswer({ error: err }, turn.local) ? 'replied' : 'unverified'),
     )
     entry.prompting = (entry.prompting || 0) + 1
     try {
-      return await Promise.race([request, abort.promise])
+      const result = await Promise.race([request, abort.promise])
+      // #130 round 8: nor is it a completed turn for the caller (prompt, compact, an internal /model): no end_turn is
+      // made up for it, and nothing that follows it (a readback, the next step) goes out.
+      if (!terminalAnswer({ result })) {
+        throw new Error('Hermes 的 session/prompt 回包没有有效的 stopReason，不能证明原回合已结束；该回合已转为未确认停止')
+      }
+      return result
     } finally {
       entry.prompting--
       if (!entry.prompting) entry.toolCalls.clear()
@@ -1064,8 +1291,9 @@ export function createAcpAdapter({
   }
 
   function trackStop(kernelId, entry) {
-    const stop = { kernelId, acpId: entry.acpSessionId, entry, gen: generation, settled: Promise.withResolvers(), confirmed: Promise.withResolvers() }
+    const stop = { kernelId, acpId: entry.acpSessionId, entry, gen: generation, since: Date.now(), settled: Promise.withResolvers(), confirmed: Promise.withResolvers() }
     stops.add(stop)
+    stopChanged(stop)
     return stop
   }
 
@@ -1089,9 +1317,11 @@ export function createAcpAdapter({
         stop.graceMs = graceMs
         releasePrompt(turn, 'abandoned')
         abandonAcpSession(id)
-        client?.abandonPrompt?.(id, () => {
+        // The late reply settles the stop only as a terminal answer (#130 round 8); a Hermes reply that is not one
+        // ends the request but leaves the stop unconfirmed.
+        client?.abandonPrompt?.(id, frame => {
           if (generation === stop.gen) activity++
-          finishStop(stop, 'replied')
+          if (terminalAnswer(frame, turn.local)) finishStop(stop, 'replied')
         })
       }, graceMs)
     }, graceMs)
@@ -1113,9 +1343,10 @@ export function createAcpAdapter({
       }
       deadline.resolve()
     }, m.timeouts.cancelMs)
+    // A stop held from an exited process has no reply to wait for (holdGatewayStop).
     const replies = Promise.allSettled([
       ...[...prompts].map(turn => turn.request),
-      ...[...stops].map(stop => stop.confirmed.promise),
+      ...[...stops].filter(stop => !stop.exited).map(stop => stop.confirmed.promise),
     ])
     draining = Promise.race([replies, deadline.promise]).then(() => clearTimeout(timer))
     for (const turn of prompts) {
@@ -1147,6 +1378,35 @@ export function createAcpAdapter({
     }
   }
 
+  // #132 Hermes' own model picker (setModel). The reply is the session's option list read back after the pick; a pick
+  // Hermes holds for the next turn, or one a guard refused, leaves the old model there. Text Hermes sends meanwhile
+  // (the deferred-pick notice) is captured like an internal slash reply, never shown as run output. A Hermes without
+  // this picker answers unsupported → null, and the caller uses /model instead.
+  async function pickHermesModel(entry, modelOpt, value) {
+    const cap = { text: [], configUpdated: false, currentModelId: '', currentEffort: '' }
+    internalCaptures.set(entry.acpSessionId, cap)
+    try {
+      const res = await requestRpc(
+        'session/set_config_option',
+        { sessionId: entry.acpSessionId, configId: modelOpt.id, value },
+        { timeoutMs: m.timeouts.sessionNewMs },
+      )
+      const options = Array.isArray(res?.configOptions) ? res.configOptions : null
+      if (options) applyConfigOptions(entry, options)
+      const current = options?.find(o => o && (o.id === 'model' || o.category === 'model'))?.currentValue
+      return {
+        replyText: cap.text.join('').trim(),
+        configUpdated: Boolean(current) || cap.configUpdated,
+        currentModelId: current ? String(current) : cap.currentModelId,
+      }
+    } catch (err) {
+      if (err?.code === -32601 || /(?:unknown|unsupported) method|method not found|set_config_option.*unsupported/i.test(String(err?.message || ''))) return null
+      throw err
+    } finally {
+      if (internalCaptures.get(entry.acpSessionId) === cap) internalCaptures.delete(entry.acpSessionId)
+    }
+  }
+
   function resolveConfigOptionModelValue(modelOpt, rawModel, target) {
     const flat = flattenAcpConfigOptions(modelOpt?.options)
     const exact = flat.find(o => o.value === rawModel || o.value === target.displayId)
@@ -1173,7 +1433,7 @@ export function createAcpAdapter({
           }
         } catch {}
       }
-      if (modelMatchesTarget(o.value, target)) return o.value
+      if (modelMatchesTarget(o.value, target, { choices: flat })) return o.value
     }
     const byName = flat.filter(o => o.name && o.name.toLowerCase() === lowerModel)
     if (byName.length === 1) return byName[0].value
@@ -1211,7 +1471,9 @@ export function createAcpAdapter({
     const variant = splitAcpVariant(m.engine, requested, flattenAcpConfigOptions(modelOpt?.options), entry.models)
     const rawModel = variant?.model || requested
     const cleanProvider = rawModel.startsWith('[') ? '' : provider
-    const target = normalizeModelTarget({ provider: cleanProvider, model: rawModel })
+    // #132 What the session advertises decides which colon is a provider delimiter (resolveModelTarget).
+    const choices = [...(entry.models?.length ? entry.models : lastModels), ...flattenAcpConfigOptions(modelOpt?.options)]
+    const target = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices })
     const reqEffort = String(effort || '').trim() || variant?.effort || ''
     // Restrict slash `/model` strictly to Hermes ACP. Non-Hermes ACP engines (claude-acp, codex-acp, dsh-acp,
     // devin-acp) MUST use standard ACP `session/set_config_option` (or `session/set_model`), never `/model` chat!
@@ -1244,7 +1506,7 @@ export function createAcpAdapter({
           const readbackMatches = !readbackId
             || readbackId === chosenValue
             || readbackId.toLowerCase() === chosenValue.toLowerCase()
-            || modelMatchesTarget(readbackId, target)
+            || modelMatchesTarget(readbackId, target, { choices })
           if (!readbackMatches) {
             modelResult = {
               ok: false,
@@ -1344,12 +1606,25 @@ export function createAcpAdapter({
           }
         }
       } else {
-        const cmd = target.provider
-          ? `/model ${target.model} --provider ${target.provider}`
-          : `/model ${target.model}`
+        // #132 Hermes. A target that is not an explicit (provider, model) pair goes through Hermes' own picker:
+        // `session/set_config_option` with the model option (acp_adapter/gateway_server.py set_config_option →
+        // set_session_model), so Hermes splits the value with the providers it knows (hermes_cli/models.py
+        // parse_model_input) and WishRun keeps no copy of that list. An explicit pair, or a Hermes without the model
+        // picker, uses `/model <model> --provider <provider>`: Hermes keeps an explicit provider's model as written. A
+        // slash `/model <provider>:<model>` without --provider would not switch provider (model_switch.py
+        // _route_from_model_input reads the colon as a vendor slug on the current provider).
+        entry.modelWarning = null
+        const pickValue = modelOpt ? (target.choice || (target.source === 'explicit' ? '' : target.displayId)) : ''
         try {
-          const first = await runInternalSlashPrompt(entry, cmd)
+          let first = pickValue ? await pickHermesModel(entry, modelOpt, pickValue) : null
           if (cancelled()) return stopped
+          if (!first) {
+            const cmd = target.provider
+              ? `/model ${target.model} --provider ${target.provider}`
+              : `/model ${target.model}`
+            first = await runInternalSlashPrompt(entry, cmd)
+            if (cancelled()) return stopped
+          }
           const parsedFirst = parseModelReplyText(first.replyText)
           let readbackId = first.configUpdated && first.currentModelId ? first.currentModelId : ''
 
@@ -1369,22 +1644,29 @@ export function createAcpAdapter({
             }
           }
 
+          // A guarded pick the kernel declined (answerPermission) and a pick held for the next turn change nothing
+          // now; both are said in the reason, neither counts as applied.
+          const warning = entry.modelWarning ? `；模型警告需要用户本人确认，WishRun 未代为同意（${entry.modelWarning.title}）` : ''
+          const deferred = /applies from your next message/i.test(first.replyText)
           if (parsedFirst.rejected) {
             modelResult = {
               ok: false,
               skipped: false,
               unsupported: false,
               rejected: true,
-              reason: `ModelRejected: ${first.replyText.slice(0, 240) || target.displayId}`,
+              reason: `ModelRejected: ${first.replyText.slice(0, 240) || target.displayId}${warning}`,
               currentModelId: readbackId || entry.currentModelId || '',
             }
-          } else if (!modelMatchesTarget(readbackId, target)) {
+          } else if (!(readbackId && (readbackId === pickValue || modelMatchesTarget(readbackId, target, { choices })))) {
             modelResult = {
               ok: false,
               skipped: false,
               unsupported: false,
               rejected: true,
-              reason: `模型切换回读不一致：期望 ${target.displayId}，实际 ${readbackId || '未知'}`,
+              deferred,
+              reason: deferred
+                ? `模型切换已延后到下一轮（Hermes 会话仍有回合在运行），本轮未确认生效：期望 ${target.displayId}，实际 ${readbackId || '未知'}${warning}`
+                : `模型切换回读不一致：期望 ${target.displayId}，实际 ${readbackId || '未知'}${warning}`,
               currentModelId: readbackId || entry.currentModelId || '',
             }
           } else {
@@ -1403,12 +1685,13 @@ export function createAcpAdapter({
             await cleanupTimedOutClient('setModel timed out', entry.acpSessionId)
           }
           const detail = err?.data?.details || err?.data?.message || err?.message || String(err)
+          const warning = entry.modelWarning ? `；模型警告需要用户本人确认，WishRun 未代为同意（${entry.modelWarning.title}）` : ''
           modelResult = {
             ok: false,
             skipped: false,
             unsupported: false,
             rejected: true,
-            reason: `ModelRejected: ${String(detail).slice(0, 240)}`,
+            reason: `ModelRejected: ${String(detail).slice(0, 240)}${warning}`,
             currentModelId: entry.currentModelId || '',
           }
         }
@@ -1437,36 +1720,60 @@ export function createAcpAdapter({
           value: entry.currentEffort || '',
         }
       } else {
+        // #132 Three values: the one requested, the one the session reads back, and the one the provider is sent. Only
+        // a readback of this request confirms it: the option list in the reply, or a config_option_update that came
+        // while it ran. No readback (no list, no effort option, an empty current value) is unconfirmed, never filled
+        // in from the request or the old value. The sent value stays unknown: Hermes routes a level per provider
+        // (agent/reasoning_effort.py, e.g. Kimi K3 sends high for medium) and ACP shows only the session's level, so
+        // no model's level list is kept here. Hermes `default` hands the level back to the profile and reads back the
+        // level then in force (acp_adapter/gateway_session_meta.py config_options), so any readback confirms it.
+        const updates = entry.configUpdates || 0
         try {
           const cfgRes = await requestRpc(
             'session/set_config_option',
             { sessionId: entry.acpSessionId, configId: effortOpt.id, value: reqEffort },
             { timeoutMs: m.timeouts.sessionNewMs },
           )
-          if (Array.isArray(cfgRes?.configOptions)) {
-            entry.configOptions = cfgRes.configOptions
-            const mOpt = cfgRes.configOptions.find(o => o && (o.id === 'model' || o.category === 'model'))
-            const eOpt = cfgRes.configOptions.find(o => o && (o.id === effortOpt.id || o.category === 'thought_level'))
-            if (mOpt?.currentValue) entry.currentModelId = String(mOpt.currentValue)
-            if (eOpt?.currentValue !== undefined) entry.currentEffort = String(eOpt.currentValue || '')
-          } else {
-            entry.currentEffort = reqEffort
+          const readEffort = options => {
+            const eOpt = options.find(o => o && (o.id === effortOpt.id || o.category === 'thought_level'))
+            const v = eOpt?.currentValue
+            return typeof v === 'string' && v.trim() ? v.trim() : ''
           }
-          if (entry.currentEffort && entry.currentEffort !== reqEffort) {
+          let readback = ''
+          if (Array.isArray(cfgRes?.configOptions)) {
+            applyConfigOptions(entry, cfgRes.configOptions)
+            readback = readEffort(cfgRes.configOptions)
+          } else if ((entry.configUpdates || 0) !== updates) {
+            readback = readEffort(entry.configOptions || [])
+          }
+          entry.currentEffort = readback
+          const confirms = readback && (readback.toLowerCase() === reqEffort.toLowerCase() || (gateway && reqEffort.toLowerCase() === 'default'))
+          if (!readback) {
             effortResult = {
               ok: false,
               skipped: false,
               unsupported: false,
-              reason: effortFailure(reqEffort, `回读为 ${formatEffortLabel(entry.currentEffort)}`),
-              value: entry.currentEffort,
+              readback: 'missing',
+              reason: effortFailure(reqEffort, '未回读确认：引擎回包没有推理档位的当前值'),
+              value: '',
+            }
+          } else if (!confirms) {
+            effortResult = {
+              ok: false,
+              skipped: false,
+              unsupported: false,
+              readback: 'mismatch',
+              reason: effortFailure(reqEffort, `回读为 ${formatEffortLabel(readback)}`),
+              value: readback,
             }
           } else {
             effortResult = {
               ok: true,
               skipped: false,
               unsupported: false,
+              readback: 'confirmed',
               reason: '',
-              value: entry.currentEffort || reqEffort,
+              value: readback,
             }
           }
         } catch (err) {
@@ -1487,6 +1794,8 @@ export function createAcpAdapter({
       }
     }
 
+    // #132 No ACP engine reports the level its provider is actually sent; say so instead of implying the readback.
+    if (reqEffort && !effortResult.skipped) effortResult = { ...effortResult, requested: reqEffort, wireStatus: 'unknown' }
     if (!modelResult.rejected && cancelled()) return stopped
     const currentModelId = entry.currentModelId || modelResult.currentModelId || ''
     const currentEffort = entry.currentEffort || effortResult.value || ''
@@ -1516,18 +1825,56 @@ export function createAcpAdapter({
     }
   }
 
-  return {
+  // #137 Hermes upgrade policy. A process keeps the installation it was launched from. Once a different one is
+  // observed the adapter is retiring: it stops advertising the old handshake, models, health and catalog, yet keeps
+  // serving every session it still holds, including sessions opened meanwhile. The process is replaced only after
+  // the last held session is released and no public call, start, stop or wire request is in flight. The next call
+  // then launches the new installation. Detached sessions hold nothing; they resume on whichever process is next.
+  // Whole public operations are counted, including the gaps between their awaited wire calls.
+  let launchEnv, binaryId = '', retiring = false, operations = 0
+  function hermesCommand() {
+    const child = m.envAllowlist ? launchEnv : { ...process.env, ...launchEnv }
+    if (m.command !== 'hermes') return windowsLaunchCommand(manifest, m.command, child)
+    return resolveNativeBinary(manifest, { env: child }).path || m.command
+  }
+
+  function checkHermesInstall() {
+    if (!launchEnv || disposed || draining || retiring) return
+    const current = hermesBinaryId(hermesCommand())
+    if (!current || current === binaryId) return
+    retiring = true
+    lastCatalog = null
+    retireIfIdle()
+  }
+
+  function retireIfIdle() {
+    // A stop held from an exited process does not use the current one (holdGatewayStop).
+    if (!retiring || sessions.size || operations || starting || disposed || draining || [...stops].some(s => !s.exited) || clientBusy()) return
+    retiring = false
+    launchEnv = null
+    lastModels = []
+    setHealth('unknown', '', '')
+    // No held sessions remain. onClientExit clears agentInfo before transport disposal.
+    void restartClient('Hermes installation changed')
+  }
+
+  const adapter = {
     id: m.id,
     manifest: m,
     get permission() { return policy },
     get mode() { return modeId },
-    get agentInfo() { return agentInfo },
+    get agentInfo() { return retiring ? null : agentInfo },
     get agentCapabilities() { return agentCapabilities },
-    get models() { return lastModels },
+    get models() { return retiring ? [] : lastModels },
+    ...(gateway && { onHermesCatalog(fn) {
+      catalogListeners.add(fn)
+      if (lastCatalog) fn(lastCatalog)
+      return () => catalogListeners.delete(fn)
+    } }),
     get isolation() { return isolation },
     get pid() { return client?.pid ?? null },
     /** #58: `{ state, reason, stage, at }` measured by this process (unknown | available | needs-auth | not-installed | error). */
-    health: () => ({ ...health }),
+    health: () => retiring ? { state: 'unknown' } : { ...health },
 
     onUpdate(fn) {
       listeners.add(fn)
@@ -1537,6 +1884,8 @@ export function createAcpAdapter({
     start,
 
     async detect() {
+      // Held sessions still use their transport. Never advertise its old handshake.
+      if (retiring) return { installed: true, version: hermesInstallVersion(hermesCommand()) }
       if (agentInfo && client && client.running !== false) return { installed: true, version: String(agentInfo.version || '') }
       try {
         await start()
@@ -1695,12 +2044,9 @@ export function createAcpAdapter({
       const entry = sessions.get(String(sessionId))
       if (!entry) {
         for (const s of sessionStops(sessionId)) {
-          if (s.cleaning) continue
-          // The old process is gone, but its gateway turn may still be running.
-          if (s.exited) {
-            void verifyGatewayStop(s)
-            continue
-          }
+          // The old process is gone, but its gateway turn may still be running. No other process can cancel or
+          // confirm it (holdGatewayStop); it waits for the user's acknowledgement.
+          if (s.cleaning || s.exited) continue
           if (s.gen !== generation) continue
           abandonAcpSession(s.acpId)
           observeIdleStops(s)
@@ -1714,17 +2060,31 @@ export function createAcpAdapter({
     },
 
     waitForCancellation,
+    acknowledgeStop,
+    heldStops,
+    // Hermes keeps turns in a gateway that outlives this process: its stops can be held unconfirmed.
+    get gateway() { return gateway },
     unconfirmedGatewayStops() {
       return gateway ? [...stops].map(({ kernelId, acpId }) => ({ kernelId, acpId })) : []
     },
-    async confirmGatewayStop({ sessionId, acpSessionId, cwd, mcpServers }) {
-      if (!gateway || !acpSessionId) return false
-      const stop = sessionStops(sessionId).find(s => s.acpId === acpSessionId)
-        || trackStop(sessionId, { acpSessionId, cwd, mcpServers })
+    // Hermes turns sent and not yet answered by their own reply (persisted by the runtime as in-flight records).
+    inflightGatewayPrompts() {
+      return [...gatewayTurns].map(t => ({ kernelId: t.kernelId, acpId: t.entry.acpSessionId }))
+    },
+    // fn({ sessionId, acpSessionId }) runs synchronously when a stop record is created (a cancel, a turn still in
+    // flight when the process died, shutdown) or released (the original turn's reply, acknowledgeStop).
+    onStopChange(fn) {
+      stopListeners.add(fn)
+      return () => stopListeners.delete(fn)
+    },
+    // A stop the previous kernel persisted. The original prompt went with that kernel, so nothing here can confirm
+    // it; hold it so this adapter refuses the kernel session too, until acknowledgeStop.
+    holdRestoredStop({ sessionId, acpSessionId, cwd, mcpServers, reason = 'kernel-restart' }) {
+      if (!gateway || !acpSessionId || sessionStops(sessionId).some(s => s.acpId === acpSessionId)) return
+      const stop = trackStop(sessionId, { acpSessionId, cwd, mcpServers })
       // The previous kernel's prompt context and MCP bridge do not belong to a new run.
-      stop.exited = true
       stop.discarded = true
-      return await verifyGatewayStop(stop) === 'verified'
+      holdGatewayStop(stop, reason)
     },
     pendingCancellation(sessionId) {
       const pending = sessionStops(sessionId)
@@ -1735,7 +2095,7 @@ export function createAcpAdapter({
     cancelActivePrompts,
 
     async dispose() {
-      if (prompts.size || stops.size) await cancelActivePrompts()
+      if (prompts.size || [...stops].some(stop => !stop.exited)) await cancelActivePrompts()
       disposed = true
       epochs.clear()
       earlyState.clear()
@@ -1753,20 +2113,57 @@ export function createAcpAdapter({
       if (c && await c.dispose({ timeoutMs: m.timeouts.exitGraceMs }) !== false) finishProcessStops(gen, 'exited')
     },
   }
+  if (gateway) {
+    adapter.checkHermesInstall = checkHermesInstall
+    for (const name of ['start', 'detect', 'createSession', 'setModel', 'compact', 'prompt', 'discardSession']) {
+      const call = adapter[name]
+      adapter[name] = async (...args) => {
+        checkHermesInstall()
+        operations++
+        try { return await call(...args) } finally { operations--; retireIfIdle() }
+      }
+    }
+  }
+  return adapter
 }
 
 // Both tool_call_update and request_permission.toolCall are sparse ToolCallUpdates.
 // Keep only policy inputs, never the potentially large tool output or content.
-function mergePermissionToolCall(calls, update, start = false) {
+// `streamedArgs` (#145, kimi notifications only): also keep the command parsed from the streamed arguments.
+function mergePermissionToolCall(calls, update, start = false, streamedArgs = false) {
   const id = update.toolCallId
   if (typeof id !== 'string' || !id) return update
   const call = (!start && calls.get(id)) || { toolCallId: id }
   for (const key of ['kind', 'title', 'name', 'toolName', 'tool', 'rawInput', 'input', 'command']) {
     if (Object.hasOwn(update, key)) call[key] = update[key]
   }
+  if (streamedArgs && Object.hasOwn(update, 'content')) {
+    const command = streamedCommand(update.content)
+    if (command === null) delete call.streamedCommand
+    else call.streamedCommand = command
+  }
   if (update.status === 'completed' || update.status === 'failed') calls.delete(id)
   else calls.set(id, call)
   return call
+}
+
+const STREAMED_ARGS_MAX = 64 * 1024
+
+// kimi-acp sends no kind or input in request_permission.toolCall and only sends rawInput after the answer. Its
+// tool_call_update before the request carries the accumulated argument JSON as the single text block of `content`
+// (recorded kimi review sessions: 34 of 34 requests matched the later rawInput exactly). Returns the string `command`
+// of a complete argument object; anything else returns null and drops the previous value (latest content wins).
+function streamedCommand(content) {
+  if (!Array.isArray(content) || content.length !== 1) return null
+  const block = content[0]
+  const text = block?.type === 'content' && block.content?.type === 'text' ? block.content.text : null
+  if (typeof text !== 'string' || text.length > STREAMED_ARGS_MAX || !text.trimEnd().endsWith('}')) return null
+  try {
+    const args = JSON.parse(text)
+    return args && typeof args === 'object' && !Array.isArray(args) && typeof args.command === 'string' ? args.command : null
+  } catch {
+    return null
+  }
 }
 
 function normalizeExtractedModel(x, { valueKey = 'modelId', preserveExtra = false } = {}) {
@@ -1864,67 +2261,129 @@ export function extractSessionModelMeta(result, engine = '') {
       .map(o => normalizeExtractedModel(o, { valueKey: 'value' }))
       .filter(Boolean)
   }
-  const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'))
+  const effortOpt = configOptions.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
   const currentEffort = effortOpt?.currentValue ? String(effortOpt.currentValue) : ''
   // Variant-based catalogs already resolved their per-model choices in acpBaseModels.
-  if (effortOpt && !baseModels) {
-    const shared = normalizeEfforts(flattenAcpConfigOptions(effortOpt.options))
+  const catalogModels = models
+  if ((effortOpt || engine === 'hermes') && !baseModels) {
+    const shared = normalizeEfforts(flattenAcpConfigOptions(effortOpt?.options))
     const byModel = new Map()
     for (const option of flattenAcpConfigOptions(modelOpt?.options)) {
       const levels = modelEfforts(option)
       if (levels.length) byModel.set(option.value, levels)
     }
     for (const model of models) {
-      const levels = byModel.get(model.id) || shared
-      if (levels.length && !modelEfforts(model).length) model.reasoningEfforts = levels
+      const levels = byModel.get(model.id)
+      if (levels?.length && !modelEfforts(model).length) model.reasoningEfforts = levels
     }
+    // Keep explicit choices distinct from the session view's inherited choices.
+    if (shared.length) models = models.map(model => modelEfforts(model).length ? model : { ...model, reasoningEfforts: shared })
   }
   const currentContextWindow = resolveModelContextWindow(models, currentModelId)
-  return { models, currentModelId, currentEffort, configOptions, currentContextWindow }
+  return { models, ...(engine === 'hermes' && { catalogModels }), currentModelId, currentEffort, configOptions, currentContextWindow }
 }
 
-export function normalizeModelTarget({ provider = '', model = '' } = {}) {
-  let prov = String(provider || '').trim()
-  let mod = String(model || '').trim()
-  // An explicit provider embedded inside `model` (e.g. `custom:acme:deepseek/deepseek-v4.1-flash`
-  // or `anthropic:claude-sonnet-4`) ALWAYS overrides any stale `provider` saved on the agent config row.
-  if (mod && !mod.startsWith('[')) {
-    const customColon = /^custom:([^:/]+):(.+)$/i.exec(mod)
-    if (customColon) {
-      prov = `custom:${customColon[1]}`
-      mod = customColon[2]
-    } else {
-      const customSlash = /^custom:([^:/]+)\/(.+)$/i.exec(mod)
-      if (customSlash) {
-        prov = `custom:${customSlash[1]}`
-        mod = customSlash[2]
-      } else {
-        const prefixed = /^([a-z0-9._-]+):(.+)$/i.exec(mod)
-        if (prefixed && prefixed[1].toLowerCase() !== 'custom') {
-          prov = prefixed[1]
-          mod = prefixed[2]
-        } else if (prov) {
-          if (prov.toLowerCase() === 'custom') {
-            const stripped = mod.replace(/^custom:/i, '')
-            const customSplit = /^([^:/]+)[/:](.+)$/.exec(stripped)
-            if (customSplit) {
-              prov = `custom:${customSplit[1]}`
-              mod = customSplit[2]
-            }
-          } else if (mod.startsWith(`${prov}:`)) {
-            mod = mod.slice(prov.length + 1)
-          } else if (prov.toLowerCase().startsWith('custom:') && mod.startsWith(`${prov}/`)) {
-            mod = mod.slice(prov.length + 1)
-          } else if (!prov.toLowerCase().startsWith('custom:') && (mod.startsWith(`custom:${prov}:`) || mod.startsWith(`custom:${prov}/`))) {
-            prov = `custom:${prov}`
-            mod = mod.slice(prov.length + 1)
-          }
-        }
-      }
+// #132 Advertised picker choices and the (provider, model) pair each one is. A choice names its provider either in a
+// field (catalog entries `{ id: 'p:m', provider: 'p' }`, src/harness/model-discovery.mjs) or in its label: Hermes
+// lists the choice `p:m` as `<provider label> · m`, a named endpoint's as `m` (acp_adapter/model_catalog.py). A choice
+// whose split cannot be read either way still counts as an exact value.
+function modelChoices(choices) {
+  const values = new Set()
+  const pairs = new Map()
+  for (const c of Array.isArray(choices) ? choices : []) {
+    const obj = c && typeof c === 'object' && !Array.isArray(c) ? c : null
+    const id = String(obj ? (obj.id ?? obj.modelId ?? obj.value ?? '') : (c ?? '')).trim()
+    if (!id || id.startsWith('[')) continue
+    values.add(id)
+    if (!obj || pairs.has(id)) continue
+    const field = String(obj.provider || '').trim()
+    if (field && id.length > field.length + 1 && id.toLowerCase().startsWith(`${field.toLowerCase()}:`)) {
+      pairs.set(id, { provider: id.slice(0, field.length), model: id.slice(field.length + 1) })
+      continue
+    }
+    const name = String(obj.name || '').trim()
+    const shown = name.includes(' · ') ? name.slice(name.lastIndexOf(' · ') + 3).trim() : name
+    if (shown && shown.length < id.length - 1 && id.endsWith(`:${shown}`)) {
+      pairs.set(id, { provider: id.slice(0, id.length - shown.length - 1), model: shown })
     }
   }
-  const displayId = prov && mod ? `${prov}:${mod}` : (mod || prov)
-  return { provider: prov, model: mod, displayId }
+  return { values, pairs, providers: new Set([...pairs.values()].map(p => p.provider.toLowerCase())) }
+}
+
+// The longest provider of `known` that prefixes `text` followed by a colon, as written in `text`.
+function confirmedPrefix(text, known, onlyCustom = false) {
+  const lower = text.toLowerCase()
+  let best = ''
+  for (const p of known) {
+    if (onlyCustom && !p.startsWith('custom:')) continue
+    if (p.length > best.length && lower.startsWith(`${p}:`) && text.length > p.length + 1) best = p
+  }
+  return best ? text.slice(0, best.length) : ''
+}
+
+/**
+ * #132 What a configured (provider, model) asks the engine for. Model ids may contain colons (an Ollama tag
+ * `demo:7b`, a variant `vendor/x:free`), and Hermes reads `<provider>:<model>` only for a provider it knows
+ * (hermes_cli/models.py parse_model_input; a named endpoint by the longest configured `custom:<name>`). A prefix is
+ * therefore split off only when it is confirmed, and nothing is made up when it is not, in this order:
+ *   1. the value, or the explicit pair spelled `provider:model`, is a picker choice that `choices` advertise with its
+ *      own pair (`source: 'choice'`);
+ *   2. a model in the reserved `custom:` family carries its own provider and overrides any field: the longest
+ *      advertised `custom:<name>`; a provider field naming that same endpoint (`custom:<name>` or `<name>`); or the
+ *      legacy `custom:<name>/<model>` once `custom:<name>` or `custom:<name>:<model>` is advertised. Unconfirmed, it
+ *      stays whole: without `<name>` configured Hermes reads the rest as the model of the bare `custom` endpoint;
+ *   3. the model starts with a provider an advertised pair names (the longest wins), overriding a stale field;
+ *   4. the explicit provider field. A model that repeats it as `provider:` is a self-encoded value, and the field may
+ *      be a guess from that very colon (set-topic-model took the first segment before #132), so it stays whole; the
+ *      bare `custom` field splits `<name>/<model>` or `<name>:<model>` only for an advertised `custom:<name>`;
+ *      otherwise the model stays exactly as written (`ollama` + `demo:7b`).
+ * Without a provider the model stays whole (`source: 'bare'`), and the engine splits it (Hermes' picker). `choice` is
+ * the advertised value the resolved target spells, when it spells one.
+ * @returns {{ provider: string, model: string, displayId: string, source: 'choice'|'encoded'|'explicit'|'bare', choice: string }}
+ */
+export function resolveModelTarget({ provider = '', model = '' } = {}, { choices } = {}) {
+  const prov = String(provider || '').trim()
+  const mod = String(model || '').trim()
+  if (!mod || mod.startsWith('[')) return { provider: prov, model: mod, displayId: prov && mod ? `${prov}:${mod}` : (mod || prov), source: prov ? 'explicit' : 'bare', choice: '' }
+  const { values, pairs, providers } = modelChoices(choices)
+  const out = (p, m, source) => {
+    const displayId = p && m ? `${p}:${m}` : (m || p)
+    return { provider: p, model: m, displayId, source, choice: values.has(displayId) ? displayId : '' }
+  }
+  for (const id of [mod, prov ? `${prov}:${mod}` : '']) {
+    const pair = id ? pairs.get(id) : null
+    if (pair) return out(pair.provider, pair.model, 'choice')
+  }
+  const lowerProv = prov.toLowerCase()
+  if (/^custom:/i.test(mod)) {
+    const named = confirmedPrefix(mod, providers, true)
+    if (named) return out(named, mod.slice(named.length + 1), 'encoded')
+    const legacy = /^custom:([^:/]+)([/:])(.+)$/i.exec(mod)
+    if (legacy) {
+      const [, name, sep, rest] = legacy
+      const field = lowerProv.startsWith('custom:') ? lowerProv.slice('custom:'.length) : (lowerProv === 'custom' ? '' : lowerProv)
+      if (field && field === name.toLowerCase()) return out(`custom:${name}`, rest, 'explicit')
+      if (sep === '/' && (providers.has(`custom:${name.toLowerCase()}`) || values.has(`custom:${name}:${rest}`))) return out(`custom:${name}`, rest, 'encoded')
+    }
+    return out('', mod, 'bare')
+  }
+  const embedded = confirmedPrefix(mod, providers)
+  if (embedded) return out(embedded, mod.slice(embedded.length + 1), 'encoded')
+  if (!prov) return out('', mod, 'bare')
+  if (mod.toLowerCase().startsWith(`${lowerProv}:`)) return out('', mod, 'bare')
+  if (lowerProv === 'custom') {
+    const named = confirmedPrefix(`custom:${mod}`, providers, true)
+    if (named) return out(named, mod.slice(named.length - 'custom:'.length + 1), 'explicit')
+    const slash = /^([^:/]+)\/(.+)$/.exec(mod)
+    if (slash && (providers.has(`custom:${slash[1].toLowerCase()}`) || values.has(`custom:${slash[1]}:${slash[2]}`))) return out(`custom:${slash[1]}`, slash[2], 'explicit')
+  }
+  return out(prov, mod, 'explicit')
+}
+
+/** `resolveModelTarget` without its provenance: `{ provider, model, displayId }`. */
+export function normalizeModelTarget(target = {}, options = {}) {
+  const { provider, model, displayId } = resolveModelTarget(target, options)
+  return { provider, model, displayId }
 }
 
 function parseModelReplyText(replyText) {
@@ -1938,24 +2397,28 @@ function parseModelReplyText(replyText) {
   return { model, provider, combined, rejected }
 }
 
-export function modelMatchesTarget(actualModelId, target) {
+/**
+ * Whether an engine's model readback is the target. #132: the target is resolved as resolveModelTarget does (with the
+ * same advertised `choices`), so `ollama` + `demo:7b` is matched by `ollama:demo:7b` and not by another provider's
+ * `demo:7b`. Providers compare case-insensitively, and only `ollama` and `custom:ollama` are one provider (Hermes'
+ * acp_adapter/model_catalog.py _semantic_provider): any other named `custom:<x>` is a different provider from the
+ * canonical `<x>`. A bare target (no provider) matches whichever provider the engine resolved it on.
+ */
+export function modelMatchesTarget(actualModelId, target, { choices } = {}) {
   const actual = String(actualModelId || '').trim()
-  const normTarget = normalizeModelTarget(target || {})
-  const tModel = normTarget.model
-  const tProv = normTarget.provider
-  if (!actual || !tModel) return false
-  if (actual === tModel && !tProv) return true
-  const stripCustom = v => String(v || '').replace(/^custom:/i, '')
-  const actualNorm = stripCustom(actual)
-  const provNorm = stripCustom(tProv)
-  const parsedActual = normalizeModelTarget({ model: actual })
-  if (tProv) {
-    if (actual === `${tProv}:${tModel}` || actual === `${tProv}/${tModel}`) return true
-    if (actualNorm === `${provNorm}:${tModel}` || actualNorm === `${provNorm}/${tModel}`) return true
-    if (parsedActual.model === tModel && parsedActual.provider && stripCustom(parsedActual.provider) === provNorm) return true
-    return false
+  const t = resolveModelTarget(target || {}, { choices })
+  if (!actual || !t.model) return false
+  if (t.choice && actual === t.choice) return true
+  if (!t.provider) return actual === t.model || actual.endsWith(`:${t.model}`)
+  if (actual === `${t.provider}:${t.model}` || actual === `${t.provider}/${t.model}`) return true
+  const semantic = p => { const v = String(p || '').trim().toLowerCase(); return v === 'custom:ollama' ? 'ollama' : v }
+  const same = p => semantic(p) === semantic(t.provider)
+  const read = resolveModelTarget({ model: actual }, { choices })
+  if (read.provider && read.model === t.model && same(read.provider)) return true
+  for (const sep of [':', '/']) {
+    if (actual.length > t.model.length + 1 && actual.endsWith(`${sep}${t.model}`) && same(actual.slice(0, actual.length - t.model.length - 1))) return true
   }
-  return actual === tModel || actual.endsWith(`:${tModel}`) || parsedActual.model === tModel
+  return false
 }
 
 function isCodexModelRejection(text) {

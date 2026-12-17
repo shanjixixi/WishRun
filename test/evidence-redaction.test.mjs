@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
 const script = join(repo, 'scripts', 'redact-evidence.mjs')
@@ -18,7 +18,7 @@ test('committed evidence/ has no unredacted credentials', { skip: !existsSync(jo
 })
 
 test('redaction rules: MCP token, memory token, non-fixture bearer; fixtures kept; line count unchanged', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-redact-'))
+  const dir = makeTempRoot('ic-redact-')
   try {
     mkdirSync(join(dir, 'acp-probe'))
     writeFileSync(join(dir, 'acp-probe', 'p.mjs'), "const h = 'Bearer tok-S1'\n")

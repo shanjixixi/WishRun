@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Opt in per harness. Uses its normal CLI login and up to two small model calls. Never loads user projects.
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHarnessRegistry, engineOf, protocolOf } from '../src/harness/registry.mjs'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
@@ -13,6 +12,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { RUN_TIMEOUT_MS } from '../src/shared/limits.mjs'
 import { classifyHarnessFailure } from '../src/shared/failure-classifier.mjs'
 import { harnessStatus, classifyHarnessAvailability } from '../src/harness/status.mjs'
+import { makeRegisteredTemp } from '../src/shared/temp-registry.mjs'
 
 const log = { info() {}, warn() {}, error() {}, debug() {} }
 const registry = createHarnessRegistry({ log })
@@ -26,7 +26,8 @@ if (!manifest || (effortArg !== -1 && (!effort || effort.startsWith('--'))) || (
   process.exit(2)
 }
 const engine = engineOf(manifest)
-const root = mkdtempSync(join(tmpdir(), 'ic-harness-'))
+// #150: registered (this process as holder) so a killed run leaves a dir the hygiene sweep can reclaim.
+const root = makeRegisteredTemp('ic-harness-', { worktree: new URL('..', import.meta.url).pathname })
 const cwd = join(root, 'empty')
 mkdirSync(cwd)
 const started = Date.now()

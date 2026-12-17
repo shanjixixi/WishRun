@@ -96,7 +96,7 @@ export function createAcpClient({
       const acknowledge = lateReplies.get(frame.id)
       if (acknowledge && (Object.hasOwn(frame, 'result') || Number.isInteger(frame.error?.code))) {
         lateReplies.delete(frame.id)
-        acknowledge()
+        acknowledge(frame) // the caller decides whether this answer ends the turn (#130 round 8)
         return
       }
       settle(frame.id, entry => frame.error ? entry.reject(Object.assign(new Error(String(frame.error.message || 'ACP error')), { code: frame.error.code, data: frame.error.data })) : entry.resolve(frame.result))
@@ -159,10 +159,14 @@ export function createAcpClient({
     })
   }
 
-  async function initialize(clientInfo = { name: 'infinite-code-kernel', version: VERSION }, { timeoutMs = 60000 } = {}) {
+  // `capabilities` adds client capabilities beyond the fixed fs/terminal refusal. #132: a harness whose agent asks
+  // the user through ACP elicitation (Hermes clarify, acp_adapter/elicitation.py) declares `elicitation: { form: {} }`
+  // so the question arrives as `elicitation/create`, which the adapter declines explicitly, instead of a permission
+  // card whose first allow option would be the first answer.
+  async function initialize(clientInfo = { name: 'infinite-code-kernel', version: VERSION }, { timeoutMs = 60000, capabilities = null } = {}) {
     const result = await request('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: { ...(capabilities || {}), fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo,
     }, { timeoutMs })
     return result || {}

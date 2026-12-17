@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Engine smoke test: real hermes acp + real MCP bridge + standalone core engine, one tiny prompt.
 // Usage: node scripts/smoke-engine.mjs ["prompt"] [--keep]
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, MCP_SERVER_NAME } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
@@ -12,14 +11,17 @@ import { createLogger } from '../src/shared/logger.mjs'
 import { RUN_TIMEOUT_MS } from '../src/shared/limits.mjs'
 import { KERNEL_HOME } from '../src/config.mjs'
 import { flushAndExit } from '../src/cli/exit.mjs'
+import { makeRegisteredTemp, unregisterTemp } from '../src/shared/temp-registry.mjs'
 
 const argv = process.argv.slice(2)
 const keep = argv.includes('--keep')
 const promptText = argv.find(a => !a.startsWith('--')) || 'Reply with exactly: PONG'
 
 const log = createLogger({ prefix: 'smoke' })
-const dataDir = mkdtempSync(join(tmpdir(), 'infinite-code-smoke-'))
-const workspace = mkdtempSync(join(tmpdir(), 'infinite-code-ws-'))
+// #150: registered (this process as holder); --keep unregisters them: kept dirs are then only reported, never removed by name.
+const repoDir = new URL('..', import.meta.url).pathname
+const dataDir = makeRegisteredTemp('infinite-code-smoke-', { worktree: repoDir })
+const workspace = makeRegisteredTemp('infinite-code-ws-', { worktree: repoDir })
 const callLog = join(KERNEL_HOME, 'logs', 'smoke-mcp-calls.jsonl')
 
 let core = null
@@ -107,6 +109,10 @@ try {
   try { await bridge.close() } catch {}
   try { await adapter.dispose() } catch {}
   if (!keep) { try { rmSync(dataDir, { recursive: true, force: true }) } catch {} ; try { rmSync(workspace, { recursive: true, force: true }) } catch {} }
-  else log.info(`[smoke] kept dataDir=${dataDir} workspace=${workspace}`)
+  else {
+    unregisterTemp(dataDir)
+    unregisterTemp(workspace)
+    log.info(`[smoke] kept dataDir=${dataDir} workspace=${workspace}`)
+  }
 }
 await flushAndExit(exitCode)

@@ -1,8 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   createCoreEngine, DEFAULT_QUOTA_PROVIDERS, listDetectedQuotaSources, probeAllQuotaProviders,
@@ -11,10 +10,11 @@ import {
 import { createStandaloneServer } from '../src/server.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const ext = process.platform === 'win32' ? '.cmd' : ''
 
-const tempHome = () => mkdtempSync(join(tmpdir(), 'ic-quota-44-'))
+const tempHome = () => makeTempRoot('ic-quota-44-')
 const clean = dir => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 
 test('本机检测只看文件，不联网、不执行 CLI，路径不带用户目录或自定义目录', t => {

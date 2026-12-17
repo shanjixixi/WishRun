@@ -38,11 +38,19 @@ export function createCoreEngine({
   startupRecovery = true,
   drainOnStartup = true,
   quotaProbe = null,
+  // #91 wrapped-failure probe; null/{} keep the orchestrator defaults. Tests pass a stub so a run failure never
+  // probes the host's real provider accounts.
+  quotaExhaustionProbe = null,
+  wrappedFailureProbe = {},
   logDir = '',
   logRotateBytes = undefined,
   harnessAutoProbe = false,
   discoverHarnessFn = undefined,
   updateFetch = undefined,
+  hygiene = null,
+  // #133 Host env/home for the shared Hermes profile selection (catalog, quota reads, error hints).
+  discoveryEnv = undefined,
+  discoveryHome = undefined,
 } = {}) {
   const orchestrator = createOrchestrator({
     dataDir,
@@ -66,10 +74,15 @@ export function createCoreEngine({
     startupRecovery,
     drainOnStartup,
     quotaProbe,
+    quotaExhaustionProbe,
+    wrappedFailureProbe,
     logDir,
     logRotateBytes,
     harnessAutoProbe,
     discoverHarnessFn,
+    hygiene,
+    discoveryEnv,
+    discoveryHome,
   })
 
   const updateChecker = createUpdateChecker({

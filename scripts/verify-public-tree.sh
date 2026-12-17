@@ -146,7 +146,8 @@ step git-commit git -c user.email=dev@invalid -c user.name=dev -c commit.gpgsign
 step git-log git log --format='%H %an <%ae> %s' --name-only -1 --stat=200
 step manifest-verify node scripts/export-public-tree.mjs --verify . --repo "$REPO"
 step blob-count /bin/sh -c 'echo "git ls-tree blobs: $(git ls-tree -r HEAD | grep -c " blob ")"; echo "find files: $(find . -path ./.git -prune -o -type f -print | wc -l | tr -d " ")"'
-step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist
+# site/ and the site-only tooling (#152) stay in the dev repo, like the internal files.
+step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist site test/site.test.mjs test/site-render.test.mjs scripts/site-assets.mjs scripts/site-assets.json .agents/skills/site-assets .agents/tools/site-perf-probe
 step link-node-modules ln -s "$NM" frontend/node_modules
 # .github/workflows/ci.yml order: node --version, node --check main.mjs, npm ci (symlink above), build, npm test.
 step node-version node --version

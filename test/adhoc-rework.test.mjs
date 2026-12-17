@@ -1,15 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCoreEngine, openCoreDb } from '../src/core/index.mjs'
 import { ensureWorkspaceBaseline, readWorkspaceBaseline } from '../src/core/project-setup.mjs'
 import { buildAutomatedWakePrompt, buildFollowUpPrompt, buildReviewPrompt, buildWorkerPrompt } from '../src/core/prompts.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 async function fixture(t, withRuntime = false) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-rework-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-rework-'))
   const dataDir = join(root, 'data')
   const log = { info() {}, warn() {}, error() {} }
   // Exercise the real session store with a local, no-output test adapter. Do not launch an external agent.

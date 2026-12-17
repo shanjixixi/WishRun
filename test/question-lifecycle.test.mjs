@@ -1,13 +1,13 @@
 // IC_QUESTION_EVIDENCE=1 node --test test/question-lifecycle.test.mjs
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
 const evidence = process.env.IC_QUESTION_EVIDENCE === '1' && evidenceOut('k120-question')
@@ -16,7 +16,7 @@ renderTest('#120 真渲染：总管续跑和直接答复均清除待拍板、看
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async (signal, t) => {
   const [debugPort] = await freePorts(1)
-  const root = mkdtempSync(join(tmpdir(), 'ic-question-'))
+  const root = makeTempRoot('ic-question-')
   let web, browser, page, dropDeleteEvent = false
   // Hold the resumed turn in building. SQLite, RPC, SSE and the browser use the real implementation.
   let turn

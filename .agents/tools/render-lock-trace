@@ -1,0 +1,80 @@
+#!/bin/sh
+# 汇总 IC_RENDER_TRACE=lock|1 的 npm test 日志：通过/失败数、锁超时、各渲染锁命名空间的取锁与等锁/持锁分布、同命名空间重叠、跨日志并行持锁秒数、浏览器强杀升级数。
+# usage: .agents/tools/render-lock-trace <npm-test.log>...
+exec node --input-type=module - "$@" <<'EOF'
+import { readFileSync } from 'node:fs'
+import { basename } from 'node:path'
+
+const files = process.argv.slice(2)
+if (!files.length) {
+  console.error('usage: render-lock-trace <npm-test.log>...  (logs of `IC_RENDER_TRACE=lock npm test > log 2>&1`)')
+  process.exit(2)
+}
+const LINE = /^(?:# )?\[render (\S+) \+\d+ms pid=(\d+) ([^\]]*)\] lock (\w+) (.*)$/
+const seconds = ms => Math.round(ms / 100) / 10
+
+const runs = files.map(file => {
+  const text = readFileSync(file, 'utf8')
+  const lines = text.split('\n')
+  const tap = {}
+  for (const [, key, value] of text.matchAll(/^# (tests|pass|fail|skipped|duration_ms) ([\d.]+)$/gm)) tap[key] = Number(value)
+  const pids = new Set()
+  const acquired = []
+  const released = new Map()
+  const queued = new Set()
+  const spaces = new Set()
+  for (const line of lines) {
+    const m = LINE.exec(line)
+    if (!m) continue
+    const [, iso, pid, source, kind, rest] = m
+    // render-lock.test.mjs and its child processes only exercise private probe locks.
+    if (source === 'render-lock.test.mjs' || !source.endsWith('.test.mjs') || rest.includes('ns=render.lock')) continue
+    pids.add(pid)
+    const space = /ns=(\S+)/.exec(rest)?.[1] ?? 'legacy-global'
+    const owner = /owner=(\S+)/.exec(rest)?.[1]
+    if (kind === 'acquired') {
+      spaces.add(space)
+      acquired.push({ t: Date.parse(iso), owner, space, waited: Number(/waited=(\d+)ms/.exec(rest)?.[1] ?? 0) })
+    } else if (kind === 'released') {
+      released.set(owner, { t: Date.parse(iso), held: Number(/held=(\d+)ms/.exec(rest)?.[1] ?? 0) })
+    } else if (kind === 'queued' && owner) queued.add(owner)
+  }
+  const intervals = acquired.filter(a => released.has(a.owner))
+    .map(a => [a.t, released.get(a.owner).t, a.space]).sort((x, y) => x[0] - y[0])
+  let overlaps = 0
+  const lastEnd = new Map()
+  for (const [start, end, space] of intervals) {
+    if (lastEnd.has(space) && start < lastEnd.get(space) - 1) overlaps++
+    lastEnd.set(space, Math.max(lastEnd.get(space) ?? 0, end))
+  }
+  const waited = acquired.map(a => a.waited).sort((a, b) => a - b)
+  const held = [...released.values()].map(r => r.held)
+  return {
+    log: basename(file),
+    tests: tap.tests, pass: tap.pass, fail: tap.fail, skipped: tap.skipped, durationS: seconds(tap.duration_ms ?? 0),
+    notOk: lines.filter(l => /^not ok \d+ /.test(l)).map(l => l.replace(/^not ok \d+ - /, '')),
+    lockTimeouts: lines.filter(l => l.includes('waiting for render lock') && !l.includes('ic-lock-test-')).length,
+    acquisitions: acquired.length,
+    waitedS: { max: seconds(waited.at(-1) ?? 0), median: seconds(waited[Math.floor(waited.length / 2)] ?? 0) },
+    heldS: { max: seconds(Math.max(0, ...held)), sum: seconds(held.reduce((a, b) => a + b, 0)) },
+    namespaces: [...spaces].sort(),
+    sameNamespaceOverlaps: overlaps,
+    queuedBehindOtherProcesses: [...queued].filter(o => !pids.has(o.split('-')[0])).length,
+    // Only present in IC_RENDER_TRACE=1 logs: browser launches and stops that had to escalate to SIGKILL.
+    browserSpawns: lines.filter(l => /\.test\.mjs\] spawned /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
+    cleanupSigkills: lines.filter(l => /\.test\.mjs\] cleanup SIGKILL /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
+    intervals,
+  }
+})
+
+const crossOverlapS = {}
+for (let i = 0; i < runs.length; i++) {
+  for (let j = i + 1; j < runs.length; j++) {
+    let ms = 0
+    for (const [s1, e1] of runs[i].intervals) for (const [s2, e2] of runs[j].intervals) ms += Math.max(0, Math.min(e1, e2) - Math.max(s1, s2))
+    crossOverlapS[`${runs[i].log}~${runs[j].log}`] = seconds(ms)
+  }
+}
+for (const run of runs) delete run.intervals
+console.log(JSON.stringify({ runs, crossOverlapS }, null, 1))
+EOF

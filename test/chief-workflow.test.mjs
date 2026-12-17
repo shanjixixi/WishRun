@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function fixture(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-chief-'))
+  const root = makeTempRoot('ic-chief-')
   const runs = []
   const sessions = new Map()
   const runtime = {
@@ -149,7 +149,7 @@ test('并发占满时，重复开工不能把在审卡改成排队并覆盖审�
 })
 
 test('真实会话运行时空回复和只有工具的回合不重复上一轮总管回复', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-chief-reply-'))
+  const root = makeTempRoot('ic-chief-reply-')
   const handlers = new Set()
   let turn = 0
   const adapter = {

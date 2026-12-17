@@ -256,6 +256,8 @@ const COMPLETION_REPORT_RULES = [
 
 export const REPLY_DISCIPLINE_HEADING = '## 回复长度纪律（硬性，每条回复都适用）'
 export const BRIEF_DISCIPLINE_RULE = `话题简报要短：调用 \`update_topic_brief\` 时控制 goal ≤${BRIEF_SOFT_LIMITS.goal} 字、progress ≤${BRIEF_SOFT_LIMITS.progress} 字、next ≤${BRIEF_SOFT_LIMITS.next} 字；长内容用 \`save_document\` 另存文档并在简报中精简概括，切勿把大段日志或全文堆进简报。`
+// #139: card sessions cannot call Chief-only write tools (update_topic_brief has no workerAllowed), so workers get this instead.
+export const WORKER_BRIEF_RULE = '话题简报由总管维护：执行者无需也无权调用 `update_topic_brief`；进展与结论写在本轮最终回复中，长内容用 `save_document` 另存并在回复中引用。'
 
 /** #73: the Chief's reply-length section. `limit` is the current settings value (400–4000, default 1200). */
 export function buildReplyDisciplineSection(limit) {
@@ -609,7 +611,7 @@ export function buildWorkerPrompt({
   lines.push(
     '- 严禁在本任务卡内再自主创建或委派子 Agent（如 delegate_task / spawn_agent / Task / Agent 等嵌套代理工具），所有分析、编码与核验必须在本会话内独立完成；若范围过大需拆卡，请先收口当前部分或调用 `ask_user` 建议总管拆卡。',
     cardDecisionRule(todo),
-    `- ${BRIEF_DISCIPLINE_RULE}`,
+    `- ${WORKER_BRIEF_RULE}`,
   )
   const selfServeMode = workspace ? 'workspace'
     : (SELF_SERVE_MODES.includes(selfServe?.mode) ? selfServe.mode : 'worktree')

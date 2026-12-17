@@ -18,6 +18,7 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { killTree, pathDirs, windowsShell } from '../harness/cli-process.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_MS } from '../shared/limits.mjs'
+import { registerTemp, unregisterTemp } from '../shared/temp-registry.mjs'
 
 const MAX_CAPTURE_BYTES = 24 * 1024
 export const MAX_TEST_FAILURES = 8
@@ -218,6 +219,26 @@ function createFailureCollector() {
   }
 }
 
+/**
+ * #150: remove the gate's node shim dir and drop its registry entry only once the dir is confirmed gone (lstat ENOENT).
+ * A failed removal keeps the entry, so the hygiene sweep can still reclaim the dir once its holders are gone; the
+ * failure is returned ({ removed: false, error }) and lands on the gate result as `shimCleanup`. null = cleaned up.
+ */
+export function releaseGateShim(dir) {
+  let error = ''
+  try { rmSync(dir, { recursive: true, force: true }) } catch (err) { error = String(err?.code || err?.message || err) }
+  try {
+    lstatSync(dir)
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      unregisterTemp(dir)
+      return null
+    }
+    error = error || String(err?.code || 'stat-failed')
+  }
+  return { removed: false, error: error || 'still-present', registration: 'kept' }
+}
+
 export async function runDeterministicTestGate({
   command,
   cwd,
@@ -297,6 +318,8 @@ export async function runDeterministicTestGate({
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
+    // #150: an owned temp root; if the kernel dies mid-gate, the hygiene sweep reclaims it once this pid is gone.
+    if (shimDir) registerTemp({ path: shimDir, kind: 'gate-shim', holders: [{ pid: child.pid || process.pid, group: Boolean(child.pid) && !windows }], worktree: cwd })
 
     const append = chunk => {
       const text = chunk.toString('utf8')
@@ -312,8 +335,8 @@ export async function runDeterministicTestGate({
       signal?.removeEventListener?.('abort', onAbort)
       try { child.stdout?.destroy() } catch {}
       try { child.stderr?.destroy() } catch {}
-      if (shimDir) { try { rmSync(shimDir, { recursive: true, force: true }) } catch {} }
-      resolvePromise(result)
+      const shimCleanup = shimDir ? releaseGateShim(shimDir) : null
+      resolvePromise(shimCleanup ? { ...result, shimCleanup } : result)
     }
 
     const summarize = rawExit => {

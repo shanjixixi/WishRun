@@ -215,7 +215,7 @@ test('settings JSX keeps every capability with readable labels and no raw variab
   // #78: diagnostics stay embedded; the full quota view moved to its own page (QuotaView), settings keeps a summary.
   assert.match(sv, /<DiagnosticsView\b/)
   assert.match(sv, /<QuotaSummaryRow\b/)
-  assert.match(sv, /onChangeTheme\?\.\(id\)/)
+  assert.match(sv, /onChangeTheme\?\.\(id, e\)/)
   assert.match(sv, /'update-project'/)
   assert.match(sv, /'delete-project'/)
   assert.match(sv, /onAddProject/)

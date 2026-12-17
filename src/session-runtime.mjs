@@ -50,6 +50,25 @@ const STOP_FAILURES = new Map([
   ['max_turn_requests', { message: '已达到本轮模型请求次数上限，任务未完成', remedy: '请检查本轮进度并缩小下一轮任务范围' }],
 ])
 
+// Why a stop stays unconfirmed (stopStatus().held[].reason) and what the user can do about it. Shown in errors and
+// timelines; the board renders its own localized text from the reason codes.
+export const UNCONFIRMED_STOP_REASONS = Object.freeze({
+  'kernel-restart': '内核重启前原回合未确认结束，新内核取不到该回合的终态',
+  'kernel-crash': '内核在原回合运行中退出（未经关停），新内核取不到该回合的终态',
+  'process-exited': '引擎进程已退出，原回合可能仍在网关中运行或排队，重连成功不代表已停止',
+  'prompt-abandoned': '本地已放弃该回合（请求超时或写入失败，如 /compact 超时），未收到原回合的终态应答',
+  'reply-unverified': '原回合的回包不能证明它已结束（没有有效的 stopReason，或是连接丢失、结果未知等错误），可能仍在网关中运行或排队',
+  'cancel-unanswered': '两个取消宽限期内都没有收到原回合的终态应答',
+})
+export const UNCONFIRMED_STOP_HINT = '请先在引擎侧确认该会话已没有运行或排队的回合，再在任务卡上点「确认已停止」；确认前不会续跑、重派或清理工作树。'
+export const UNCONFIRMED_TOPIC_STOP_HINT = '请先在引擎侧确认该会话已没有运行或排队的回合，再在话题里点「确认已停止」；确认前不会发送新消息、切换备用模型或改用新会话。'
+
+export function unconfirmedStopText({ held = [] } = {}) {
+  const why = [...new Set(held.map(h => UNCONFIRMED_STOP_REASONS[h.reason] || h.reason))].join('；')
+  const ids = held.map(h => h.acpSessionId).filter(Boolean).join('、')
+  return `${why}${ids ? `（引擎会话 ${ids}）` : ''}`
+}
+
 export function acpStopFailure(reason) {
   const failure = STOP_FAILURES.get(reason)
   if (!failure) return null
@@ -92,15 +111,19 @@ export function inputToText(input) {
  */
 export async function applyModelConfig(adapter, sessionId, config) {
   const cfg = config && typeof config === 'object' ? config : null
-  const norm = normalizeModelTarget({ provider: cfg?.provider, model: cfg?.model })
-  const provider = norm.provider
-  const model = norm.model
-  const effort = String(cfg?.effort || '').trim()
-  const requestedModel = norm.displayId
   const existingMeta = typeof adapter?.getSessionModel === 'function' ? adapter.getSessionModel(sessionId) : null
   const existingModels = Array.isArray(existingMeta?.models)
     ? existingMeta.models
     : (Array.isArray(adapter?.models) ? adapter.models : [])
+  // #132 The session's advertised models decide which colon is a provider delimiter: `ollama` + `demo:7b` stays so.
+  const norm = normalizeModelTarget({ provider: cfg?.provider, model: cfg?.model }, { choices: existingModels })
+  const provider = norm.provider
+  const model = norm.model
+  const effort = String(cfg?.effort || '').trim()
+  const requestedModel = norm.displayId
+  // #132 Requested vs session-confirmed vs sent effort. The level a provider is actually sent is not observable
+  // through ACP (an engine may route it, e.g. Hermes maps Kimi K3 medium to high), so it is reported unknown.
+  const effortValues = confirmed => (effort ? { confirmedEffort: confirmed, wireEffortStatus: 'unknown' } : {})
   const windowForModel = (modelId, explicitWindow) => {
     const direct = parseContextWindow(explicitWindow)
     if (direct !== undefined) return direct
@@ -132,7 +155,8 @@ export async function applyModelConfig(adapter, sessionId, config) {
   }
 
   // Skip redundant setModel round-trip when live session is already confirmed on the exact requested model & effort.
-  const alreadyModelOk = !model || Boolean(existingMeta?.currentModelId && modelMatchesTarget(existingMeta.currentModelId, { provider, model }))
+  // The session's currentEffort is an engine readback (the ACP adapter never stores a requested level as current).
+  const alreadyModelOk = !model || Boolean(existingMeta?.currentModelId && modelMatchesTarget(existingMeta.currentModelId, { provider, model }, { choices: existingModels }))
   const alreadyEffortOk = !effort || Boolean(existingMeta?.currentEffort && existingMeta.currentEffort.toLowerCase() === effort.toLowerCase())
   if (existingMeta && (model || effort) && alreadyModelOk && alreadyEffortOk && (model ? Boolean(existingMeta.currentModelId) : true)) {
     const actualModelId = existingMeta.currentModelId || ''
@@ -151,6 +175,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
       contextWindow: windowForModel(actualModelId, existingMeta.contextWindow),
       effortStatus: effort ? 'applied' : 'skipped',
       effortReason: '',
+      ...effortValues(existingMeta.currentEffort || ''),
     }
   }
 
@@ -172,6 +197,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
       contextWindow: actualModelId ? windowForModel(actualModelId, existingMeta?.contextWindow) : null,
       effortStatus: effort ? 'unsupported' : 'skipped',
       effortReason: effort ? effortFailure(effort, `${adapterName} 未提供 reasoning_effort 控制面`) : '',
+      ...effortValues(''),
     }
   }
 
@@ -183,15 +209,25 @@ export async function applyModelConfig(adapter, sessionId, config) {
     customModel: Boolean(cfg?.customModel),
   })
   const actualModelId = String(res?.currentModelId || existingMeta?.currentModelId || '')
-  const currentEffort = String(res?.currentEffort || res?.effort?.value || existingMeta?.currentEffort || '')
+  // #132 A requested level is current only as the adapter read it back after this call: an unconfirmed set leaves it
+  // empty, and the level from before the call must not stand in for it.
+  const currentEffort = effort
+    ? String(res?.currentEffort ?? res?.effort?.value ?? '')
+    : String(res?.currentEffort || res?.effort?.value || existingMeta?.currentEffort || '')
   const contextWindow = actualModelId
     ? windowForModel(actualModelId, res?.contextWindow ?? (actualModelId === existingMeta?.currentModelId ? existingMeta?.contextWindow : undefined))
     : (parseContextWindow(res?.contextWindow) ?? null)
   const effortRes = res?.effort || null
+  // #132 A requested level the adapter never set (the model switch failed first) is not applied either.
+  const effortUntried = Boolean(effort && effortRes?.skipped)
   const effortStatus = !effort
     ? 'skipped'
-    : (effortRes?.ok ? 'applied' : (effortRes?.unsupported ? 'unsupported' : 'failed'))
-  const effortReason = String(effortRes?.reason || '')
+    : (effortRes?.ok && !effortUntried ? 'applied' : (effortRes?.unsupported ? 'unsupported' : 'failed'))
+  const effortReason = effortUntried ? effortFailure(effort, '模型切换未生效，未设置推理档位') : String(effortRes?.reason || '')
+  const effortFields = {
+    ...effortValues(effortStatus === 'applied' ? currentEffort : ''),
+    ...(effort && effortRes?.readback ? { effortReadback: String(effortRes.readback) } : {}),
+  }
 
   if (res?.rejected) {
     return {
@@ -209,9 +245,11 @@ export async function applyModelConfig(adapter, sessionId, config) {
       contextWindow,
       effortStatus,
       effortReason,
+      ...effortFields,
     }
   }
   if (res?.unsupported) {
+    const status = effort ? (effortStatus === 'applied' ? 'applied' : (!effortRes || effortRes.unsupported ? 'unsupported' : 'failed')) : 'skipped'
     return {
       ok: false,
       applied: false,
@@ -225,8 +263,9 @@ export async function applyModelConfig(adapter, sessionId, config) {
       actualModelId,
       currentEffort,
       contextWindow,
-      effortStatus: effort ? (effortRes?.ok ? 'applied' : 'unsupported') : 'skipped',
-      effortReason: effortReason || (effort && !effortRes?.ok ? String(res.reason || '') : ''),
+      effortStatus: status,
+      effortReason: effortReason || (effort && status !== 'applied' ? String(res.reason || '') : ''),
+      ...effortFields,
     }
   }
   return {
@@ -244,6 +283,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
     contextWindow,
     effortStatus,
     effortReason,
+    ...effortFields,
   }
 }
 
@@ -298,6 +338,8 @@ function openStore(dataDir) {
   ensureSessionColumn(db, 'agent_id', "TEXT NOT NULL DEFAULT ''")
   ensureSessionColumn(db, 'session_role', "TEXT NOT NULL DEFAULT ''")
   ensureSessionColumn(db, 'pending_acp_stop', 'TEXT')
+  // #130: the ACP session of a Hermes turn whose session/prompt went out and whose own reply has not come back.
+  ensureSessionColumn(db, 'inflight_acp_prompt', 'TEXT')
   return db
 }
 
@@ -330,7 +372,8 @@ export function createSessionRuntime({
   if (!adapter && !adapters) throw new Error('createSessionRuntime: adapter or adapters is required')
   const defaultEngine = String(defaultAgent || 'hermes')
   const resolvedMcpServerName = String(mcpServerName || 'infinite-code').trim() || 'infinite-code'
-  const resolveAdapter = engine => {
+  const stopWatched = new WeakSet() // adapters whose stop records this runtime persists (watchStops)
+  const lookupAdapter = engine => {
     const key = String(engine || defaultEngine)
     if (adapters) {
       if (typeof adapters === 'function') return adapters(key) || null
@@ -339,6 +382,11 @@ export function createSessionRuntime({
       return null
     }
     return adapter
+  }
+  const resolveAdapter = engine => {
+    const target = lookupAdapter(engine)
+    watchStops(target)
+    return target
   }
   const db = openStore(dataDir)
   // Reconcile orphaned running/queued runs left behind by a prior crash or restart so reused sessions
@@ -359,8 +407,74 @@ export function createSessionRuntime({
   const active = new Map() // sessionId -> { runId, startedAt, lastActivityAt, openTools, cancelled, adapter }
   // A session/new response transfers ownership even if this turn never sends its first prompt.
   const ownedSessions = new Map() // sessionId -> adapter responsible for discard
+  // #130: a Hermes turn still on record as in flight was never answered before the previous kernel ended (killed or
+  // crashed, so not even shutdown() could turn it into a stop). It becomes an unconfirmed stop now, on record, before
+  // anything can resume or dispatch; the in-flight record hands its identity over instead of being dropped.
+  const crashedTurns = new Set(db.prepare('SELECT id FROM sessions WHERE inflight_acp_prompt IS NOT NULL AND pending_acp_stop IS NULL')
+    .all().map(row => row.id))
+  db.prepare('UPDATE sessions SET pending_acp_stop = COALESCE(pending_acp_stop, inflight_acp_prompt), inflight_acp_prompt = NULL WHERE inflight_acp_prompt IS NOT NULL').run()
   const restoredStops = new Map(db.prepare('SELECT id, pending_acp_stop FROM sessions WHERE pending_acp_stop IS NOT NULL')
-    .all().map(row => [row.id, { acpId: row.pending_acp_stop, confirmed: Promise.withResolvers() }]))
+    .all().map(row => [row.id, {
+      acpId: row.pending_acp_stop, since: bootReconciledAt, confirmed: Promise.withResolvers(),
+      reason: crashedTurns.has(row.id) ? 'kernel-crash' : 'kernel-restart',
+    }]))
+  const stopSessionIds = new Set() // kernel sessions an adapter reported a stop record for (pendingStopSessions)
+
+  // #130: an unconfirmed stop is a persisted state from the moment the adapter records it (a cancel, a gateway turn
+  // still in flight when its process died, shutdown), not from shutdown(): a kernel that dies without shutting down
+  // must still restore it. The row mirrors the adapter's records plus the one restored at boot, and is cleared only
+  // when those go: the original turn's own reply or the user's acknowledgement (acknowledgeStop). A reconnect, resume,
+  // process exit or boot never clears it.
+  function watchStops(target) {
+    if (!target || typeof target.onStopChange !== 'function' || stopWatched.has(target)) return
+    stopWatched.add(target)
+    // The result goes back to the adapter: a Hermes turn whose in-flight record did not persist is not sent.
+    target.onStopChange(({ sessionId }) => {
+      if (!sessionId) return true
+      stopSessionIds.add(String(sessionId))
+      return syncStopRecord(String(sessionId), target)
+    })
+  }
+
+  // Both records follow the adapter: pending_acp_stop its stop records (plus the one restored at boot),
+  // inflight_acp_prompt its Hermes turns still waiting for their own reply. False when the write failed; a session
+  // without a row here is not this runtime's to record (a harness probe keeps its own record in the core).
+  function syncStopRecord(sid, target) {
+    try {
+      const row = db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid)
+      if (!row) return true
+      const pick = (list, current, fallback = null) => (list.includes(current) ? current : (list[0] || fallback))
+      const ids = list => list.filter(s => s.kernelId === sid).map(s => s.acpId).filter(Boolean)
+      const current = row.pending_acp_stop ?? null
+      const next = pick(ids(target?.unconfirmedGatewayStops?.() || []), current, restoredStops.get(sid)?.acpId || null)
+      const inflight = row.inflight_acp_prompt ?? null
+      const nextInflight = pick(ids(target?.inflightGatewayPrompts?.() || []), inflight)
+      if (next !== current || nextInflight !== inflight) {
+        db.prepare('UPDATE sessions SET pending_acp_stop = ?, inflight_acp_prompt = ? WHERE id = ?').run(next, nextInflight, sid)
+      }
+      return true
+    } catch (err) {
+      // The database is closed only after this runtime stopped owning its sessions (close()).
+      log.warn?.('[runtime] persist stop record failed', { sessionId: sid, error: String(err?.message || err) })
+      return false
+    }
+  }
+
+  // Kernel sessions whose stop is not confirmed yet (still in its grace, held, or restored from the previous kernel).
+  // The orchestrator keeps a card's build slot for these even when no in-memory owner is left.
+  function pendingStopSessions() {
+    const ids = new Set(restoredStops.keys())
+    for (const sid of stopSessionIds) {
+      if (pendingCancellation(sid)) ids.add(sid)
+      else stopSessionIds.delete(sid)
+    }
+    return [...ids]
+  }
+
+  for (const target of adapters instanceof Map ? adapters.values() : (adapters && typeof adapters === 'object' ? Object.values(adapters) : [])) {
+    watchStops(target)
+  }
+  watchStops(adapter)
   const hydratedSessions = new Set() // role, memory and history injected
   const toolsByRun = new Map() // runId -> [{ id, name, input, result, error }]
   const toolStatus = new WeakMap() // tool entry -> 'running' | 'done' | 'failed' (live snapshot only, never persisted)
@@ -1006,17 +1120,14 @@ export function createSessionRuntime({
     const target = state?.adapter || ownedSessions.get(sid) || resolveAdapter(getSessionRow(sid)?.agent)
     const previous = restoredStops.get(sid)
     if (previous) {
+      // The turn the previous kernel could not confirm went with that kernel's prompt; nothing here can confirm
+      // it (a reconnect or resume of the same id is not evidence). Only acknowledgeStop releases it.
       const row = getSessionRow(sid)
-      if (!row || !target?.confirmGatewayStop) return false
-      const confirmed = await target.confirmGatewayStop({
-        sessionId: sid, acpSessionId: previous.acpId, cwd: row.cwd,
+      if (row) target?.holdRestoredStop?.({
+        sessionId: sid, acpSessionId: previous.acpId, cwd: row.cwd, reason: previous.reason,
         mcpServers: mcpServersFor(sid, safeParseModelConfig(row.model_config_json)),
       })
-      if (!confirmed || shuttingDown) return false
-      db.prepare('UPDATE sessions SET pending_acp_stop = NULL WHERE id = ? AND pending_acp_stop = ?').run(sid, previous.acpId)
-      restoredStops.delete(sid)
-      previous.confirmed.resolve()
-      return true
+      return false
     }
     // Older non-ACP adapters have no cancellation deadline. Keep their existing watchdog fallback.
     if (!target?.waitForCancellation && !target?.manifest?.timeouts?.cancelMs) return null
@@ -1036,6 +1147,47 @@ export function createSessionRuntime({
   function pendingCancellation(sessionId) {
     const sid = String(sessionId || '')
     return restoredStops.get(sid)?.confirmed.promise || ownedSessions.get(sid)?.pendingCancellation?.(sid) || null
+  }
+
+  function stopTarget(sid) {
+    // Same adapter resolution as stop() and waitForStop().
+    return active.get(sid)?.adapter || ownedSessions.get(sid) || resolveAdapter(getSessionRow(sid)?.agent)
+  }
+
+  // Why a stop is still unconfirmed and whether the user may acknowledge it. `held` lists the engine sessions to
+  // check; empty while a stop is still inside its cancel grace (waiting can still confirm it).
+  function stopStatus(sessionId) {
+    const sid = String(sessionId || '')
+    const restored = restoredStops.get(sid)
+    const held = [
+      ...(restored ? [{ acpSessionId: restored.acpId, reason: restored.reason, since: restored.since }] : []),
+      ...(stopTarget(sid)?.heldStops?.(sid) || []).filter(s => !restored || s.acpSessionId !== restored.acpId),
+    ]
+    const pending = Boolean(pendingCancellation(sid))
+    return { pending, running: active.has(sid), held, acknowledgeable: pending && held.length > 0 && !active.has(sid) }
+  }
+
+  // The user's explicit confirmation that the turns behind an unconfirmed stop have ended (checked on the engine
+  // side). Releases the persisted and in-memory stop records; sends nothing to the engine and closes nothing there.
+  function acknowledgeStop(sessionId, { acpSessionId = '' } = {}) {
+    const sid = String(sessionId || '')
+    const status = stopStatus(sid)
+    if (status.running) return { ok: false, acknowledged: 0, error: '会话仍在本地运行，请先停止再确认' }
+    if (!status.pending) return { ok: true, acknowledged: 0 }
+    if (!status.acknowledgeable) return { ok: false, acknowledged: 0, error: '取消仍在等待原回合应答，请稍后再确认' }
+    if (acpSessionId && !status.held.some(s => s.acpSessionId === acpSessionId)) {
+      return { ok: false, acknowledged: 0, error: '引擎会话 ID 与待确认的停止不一致' }
+    }
+    let acknowledged = stopTarget(sid)?.acknowledgeStop?.(sid, { acpSessionId })?.acknowledged || 0
+    const restored = restoredStops.get(sid)
+    if (restored && (!acpSessionId || restored.acpId === acpSessionId)) {
+      restoredStops.delete(sid)
+      // The adapter's own records were released above; the row now follows whatever is left (normally nothing).
+      syncStopRecord(sid, stopTarget(sid))
+      restored.confirmed.resolve('acknowledged')
+      acknowledged++
+    }
+    return { ok: true, acknowledged, pending: Boolean(pendingCancellation(sid)) }
   }
 
   // ACP also owns prompts outside run() (manual compaction, model selection and probes).
@@ -1058,11 +1210,10 @@ export function createSessionRuntime({
       stopQueued(row.session_id)
     }
     await Promise.allSettled(waits)
-    // Persist only the gateway identity. A new kernel issues its own MCP endpoint.
+    // Every stop record reached the database when the adapter created it (watchStops); only the gateway identity is
+    // kept, a new kernel issues its own MCP endpoint. Reconcile once more for an adapter this runtime never resolved.
     for (const target of targets) {
-      for (const { kernelId, acpId } of target?.unconfirmedGatewayStops?.() || []) {
-        db.prepare('UPDATE sessions SET pending_acp_stop = ? WHERE id = ?').run(acpId, kernelId)
-      }
+      for (const { kernelId } of target?.unconfirmedGatewayStops?.() || []) syncStopRecord(kernelId, target)
     }
     // Opening a session or selecting a model may never complete. Unblock execute()
     // itself so the database, terminal event and HTTP waiter share one settlement.
@@ -1127,13 +1278,24 @@ export function createSessionRuntime({
 
   function remove(sessionId) {
     const sid = String(sessionId)
-    if (restoredStops.has(sid)) throw new Error('上一回合尚未确认停止，已保留会话')
+    // Deleting the session row would delete its stop or in-flight record with it; the session stays until the turn's
+    // own reply or the user's confirmation.
+    const stopOnRecord = () => {
+      const row = restoredStops.has(sid) ? null : getSessionRow(sid)
+      return restoredStops.has(sid) || Boolean(row?.pending_acp_stop || row?.inflight_acp_prompt)
+    }
     const state = active.get(sid)
+    // A running turn is cancelled first (below); anything else on record refuses straight away.
+    if (state ? restoredStops.has(sid) || Boolean(getSessionRow(sid)?.pending_acp_stop) : stopOnRecord()) {
+      throw new Error('上一回合尚未确认停止，已保留会话')
+    }
     if (state) {
       state.cancelled = true
-      state.removed = true
       // Wait for a racing session/new or a pending cancel to unwind before discarding.
       try { Promise.resolve(state.adapter?.cancel?.(sid)).catch(() => {}) } catch {}
+      // The cancel just recorded a gateway stop (synchronously): keep the session and that record.
+      if (stopOnRecord()) throw new Error('上一回合尚未确认停止，已保留会话')
+      state.removed = true
     } else if (ownedSessions.has(sid)) {
       discardAdapterSession(ownedSessions.get(sid), sid)
     }
@@ -1193,6 +1355,7 @@ export function createSessionRuntime({
   return {
     db,
     createSession, listSessions, getSession, liveSnapshot, messages, run, stop, waitForStop, pendingCancellation, connect,
+    stopStatus, acknowledgeStop, pendingStopSessions,
     remove, rename, archive, setWorkspace, setCategory,
     setSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
     setColdPromptProvider(fn) { coldPromptProvider = fn },

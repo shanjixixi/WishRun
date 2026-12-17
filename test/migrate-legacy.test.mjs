@@ -2,11 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DB_FILENAME, openCoreDb } from '../src/core/db.mjs'
+import { createCoreEngine } from '../src/core/index.mjs'
 import {
   DIFF_JSON_BUDGET,
   MAX_CHAT_ENTRIES,
@@ -26,6 +26,7 @@ import {
   parseMigrateArgs,
   sha256File,
 } from '../scripts/migrate-from-legacy.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const MIGRATE_SCRIPT = join(REPO_ROOT, 'scripts', 'migrate-from-legacy.mjs')
@@ -314,6 +315,7 @@ function createSyntheticLegacyDb(dbPath) {
       chief_authority_json, default_clone_root, charter, onboarding_completed, github_pat
     ) VALUES (1, 'default', 6, 'chief-a1', ?, '{"canConfigureAgents":true}', '/Users/demo/workspace', 'Work carefully', 1, ?)
   `).run(t0 + 100, TEST_GITHUB_PAT)
+  db.exec('UPDATE settings SET quota_auto_refresh_min = 0')
 
   // Agents: antigravity (fallback + data URL avatar), hermes (with hermes/scoped cfg), codex, claude-code, grok (with grok+qwen cfgs)
   const insertAgent = db.prepare(`
@@ -577,7 +579,7 @@ test('migrate helpers: accent, engine->harness, quota harness, message kind, and
 })
 
 test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redaction, idempotency, and guardrails', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-mig-test-'))
+  const dir = makeTempRoot('ic-mig-test-')
   try {
     const srcPath = join(dir, 'legacy-src.sqlite')
     const dataDir = join(dir, 'target-data')
@@ -602,11 +604,16 @@ test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redacti
     assert.equal(dryReport.tables.find(t => t.table === 'agents').inserted, 5)
     assert.equal(dryReport.tables.find(t => t.table === 'todo_watches').inserted, 1)
     assert.equal(dryReport.tables.find(t => t.table === 'todo_watches').skippedRows, 2)
+    // #138 the dry-run already says where the legacy chief-scope memory will land
+    assert.deepEqual(dryReport.memoryScopes, { chiefAgentId: 'chief-a1', sourceChiefId: 'chief-a1', chiefMappedToAgent: 1, chiefDeferred: 0, unknown: [] })
+    assert.deepEqual(dryReport.warnings, [])
 
     // Secret must never leak into JSON or human report
     const dryJson = JSON.stringify(dryReport)
     const dryHuman = formatHumanReport(dryReport)
     assert.match(dryHuman, /^=== WishRun 数据迁移报告 \(DRY-RUN 演练\) ===/, '#81 report title uses the display brand')
+    assert.match(dryHuman, /chief -> agent:chief-a1: 1 条 \(源库总管 chief-a1\)\n {2}- chief 暂留待内核修复: 0 条/)
+    assert.match(dryHuman, /告警 \(warnings: 0\):\n {2}\(无\)/)
     assert.equal(dryJson.includes(TEST_SECRET_KEY), false)
     assert.equal(dryHuman.includes(TEST_SECRET_KEY), false)
     assert.equal(dryJson.includes(TEST_GITHUB_PAT), false)
@@ -655,6 +662,7 @@ test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redacti
     assert.equal(byTable.quota_providers.target, 3)
     assert.equal(byTable.config_cooldowns.source, 1)
     assert.equal(byTable.config_cooldowns.target, 1)
+    assert.deepEqual(report.memoryScopes, dryReport.memoryScopes, '#138 full migration: dry-run and real run name the same chief (the migrated one)')
 
     // Verify engineFallbacks list antigravity, grok, qwen
     const fallbackEngines = report.engineFallbacks.map(f => `${f.scope}:${f.agentId}:${f.originalEngine}`)
@@ -698,6 +706,7 @@ test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redacti
       const settings = core.getSettings()
       assert.equal(settings.chiefAgentId, 'chief-a1')
       assert.equal(settings.maxConcurrentBuilds, 6)
+      assert.equal(settings.quotaAutoRefreshMin, 0)
       assert.equal(settings.defaultHarness, 'hermes-acp')
       assert.equal(settings.defaultCloneRoot, '/Users/demo/workspace')
       assert.equal(settings.charter, 'Work carefully')
@@ -736,6 +745,19 @@ test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redacti
 
       const codex = core.getAgent('builder-cx1')
       assert.equal(codex.harness, 'codex-acp')
+
+      // #138 memories: the legacy chief scope becomes the migrated chief's own memory, the project row is untouched
+      const mem1 = core.getMemory('mem-1')
+      assert.equal(mem1.scope, 'agent')
+      assert.equal(mem1.scopeId, settings.chiefAgentId)
+      assert.equal(mem1.status, 'approved')
+      const mem2 = core.getMemory('mem-2')
+      assert.equal(mem2.scope, 'project')
+      assert.equal(mem2.scopeId, 'proj-1')
+      assert.equal(core.memoryOverview().byScope.other, 0)
+      assert.deepEqual(core.legacyChiefMemoryRepair, { repaired: 0, deferred: 0, chiefAgentId: '' }, 'nothing left for the open-time repair')
+      assert.deepEqual(core.listInjectableMemories({ projectId: 'proj-1', agentId: 'chief-a1' }).map(m => m.id).sort(), ['mem-1', 'mem-2'])
+      assert.deepEqual(core.listInjectableMemories({ projectId: 'proj-1', agentId: 'builder-h1' }).map(m => m.id), ['mem-2'])
 
       // Topics: runtime fields cleared, brief clamped
       const top1 = core.getTopic('topic-1')
@@ -862,7 +884,7 @@ test('migrate end-to-end: dry-run, full mapping, budget clamping, secret redacti
 })
 
 test('migrate resilience: skips missing target columns without aborting and lists them in skipped[]', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-mig-missingcol-'))
+  const dir = makeTempRoot('ic-mig-missingcol-')
   try {
     const srcPath = join(dir, 'src.sqlite')
     const dataDir = join(dir, 'data')
@@ -889,7 +911,7 @@ test('migrate resilience: skips missing target columns without aborting and list
 // #50 a --force re-run used to overwrite the counter with source last_number+1, dropping it below the
 // target's own cards (native cards created after the first migration) -> the next card reused a number.
 test('#50 migrate --force never lowers todo_counters below the target counter or MAX(number)+1', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-mig-k50-'))
+  const dir = makeTempRoot('ic-mig-k50-')
   try {
     const srcPath = join(dir, 'src.sqlite')
     const dataDir = join(dir, 'data')
@@ -926,7 +948,7 @@ test('#50 migrate --force never lowers todo_counters below the target counter or
 })
 
 test('migrate CLI subprocess: --json, --only, --limit-todos, and main.mjs --no-engine --rpc get-state', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-mig-cli-'))
+  const dir = makeTempRoot('ic-mig-cli-')
   try {
     const srcPath = join(dir, 'src.sqlite')
     const dataDir = join(dir, 'data')
@@ -976,6 +998,466 @@ test('migrate CLI subprocess: --json, --only, --limit-todos, and main.mjs --no-e
     assert.equal(state.topics.length, 1) // includeArchived defaults to false (1 active, 1 archived)
     assert.equal(state.todos.length, 2)
     assert.equal(state.quotaProviders.length, 3)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---- #138 legacy memory scope 'chief' ----
+// The legacy host read scope='chief' memories in the chief session only. The target injects
+// global / project / agent, so a row copied verbatim was visible in the knowledge page and read by nobody.
+
+const quietLog = { info() {}, warn() {}, error() {}, debug() {} }
+
+// Records every prompt handed to the engine; runs never finish on their own.
+function recordingRuntime() {
+  const sessions = new Map()
+  const runs = []
+  let seq = 0
+  const ensure = id => {
+    if (!sessions.has(id)) sessions.set(id, { id, running: false, messages: [] })
+    return sessions.get(id)
+  }
+  return {
+    runs,
+    createSession() { seq += 1; const id = `sess-${seq}`; ensure(id); return { id } },
+    getSession: id => sessions.get(id) || null,
+    setSessionModelConfig() {},
+    run(sessionId, prompt) { ensure(sessionId).running = true; seq += 1; runs.push({ sessionId, prompt: String(prompt) }); return { run_id: `run-${seq}` } },
+    isRunning: id => Boolean(sessions.get(id)?.running),
+    async stop(id) { const s = sessions.get(id); if (s) s.running = false; return { ok: true } },
+    messages: id => ({ messages: sessions.get(id)?.messages || [] }),
+    listSessions: () => [...sessions.values()],
+  }
+}
+
+// Every column of every memory row, read through a connection of its own (never through openCoreDb).
+function readMemoryRows(dataDir) {
+  const raw = new DatabaseSync(join(dataDir, DB_FILENAME), { readOnly: true })
+  try {
+    return raw.prepare('SELECT * FROM memories ORDER BY id').all().map(r => ({ ...r }))
+  } finally {
+    raw.close()
+  }
+}
+
+test('#138 migrate: chief-scope memories go to the migrated chief agent, global/project/agent stay, unknown scopes are reported', () => {
+  const dir = makeTempRoot('ic-mig-k138-')
+  try {
+    const srcPath = join(dir, 'src.sqlite')
+    const dataDir = join(dir, 'data')
+    createSyntheticLegacyDb(srcPath) // mem-1 chief (approved), mem-2 project/proj-1
+    const src = new DatabaseSync(srcPath)
+    const add = src.prepare(`
+      INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, created_at, updated_at, status)
+      VALUES (?, 1, 'default', ?, ?, 'convention', ?, ?, ?, ?, ?)
+    `)
+    add.run('mem-3', 'global', '', '全局约定', '回复用简体中文', 10, 11, 'approved')
+    add.run('mem-4', 'agent', 'builder-h1', '主程习惯', '先跑门禁再交付', 12, 13, 'approved')
+    add.run('mem-5', 'chief', 'stale-owner', '待审总管记忆', '尚未批准', 14, 15, 'pending')
+    add.run('mem-6', 'team', '', '团队口径 A', 'a', 16, 17, 'approved')
+    add.run('mem-7', 'team', 'squad-1', '团队口径 B', 'b', 18, 19, 'approved')
+    add.run('mem-8', ' Workspace ', '', '空间口径', 'c', 20, 21, 'approved')
+    add.run('mem-9', '', '', '空作用域', 'd', 22, 23, 'approved')
+    src.close()
+
+    const expectedScopes = {
+      chiefAgentId: 'chief-a1',
+      sourceChiefId: 'chief-a1',
+      chiefMappedToAgent: 2,
+      chiefDeferred: 0,
+      unknown: [{ scope: 'Workspace', count: 1 }, { scope: 'team', count: 2 }],
+    }
+
+    // Dry-run: same numbers, nothing written
+    const dry = migrateFromLegacy({ src: srcPath, dataDir, dryRun: true })
+    assert.equal(existsSync(join(dataDir, DB_FILENAME)), false)
+    assert.deepEqual(dry.memoryScopes, expectedScopes)
+    assert.deepEqual(dry.warnings.map(w => `${w.table}.${w.field}=${w.value} x${w.count}`), ['memories.scope=Workspace x1', 'memories.scope=team x2'])
+    assert.ok(dry.warnings.every(w => /原值保留/.test(w.reason)))
+    const human = formatHumanReport(dry)
+    assert.match(human, /chief -> agent:chief-a1: 2 条/)
+    assert.match(human, /未识别作用域: 3 条 \(2 种/)
+    assert.match(human, /告警 \(warnings: 2\):/)
+    assert.match(human, /memories\.scope=team x2: 未识别的记忆作用域/)
+
+    const report = migrateFromLegacy({ src: srcPath, dataDir })
+    assert.deepEqual(report.memoryScopes, expectedScopes)
+    assert.equal(report.warnings.length, 2)
+    assert.equal(report.tables.find(t => t.table === 'memories').target, 9, 'no memory row is dropped')
+
+    const core = openCoreDb({ dataDir })
+    try {
+      const rows = core.db.prepare('SELECT id, scope, scope_id, status FROM memories ORDER BY id').all().map(r => ({ ...r }))
+      assert.deepEqual(rows, [
+        { id: 'mem-1', scope: 'agent', scope_id: 'chief-a1', status: 'approved' },
+        { id: 'mem-2', scope: 'project', scope_id: 'proj-1', status: 'approved' },
+        { id: 'mem-3', scope: 'global', scope_id: '', status: 'approved' },
+        { id: 'mem-4', scope: 'agent', scope_id: 'builder-h1', status: 'approved' },
+        { id: 'mem-5', scope: 'agent', scope_id: 'chief-a1', status: 'pending' },
+        { id: 'mem-6', scope: 'team', scope_id: '', status: 'approved' },
+        { id: 'mem-7', scope: 'team', scope_id: 'squad-1', status: 'approved' },
+        { id: 'mem-8', scope: 'Workspace', scope_id: '', status: 'approved' },
+        { id: 'mem-9', scope: 'global', scope_id: '', status: 'approved' },
+      ])
+      assert.equal(core.getSettings().chiefAgentId, 'chief-a1', 'the memories point at the chief the settings name')
+      assert.deepEqual(core.legacyChiefMemoryRepair, { repaired: 0, deferred: 0, chiefAgentId: '' })
+      const ids = filter => core.listInjectableMemories(filter).map(m => m.id).sort()
+      assert.deepEqual(ids({ projectId: 'proj-1', agentId: 'chief-a1' }), ['mem-1', 'mem-2', 'mem-3', 'mem-9'], 'chief: its own approved row, never the pending one')
+      assert.deepEqual(ids({ projectId: 'proj-1', agentId: 'builder-h1' }), ['mem-2', 'mem-3', 'mem-4', 'mem-9'], 'builder: unchanged scope range')
+      assert.deepEqual(core.memoryOverview().byScope, { global: 2, project: 1, agent: 3, other: 3 })
+    } finally {
+      core.close()
+    }
+
+    // Idempotent: the same source again changes nothing and reports the same mapping
+    const rerun = migrateFromLegacy({ src: srcPath, dataDir, force: true })
+    const mem = rerun.tables.find(t => t.table === 'memories')
+    assert.deepEqual([mem.inserted, mem.updated, mem.unchanged], [0, 0, 9])
+    assert.deepEqual(rerun.memoryScopes, expectedScopes)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#138 already-migrated database: kernel start hands leftover chief-scope memories to the chief once, a restart changes nothing', async () => {
+  const dir = makeTempRoot('ic-mig-k138-repair-')
+  let engine = null
+  try {
+    const srcPath = join(dir, 'src.sqlite')
+    const dataDir = join(dir, 'data')
+    const wsDir = join(dir, 'ws')
+    createSyntheticLegacyDb(srcPath)
+    migrateFromLegacy({ src: srcPath, dataDir })
+
+    // What the script wrote before #138: the scope copied verbatim with an empty scope_id.
+    const stale = new DatabaseSync(join(dataDir, DB_FILENAME))
+    stale.prepare("UPDATE memories SET scope = 'chief', scope_id = '' WHERE id = 'mem-1'").run()
+    const add = stale.prepare(`
+      INSERT INTO memories (id, scope, scope_id, category, title, content, status, created_at, updated_at)
+      VALUES (?, ?, ?, 'convention', ?, ?, ?, ?, ?)
+    `)
+    add.run('mem-old-pending', 'chief', '', '待审总管记忆', '尚未批准的口径', 'pending', 40, 41)
+    add.run('mem-global', 'global', '', '全局约定', '回复用简体中文', 'approved', 42, 43)
+    add.run('mem-builder', 'agent', 'builder-h1', '主程习惯', '先跑门禁再交付', 'approved', 44, 45)
+    add.run('mem-team', 'team', '', '团队口径', '未识别作用域保持原样', 'approved', 46, 47)
+    stale.close()
+    const before = readMemoryRows(dataDir)
+    assert.deepEqual(before.filter(r => r.scope === 'chief').map(r => r.id), ['mem-1', 'mem-old-pending'])
+
+    // 1. Real kernel entry (main.mjs) opens the database: the repair happens on the way in.
+    const listRes = spawnSync(
+      process.execPath,
+      [MAIN_SCRIPT, '--data-dir', dataDir, '--workspace', wsDir, '--no-engine', '--rpc', 'list-memories'],
+      { encoding: 'utf8', env: { ...process.env, HERMES_HOME: join(dir, 'empty-hermes') } },
+    )
+    assert.equal(listRes.status, 0, listRes.stderr)
+    const listed = Object.fromEntries(JSON.parse(listRes.stdout).memories.map(m => [m.id, `${m.scope}:${m.scopeId}`]))
+    assert.equal(listed['mem-1'], 'agent:chief-a1')
+    assert.equal(listed['mem-old-pending'], 'agent:chief-a1')
+    assert.equal(listed['mem-team'], 'team:')
+
+    // Only scope / scope_id of the chief rows moved; every other column and every other row is byte-identical.
+    const repaired = readMemoryRows(dataDir)
+    assert.deepEqual(repaired, before.map(r => (r.scope === 'chief' ? { ...r, scope: 'agent', scope_id: 'chief-a1' } : r)))
+
+    // 2. Restart (in-process kernel): nothing left to repair, nothing rewritten.
+    const runtime = recordingRuntime()
+    engine = createCoreEngine({ dataDir, workspaceDir: wsDir, runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log: quietLog })
+    assert.deepEqual(engine.db.legacyChiefMemoryRepair, { repaired: 0, deferred: 0, chiefAgentId: '' })
+    assert.deepEqual(readMemoryRows(dataDir), repaired)
+
+    const overview = engine.db.memoryOverview()
+    assert.deepEqual(overview.byScope, { global: 1, project: 1, agent: 3, other: 1 }, 'only the unrecognised team row is still counted as other')
+    const ids = filter => engine.db.listInjectableMemories(filter).map(m => m.id).sort()
+    assert.deepEqual(ids({ projectId: 'proj-1', agentId: 'chief-a1' }), ['mem-1', 'mem-2', 'mem-global'])
+    assert.deepEqual(ids({ projectId: 'proj-1', agentId: 'builder-h1' }), ['mem-2', 'mem-builder', 'mem-global'], 'other agents never receive the chief memory')
+    assert.deepEqual(ids({ projectId: 'proj-2', agentId: 'reviewer-c1' }), ['mem-global'])
+    const builderHome = engine.db.selectMemoryHome({ projectId: 'proj-1', agentId: 'builder-h1', seed: false }).text
+    assert.match(builderHome, /先跑门禁再交付/)
+    assert.doesNotMatch(builderHome, /严禁伪造输出/)
+
+    // The migrated chief topic gets the memory in its first prompt (memory home), without the pending / foreign rows.
+    await engine.orchestrator.sendTopicMessage({ topicId: 'topic-1', content: '#138 第一轮' })
+    const prompt = runtime.runs.at(-1).prompt
+    assert.match(prompt, /记忆首页/)
+    assert.ok(prompt.includes('mem-1') && prompt.includes('严禁伪造输出'), 'the legacy chief memory reaches the chief prompt')
+    assert.ok(prompt.includes('零外部依赖') && prompt.includes('回复用简体中文'), 'project and global memories still injected')
+    assert.equal(prompt.includes('尚未批准的口径'), false, 'pending stays in the review queue')
+    assert.equal(prompt.includes('先跑门禁再交付'), false, 'another agent\'s memory stays out')
+    assert.equal(prompt.includes('未识别作用域保持原样'), false, 'unknown scopes are not widened')
+
+    // 3. Restart again: still a no-op, the table is exactly what the previous run left.
+    const beforeRestart = readMemoryRows(dataDir)
+    await engine.dispose()
+    engine = createCoreEngine({ dataDir, workspaceDir: wsDir, runtime: recordingRuntime(), adapters: new Map(), defaultHarness: 'hermes-acp', log: quietLog })
+    assert.deepEqual(engine.db.legacyChiefMemoryRepair, { repaired: 0, deferred: 0, chiefAgentId: '' })
+    assert.deepEqual(readMemoryRows(dataDir), beforeRestart)
+  } finally {
+    await engine?.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#138 open-time repair uses the chief the kernel resolves, and waits when no chief exists', () => {
+  const dir = makeTempRoot('ic-k138-chief-')
+  try {
+    // A kernel database (not a migration) that still carries one legacy chief-scope row.
+    const seed = (name, prepare) => {
+      const dataDir = join(dir, name)
+      const core = openCoreDb({ dataDir })
+      try { prepare?.(core) } finally { core.close() }
+      const raw = new DatabaseSync(join(dataDir, DB_FILENAME))
+      raw.prepare(`
+        INSERT INTO memories (id, scope, scope_id, category, title, content, status, created_at, updated_at)
+        VALUES ('legacy-chief', 'chief', '', 'convention', '旧总管约定', '总管专属口径', 'approved', 1, 2)
+      `).run()
+      raw.close()
+      return dataDir
+    }
+    const open = (dataDir, then) => {
+      const core = openCoreDb({ dataDir })
+      try {
+        then?.(core)
+        const m = core.getMemory('legacy-chief')
+        return { repair: core.legacyChiefMemoryRepair, owner: `${m.scope}:${m.scopeId}`, updatedAt: m.updatedAt, other: core.memoryOverview().byScope.other }
+      } finally {
+        core.close()
+      }
+    }
+
+    // Built-in chief named by the settings
+    const builtin = seed('builtin')
+    assert.deepEqual(open(builtin), { repair: { repaired: 1, deferred: 0, chiefAgentId: 'agent-chief' }, owner: 'agent:agent-chief', updatedAt: 2, other: 0 })
+    assert.deepEqual(open(builtin), { repair: { repaired: 0, deferred: 0, chiefAgentId: '' }, owner: 'agent:agent-chief', updatedAt: 2, other: 0 })
+
+    // The settings name another chief: that one, not the built-in
+    const configured = seed('configured', core => {
+      core.saveAgent({ id: 'lead-1', name: '新总管', role: 'chief' })
+      core.updateSettings({ chiefAgentId: 'lead-1' })
+    })
+    assert.deepEqual(open(configured).repair, { repaired: 1, deferred: 0, chiefAgentId: 'lead-1' })
+
+    // The settings name an agent that no longer exists: fall back to the agent holding the chief role
+    const dangling = seed('dangling', core => {
+      core.db.prepare("UPDATE settings SET chief_agent_id = 'gone-chief' WHERE id = 1").run()
+    })
+    assert.deepEqual(open(dangling).repair, { repaired: 1, deferred: 0, chiefAgentId: 'agent-chief' })
+
+    // A stale settings id that happens to be the *name* of a non-chief agent: matched by id only, so the
+    // memory goes to the real chief, never to the builder called "old-chief"
+    const staleName = seed('stale-name', core => {
+      core.saveAgent({ id: 'helper-1', name: 'old-chief', role: 'builder' })
+      core.db.prepare("UPDATE settings SET chief_agent_id = 'old-chief' WHERE id = 1").run()
+    })
+    assert.deepEqual(open(staleName), { repair: { repaired: 1, deferred: 0, chiefAgentId: 'agent-chief' }, owner: 'agent:agent-chief', updatedAt: 2, other: 0 })
+
+    // No chief at all: the row is left as it is (still reported as other) until a chief exists
+    const none = seed('no-chief', core => {
+      core.db.prepare("UPDATE settings SET chief_agent_id = 'gone-chief' WHERE id = 1").run()
+      core.db.prepare("DELETE FROM agents WHERE role = 'chief'").run()
+    })
+    assert.deepEqual(
+      open(none, core => core.saveAgent({ id: 'late-chief', name: '后来的总管', role: 'chief' })),
+      { repair: { repaired: 0, deferred: 1, chiefAgentId: '' }, owner: 'chief:', updatedAt: 2, other: 1 },
+    )
+    assert.deepEqual(open(none), { repair: { repaired: 1, deferred: 0, chiefAgentId: 'late-chief' }, owner: 'agent:late-chief', updatedAt: 2, other: 0 })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---- #138 partial migrations (--only): the chief-scope rows follow the chief the *target* resolves ----
+// With --only the source agents / settings may never reach the target; writing the source chief id would bind
+// the memory to an agent that does not exist there (and leave no 'chief' row for the open-time repair).
+
+// mem-3 global, mem-4 another agent's memory: rows that must keep their scope whatever the chief turns out to be.
+function addNonChiefSourceMemories(srcPath) {
+  const src = new DatabaseSync(srcPath)
+  const add = src.prepare(`
+    INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, created_at, updated_at, status)
+    VALUES (?, 1, 'default', ?, ?, 'convention', ?, ?, ?, ?, 'approved')
+  `)
+  add.run('mem-3', 'global', '', '全局约定', '回复用简体中文', 10, 11)
+  add.run('mem-4', 'agent', 'builder-h1', '主程习惯', '先跑门禁再交付', 12, 13)
+  src.close()
+}
+
+// The chief the kernel resolves (db.mjs repairLegacyChiefMemoryScope rule): settings id when that agent exists, else role=chief.
+function kernelChiefId(core) {
+  const configured = core.getSettings().chiefAgentId
+  return core.getAgent(configured) ? configured : (core.listAgents().find(a => a.role === 'chief')?.id || '')
+}
+
+const memoryOwners = dataDir => readMemoryRows(dataDir).map(r => `${r.id}=${r.scope}:${r.scope_id}`)
+const memCounts = report => {
+  const m = report.tables.find(t => t.table === 'memories')
+  return [m.inserted, m.updated, m.unchanged]
+}
+
+test('#138 --only into a new target: chief rows go to the chief the new target resolves, dry-run = real run = DB rows', async () => {
+  const dir = makeTempRoot('ic-mig-k138-only-new-')
+  let engine = null
+  try {
+    const srcPath = join(dir, 'src.sqlite')
+    createSyntheticLegacyDb(srcPath) // source chief = chief-a1; mem-1 chief, mem-2 project/proj-1
+    addNonChiefSourceMemories(srcPath)
+
+    const cases = [
+      // only memories: the new target keeps its seeded chief
+      { only: ['memories'], chief: 'agent-chief' },
+      // settings name chief-a1, but chief-a1 never arrives (agents not selected): the kernel falls back to agent-chief
+      { only: ['settings', 'memories'], chief: 'agent-chief' },
+      // agents arrive and the seeded built-ins are pruned: settings still say agent-chief (gone), role=chief = chief-a1
+      { only: ['agents', 'memories'], chief: 'chief-a1' },
+    ]
+    for (const c of cases) {
+      const label = c.only.join('+')
+      const dataDir = join(dir, `data-${label}`)
+      const dry = migrateFromLegacy({ src: srcPath, dataDir, only: c.only, dryRun: true })
+      assert.equal(existsSync(join(dataDir, DB_FILENAME)), false, `${label}: dry-run writes nothing`)
+      assert.deepEqual(dry.memoryScopes, { chiefAgentId: c.chief, sourceChiefId: 'chief-a1', chiefMappedToAgent: 1, chiefDeferred: 0, unknown: [] }, label)
+      assert.match(formatHumanReport(dry), new RegExp(`chief -> agent:${c.chief}: 1 条 \\(源库总管 chief-a1\\)`), label)
+
+      const real = migrateFromLegacy({ src: srcPath, dataDir, only: c.only })
+      assert.deepEqual(real.memoryScopes, dry.memoryScopes, `${label}: dry-run and real run agree`)
+      assert.deepEqual(memCounts(real), memCounts(dry), label)
+      assert.deepEqual(memoryOwners(dataDir), [
+        `mem-1=agent:${c.chief}`, 'mem-2=project:proj-1', 'mem-3=global:', 'mem-4=agent:builder-h1',
+      ], `${label}: the written scope_id is the reported chief; non-chief rows keep their values`)
+
+      const core = openCoreDb({ dataDir })
+      try {
+        assert.equal(kernelChiefId(core), real.memoryScopes.chiefAgentId, `${label}: the kernel resolves the same chief`)
+        assert.deepEqual(core.legacyChiefMemoryRepair, { repaired: 0, deferred: 0, chiefAgentId: '' })
+        assert.equal(core.memoryOverview().byScope.other, 0)
+        assert.ok(core.listInjectableMemories({ agentId: c.chief }).some(m => m.id === 'mem-1'), `${label}: injectable for the chief`)
+        assert.match(core.selectMemoryHome({ agentId: c.chief, chief: true, seed: false }).text, /严禁伪造输出/)
+      } finally {
+        core.close()
+      }
+    }
+
+    // only memories: the source chief id is nowhere, and a real chief topic gets the memory in its first prompt
+    const dataDir = join(dir, 'data-memories')
+    assert.equal(readMemoryRows(dataDir).some(r => r.scope_id === 'chief-a1'), false, 'no dangling source chief id')
+    const runtime = recordingRuntime()
+    engine = createCoreEngine({ dataDir, workspaceDir: join(dir, 'ws'), runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log: quietLog })
+    assert.ok(!engine.db.getAgent('chief-a1'), 'agents were not migrated')
+    assert.equal(engine.db.getSettings().chiefAgentId, 'agent-chief')
+    const ids = agentId => engine.db.listInjectableMemories({ agentId }).map(m => m.id).sort()
+    assert.deepEqual(ids('agent-chief'), ['mem-1', 'mem-3'])
+    assert.deepEqual(ids('builder-h1'), ['mem-3', 'mem-4'], 'other agents: unchanged range, no chief memory')
+    const topic = engine.db.createTopic({ title: '#138 only memories' })
+    await engine.orchestrator.sendTopicMessage({ topicId: topic.id, content: '#138 第一轮' })
+    const prompt = runtime.runs.at(-1).prompt
+    assert.match(prompt, /记忆首页/)
+    assert.ok(prompt.includes('mem-1') && prompt.includes('严禁伪造输出'), 'the legacy chief memory reaches the chief prompt')
+    assert.ok(prompt.includes('回复用简体中文'))
+    assert.equal(prompt.includes('先跑门禁再交付'), false)
+  } finally {
+    await engine?.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#138 --only memories --force into an existing target: chief rows go to the target\'s current chief, never the source chief id', () => {
+  const dir = makeTempRoot('ic-mig-k138-only-existing-')
+  try {
+    const srcPath = join(dir, 'src.sqlite')
+    createSyntheticLegacyDb(srcPath)
+    addNonChiefSourceMemories(srcPath)
+
+    const targets = [
+      // The user runs another chief than the source did
+      { name: 'configured', chief: 'lead-1', other: 'agent-chief', prepare: core => {
+        core.saveAgent({ id: 'lead-1', name: '现任总管', role: 'chief' })
+        core.updateSettings({ chiefAgentId: 'lead-1' })
+      } },
+      // Stale settings id = the *name* of a non-chief agent: matched by id only, the real chief gets the row
+      { name: 'stale-name', chief: 'agent-chief', other: 'helper-1', prepare: core => {
+        core.saveAgent({ id: 'helper-1', name: 'old-chief', role: 'builder' })
+        core.db.prepare("UPDATE settings SET chief_agent_id = 'old-chief' WHERE id = 1").run()
+      } },
+    ]
+    for (const t of targets) {
+      const dataDir = join(dir, t.name)
+      const seed = openCoreDb({ dataDir })
+      try { t.prepare(seed) } finally { seed.close() }
+
+      const dry = migrateFromLegacy({ src: srcPath, dataDir, only: ['memories'], force: true, dryRun: true })
+      assert.deepEqual(dry.memoryScopes, { chiefAgentId: t.chief, sourceChiefId: 'chief-a1', chiefMappedToAgent: 1, chiefDeferred: 0, unknown: [] }, t.name)
+      assert.deepEqual(memCounts(dry), [4, 0, 0], t.name)
+      const real = migrateFromLegacy({ src: srcPath, dataDir, only: ['memories'], force: true })
+      assert.deepEqual(real.memoryScopes, dry.memoryScopes, `${t.name}: dry-run and real run agree`)
+      assert.deepEqual(memCounts(real), memCounts(dry), t.name)
+      assert.deepEqual(memoryOwners(dataDir), [
+        `mem-1=agent:${t.chief}`, 'mem-2=project:proj-1', 'mem-3=global:', 'mem-4=agent:builder-h1',
+      ], t.name)
+
+      const core = openCoreDb({ dataDir })
+      try {
+        assert.equal(kernelChiefId(core), t.chief, `${t.name}: the kernel resolves the reported chief`)
+        assert.ok(!core.getAgent('chief-a1'), 'the source chief never reached this target')
+        const ids = agentId => core.listInjectableMemories({ agentId }).map(m => m.id).sort()
+        assert.deepEqual(ids(t.chief), ['mem-1', 'mem-3'], `${t.name}: the current chief gets the legacy chief memory`)
+        assert.deepEqual(ids(t.other), ['mem-3'], `${t.name}: ${t.other} does not`)
+        assert.match(core.selectMemoryHome({ agentId: t.chief, chief: true, seed: false }).text, /严禁伪造输出/)
+        assert.equal(core.memoryOverview().byScope.other, 0)
+      } finally {
+        core.close()
+      }
+
+      // Re-run: nothing changes, same report
+      const rerun = migrateFromLegacy({ src: srcPath, dataDir, only: ['memories'], force: true })
+      assert.deepEqual(memCounts(rerun), [0, 0, 4], t.name)
+      assert.deepEqual(rerun.memoryScopes, real.memoryScopes, t.name)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#138 --only memories into a target without any chief: rows stay "chief" for the open-time repair, never a dangling id', () => {
+  const dir = makeTempRoot('ic-mig-k138-only-nochief-')
+  try {
+    const srcPath = join(dir, 'src.sqlite')
+    const dataDir = join(dir, 'data')
+    createSyntheticLegacyDb(srcPath)
+    addNonChiefSourceMemories(srcPath)
+    const seed = openCoreDb({ dataDir })
+    try {
+      seed.db.prepare("UPDATE settings SET chief_agent_id = 'gone-chief' WHERE id = 1").run()
+      seed.db.prepare("DELETE FROM agents WHERE role = 'chief'").run()
+    } finally { seed.close() }
+
+    const expected = { chiefAgentId: '', sourceChiefId: 'chief-a1', chiefMappedToAgent: 0, chiefDeferred: 1, unknown: [] }
+    const dry = migrateFromLegacy({ src: srcPath, dataDir, only: ['memories'], force: true, dryRun: true })
+    assert.deepEqual(dry.memoryScopes, expected)
+    assert.deepEqual(dry.warnings.map(w => `${w.table}.${w.field}=${w.value} x${w.count}`), ['memories.scope=chief x1'])
+    assert.match(dry.warnings[0].reason, /不写入悬空的 Agent ID/)
+    const human = formatHumanReport(dry)
+    assert.match(human, /chief -> agent:\(无可用总管\): 0 条 \(源库总管 chief-a1\)/)
+    assert.match(human, /chief 暂留待内核修复: 1 条/)
+
+    const real = migrateFromLegacy({ src: srcPath, dataDir, only: ['memories'], force: true })
+    assert.deepEqual(real.memoryScopes, expected)
+    assert.deepEqual(real.warnings, dry.warnings)
+    assert.deepEqual(memoryOwners(dataDir), ['mem-1=chief:', 'mem-2=project:proj-1', 'mem-3=global:', 'mem-4=agent:builder-h1'])
+
+    // The open-time repair finds the row once a chief exists
+    const first = openCoreDb({ dataDir })
+    try {
+      assert.deepEqual(first.legacyChiefMemoryRepair, { repaired: 0, deferred: 1, chiefAgentId: '' })
+      assert.equal(first.memoryOverview().byScope.other, 1)
+      first.saveAgent({ id: 'late-chief', name: '后来的总管', role: 'chief' })
+    } finally { first.close() }
+    const second = openCoreDb({ dataDir })
+    try {
+      assert.deepEqual(second.legacyChiefMemoryRepair, { repaired: 1, deferred: 0, chiefAgentId: 'late-chief' })
+      assert.deepEqual(second.listInjectableMemories({ agentId: 'late-chief' }).map(m => m.id).sort(), ['mem-1', 'mem-3'])
+      assert.equal(second.memoryOverview().byScope.other, 0)
+    } finally { second.close() }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

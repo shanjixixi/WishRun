@@ -3,8 +3,7 @@
 // 一律保持原错误，只有 exhausted === true 才改记 provider_quota_exceeded。旧代码没有这些导出与接线，整文件红。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   WRAPPED_FAILURE_PROBE_LIMIT,
@@ -16,6 +15,7 @@ import {
 } from '../src/core/failover.mjs'
 import { classifyHarnessFailure } from '../src/shared/failure-classifier.mjs'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const agent = { id: 'agent-x', modelConfigs: [{ id: 'c1', harness: 'hermes-acp' }] }
@@ -122,7 +122,7 @@ function fakeRuntime() {
 }
 
 async function setup(probe) {
-  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'ic-k91-p-'))
+  const root = makeTempRoot('ic-k91-p-')
   const runtime = fakeRuntime()
   const events = []
   const o = createOrchestrator({

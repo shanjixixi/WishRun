@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { publishShots } from '../scripts/readme-shots.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 // Use already compressed PNGs so these failure paths need neither Chromium nor Pillow.
 const names = ['board-dark', 'board-light', 'card-detail', 'card-diff', 'composer-model']
 const pngs = names.map(name => [name, readFileSync(new URL('../docs/assets/readme/' + name + '.png', import.meta.url))])
 
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-shots-test-'))
+  const root = makeTempRoot('ic-shots-test-')
   const out = join(root, 'readme')
   mkdirSync(out)
   t.after(() => {

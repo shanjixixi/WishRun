@@ -3,10 +3,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -29,10 +28,11 @@ import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../frontend/src/lib/auth-settings.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const tempDir = prefix => mkdtempSync(join(tmpdir(), prefix))
+const tempDir = prefix => makeTempRoot(prefix)
 const AUTH_COLUMNS = ['auth_enabled', 'auth_username', 'auth_password_hash', 'auth_session_days', 'auth_secret']
 const PASSWORD = 'k72-unit-Pass-9911'
 

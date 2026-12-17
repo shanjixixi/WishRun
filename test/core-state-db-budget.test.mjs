@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   TODO_PHASES,
@@ -22,6 +21,7 @@ import {
   fitTodoDetail,
 } from '../src/core/diff-budget.mjs'
 import { DB_FILENAME, openCoreDb } from '../src/core/db.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 test('state-machine: all 10 phases, deterministic transitions, and illegal guards', () => {
   assert.deepEqual(
@@ -98,7 +98,7 @@ test('diff-budget: clamping, generated file skipping, length guard, and snapshot
 })
 
 test('db: infinite-code.sqlite schema, native harness+authMode, unique watch constraint, and persistence', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-db-test-'))
+  const dir = makeTempRoot('ic-db-test-')
   try {
     const db = openCoreDb({ dataDir: dir, defaultHarness: 'hermes-acp' })
     assert.equal(DB_FILENAME, 'infinite-code.sqlite')

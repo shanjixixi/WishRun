@@ -1,19 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createCoreEngine } from '../src/core/index.mjs'
 import { registerNativeMcpTools } from '../src/core/mcp-tools.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
 function makeGitRepo() {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-midsteer-repo-'))
+  const dir = makeTempRoot('ic-midsteer-repo-')
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
   execFileSync('git', ['config', 'user.email', 'test@infinite-code.dev'], { cwd: dir, stdio: 'ignore' })
   execFileSync('git', ['config', 'user.name', 'IC Test'], { cwd: dir, stdio: 'ignore' })
@@ -78,7 +78,7 @@ function makeRealisticRuntime({ emitStoppedOnStop = true, onStop = null, onRun =
 }
 
 test('#126 repro (deploy card): mid-run message_todo never clobbers active run and auto-cancels as stale when Turn 1 completes cleanly into review', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-data-'))
+  const dataDir = makeTempRoot('ic-midsteer-data-')
   const repoDir = makeGitRepo()
   const runs = []
   const events = []
@@ -149,7 +149,7 @@ test('#126 repro (deploy card): mid-run message_todo never clobbers active run a
 })
 
 test('mid-run correction IS preserved and replayed when Turn 1 fails (gate_failed / run.failed / deliverable_insufficient)', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-fail-'))
+  const dataDir = makeTempRoot('ic-midsteer-fail-')
   const repoDir = makeGitRepo()
   const runs = []
   const rt = makeRealisticRuntime({
@@ -200,7 +200,7 @@ test('mid-run correction IS preserved and replayed when Turn 1 fails (gate_faile
 })
 
 test('interrupt=true stops Turn 1 immediately (suppressing synthetic chat.run.stopped) and backs off if Turn 1 raced to completion', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-int-'))
+  const dataDir = makeTempRoot('ic-midsteer-int-')
   const repoDir = makeGitRepo()
   const runs = []
   let completeDuringStop = false
@@ -261,7 +261,7 @@ test('interrupt=true stops Turn 1 immediately (suppressing synthetic chat.run.st
 })
 
 test('hasBuildSlot blocks message_todo from colliding with an active independent review & TodoDetailDrawer exposes interrupt steer button', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-rev-'))
+  const dataDir = makeTempRoot('ic-midsteer-rev-')
   const repoDir = makeGitRepo()
   const runs = []
   const rt = makeRealisticRuntime({
@@ -313,7 +313,7 @@ test('hasBuildSlot blocks message_todo from colliding with an active independent
 })
 
 test('P1-2 & P1-3: Chief mid-run steer during test gate auto-cancels on gate pass; ask_user discards mid-run queue instead of hijacking confirm', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-p123-'))
+  const dataDir = makeTempRoot('ic-midsteer-p123-')
   const repoDir = makeGitRepo()
   const runs = []
   const rt = makeRealisticRuntime({
@@ -382,7 +382,7 @@ test('P1-2 & P1-3: Chief mid-run steer during test gate auto-cancels on gate pas
 })
 
 test('P1-4 & P1-5 & P2-1: interrupt=true delivers when Turn 1 fails during stop, handles stopUnconfirmed cleanly, requestChanges handles failed race, and quota_blocked is never bypassed', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-p145-'))
+  const dataDir = makeTempRoot('ic-midsteer-p145-')
   const repoDir = makeGitRepo()
   const runs = []
   let stopBehavior = 'normal'
@@ -458,7 +458,7 @@ test('P1-4 & P1-5 & P2-1: interrupt=true delivers when Turn 1 fails during stop,
 })
 
 test('Final delta regressions: requestChanges on reviewing with queued message transitions cleanly to building & settles; post-stop enforceQuotaBlock blocks Chief', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-final-'))
+  const dataDir = makeTempRoot('ic-midsteer-final-')
   const repoDir = makeGitRepo()
   const runs = []
   let failQuotaDuringStop = false
@@ -531,7 +531,7 @@ test('Final delta regressions: requestChanges on reviewing with queued message t
 })
 
 test('Review round-2 regressions: reservingBuilds post-stop drain never starves queued cards; requestChanges during settleReviewRun aborts autoMerge; invalid phases rejected upfront', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-midsteer-r2-'))
+  const dataDir = makeTempRoot('ic-midsteer-r2-')
   const repoDir = makeGitRepo()
   const runs = []
   let stopMode = 'none' // 'complete' | 'quota_fail'

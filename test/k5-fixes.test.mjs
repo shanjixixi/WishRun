@@ -2,17 +2,17 @@
 // redaction of the ACP frame log and harness stderr). G1/G3/G5 are locked in test/contracts/{stop,connect,events}.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createMcpBridge, CALL_TIMEOUT_MS } from '../src/mcp-bridge.mjs'
 import { createAcpClient } from '../src/acp/client.mjs'
 import { RUN_TIMEOUT_MS } from '../src/shared/limits.mjs'
 import { redactText, hasSecret, MCP_TOKEN_RE } from '../src/shared/redact.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
-const tempDir = () => mkdtempSync(join(tmpdir(), 'ic-k5-'))
+const tempDir = () => makeTempRoot('ic-k5-')
 const callTool = (port, token, name) => fetch(`http://127.0.0.1:${port}/mcp/${token}`, {
   method: 'POST', headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } }),

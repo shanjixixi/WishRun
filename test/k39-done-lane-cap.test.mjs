@@ -1,13 +1,13 @@
 // IC_K39_EVIDENCE=1 node --test test/k39-done-lane-cap.test.mjs also records the actual board.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
 import { DONE_LANE_PAGE_SIZE, DONE_WINDOW_MS } from '../frontend/src/lib/board-view.js'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
@@ -41,7 +41,7 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
 }, async signal => {
   assert.equal(DONE_LANE_PAGE_SIZE, 50)
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-k39-'))
+  const root = makeTempRoot('ic-k39-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -161,7 +161,7 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

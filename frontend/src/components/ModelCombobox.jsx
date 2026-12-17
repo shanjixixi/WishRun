@@ -6,6 +6,7 @@ import { formatContextWindowLabel, formatModelDisplayName } from '../lib/api.js'
 import { imeGuardProps, isImeComposing } from '../lib/ime.js'
 import ModelProviderSelect from './ModelProviderSelect.jsx'
 import { modelProviderLabel, providerChoices } from '../lib/model-providers.js'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 const MAX_MENU_HEIGHT = 264
 const MIN_SPACE_BELOW = 190
@@ -222,11 +223,14 @@ export default function ModelCombobox({
   }
 
   itemRefs.current = []
-  const menuStyle = coords
+  const menuOpen = Boolean(open && coords)
+  const menuPresence = usePresence(menuOpen, 125, 'ic-pop-exit')
+  const shownCoords = useRetainedValue(coords, menuOpen)
+  const menuStyle = shownCoords
     ? {
-        left: `${coords.left}px`,
-        width: `${coords.width}px`,
-        ...(coords.top !== undefined ? { top: `${coords.top}px` } : { bottom: `${coords.bottom}px` }),
+        left: `${shownCoords.left}px`,
+        width: `${shownCoords.width}px`,
+        ...(shownCoords.top !== undefined ? { top: `${shownCoords.top}px` } : { bottom: `${shownCoords.bottom}px` }),
       }
     : undefined
 
@@ -302,12 +306,15 @@ export default function ModelCombobox({
         </button>
       </div>
 
-      {open && coords && typeof document !== 'undefined' && createPortal(
+      {menuPresence.mounted && shownCoords && typeof document !== 'undefined' && createPortal(
         <div
           ref={menuRef}
-          className="ic-combobox-menu"
+          className={`ic-combobox-menu${menuPresence.closing ? ' is-closing' : ''}`}
           style={menuStyle}
           data-testid={`${testId}-menu`}
+          data-presence={menuPresence.closing ? 'closing' : 'open'}
+          inert={menuPresence.closing ? true : undefined}
+          onAnimationEnd={menuPresence.onAnimationEnd}
         >
           <div className="ic-combobox-menu-head">
             <span>
@@ -332,7 +339,7 @@ export default function ModelCombobox({
             id={listId}
             role="listbox"
             className="ic-combobox-list"
-            style={{ maxHeight: `${coords.maxListHeight}px` }}
+            style={{ maxHeight: `${shownCoords.maxListHeight}px` }}
             data-testid={`${testId}-list`}
           >
             {entries.length === 0 && (

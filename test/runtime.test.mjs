@@ -1,14 +1,14 @@
 // Session runtime + MCP bridge tests. Fake adapter, real SQLite, no harness process.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSessionRuntime, inputToText, RUN_STATUS } from '../src/session-runtime.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { mapSessionUpdate, selectPermissionOption } from '../src/adapters/hermes-acp.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
-const tempDir = () => mkdtempSync(join(tmpdir(), 'infinite-code-rt-'))
+const tempDir = () => makeTempRoot('infinite-code-rt-')
 const waitFor = async (fn, { timeoutMs = 5000, label = 'condition' } = {}) => {
   const started = Date.now()
   for (;;) {

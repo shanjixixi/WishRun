@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -8,6 +7,7 @@ import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
@@ -54,7 +54,7 @@ renderTest('#49 待开始 → 执行中连续跨列飞行与收尾', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-flight-'))
+  const root = makeTempRoot('ic-flight-')
   const db = openCoreDb({ dataDir: join(root, 'data') })
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -236,7 +236,7 @@ renderTest('#49 待开始 → 执行中连续跨列飞行与收尾', {
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     db.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })

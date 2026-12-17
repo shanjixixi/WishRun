@@ -1,0 +1,65 @@
+#!/usr/bin/env node
+// 把一份 ACP 录帧（acp-frames-<harness>.jsonl 或 test/fixtures/recorded/**）按原顺序回放进本工作树的 ACP 适配器，按工具与原因汇总每条权限请求的应答。
+// Usage: .agents/tools/acp-permission-replay <frames.jsonl> [--harness kimi-acp] [--role reviewer|builder|chief] [--policy allow|reject]
+// Every session that sent session/request_permission becomes one kernel session with the given role; only
+// agent->client session/update and session/request_permission frames are replayed. Prints counts only (tool title,
+// chosen option, policy reason), never tool arguments or paths. Read-only: no process is spawned, nothing is written.
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const args = process.argv.slice(2)
+const opt = (name, fallback) => {
+  const i = args.indexOf(`--${name}`)
+  if (i < 0) return fallback
+  const value = args[i + 1]
+  args.splice(i, 2)
+  return value
+}
+const harness = opt('harness', 'kimi-acp')
+const role = opt('role', 'reviewer')
+const policy = opt('policy', 'allow')
+const file = args[0]
+if (!file) {
+  console.error('usage: acp-permission-replay <frames.jsonl> [--harness kimi-acp] [--role reviewer] [--policy allow]')
+  process.exit(2)
+}
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const { createAcpAdapter } = await import(pathToFileURL(`${root}/src/harness/acp/adapter.mjs`).href)
+const rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+const frames = rows.filter(r => r.dir === 'agent->client').map(r => r.frame)
+const wire = [...new Set(frames.filter(f => f.method === 'session/request_permission').map(f => f.params.sessionId))]
+
+let client
+let last = ''
+const adapter = createAcpAdapter({
+  manifest: { id: harness, launch: { command: process.execPath }, _meta: { 'infinite-code': { mcp: { transport: 'stdio' }, permission: policy } } },
+  log: {},
+  clientFactory(handlers) {
+    client = handlers
+    const ids = [...wire]
+    return { async start() {}, async initialize() { return {} }, notify() {}, async dispose() {}, async request() { return { sessionId: ids.shift() } } }
+  },
+})
+adapter.onUpdate(e => { if (e.type === 'status' && e.message.startsWith('permission ')) last = e.message })
+for (let i = 0; i < wire.length; i++) await adapter.createSession({ sessionId: `replay-${i}`, sessionRole: role })
+
+const wanted = new Set(wire)
+const tally = {}
+let requests = 0
+for (const frame of frames) {
+  if (!wanted.has(frame.params?.sessionId)) continue
+  if (frame.method === 'session/update') client.onNotification(frame.method, frame.params)
+  if (frame.method !== 'session/request_permission') continue
+  const { outcome } = await client.onRequest(frame.method, frame.params)
+  // The request's own title, else the merged title the decision was logged with (after the last ': ').
+  const title = String(frame.params.toolCall?.title || last.slice(last.lastIndexOf(': ') + 2) || 'tool')
+  const tool = title.startsWith('mcp__') ? title : title.split(':')[0].slice(0, 40)
+  const reason = (last.match(/ — (.*): [^:]*$/) || [])[1] || ''
+  const key = `${tool} -> ${outcome.optionId ?? outcome.outcome}${reason ? ` | ${reason}` : ''}`
+  tally[key] = (tally[key] || 0) + 1
+  requests++
+}
+console.log(JSON.stringify({ harness, role, policy, sessions: wire.length, requests, tally }, null, 2))
+await adapter.dispose()

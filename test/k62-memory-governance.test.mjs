@@ -1,12 +1,12 @@
 // #62 记忆治理：SQL 过滤 + 注入预算与截断告知 + 归档（不注入、可恢复、不破坏待审队列）+ 合并保留来源 + 旧 query 兼容。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
 import { formatMemoryIndex } from '../src/core/prompts.mjs'
 import { countBuckets, memorySection, seedK62Memories } from './helpers/k62-seed.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -29,7 +29,7 @@ function fakeRuntime() {
 }
 
 async function withEngine(fn) {
-  const root = mkdtempSync(join(tmpdir(), 'k62-'))
+  const root = makeTempRoot('ic-k62-')
   const runtime = fakeRuntime()
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log: quiet })
   try {
@@ -145,7 +145,13 @@ test('#62 archive: not injected, hidden by default (MCP list_memories too), rest
     assert.ok(!def.memories.some(m => m.id === a.id), 'default list hides archived')
     const only = await engine.dispatchRpc('list-memories', { archived: 'only' })
     assert.deepEqual(only.memories.map(m => m.id), [a.id])
-    const mcp = await engine.orchestrator.tools.get('list_memories').execute({ scope: 'project', scope_id: p1.id })
+    // #140: read as a p1 card session, so the row is hidden by the archive rule and not by the read scope.
+    const reader = engine.db.createTodo({ projectId: p1.id, title: 'K62 reader' })
+    engine.db.updateTodo(reader.id, { sessionId: 'build-k62' })
+    const shown = engine.db.saveMemory({ scope: 'project', scopeId: p1.id, category: 'pitfall', title: 'K62 shown one', content: 's', status: 'approved' })
+    const mcp = await engine.orchestrator.tools.get('list_memories').execute(
+      { scope: 'project', scope_id: p1.id }, { identity: { sessionId: 'build-k62' } })
+    assert.ok(mcp.data.memories.some(m => m.id === shown.id), 'positive control: the card sees its project rows')
     assert.ok(!mcp.data.memories.some(m => m.id === a.id), 'workers do not see archived rows')
     // pending queue intact; pending cannot be archived
     assert.deepEqual(engine.db.listMemories({ status: 'pending' }).map(m => m.id), [p.id])

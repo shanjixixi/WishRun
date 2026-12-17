@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -12,6 +11,7 @@ import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 test('#43 概要沿用泳道、审批箱和运行 ID，区分入道时间、更新与关闭', () => {
   const now = Date.now()
@@ -70,7 +70,7 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 90000,
 }, async (signal, t) => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-summary-'))
+  const root = makeTempRoot('ic-summary-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {

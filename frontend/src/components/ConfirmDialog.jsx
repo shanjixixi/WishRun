@@ -1,6 +1,7 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 /**
  * Shared confirmation dialog for irreversible actions (delete card / schedule / topic …).
@@ -23,6 +24,11 @@ export default function ConfirmDialog({
   const cancelRef = useRef(null)
   const titleId = useId()
   const descId = useId()
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
+  const display = useRetainedValue(
+    { title, message, detail, confirmLabel, cancelLabel, tone, testId },
+    Boolean(open),
+  )
 
   useEffect(() => {
     if (!open) return undefined
@@ -43,10 +49,12 @@ export default function ConfirmDialog({
     }
   }, [open, busy, onCancel])
 
-  if (!open) return null
+  if (!mounted) return null
   return (
     <div
-      className="ic-backdrop ic-confirm-backdrop"
+      className={`ic-backdrop ic-confirm-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
       onClick={e => {
         // Stop here: the dialog may be rendered inside a drawer backdrop that closes on click.
         e.stopPropagation()
@@ -54,23 +62,25 @@ export default function ConfirmDialog({
       }}
     >
       <div
-        className="ic-modal ic-confirm"
+        className={`ic-modal ic-confirm${closing ? ' is-closing' : ''}`}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descId}
-        data-testid={testId}
+        data-testid={display.testId}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
         <div className="ic-confirm-body">
-          <span className={`ic-confirm-icon ${tone}`} aria-hidden="true">
+          <span className={`ic-confirm-icon ${display.tone}`} aria-hidden="true">
             <AlertTriangle size={18} strokeWidth={1.8} />
           </span>
           <div className="ic-confirm-text">
-            <div className="ic-confirm-title" id={titleId}>{title}</div>
+            <div className="ic-confirm-title" id={titleId}>{display.title}</div>
             <div className="ic-confirm-message" id={descId}>
-              {message}
-              {detail && <div className="ic-confirm-detail">{detail}</div>}
+              {display.message}
+              {display.detail && <div className="ic-confirm-detail">{display.detail}</div>}
             </div>
           </div>
           <button type="button" className="ic-btn icon ghost sm" onClick={() => !busy && onCancel?.()} aria-label={translate('common.close')}>
@@ -78,17 +88,17 @@ export default function ConfirmDialog({
           </button>
         </div>
         <div className="ic-modal-foot">
-          <button type="button" ref={cancelRef} className="ic-btn" disabled={busy} onClick={onCancel} data-testid={`${testId}-cancel`}>
-            {cancelLabel}
+          <button type="button" ref={cancelRef} className="ic-btn" disabled={busy} onClick={onCancel} data-testid={`${display.testId}-cancel`}>
+            {display.cancelLabel}
           </button>
           <button
             type="button"
-            className={`ic-btn ${tone === 'danger' ? 'danger' : 'primary'}`}
+            className={`ic-btn ${display.tone === 'danger' ? 'danger' : 'primary'}`}
             disabled={busy}
             onClick={onConfirm}
-            data-testid={`${testId}-confirm`}
+            data-testid={`${display.testId}-confirm`}
           >
-            {busy ? translate('confirmDialog.working') : confirmLabel}
+            {busy ? translate('confirmDialog.working') : display.confirmLabel}
           </button>
         </div>
       </div>

@@ -7,13 +7,13 @@
 // Every test below fails on the pre-#50 code.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
 import { isWorktreeRegistered } from './helpers/git-worktree.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
 
@@ -48,7 +48,7 @@ async function snapshot(repoDir, wtPath, branch) {
 }
 
 async function withMcp(fn) {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k50-')))
+  const root = realpathSync.native(makeTempRoot('ic-k50-'))
   const dataDir = join(root, 'data')
   let engine = null
   let bridge = null
@@ -159,7 +159,7 @@ test('#50 discard on a cancellable card stays inside worktreesRoot: outside path
 })
 
 test('#50 nextTodoNumber never hands out an existing number when the counter is behind MAX(number)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k50-num-'))
+  const root = makeTempRoot('ic-k50-num-')
   try {
     const core = openCoreDb({ dataDir: join(root, 'data') })
     try {

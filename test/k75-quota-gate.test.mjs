@@ -4,12 +4,12 @@
 // 旧实现（main）在全冷时按首选配置强行起跑：第一条用例 runtime.runs.length === 1 而非 0，必然变红。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { formatPauseEta, quotaPauseLines, resumedByLabel } from '../frontend/src/lib/quota-pause.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const QUOTA_ERR = '预扣费额度失败：余额不足'
@@ -51,7 +51,7 @@ function createFakeRuntime() {
 }
 
 async function setup({ configs = 2, autoFallback = true, maxConcurrent = 2, quotaProbe = null } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k75-'))
+  const root = makeTempRoot('ic-k75-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),

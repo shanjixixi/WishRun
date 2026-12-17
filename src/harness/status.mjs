@@ -8,6 +8,9 @@
 //   • unknown       — nothing measured yet in this process (or only the initialize handshake). It is NOT
 //                     reported as available: "没有真跑通就不许写可用".
 // The recorded reason is the agent's own message (trimmed), so the UI can show why.
+export { clearHarnessVersionCache } from './hermes-version.mjs'
+import { hermesInstallVersion } from './hermes-version.mjs'
+import { cliInstallVersion } from './cli-version.mjs'
 import { isAbsolute } from 'node:path'
 import { findExecutable } from './cli-process.mjs'
 import { detectSpecFor, resolveNativeBinary } from './detect-specs.mjs'
@@ -149,6 +152,10 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
   const extra = {
     installed: true,
     binaryPath: native?.path || launcherCheck?.path || '',
+    // #129 Hermes: its install stamp. #158 Any other CLI launched from this host (also dsh replacing its npx pin):
+    // the recorded `--version` of that binary, '' until read. An npx/uvx pin runs the manifest version: none.
+    ...(manifest?.id === 'hermes-acp' ? { installedVersion: hermesInstallVersion(native.path) }
+      : base.via === 'launch' && native?.path ? { installedVersion: cliInstallVersion(manifest.id, native.path) } : {}),
     modelCount: Math.max(adapterModels, discoveredModels),
     probing: Boolean(probing),
   }

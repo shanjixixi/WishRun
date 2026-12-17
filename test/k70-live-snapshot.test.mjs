@@ -4,8 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -15,9 +14,10 @@ import { openSessionStream } from '../frontend/src/lib/api.js'
 import {
   STICK_THRESHOLD_PX, distanceFromBottom, followAfterResize, followBehavior, isNearBottom, jumpLabel, nextStickState,
 } from '../frontend/src/lib/chat-scroll.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const tempDir = () => mkdtempSync(join(tmpdir(), 'infinite-code-k70-'))
+const tempDir = () => makeTempRoot('infinite-code-k70-')
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const waitFor = async (fn, { timeoutMs = 5000, label = 'condition' } = {}) => {
   const started = Date.now()

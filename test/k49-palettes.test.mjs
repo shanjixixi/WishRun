@@ -14,7 +14,7 @@ import {
   normalizePalette,
   readStoredPalette,
 } from '../frontend/src/lib/theme.js'
-import { PAIRS, accentMatrix, contrastMatrix, hoverMatrix, effectiveTokens, parseTokens, toRgb } from './helpers/k49-palette-contrast.mjs'
+import { CONTROL_PAIRS, LANE_BACKGROUNDS, LANE_TOKENS, PAIRS, accentMatrix, contrastMatrix, controlContrastMatrix, hoverMatrix, laneRingContrastMatrix, effectiveTokens, parseTokens, toRgb } from './helpers/k49-palette-contrast.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => zhSource(readFileSync(join(ROOT, rel), 'utf8'))
@@ -33,7 +33,6 @@ const SOURCES = {
   iris: { source: 'Radix Colors', scales: ['slate', 'iris'] },
   clay: { source: 'Radix Colors', scales: ['sand', 'brown'] },
   graphite: { source: 'Tailwind CSS', scales: ['zinc'] },
-  pine: { source: 'Radix Colors', scales: ['sage', 'jade'] },
 }
 
 const REQUIRED = [
@@ -54,21 +53,23 @@ const TOKENS = read('frontend/src/styles/tokens.css')
 
 test('registry: 5 palettes, unique ids, default moon, legacy aliases + storage round-trip', () => {
   assert.equal(PALETTES.length, 5)
-  assert.deepEqual(PALETTES.map(p => p.id), ['moon', 'iris', 'clay', 'graphite', 'pine'])
+  assert.deepEqual(PALETTES.map(p => p.id), ['moon', 'iris', 'clay', 'graphite', 'tide'])
   assert.equal(new Set(PALETTES.map(p => p.id)).size, PALETTES.length)
   assert.equal(DEFAULT_PALETTE, 'moon')
   assert.equal(PALETTE_STORAGE_KEY, 'infinite-code:palette')
   for (const p of PALETTES) {
     assert.ok(p.label && p.source && p.note, `${p.id} has label/source/note`)
     assert.equal(p.swatches.length, 3)
-    assert.equal(p.source, p.id === 'moon' ? 'WishRun' : SOURCES[p.id].source)
+    assert.equal(p.source, (p.id === 'moon' || p.id === 'tide') ? 'WishRun' : SOURCES[p.id].source)
   }
   assert.equal(normalizePalette('nope'), 'moon')
   assert.equal(normalizePalette(undefined), 'moon')
-  assert.equal(normalizePalette('oasis'), 'pine')
+  assert.equal(normalizePalette('pine'), 'tide')
+  assert.equal(normalizePalette('oasis'), 'tide')
   assert.equal(normalizePalette('orange'), 'clay')
   assert.equal(normalizePalette('carbon'), 'iris')
-  assert.equal(LEGACY_PALETTE_ALIASES.oasis, 'pine')
+  assert.equal(LEGACY_PALETTE_ALIASES.pine, 'tide')
+  assert.equal(LEGACY_PALETTE_ALIASES.oasis, 'tide')
 
   const mem = new Map()
   const storage = { getItem: k => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) }
@@ -85,8 +86,10 @@ test('registry: 5 palettes, unique ids, default moon, legacy aliases + storage r
   assert.equal(root.dataset.palette, 'clay')
   assert.equal(mem.get('infinite-code:palette'), 'clay')
   assert.equal(readStoredPalette(storage), 'clay', 'survives reload')
+  applyPalette('pine', { root, storage })
+  assert.equal(root.dataset.palette, 'tide', 'legacy pine maps smoothly to tide')
   applyPalette('oasis', { root, storage })
-  assert.equal(root.dataset.palette, 'pine', 'legacy oasis maps smoothly to pine')
+  assert.equal(root.dataset.palette, 'tide', 'legacy oasis maps smoothly to tide')
   applyPalette('<script>', { root, storage })
   assert.equal(root.dataset.palette, 'moon')
 })
@@ -150,6 +153,30 @@ test('WCAG hover: text on hovered accent and primary buttons >= 4.5:1 for all 5 
   assert.deepEqual(fails, [], `hover contrast failures: ${JSON.stringify(fails)}`)
 })
 
+test('WCAG controls & hover surfaces: search pill, topbar badge, kbd & secondary buttons >= 4.5:1 across all 5 palettes x light/dark', () => {
+  const rows = controlContrastMatrix(TOKENS)
+  assert.equal(rows.length, PALETTES.length * 2 * CONTROL_PAIRS.length)
+  const fails = rows.filter(r => r.ratio < 4.5)
+  assert.deepEqual(fails, [], `control contrast failures: ${JSON.stringify(fails)}`)
+})
+
+test('WCAG 1.4.11 ProgressRing lanes: 5 palettes x light/dark x normal/selected tab backgrounds all >= 3.0:1 (+ negative control)', () => {
+  const rows = laneRingContrastMatrix(TOKENS)
+  assert.equal(rows.length, PALETTES.length * 2 * LANE_TOKENS.length * LANE_BACKGROUNDS.length)
+  const fails = rows.filter(r => r.ratio < 3.0)
+  assert.deepEqual(fails, [], `lane ring contrast failures: ${JSON.stringify(fails)}`)
+
+  // Negative control: reverting --lane-active back to 50% drops graphite light selected tab below 3.0:1
+  const degraded = TOKENS.replace(
+    '--lane-active: color-mix(in srgb, var(--status-info) 54%, var(--status-info-border));',
+    '--lane-active: color-mix(in srgb, var(--status-info) 50%, var(--status-info-border));',
+  )
+  assert.notEqual(degraded, TOKENS, 'negative control mutation applied')
+  const degFails = laneRingContrastMatrix(degraded).filter(r => r.ratio < 3.0)
+  assert.ok(degFails.some(r => r.id === 'graphite' && r.mode === 'light' && r.pair === 'lane-active/accent-soft'),
+    `expected graphite light lane-active/accent-soft failure, got ${JSON.stringify(degFails)}`)
+})
+
 test('chrome surface separation: --surface-panel vs --surface-base >= 1.05:1 across all 10 cells', () => {
   const parsed = parseTokens(TOKENS)
   const lum = rgb => {
@@ -177,10 +204,22 @@ test('WCAG negative control: breaking one pair turns the matrix red', () => {
   assert.equal(fails[0].id, 'clay')
 })
 
-test('no pure white/black in tokens.css, app.css stays token-only', () => {
+test('no pure white/black in tokens.css (except user-specified Tide dark text/ink #FFFFFF), app.css stays token-only', () => {
   const noComments = TOKENS.replace(/\/\*[\s\S]*?\*\//g, '')
-  assert.doesNotMatch(noComments, /#(?:ffffff|000000|fff|000)\b/i)
+  assert.doesNotMatch(noComments, /#(?:000000|000)\b/i)
   assert.doesNotMatch(noComments, /rgba?\(\s*(?:255\s*,\s*255\s*,\s*255|0\s*,\s*0\s*,\s*0)\s*[,)]/)
+  // Pure white is permitted ONLY on Tide dark's explicitly specified text/ink tokens (#FFFFFF);
+  // every other palette and every surface/border/accent token stays strictly free of pure white.
+  const TIDE_DARK_WHITE_ALLOW = new Set(['text-primary', 'text-heading', 'illust-ink'])
+  const parsed = parseTokens(TOKENS)
+  for (const block of parsed.blocks) {
+    const isTideDark = /data-palette="tide"/.test(block.selector) && /data-theme="dark"|\.dark/.test(block.selector)
+    for (const [k, v] of Object.entries(block.decls)) {
+      if (/#(?:ffffff|fff)\b/i.test(v)) {
+        assert.ok(isTideDark && TIDE_DARK_WHITE_ALLOW.has(k), `unexpected pure white on ${block.selector} --${k}: ${v}`)
+      }
+    }
+  }
   const app = read('frontend/src/styles/app.css')
   assert.doesNotMatch(app, /#[0-9a-fA-F]{3,8}\b/)
   assert.doesNotMatch(app, /\brgba?\s*\(/)

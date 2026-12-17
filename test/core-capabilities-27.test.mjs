@@ -3,8 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAcpAdapter, modelMatchesTarget, normalizeModelTarget } from '../src/harness/acp/adapter.mjs'
@@ -29,6 +28,7 @@ import {
   skillsChangedBetween,
   skillsMergedTimelineText,
 } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {} }
@@ -174,7 +174,7 @@ test('model config: codex-acp / claude-acp without /model and effort honestly re
 })
 
 test('model config: orchestrator falls back along modelConfigs when primary model switch is rejected and exposes actual model in get-todo-detail', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-model-'))
+  const rootDir = makeTempRoot('ic-27-model-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -312,7 +312,7 @@ test('text deliverable judge: enforces too_short, intent_tail, no_evidence, and 
 })
 
 test('non-code cards: question skips worktree and rejects insufficient reply; deploy enforces human redline unless disabled', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-noncode-'))
+  const rootDir = makeTempRoot('ic-27-noncode-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -422,7 +422,7 @@ test('non-code cards: question skips worktree and rejects insufficient reply; de
 // ── 3. Merge safety valves (confirmUnreviewedMerge + Stall Watchdog) ─────────────────────────────────────────
 
 test('merge safety valve: confirmUnreviewedMerge blocks Chief unreviewed merge and requires user confirmation', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-merge-'))
+  const rootDir = makeTempRoot('ic-27-merge-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -503,7 +503,7 @@ test('merge safety valve: confirmUnreviewedMerge blocks Chief unreviewed merge a
 })
 
 test('stall watchdog: soft warn, heartbeat ignored, open tool 2x heal, stop confirmation required, and global cooldown', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-watchdog-'))
+  const rootDir = makeTempRoot('ic-27-watchdog-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -609,7 +609,7 @@ test('stall watchdog: soft warn, heartbeat ignored, open tool 2x heal, stop conf
 // ── 4. Skill ledger + worker prompt injection + merge timeline + getSystemConfig / diagnostics ───────────────
 
 test('skill ledger: read-only git indexing, origin card tracing, worker prompt injection, and merge timeline', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-skills-'))
+  const rootDir = makeTempRoot('ic-27-skills-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -683,7 +683,7 @@ test('skill ledger: read-only git indexing, origin card tracing, worker prompt i
 // ── 5. Backward-compatible SQLite ensureColumn migration ─────────────────────────────────────────────────────
 
 test('db migration: openCoreDb upgrades pre-existing sqlite schema in place via ensureColumn without data loss', () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-dbmig-'))
+  const rootDir = makeTempRoot('ic-27-dbmig-')
   const dbPath = join(rootDir, 'infinite-code.sqlite')
   const legacy = new DatabaseSync(dbPath)
   try {
@@ -778,7 +778,7 @@ test('migrated kinds: feature/bug run code worktree+gate+review+merge; research/
   assert.equal(isNoCodeKind('research'), true)
   assert.equal(isNoCodeKind('ops'), true)
 
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-kinds-'))
+  const rootDir = makeTempRoot('ic-27-kinds-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -917,20 +917,32 @@ test('model config: custom:<provider>/<model> slash format (migrated agents) nor
     model: 'agy-cli/gemini-4-neon',
     displayId: 'custom:demo-gw:agy-cli/gemini-4-neon',
   }
-  assert.deepEqual(normalizeModelTarget({ provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }), expected)
-  assert.deepEqual(normalizeModelTarget({ provider: '', model: 'custom:demo-gw:agy-cli/gemini-4-neon' }), expected)
-  assert.deepEqual(normalizeModelTarget({ provider: 'custom', model: 'demo-gw/agy-cli/gemini-4-neon' }), expected)
+  // #132: the endpoint is confirmed by the session's advertised choices (a Hermes named-endpoint row is named after its
+  // model) or by a provider field naming it; unconfirmed, nothing is made up and the value stays whole.
+  const advertised = { choices: [{ id: 'custom:demo-gw:agy-cli/gemini-4-neon', name: 'agy-cli/gemini-4-neon' }] }
+  assert.deepEqual(normalizeModelTarget({ provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }, advertised), expected)
+  assert.deepEqual(normalizeModelTarget({ provider: '', model: 'custom:demo-gw:agy-cli/gemini-4-neon' }, advertised), expected)
+  assert.deepEqual(normalizeModelTarget({ provider: 'custom', model: 'demo-gw/agy-cli/gemini-4-neon' }, advertised), expected)
   assert.deepEqual(normalizeModelTarget({ provider: 'custom:demo-gw', model: 'agy-cli/gemini-4-neon' }), expected)
   assert.deepEqual(normalizeModelTarget({ provider: 'custom:demo-gw', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }), expected)
   assert.deepEqual(normalizeModelTarget({ provider: 'demo-gw', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }), expected)
+  for (const model of ['custom:demo-gw/agy-cli/gemini-4-neon', 'custom:demo-gw:agy-cli/gemini-4-neon']) {
+    assert.deepEqual(normalizeModelTarget({ provider: '', model }), { provider: '', model, displayId: model }, `${model} unconfirmed`)
+  }
+  assert.deepEqual(normalizeModelTarget({ provider: 'custom', model: 'demo-gw/agy-cli/gemini-4-neon' }),
+    { provider: 'custom', model: 'demo-gw/agy-cli/gemini-4-neon', displayId: 'custom:demo-gw/agy-cli/gemini-4-neon' })
   // Must NOT falsely match duplicated provider prefix!
   assert.equal(
-    modelMatchesTarget('custom:demo-gw:demo-gw/agy-cli/gemini-4-neon', { provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }),
+    modelMatchesTarget('custom:demo-gw:demo-gw/agy-cli/gemini-4-neon', { provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }, advertised),
     false,
   )
   assert.equal(
-    modelMatchesTarget('custom:demo-gw:agy-cli/gemini-4-neon', { provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }),
+    modelMatchesTarget('custom:demo-gw:agy-cli/gemini-4-neon', { provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }, advertised),
     true,
+  )
+  assert.equal(
+    modelMatchesTarget('custom:demo-gw:agy-cli/gemini-4-neon', { provider: '', model: 'custom:demo-gw/agy-cli/gemini-4-neon' }),
+    false, 'unconfirmed, the legacy slash spelling is not read as endpoint demo-gw',
   )
   assert.equal(
     modelMatchesTarget('custom:demo-gw/agy-cli/gemini-4-neon', { provider: 'custom:demo-gw', model: 'agy-cli/gemini-4-neon' }),
@@ -981,7 +993,7 @@ test('model config: custom:<provider>/<model> slash format (migrated agents) nor
 // ── 7. Security & persistence regression tests (review fixes) ─────────────────────────────────────────────────
 
 test('deploy redline bypass prevention: with_plan, confirm_plan, message_todo, answerQuestion, requestChanges, and update_todo kind swap are all blocked', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-deploy-bypass-'))
+  const rootDir = makeTempRoot('ic-27-deploy-bypass-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -1076,7 +1088,7 @@ test('deploy redline bypass prevention: with_plan, confirm_plan, message_todo, a
 })
 
 test('MCP safety valve protection: configure_chief and configure_project cannot disable confirmUnreviewedMerge or requireHumanForDeploy', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-mcp-valve-'))
+  const rootDir = makeTempRoot('ic-27-mcp-valve-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -1202,7 +1214,7 @@ test('MCP safety valve protection: configure_chief and configure_project cannot 
 })
 
 test('session model_config persistence: survives runtime+core restart on same dataDir and clears stale actualModelId on failure/unsupported', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-restart-model-'))
+  const rootDir = makeTempRoot('ic-27-restart-model-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 
@@ -1372,7 +1384,7 @@ test('session model_config persistence: survives runtime+core restart on same da
 })
 
 test('hardening: stop() reports cancel error as ok:false, deliverable.text clamped, listWorktreeSkills blocks symlinks, collectTeamSkills caches by tipSha', async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'ic-27-harden-'))
+  const rootDir = makeTempRoot('ic-27-harden-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
 

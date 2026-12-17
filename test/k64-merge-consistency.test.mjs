@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, mergeWorktreeBranch, runDeterministicTestGate } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const head = dir => git(dir, 'rev-parse', 'HEAD')
@@ -12,7 +12,7 @@ const branch = 'card/64'
 const command = 'node check.mjs'
 
 async function setup(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-merge-64-'))
+  const root = makeTempRoot('ic-merge-64-')
   const dataDir = join(root, 'data')
   const repo = join(root, 'repo')
   const wt = join(dataDir, 'worktrees', 'card')

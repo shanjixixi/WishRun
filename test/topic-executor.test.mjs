@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { closeSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,7 +13,7 @@ import { resolveSafeLocalFile } from '../src/local-files.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
-import { tempDir } from './helpers/temp-dir.mjs'
+import { makeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
 function paths(t) {
   const { root, defer } = tempDir(t, 'ic-executor-')
@@ -243,7 +242,7 @@ const binary = findChromium()
 renderTest('执行者按话题保存，新话题默认大总管，产物中心按话题预览同名文件并仅下载二进制', {
   skip: !binary && '未找到 Chromium 或 Chrome',
 }, async signal => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-topic-files-')))
+  const root = realpathSync(makeTempRoot('ic-topic-files-'))
   const workspaceDir = join(root, 'ws')
   const [port, mcpPort, debugPort] = await freePorts(3)
   let kernel, browser, page
@@ -326,7 +325,7 @@ renderTest('执行者按话题保存，新话题默认大总管，产物中心�
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

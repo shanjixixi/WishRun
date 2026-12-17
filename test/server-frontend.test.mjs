@@ -3,18 +3,18 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { request as httpRequest } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { ERROR_CODES } from '../src/shared/errors.mjs'
 import { VERSION } from '../src/shared/version.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO_ROOT = new URL('../', import.meta.url)
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const makeTempDir = prefix => mkdtempSync(join(tmpdir(), prefix))
+const makeTempDir = prefix => makeTempRoot(prefix)
 
 function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body = null }) {
   return new Promise((resolve, reject) => {

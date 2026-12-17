@@ -3,8 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Archive,
-  Bot,
-  CalendarClock,
   RotateCcw,
   Check,
   ChevronDown,
@@ -12,18 +10,15 @@ import {
   ExternalLink,
   FolderPlus,
   Folders,
-  KanbanSquare,
-  MessageSquare,
   MessageSquarePlus,
-  MessagesSquare,
   PanelLeftClose,
   PanelLeftOpen,
-  Pin,
-  Plus,
   Trash2,
   X,
   Zap,
 } from 'lucide-react'
+import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitScheduleIcon, OrbitTopicIcon } from './Icons.jsx'
+import { usePresence } from '../lib/motion.js'
 import { railFlyoutPosition } from '../lib/sidebar.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
@@ -87,6 +82,10 @@ export default function Sidebar({
   const [projectsOpen, setProjectsOpen] = useState(false)
   const [tip, setTip] = useState(null)
   const [railMenu, setRailMenu] = useState(null) // { kind: 'projects' | 'topics', left, top }
+  const lastRailMenuRef = useRef(null)
+  if (railMenu) lastRailMenuRef.current = railMenu
+  const railMenuPresence = usePresence(Boolean(railMenu), 130, 'ic-pop-exit')
+  const shownRailMenu = railMenu || lastRailMenuRef.current
   const menuRef = useRef(null)
   // #80 「归属到项目」 popover: { topicId, left, top } anchored to the ownership badge.
   const [assignMenu, setAssignMenu] = useState(null)
@@ -97,6 +96,10 @@ export default function Sidebar({
   const ctxRef = useRef(null)
   // Unified `+ 新建` menu anchored to the single top create trigger (topic / todo / project / agent / schedule).
   const [newMenu, setNewMenu] = useState(null) // null | { left, top, width }
+  const lastNewMenuRef = useRef(null)
+  if (newMenu) lastNewMenuRef.current = newMenu
+  const newMenuPresence = usePresence(Boolean(newMenu), 130, 'ic-pop-exit')
+  const shownNewMenu = newMenu || lastNewMenuRef.current
   const newBtnRef = useRef(null)
   const newMenuRef = useRef(null)
 
@@ -370,8 +373,15 @@ export default function Sidebar({
     )
   }
 
+  const treePosition = (idx, len) => {
+    if (len <= 1) return 'only'
+    if (idx === 0) return 'first'
+    if (idx === len - 1) return 'last'
+    return 'mid'
+  }
+
   // #59 Archived row: muted title, static 「已归档」 tail, one restore button (always visible: it is the only action).
-  const renderArchivedRow = tp => {
+  const renderArchivedRow = (tp, tree = { pos: 'only', depth: 1 }) => {
     const isActive = activeTopicId === tp.id && view === 'workbench'
     const by = tp.archivedBy === 'auto' ? translate('sidebar.autoArchived') : translate('sidebar.manuallyArchived')
     const at = tp.archivedAt ? new Date(tp.archivedAt).toLocaleDateString(localeTag(), { timeZone: 'Asia/Shanghai' }) : ''
@@ -384,6 +394,8 @@ export default function Sidebar({
         title={translate('sidebar.archivedHint', { title: tp.title, by, third: at ? ` · ${at}` : '' })}
         data-testid={`topic-row-${tp.id}`}
         data-topic-archived="true"
+        data-tree-pos={tree.pos}
+        data-tree-tier="archived"
         aria-haspopup="menu"
         onClick={() => onSelectTopic(tp)}
         onContextMenu={e => openTopicContextMenu(tp, e)}
@@ -395,6 +407,17 @@ export default function Sidebar({
           }
         }}
       >
+        <span
+          className={`ic-topic-tree-rail is-pos-${tree.pos} is-tier-archived is-depth-${tree.depth}${isActive ? ' is-active' : ''}`}
+          aria-hidden="true"
+          data-testid={`topic-tree-${tp.id}`}
+          data-tree-pos={tree.pos}
+          data-tree-tier="archived"
+        >
+          <span className="ic-topic-tree-trunk" />
+          <span className="ic-topic-tree-branch" />
+          <span className="ic-topic-tree-node" />
+        </span>
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon"><Archive size={12} strokeWidth={1.6} aria-hidden="true" /></span>
@@ -421,23 +444,19 @@ export default function Sidebar({
     )
   }
 
-  // #88 Topic row = one line: [pulse dot when running] title … [static tail] with a hover-only action group.
-  // Static tail (always visible, in flow): 「未归属」 plain-text button (opens 「归属到项目」), 「待决」 badge, the
-  // filled pin of a pinned topic. Action group (归属 / Autopilot / 删除 / 置顶): on a desktop pointer it is
-  // absolutely positioned just left of the tail and fades in on hover / keyboard focus, so the title width never
-  // changes, and (#87) only 删除 + 置顶 are drawn there — 归属 and the Autopilot state live in the row's
-  // right-click menu; on touch / <=860px all four sit in flow and are always visible. Card stats are no longer drawn, only read
-  // out (row title + ic-sr-only) — topicCardStats still drives isTopicRunning.
-  const renderTopicRow = ({ topic: tp, unassignedTail }) => {
-    if (tp.archived) return renderArchivedRow(tp)
+  // #88 Topic row = one line: [tree index track + pulse dot when running] title … [static tail] with a hover-only action group.
+  const renderTopicRow = ({ topic: tp, unassignedTail }, tree = { pos: 'only', depth: 0 }) => {
+    if (tp.archived) return renderArchivedRow(tp, tree)
     const isConfirm = confirmDeleteTopicId === tp.id
     const isActive = activeTopicId === tp.id && view === 'workbench'
     const stats = statsByTopic.get(tp.id) || EMPTY_TOPIC_STATS
     const running = isTopicRunning(tp, stats)
+    const waiting = Boolean(tp.waiting)
     const own = topicOwnership(tp, projects)
     const statsTitle = topicStatsTitle(stats)
     const assigned = own.kind === 'project'
     const runTitle = running ? (stats.active > 0 ? translate('sidebar.activeCards', { active: stats.active }) : translate('sidebar.leadSessionRunning')) : ''
+    const treeTier = running ? 'running' : waiting ? 'waiting' : tp.pinned ? 'pinned' : unassignedTail ? 'unassigned' : 'normal'
     const pinButton = (
       // #77 Pin toggle: a real button. Pinned = filled pin in heading ink, always visible (it explains why the
       // topic sits at the top); unpinned = outline pin inside the hover-only action group.
@@ -453,7 +472,7 @@ export default function Sidebar({
           onPinTopic?.(tp, !tp.pinned)
         }}
       >
-        {tp.pinned ? <Pin size={12} strokeWidth={2} fill="currentColor" /> : <Pin size={12} />}
+        <OrbitPinIcon size={12} strokeWidth={tp.pinned ? 1.9 : 1.65} filled={Boolean(tp.pinned)} />
       </button>
     )
     return (
@@ -461,12 +480,14 @@ export default function Sidebar({
         key={tp.id}
         role="button"
         tabIndex={0}
-        className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
+        className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${waiting ? 'is-waiting' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
         title={`${tp.pinned ? translate('sidebar.pinned') : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}`}
         data-testid={`topic-row-${tp.id}`}
         data-topic-owner={own.kind}
         data-topic-running={running ? 'true' : 'false'}
         data-topic-pinned={tp.pinned ? 'true' : 'false'}
+        data-tree-pos={tree.pos}
+        data-tree-tier={treeTier}
         data-unassigned-tail={unassignedTail ? 'true' : undefined}
         aria-haspopup="menu"
         onClick={() => onSelectTopic(tp)}
@@ -479,9 +500,19 @@ export default function Sidebar({
           }
         }}
       >
+        <span
+          className={`ic-topic-tree-rail is-pos-${tree.pos} is-tier-${treeTier} is-depth-${tree.depth}${isActive ? ' is-active' : ''}`}
+          aria-hidden="true"
+          data-testid={`topic-tree-${tp.id}`}
+          data-tree-pos={tree.pos}
+          data-tree-tier={treeTier}
+        >
+          <span className="ic-topic-tree-trunk" />
+          <span className="ic-topic-tree-branch" />
+          <span className="ic-topic-tree-node" />
+        </span>
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
-            {/* Running = pulse dot; idle rows keep the empty 16px slot so titles stay on the project rows' x. */}
             <span className="ic-sb-icon" title={runTitle || undefined}>
               {running && <span className="ic-pulse-dot" aria-hidden="true" data-testid={`topic-running-${tp.id}`} />}
             </span>
@@ -550,6 +581,14 @@ export default function Sidebar({
 
   const assignTopic = assignMenu ? liveTopics.find(t => t.id === assignMenu.topicId) || null : null
   const ctxTopic = ctxMenu ? pageTopics.find(t => t.id === ctxMenu.topicId) || null : null
+  const lastAssignRef = useRef(null)
+  if (assignMenu && assignTopic) lastAssignRef.current = { menu: assignMenu, topic: assignTopic }
+  const assignMenuPresence = usePresence(Boolean(assignMenu && assignTopic), 130, 'ic-pop-exit')
+  const shownAssign = (assignMenu && assignTopic) ? { menu: assignMenu, topic: assignTopic } : lastAssignRef.current
+  const lastCtxRef = useRef(null)
+  if (ctxMenu && ctxTopic) lastCtxRef.current = { menu: ctxMenu, topic: ctxTopic }
+  const ctxMenuPresence = usePresence(Boolean(ctxMenu && ctxTopic), 130, 'ic-pop-exit')
+  const shownCtx = (ctxMenu && ctxTopic) ? { menu: ctxMenu, topic: ctxTopic } : lastCtxRef.current
   const pickAssign = projectId => {
     const tp = assignTopic
     setAssignMenu(null)
@@ -584,7 +623,7 @@ export default function Sidebar({
           {projects.length === 0 ? (
             <button type="button" className="ic-nav-item ic-sb-empty-row" onClick={onAddProject}>
               <span className="ic-nav-item-left">
-                <span className="ic-sb-icon"><Plus size={14} strokeWidth={1.7} /></span>
+                <span className="ic-sb-icon"><OrbitPlusIcon size={14} strokeWidth={1.7} /></span>
                 <span className="ic-nav-item-label">{translate('project.addFirst')}</span>
               </span>
             </button>
@@ -635,12 +674,12 @@ export default function Sidebar({
             </button>
           </span>
         </div>
-        <div className="ic-sb-section-list" data-testid="topic-list" data-topic-scope={effectiveScope}>
+        <div className="ic-sb-section-list ic-topic-tree" data-testid="topic-list" data-topic-scope={effectiveScope}>
           {/* #59 archived group first when shown, so turning the switch on never means scrolling past 100 rows. */}
           {archivedRows.length > 0 && (
             <>
               <div className="ic-topic-group-sep is-archived" data-testid="topic-archived-sep">{translate('common.archived')} {totals.archived}</div>
-              {archivedRows.map(tp => renderArchivedRow(tp))}
+              {archivedRows.map((tp, idx) => renderArchivedRow(tp, { pos: treePosition(idx, archivedRows.length), depth: 1 }))}
               <div className="ic-topic-group-sep" data-testid="topic-live-sep">{translate('sidebar.active')} {liveTotal}</div>
             </>
           )}
@@ -651,14 +690,23 @@ export default function Sidebar({
               {effectiveScope === 'project' && projectScopeCount === 0 && (
                 <div className="ic-sb-empty-hint">{translate('punctuation.quote')}{activeProjectLabel}{translate('sidebar.hasNoTopics')}</div>
               )}
-              {topicRows.map((row, i) => (
-                <React.Fragment key={row.topic.id}>
-                  {i === firstTailIndex && (
-                    <div className="ic-topic-group-sep" data-testid="topic-unassigned-sep">{translate('sidebar.unassigned')} {tailCount}</div>
-                  )}
-                  {renderTopicRow(row)}
-                </React.Fragment>
-              ))}
+              {(() => {
+                const mainLen = firstTailIndex >= 0 ? firstTailIndex : topicRows.length
+                return topicRows.map((row, i) => {
+                  const inTail = firstTailIndex >= 0 && i >= firstTailIndex
+                  const groupIdx = inTail ? i - firstTailIndex : i
+                  const groupLen = inTail ? tailCount : mainLen
+                  const depth = inTail ? 1 : (effectiveScope === 'all' && !row.topic.pinned && row.topic.projectId ? 1 : 0)
+                  return (
+                    <React.Fragment key={row.topic.id}>
+                      {i === firstTailIndex && (
+                        <div className="ic-topic-group-sep" data-testid="topic-unassigned-sep">{translate('sidebar.unassigned')} {tailCount}</div>
+                      )}
+                      {renderTopicRow(row, { pos: treePosition(groupIdx, groupLen), depth })}
+                    </React.Fragment>
+                  )
+                })
+              })()}
             </>
           )}
           {totals.hasMore && (
@@ -704,7 +752,7 @@ export default function Sidebar({
         tabIndex={isRail ? 0 : -1}
         onClick={e => openRailMenu('topics', e)}
       >
-        <MessagesSquare size={16} strokeWidth={1.6} />
+        <OrbitTopicIcon size={16} strokeWidth={1.65} />
         {(waitingTopics > 0 || runningTopics > 0) && (
           <span className={`ic-sb-rail-dot ${waitingTopics > 0 ? 'warn' : ''}`} aria-hidden="true" />
         )}
@@ -783,7 +831,7 @@ export default function Sidebar({
           data-testid="sidebar-new-btn"
           {...tipAttr(translate('sidebar.new2'))}
         >
-          <Plus size={16} strokeWidth={1.8} />
+          <OrbitPlusIcon size={16} strokeWidth={1.8} />
           <span className="ic-sb-label">{translate('sidebar.new')}</span>
           {!isRail && <ChevronDown size={13} className="ic-sb-new-caret" aria-hidden="true" />}
         </button>
@@ -807,21 +855,24 @@ export default function Sidebar({
         {navRow(settingsItem)}
       </nav>
 
-      {newMenu && createPortal(
+      {newMenuPresence.mounted && shownNewMenu && createPortal(
         <div
           ref={newMenuRef}
-          className="ic-new-menu"
+          className={`ic-new-menu${newMenuPresence.closing ? ' is-closing' : ''}`}
           role="menu"
           aria-label={translate('sidebar.createMenu')}
           data-testid="sidebar-new-menu"
-          style={{ left: newMenu.left, top: newMenu.top, width: newMenu.width }}
+          data-presence={newMenuPresence.closing ? 'closing' : 'open'}
+          inert={newMenuPresence.closing ? true : undefined}
+          onAnimationEnd={newMenuPresence.onAnimationEnd}
+          style={{ left: shownNewMenu.left, top: shownNewMenu.top, width: shownNewMenu.width }}
         >
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateTopic)} data-testid="new-menu-topic">
             <MessageSquarePlus size={14} />
             <span>{translate('sidebar.newTopic')}</span>
           </button>
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onOpenCreateTodo)} data-testid="new-menu-todo">
-            <KanbanSquare size={14} />
+            <OrbitBoardIcon size={14} />
             <span>{translate('board.newCard')}</span>
           </button>
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onAddProject)} data-testid="new-menu-project">
@@ -830,11 +881,11 @@ export default function Sidebar({
           </button>
           <div className="ic-new-menu-sep" aria-hidden="true" />
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateAgent)} data-testid="new-menu-agent">
-            <Bot size={14} />
+            <OrbitAgentsIcon size={14} />
             <span>{translate('agents.newAgent')}</span>
           </button>
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateSchedule)} data-testid="new-menu-schedule">
-            <CalendarClock size={14} />
+            <OrbitScheduleIcon size={14} />
             <span>{translate('sidebar.newSchedule')}</span>
           </button>
         </div>,
@@ -848,23 +899,27 @@ export default function Sidebar({
         document.body,
       )}
 
-      {railMenu && createPortal(
+      {railMenuPresence.mounted && shownRailMenu && createPortal(
         <div
           ref={menuRef}
-          className="ic-rail-pop"
+          className={`ic-rail-pop${railMenuPresence.closing ? ' is-closing' : ''}`}
           role="dialog"
-          aria-label={railMenu.kind === 'projects' ? translate('sidebar.projectList') : translate('sidebar.leadTopicList')}
-          style={{ left: railMenu.left, top: railMenu.top, maxHeight: `min(420px, calc(100vh - ${railMenu.top + 12}px))` }}
+          aria-label={shownRailMenu.kind === 'projects' ? translate('sidebar.projectList') : translate('sidebar.leadTopicList')}
+          data-testid="sidebar-rail-pop"
+          data-presence={railMenuPresence.closing ? 'closing' : 'open'}
+          inert={railMenuPresence.closing ? true : undefined}
+          onAnimationEnd={railMenuPresence.onAnimationEnd}
+          style={{ left: shownRailMenu.left, top: shownRailMenu.top, maxHeight: `min(420px, calc(100vh - ${shownRailMenu.top + 12}px))` }}
         >
           <div className="ic-rail-pop-head">
-            <span>{railMenu.kind === 'projects' ? translate('sidebar.project2', { count: projects.length }) : translate('sidebar.leadTopics3', { count: topicRows.length, second: effectiveScope === 'project' ? translate('sidebar.thisProject') : '' })}</span>
+            <span>{shownRailMenu.kind === 'projects' ? translate('sidebar.project2', { count: projects.length }) : translate('sidebar.leadTopics3', { count: topicRows.length, second: effectiveScope === 'project' ? translate('sidebar.thisProject') : '' })}</span>
           </div>
           <div className="ic-rail-pop-list">
-            {railMenu.kind === 'projects' ? (
+            {shownRailMenu.kind === 'projects' ? (
               projects.length === 0 ? (
                 <button type="button" className="ic-nav-item" onClick={closeAfter(onAddProject)}>
                   <span className="ic-nav-item-left">
-                    <Plus size={14} />
+                    <OrbitPlusIcon size={14} />
                     <span className="ic-nav-item-label">{translate('project.addFirst')}</span>
                   </span>
                 </button>
@@ -896,10 +951,10 @@ export default function Sidebar({
                     onClick={closeAfter(() => onSelectTopic(tp))}
                   >
                     <span className="ic-nav-item-left">
-                      {running ? <span className="ic-pulse-dot" /> : <MessageSquare size={14} strokeWidth={1.6} />}
+                      {running ? <span className="ic-pulse-dot" /> : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
                       <span className="ic-nav-item-label">{tp.title}</span>
                     </span>
-                    {tp.pinned && <Pin size={11} strokeWidth={2} fill="currentColor" className="ic-topic-pin-mark" aria-label={translate('sidebar.pinned2')} />}
+                    {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
                     {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
                     {!tp.waiting && running && <span className="ic-topic-run">{translate('common.running')}</span>}
                     {!tp.waiting && !running && own.kind !== 'project' && <span className="ic-topic-owner is-unassigned is-static">{translate('sidebar.unassigned')}</span>}
@@ -911,14 +966,17 @@ export default function Sidebar({
         </div>,
         document.body,
       )}
-      {ctxMenu && ctxTopic && createPortal(
+      {ctxMenuPresence.mounted && shownCtx && createPortal(
         <div
           ref={ctxRef}
-          className="ic-rail-pop ic-topic-ctx-pop"
+          className={`ic-rail-pop ic-topic-ctx-pop${ctxMenuPresence.closing ? ' is-closing' : ''}`}
           role="menu"
-          aria-label={translate('sidebar.actionsFor', { title: ctxTopic.title })}
+          aria-label={translate('sidebar.actionsFor', { title: shownCtx.topic.title })}
           data-testid="topic-ctx-menu"
-          style={{ left: ctxMenu.left, top: ctxMenu.top, width: ctxMenu.width }}
+          data-presence={ctxMenuPresence.closing ? 'closing' : 'open'}
+          inert={ctxMenuPresence.closing ? true : undefined}
+          onAnimationEnd={ctxMenuPresence.onAnimationEnd}
+          style={{ left: shownCtx.menu.left, top: shownCtx.menu.top, width: shownCtx.menu.width }}
           onContextMenu={e => e.preventDefault()}
         >
           <button
@@ -928,12 +986,12 @@ export default function Sidebar({
             data-testid="topic-ctx-pin"
             onClick={() => {
               setCtxMenu(null)
-              onPinTopic?.(ctxTopic, !ctxTopic.pinned)
+              onPinTopic?.(shownCtx.topic, !shownCtx.topic.pinned)
             }}
           >
             <span className="ic-nav-item-left">
-              <Pin size={13} />
-              <span className="ic-nav-item-label">{ctxTopic.pinned ? translate('sidebar.unpin') : translate('sidebar.pinTopic')}</span>
+              <OrbitPinIcon size={13} filled={Boolean(shownCtx.topic.pinned)} />
+              <span className="ic-nav-item-label">{shownCtx.topic.pinned ? translate('sidebar.unpin') : translate('sidebar.pinTopic')}</span>
             </span>
           </button>
           <button
@@ -942,16 +1000,16 @@ export default function Sidebar({
             className="ic-nav-item"
             data-testid="topic-ctx-assign"
             onClick={() => {
-              const at = { left: ctxMenu.left, top: ctxMenu.top, bottom: ctxMenu.top }
+              const at = { left: shownCtx.menu.left, top: shownCtx.menu.top, bottom: shownCtx.menu.top }
               setCtxMenu(null)
-              openAssignAt(ctxTopic, at)
+              openAssignAt(shownCtx.topic, at)
             }}
           >
             <span className="ic-nav-item-left">
               <Folders size={13} />
               <span className="ic-nav-item-label">{translate('sidebar.assign2')}</span>
             </span>
-            <span className="ic-topic-ctx-hint">{topicOwnership(ctxTopic, projects).label}</span>
+            <span className="ic-topic-ctx-hint">{topicOwnership(shownCtx.topic, projects).label}</span>
           </button>
           {/* Autopilot is a state marker here, not a switch (the sidebar has no toggle callback). */}
           <div
@@ -962,7 +1020,7 @@ export default function Sidebar({
           >
             <span className="ic-nav-item-left">
               <Zap size={13} />
-              <span className="ic-nav-item-label">{translate('sidebar.autopilot', { value: ctxTopic.autopilot ? translate('sidebar.on') : translate('sidebar.off') })}</span>
+              <span className="ic-nav-item-label">{translate('sidebar.autopilot', { value: shownCtx.topic.autopilot ? translate('sidebar.on') : translate('sidebar.off') })}</span>
             </span>
           </div>
           <button
@@ -972,12 +1030,12 @@ export default function Sidebar({
             data-testid="topic-ctx-archive"
             onClick={() => {
               setCtxMenu(null)
-              onArchiveTopic?.(ctxTopic, !ctxTopic.archived)
+              onArchiveTopic?.(shownCtx.topic, !shownCtx.topic.archived)
             }}
           >
             <span className="ic-nav-item-left">
-              {ctxTopic.archived ? <RotateCcw size={13} /> : <Archive size={13} />}
-              <span className="ic-nav-item-label">{ctxTopic.archived ? translate('sidebar.restoreTopic2') : translate('sidebar.archiveTopic')}</span>
+              {shownCtx.topic.archived ? <RotateCcw size={13} /> : <Archive size={13} />}
+              <span className="ic-nav-item-label">{shownCtx.topic.archived ? translate('sidebar.restoreTopic2') : translate('sidebar.archiveTopic')}</span>
             </span>
           </button>
           <button
@@ -987,7 +1045,7 @@ export default function Sidebar({
             data-testid="topic-ctx-delete"
             onClick={e => {
               setCtxMenu(null)
-              onDeleteTopic(e, ctxTopic.id)
+              onDeleteTopic(e, shownCtx.topic.id)
             }}
           >
             <span className="ic-nav-item-left">
@@ -998,14 +1056,17 @@ export default function Sidebar({
         </div>,
         document.body,
       )}
-      {assignMenu && assignTopic && createPortal(
+      {assignMenuPresence.mounted && shownAssign && createPortal(
         <div
           ref={assignRef}
-          className="ic-rail-pop ic-topic-assign-pop"
+          className={`ic-rail-pop ic-topic-assign-pop${assignMenuPresence.closing ? ' is-closing' : ''}`}
           role="menu"
-          aria-label={translate('sidebar.assignToAProject', { title: assignTopic.title })}
+          aria-label={translate('sidebar.assignToAProject', { title: shownAssign.topic.title })}
           data-testid="topic-assign-pop"
-          style={{ left: assignMenu.left, top: assignMenu.top, width: assignMenu.width }}
+          data-presence={assignMenuPresence.closing ? 'closing' : 'open'}
+          inert={assignMenuPresence.closing ? true : undefined}
+          onAnimationEnd={assignMenuPresence.onAnimationEnd}
+          style={{ left: shownAssign.menu.left, top: shownAssign.menu.top, width: shownAssign.menu.width }}
         >
           <div className="ic-rail-pop-head">
             <span>{translate('sidebar.assignToProject')}</span>
@@ -1014,7 +1075,7 @@ export default function Sidebar({
             {projects.length === 0 ? (
               <div className="ic-sb-empty-hint">{translate('sidebar.noProjectsYet')}</div>
             ) : projects.map(p => {
-              const cur = String(assignTopic.projectId || '') === p.id
+              const cur = String(shownAssign.topic.projectId || '') === p.id
               return (
                 <button
                   key={p.id}
@@ -1033,7 +1094,7 @@ export default function Sidebar({
                 </button>
               )
             })}
-            {String(assignTopic.projectId || '') && (
+            {String(shownAssign.topic.projectId || '') && (
               <button
                 type="button"
                 role="menuitem"

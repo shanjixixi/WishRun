@@ -7,7 +7,7 @@
 // business events), summary.json, MANIFEST.json (sha256 of each file).
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createHermesAcpAdapter } from '../src/adapters/hermes-acp.mjs'
@@ -15,6 +15,7 @@ import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createSessionRuntime, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
 import { createLogger } from '../src/shared/logger.mjs'
 import { redactText } from '../src/shared/redact.mjs'
+import { makeRegisteredTemp } from '../src/shared/temp-registry.mjs'
 
 const root = resolve(new URL('..', import.meta.url).pathname)
 const argv = process.argv.slice(2)
@@ -25,7 +26,8 @@ const eventLog = join(out, 'events.jsonl')
 for (const f of [frameLog, eventLog]) writeFileSync(f, '')
 const startedAt = new Date().toISOString()
 const log = createLogger({ prefix: 'g13' })
-const dataDir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'infinite-code-g13-'))
+// #150: registered (this process as holder) so a killed run leaves a dir the hygiene sweep can reclaim.
+const dataDir = makeRegisteredTemp('infinite-code-g13-', { base: process.env.TMPDIR || tmpdir(), worktree: root })
 
 const bridge = createMcpBridge({ tools: new Map(), makeRun: identity => ({ identity }), log, serverName: 'infinite-code' })
 const { port } = await bridge.listen(0, '127.0.0.1')

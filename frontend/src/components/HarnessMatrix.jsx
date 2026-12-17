@@ -4,7 +4,7 @@ import React, { useState } from 'react'
 import { ChevronDown, ChevronRight, Copy, RefreshCw } from 'lucide-react'
 import { copyTextSafe, rpc } from '../lib/api.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
-import { MATRIX_COLUMNS, capabilityLabel, groupHarnesses, nextStepCommand, protocolLabel } from '../lib/harness-matrix.js'
+import { MATRIX_COLUMNS, capabilityLabel, groupHarnesses, harnessVersionLabel, nextStepCommand, protocolLabel } from '../lib/harness-matrix.js'
 
 // #58/#65: registered harnesses grouped by measured status, with protocol capabilities and copyable next-step
 // commands. Uninstalled engines stay dimmed and collapsed by default; "检测" runs probe-harness for one engine.
@@ -109,6 +109,7 @@ export default function HarnessMatrix({ harnesses = [], onStateUpdated, notify }
                       const next = nextStepCommand(h)
                       const reason = kernelText(String(h.status?.reason || ''))
                       const proto = protocolLabel(h)
+                      const version = harnessVersionLabel(h)
                       const modelCount = Number(h.status?.modelCount || 0)
                       const isRowProbing = probing === h.id || Boolean(h.status?.probing)
                       return (
@@ -116,8 +117,8 @@ export default function HarnessMatrix({ harnesses = [], onStateUpdated, notify }
                           <td>
                             <div className="ic-harness-name">{formatHarnessLabel(h.id, harnesses)}</div>
                             <div className="ic-hint ic-mono">
-                              {h.version ? `v${h.version}` : ''}
-                              {modelCount > 0 ? translate('harnessMatrix.models', { first: h.version ? ' · ' : '', modelCount }) : ''}
+                              {version}
+                              {modelCount > 0 ? translate('harnessMatrix.models', { first: version ? ' · ' : '', modelCount }) : ''}
                             </div>
                             <span className={`ic-badge ic-harness-proto${h.protocol === 'stream-json' ? ' info' : ''}`} data-protocol={h.protocol || 'acp'} title={proto.title}>{proto.text}</span>
                           </td>

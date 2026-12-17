@@ -6,10 +6,10 @@
 // not exist (RPC_NOT_FOUND), so every test here is red there.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -49,7 +49,7 @@ function makeRuntime() {
   }
 }
 
-function setup(root = mkdtempSync(join(tmpdir(), 'k68-model-')), { startupRecovery = false } = {}) {
+function setup(root = makeTempRoot('ic-k68-model-'), { startupRecovery = false } = {}) {
   const runtime = makeRuntime()
   const events = []
   const engine = createCoreEngine({
@@ -343,6 +343,22 @@ test('#68 settle: a pending choice overtaken by another write is dropped, never 
     const t = engine.db.getTopic(topic.id)
     assert.equal(t.modelState.pendingSelection, undefined)
     assert.equal(t.modelState.configId, 'cfg-a', 'not promoted to the stale choice')
+  } finally {
+    engine.dispose(); rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('#132 catalog selection takes the provider only from the catalog: a colon of the model invents none', async () => {
+  const { root, engine } = setup()
+  try {
+    const { topic } = await withChief(engine)
+    const direct = () => engine.db.getTopic(topic.id).modelState.userSelection.directConfig
+    await engine.dispatchRpc('set-topic-model', { topicId: topic.id, source: 'catalog', harness: 'hermes-acp', model: 'demo:7b', effort: '' })
+    assert.deepEqual([direct().provider, direct().model], ['', 'demo:7b'], 'an Ollama tag is not provider demo')
+    assert.equal(engine.db.getTopic(topic.id).modelState.requestedModel, 'demo:7b')
+    await engine.dispatchRpc('set-topic-model', { topicId: topic.id, source: 'catalog', harness: 'hermes-acp', model: 'custom:ollama:demo:7b', provider: 'custom:ollama', effort: '' })
+    assert.deepEqual([direct().provider, direct().model], ['custom:ollama', 'custom:ollama:demo:7b'])
+    assert.equal(engine.db.getTopic(topic.id).modelState.requestedModel, 'custom:ollama:demo:7b')
   } finally {
     engine.dispose(); rmSync(root, { recursive: true, force: true })
   }

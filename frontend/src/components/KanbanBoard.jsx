@@ -1,7 +1,9 @@
 import { gateSummary, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, useI18n } from '../lib/i18n/index.js'
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, ListFilter, Loader2, MessageSquare, Plus, Search, Wrench, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Clock, ListFilter, Loader2, MessageSquare, Plus, Wrench, X } from 'lucide-react'
+import { OrbitSearchIcon, OrbitThinkingIcon } from './Icons.jsx'
+import { usePresence } from '../lib/motion.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import { imeGuardProps } from '../lib/ime.js'
@@ -18,8 +20,10 @@ import {
   STAGE_FILTER_OPTIONS,
   activeFilterChips,
   agentFilterOptions,
+  computeProgressRingSegments,
   doneLaneWindow,
   formatCardLiveActivity,
+  formatDoneAge,
   formatCardModelName,
   kindFilterOptions,
   laneEmptyText,
@@ -208,27 +212,57 @@ class LaneMotion extends React.Component {
   render() { return null }
 }
 
-/** Small done/total ring shown next to the board tab (the legacy plugin board head). */
-export function ProgressRing({ done, total, size = 16 }) {
-  const pct = total > 0 ? done / total : 0
+/** Multi-segment board progress ring coloured by the four lanes (done / active / review / todo). */
+export function ProgressRing({ done = 0, total = 0, counts = null, size = 16 }) {
+  const model = computeProgressRingSegments({ counts, done, total })
   const r = (size - 3) / 2
   const c = size / 2
-  const circ = 2 * Math.PI * r
+  const byId = Object.fromEntries(model.segments.map(s => [s.id, s]))
+  const ariaLabel = model.total > 0
+    ? translate('board.ringLabel', {
+        todo: byId.todo.count,
+        todoPct: byId.todo.pct,
+        active: byId.active.count,
+        activePct: byId.active.pct,
+        review: byId.review.count,
+        reviewPct: byId.review.pct,
+        done: byId.done.count,
+        donePct: byId.done.pct,
+        total: model.total,
+      })
+    : translate('board.ringEmpty')
   return (
-    <svg className="ic-progress-ring" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
-      <circle cx={c} cy={c} r={r} fill="none" className="ic-progress-ring-track" strokeWidth="2" />
-      <circle
-        cx={c}
-        cy={c}
-        r={r}
-        fill="none"
-        className="ic-progress-ring-fill"
-        strokeWidth="2"
-        strokeDasharray={circ}
-        strokeDashoffset={circ * (1 - pct)}
-        strokeLinecap="round"
-        transform={`rotate(-90 ${c} ${c})`}
-      />
+    <svg
+      className="ic-progress-ring"
+      width={size}
+      height={size}
+      viewBox={`0 0 ${size} ${size}`}
+      role="img"
+      aria-label={ariaLabel}
+      data-testid="board-progress-ring"
+      data-ring-total={model.total}
+    >
+      <title>{ariaLabel}</title>
+      <circle cx={c} cy={c} r={r} fill="none" className="ic-progress-ring-track" strokeWidth="2.1" />
+      {model.segments.map(seg => (
+        <circle
+          key={seg.id}
+          cx={c}
+          cy={c}
+          r={r}
+          fill="none"
+          className={`ic-progress-ring-seg is-${seg.id}${seg.count === 0 ? ' is-empty' : ''}`}
+          strokeWidth="2.2"
+          pathLength="100"
+          strokeDasharray={`${seg.length} ${Math.max(0, 100 - seg.length)}`}
+          strokeDashoffset={seg.start > 0 ? -seg.start : 0}
+          strokeLinecap={seg.length > 98 ? 'butt' : 'round'}
+          transform={`rotate(-90 ${c} ${c})`}
+          data-segment={seg.id}
+          data-count={seg.count}
+          data-pct={seg.pct}
+        />
+      ))}
     </svg>
   )
 }
@@ -236,6 +270,7 @@ export function ProgressRing({ done, total, size = 16 }) {
 /** 筛选 button + popover: keyword, stage, kind and Agent. Values apply immediately. */
 export function BoardFilterButton({ filters, onChange, todos, agents, compact = false }) {
   const [open, setOpen] = useState(false)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
   const wrapRef = useRef(null)
   const searchRef = useRef(null)
   const chips = activeFilterChips(filters, { todos, agents })
@@ -248,7 +283,11 @@ export function BoardFilterButton({ filters, onChange, todos, agents, compact = 
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
     }
     const onKey = e => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        // Prevent native <input type="search"> from clearing the active filter while the popover plays its exit transition.
+        e.preventDefault()
+        setOpen(false)
+      }
     }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
@@ -278,10 +317,18 @@ export function BoardFilterButton({ filters, onChange, todos, agents, compact = 
         {!compact && <span>{translate('board.filter')}</span>}
         {chips.length > 0 && <span className="ic-filter-count" data-testid="board-filter-count">{chips.length}</span>}
       </button>
-      {open && (
-        <div className="ic-filter-pop" role="dialog" aria-label={translate('board.searchFilter')} data-testid="board-filter-pop">
+      {mounted && (
+        <div
+          className={`ic-filter-pop${closing ? ' is-closing' : ''}`}
+          role="dialog"
+          aria-label={translate('board.searchFilter')}
+          data-testid="board-filter-pop"
+          data-presence={closing ? 'closing' : 'open'}
+          inert={closing ? true : undefined}
+          onAnimationEnd={onAnimationEnd}
+        >
           <label className="ic-filter-search">
-            <Search size={14} />
+            <OrbitSearchIcon size={14} />
             <input
               ref={searchRef}
               type="search"
@@ -354,7 +401,7 @@ export function BoardFilterChips({ filters, onChange, todos, agents }) {
   )
 }
 
-function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, agents, modelWindows, contextWarnPercent, onSelectTodo, topicsById, activeTopicId, onSelectTopic }) {
+function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNow = 0, agents, modelWindows, contextWarnPercent, onSelectTodo, topicsById, activeTopicId, onSelectTopic }) {
   const project = projectsById?.get(card.projectId)
   const projectLabel = project?.displayName || project?.name || card.projectName || card.projectId || translate('board.noProject')
   const pm = PHASE_META[card.phase] || { label: card.phase, tone: 'neutral' }
@@ -381,6 +428,20 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
   // never takes width from avatar > owner > model (#54 order); a missing / archived topic says so instead of
   // rendering blank.
   const topicRef = resolveCardTopic(card, topicsById)
+  // #147 Done cards: how long ago they completed, refreshed by the board's minute `now` tick. It sits at the right
+  // end of the foot's last line (topic, else facts, else a line of its own) and wraps below rather than narrowing it.
+  const doneAge = formatDoneAge(card, now)
+  const doneAgeEl = doneAge && (
+    <span
+      className="ic-todo-card-done-age"
+      title={doneAge.title}
+      data-testid={`todo-card-done-age-${card.id}`}
+      data-done-unit={doneAge.unit}
+      data-done-n={doneAge.n}
+    >
+      {doneAge.label}
+    </span>
+  )
   const jumpTopic = e => {
     e.stopPropagation()
     e.preventDefault()
@@ -438,6 +499,27 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
     const ok = card.testGate.exitCode === 0
     facts.push({ key: 'gate', tone: ok ? 'success' : 'danger', ok, label: translate('board.checks'), title: `${ok ? translate('board.checksPassed') : translate('board.checksFailed')}${card.testGate.summary ? translate('common.detail', { detail: gateSummary(card.testGate.summary) }) : ''}` })
   }
+  const doneAgeTail = !doneAge ? '' : topicRef ? 'topic' : facts.length > 0 ? 'facts' : 'own'
+  const topicEl = topicRef && (
+    <span
+      className={`ic-todo-card-topic ${topicRef.ok ? '' : 'is-missing'} ${topicRef.ok && topicRef.topicId === activeTopicId ? 'is-current' : ''}`}
+      role={topicRef.ok ? 'button' : undefined}
+      tabIndex={topicRef.ok ? 0 : undefined}
+      aria-disabled={topicRef.ok ? undefined : 'true'}
+      title={topicRef.ok ? translate('board.goToTopic', { title: topicRef.title }) : topicRef.title}
+      aria-label={topicRef.ok ? translate('board.goToTopic2', { title: topicRef.title }) : topicRef.title}
+      data-testid={`todo-card-topic-${card.id}`}
+      data-topic-id={topicRef.topicId}
+      data-topic-ok={topicRef.ok ? 'true' : 'false'}
+      onClick={topicRef.ok ? jumpTopic : e => e.stopPropagation()}
+      onKeyDown={e => {
+        if (topicRef.ok && (e.key === 'Enter' || e.key === ' ')) jumpTopic(e)
+      }}
+    >
+      <MessageSquare size={11} strokeWidth={1.8} aria-hidden="true" />
+      <span className="ic-todo-card-topic-text">{topicRef.label}</span>
+    </span>
+  )
 
   return (
     <button
@@ -472,9 +554,9 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
       )}
       {liveTelemetry && (
         <div className="ic-card-live-strip" title={liveTelemetry.title} data-testid={`todo-card-live-${card.id}`}>
-          <span className="ic-card-live-icon" aria-hidden="true">
+          <span className={`ic-card-live-icon${liveTelemetry.icon === 'thinking' ? ' is-thinking' : ''}`} aria-hidden="true">
             {liveTelemetry.icon === 'thinking'
-              ? <Brain size={11} strokeWidth={2} />
+              ? <OrbitThinkingIcon size={12} strokeWidth={1.8} />
               : liveTelemetry.icon === 'tool'
                 ? <Wrench size={11} strokeWidth={2} />
                 : <Loader2 size={11} strokeWidth={2} className="ic-spin" />}
@@ -501,7 +583,7 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
           <span className="ic-todo-card-remedy-text">{translate('board.suggestedAction')}{kernelText(card.lastErrorRemedy)}</span>
         </div>
       )}
-      {(ag || modelShort || facts.length > 0 || topicRef) && (
+      {(ag || modelShort || facts.length > 0 || topicRef || doneAge) && (
         <div className="ic-todo-card-foot">
           {(ag || modelShort) && (
             <div className="ic-todo-card-foot-row">
@@ -531,28 +613,12 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, liveNow = 0, ag
                   {f.ok !== undefined && <span className="ic-sr-only">{f.srText || (f.ok ? translate('common.passed') : (f.key === 'review' ? translate('board.returned') : translate('common.failed')))}</span>}
                 </span>
               ))}
+              {doneAgeTail === 'facts' && doneAgeEl}
             </div>
           )}
-          {topicRef && (
-            <span
-              className={`ic-todo-card-topic ${topicRef.ok ? '' : 'is-missing'} ${topicRef.ok && topicRef.topicId === activeTopicId ? 'is-current' : ''}`}
-              role={topicRef.ok ? 'button' : undefined}
-              tabIndex={topicRef.ok ? 0 : undefined}
-              aria-disabled={topicRef.ok ? undefined : 'true'}
-              title={topicRef.ok ? translate('board.goToTopic', { title: topicRef.title }) : topicRef.title}
-              aria-label={topicRef.ok ? translate('board.goToTopic2', { title: topicRef.title }) : topicRef.title}
-              data-testid={`todo-card-topic-${card.id}`}
-              data-topic-id={topicRef.topicId}
-              data-topic-ok={topicRef.ok ? 'true' : 'false'}
-              onClick={topicRef.ok ? jumpTopic : e => e.stopPropagation()}
-              onKeyDown={e => {
-                if (topicRef.ok && (e.key === 'Enter' || e.key === ' ')) jumpTopic(e)
-              }}
-            >
-              <MessageSquare size={11} strokeWidth={1.8} aria-hidden="true" />
-              <span className="ic-todo-card-topic-text">{topicRef.label}</span>
-            </span>
-          )}
+          {doneAgeTail === 'topic' || doneAgeTail === 'own'
+            ? <div className="ic-todo-card-foot-tail">{topicEl}{doneAgeEl}</div>
+            : topicEl}
         </div>
       )}
     </button>
@@ -687,6 +753,25 @@ const KanbanBoard = memo(function KanbanBoard({
     updateEdges()
   }, [lanesSignature, boardWidth, phone])
 
+  // Pause CSS animations on running cards scrolled outside the visible board viewport.
+  useEffect(() => {
+    const grid = gridRef.current
+    if (!grid || typeof IntersectionObserver !== 'function') return undefined
+    const fxCards = grid.querySelectorAll('.ic-todo-card.has-fx')
+    if (!fxCards.length) return undefined
+    const io = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) delete entry.target.dataset.offscreen
+        else entry.target.dataset.offscreen = 'true'
+      }
+    }, { root: null, threshold: 0.01 })
+    for (const el of fxCards) io.observe(el)
+    return () => {
+      io.disconnect()
+      for (const el of fxCards) delete el.dataset.offscreen
+    }
+  }, [lanesSignature])
+
   const toggleLane = id => {
     setUserFolds(prev => writeLaneFolds({ ...prev, [id]: modes[id] !== 'rail' }))
   }
@@ -809,6 +894,7 @@ const KanbanBoard = memo(function KanbanBoard({
                     projectsById={projectsById}
                     laneId={col.id}
                     fx={fxIds.has(card.id)}
+                    now={now}
                     liveNow={liveNow}
                     agents={agents}
                     modelWindows={modelWindows}

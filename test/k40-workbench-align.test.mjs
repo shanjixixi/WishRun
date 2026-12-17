@@ -254,8 +254,8 @@ test('WorkbenchView, Sidebar, App, and app.css enforce #40 layout, composer, hea
   assert.match(wb, /aria-label="发送"/)
   assert.match(wb, /title=\{executorId \? `发送给 \$\{executorName\}` : '发送指令给总管 \(Enter\)'\}/)
   assert.match(wb, /data-testid="topic-executor"[\s\S]*?<option value="">\{chiefName\}<\/option>[\s\S]*?agents\.map/)
-  assert.match(wb, /<ArrowUp\b/)
-  assert.doesNotMatch(wb, /<Send\b/, 'circular ArrowUp icon replaces text Send button')
+  assert.match(wb, /<SendLaunchIcon\b/)
+  assert.doesNotMatch(wb, /<Send\b/, 'circular brand launch icon replaces text Send button')
 
   // 2. AUTO moved out of top header into composer bar; .ic-chat-meta-row removed; unified 隐藏右侧 wording
   assert.doesNotMatch(wb, /ic-chat-meta-row/)

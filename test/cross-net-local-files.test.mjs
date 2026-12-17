@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { closeSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve, sep } from 'node:path'
@@ -30,6 +30,7 @@ import { resolveImageSrc, resolveLinkTarget, parseInlineTokens } from '../fronte
 import { openCoreDb } from '../src/core/db.mjs'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function makeValidPng1x1(blue = 214) {
   const crcTable = new Uint32Array(256)
@@ -66,7 +67,7 @@ function makeValidPng1x1(blue = 214) {
 }
 
 test('临时卡交付物化卡号目录中的同名图片，拒绝越界与软链', t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-img-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-img-'))
   const dataDir = join(root, 'data')
   const workspaceDir = join(root, 'ws')
   const db = openCoreDb({ dataDir, workspaceDir })
@@ -178,7 +179,7 @@ test('markdown resolveImageSrc & resolveLinkTarget route host local files and sp
 })
 
 test('local file security guard blocks credentials, database files, outside roots, and symlink escapes; parses byte ranges', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-lf-sec-'))
+  const root = makeTempRoot('ic-lf-sec-')
   const fakeHome = join(root, 'home')
   const allowedDir = join(fakeHome, 'projects', 'demo')
   const outsideDir = join(root, 'outside')
@@ -239,7 +240,7 @@ test('local file security guard blocks credentials, database files, outside root
 })
 
 test('local file proxy allows delivery workspaces without exposing their siblings, data, or credentials', () => {
-  const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-lf-workspaces-')))
+  const fixture = realpathSync.native(makeTempRoot('ic-lf-workspaces-'))
   const root = join(fixture, 'kernel')
   const dataDir = join(root, 'data')
   const home = join(fixture, 'custom-home')
@@ -289,7 +290,7 @@ test('local file proxy allows delivery workspaces without exposing their sibling
 })
 
 test('missing inferred directories are skipped without authorizing the parent', t => {
-  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-lf-missing-')))
+  const base = realpathSync.native(makeTempRoot('ic-lf-missing-'))
   t.after(() => rmSync(base, { recursive: true, force: true }))
   const dataDir = join(base, 'data')
   mkdirSync(dataDir)
@@ -300,7 +301,7 @@ test('missing inferred directories are skipped without authorizing the parent', 
 })
 
 test('GET /api/local-file confines inferred delivery roots without an explicit workspaceDir', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-lf-inferred-')))
+  const root = realpathSync(makeTempRoot('ic-lf-inferred-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   // Hide only the ambient temporary roots. All fixture paths and symlinks use native realpath.
   const tempRoots = new Set([tmpdir(), '/tmp', '/private/tmp'].map(p => resolve(p)))
@@ -426,7 +427,7 @@ test('GET /api/local-file confines inferred delivery roots without an explicit w
 })
 
 test('HTTP /api/local-file supports images, nested Markdown baseDir, sandboxed HTML/SVG, 206 Range, remote allowedHosts, and write-time image materialization', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-lf-http-'))
+  const root = makeTempRoot('ic-lf-http-')
   const dataDir = join(root, 'data')
   const wsDir = join(root, 'workspace')
   const docsDir = join(wsDir, 'reports')
@@ -668,7 +669,7 @@ test('HTTP /api/local-file supports images, nested Markdown baseDir, sandboxed H
 
 test('#70 sensitive dirs: built-in ~/.config entries unchanged; machine-local extras come only from env / local file, default empty', async () => {
   const { isSensitiveLocalPath: isSensitive, localSensitiveDirs } = await import('../src/local-files.mjs')
-  const root = mkdtempSync(join(tmpdir(), 'ic-sensitive-'))
+  const root = makeTempRoot('ic-sensitive-')
   try {
     const home = join(root, 'home')
     mkdirSync(join(home, '.config', 'gh'), { recursive: true })
@@ -693,7 +694,7 @@ test('#70 sensitive dirs: built-in ~/.config entries unchanged; machine-local ex
 })
 
 test('#70 sensitive dirs: INFINITE_CODE_EXTRA_SENSITIVE_DIRS blocks a machine-local directory in a fresh process', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-sensitive-'))
+  const root = makeTempRoot('ic-sensitive-')
   try {
     const home = join(root, 'home')
     mkdirSync(join(home, '.config', 'demo-gw'), { recursive: true })

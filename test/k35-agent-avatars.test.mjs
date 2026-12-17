@@ -5,13 +5,13 @@
 // - Master-Detail AgentsView: 2-line summary clamp, no raw debug labels, no duplicate primary/fallback, 2-step delete confirm
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
 import { openCoreDb } from '../src/core/db.mjs'
+import { parseTokens } from './helpers/k49-palette-contrast.mjs'
 import {
   CURATED_AVATAR_PRESETS,
   deriveAvatarSpec,
@@ -26,6 +26,7 @@ import {
   isSafeRasterAvatarDataUrl,
   resolveAvatarSeed,
 } from '../frontend/src/lib/agent-avatar.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -102,7 +103,7 @@ test('human-readable agent label helpers eliminate raw debug prefixes and unknow
 })
 
 test('avatar persists through existing SQLite saveAgent across DB reopen without backend changes', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'ic-k35-avatar-'))
+  const dir = makeTempRoot('ic-k35-avatar-')
   try {
     const db1 = openCoreDb({ dataDir: dir })
     const created = db1.saveAgent({
@@ -150,9 +151,19 @@ test('all 5 frontend surfaces wire AgentAvatar consistently and AgentsView enfor
   assert.equal(rootPkg.dependencies, undefined)
   assert.deepEqual(Object.keys(webPkg.dependencies).sort(), ['lucide-react', 'react', 'react-dom'])
 
-  // Zero pure #FFFFFF / #000000 in tokens.css declarations, zero hardcoded color literals in app.css & AgentAvatar.jsx
+  // Zero pure #FFFFFF / #000000 in tokens.css declarations (with exact exception for user-specified Tide dark text/ink #FFFFFF),
+  // zero hardcoded color literals in app.css & AgentAvatar.jsx
   const tokensNoComments = tokensCss.replace(/\/\*[\s\S]*?\*\//g, '')
-  assert.doesNotMatch(tokensNoComments, /#(?:ffffff|000000)\b/i)
+  assert.doesNotMatch(tokensNoComments, /#(?:000000|000)\b/i)
+  const TIDE_DARK_WHITE_ALLOW = new Set(['text-primary', 'text-heading', 'illust-ink'])
+  for (const block of parseTokens(tokensCss).blocks) {
+    const isTideDark = /data-palette="tide"/.test(block.selector) && /data-theme="dark"|\.dark/.test(block.selector)
+    for (const [k, v] of Object.entries(block.decls)) {
+      if (/#(?:ffffff|fff)\b/i.test(v)) {
+        assert.ok(isTideDark && TIDE_DARK_WHITE_ALLOW.has(k), `unexpected pure white on ${block.selector} --${k}: ${v}`)
+      }
+    }
+  }
   assert.doesNotMatch(appCss, /#[0-9a-fA-F]{3,8}\b/)
   assert.doesNotMatch(appCss, /\brgba?\s*\(/)
   assert.doesNotMatch(avatarComp, /#[0-9a-fA-F]{3,8}\b/)

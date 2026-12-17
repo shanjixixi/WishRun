@@ -1013,6 +1013,28 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     return null
   }
 
+  // The scope rule of prompt injection: global, the bound project, the bound agent.
+  const memoryInScope = (mem, { projectId = '', agentId = '' } = {}) => mem.scope === 'global'
+    || (mem.scope === 'project' && Boolean(projectId) && mem.scopeId === projectId)
+    || (mem.scope === 'agent' && Boolean(agentId) && mem.scopeId === agentId)
+
+  // Whose memories the calling session may read: null = everything (a chief session), otherwise the project and
+  // agent the session is bound to. `readOnly` means "does not write", it grants nothing: a session that is not
+  // provably a chief reads what injection would give it, and an unbound or unidentified one reads global only.
+  function memoryReadScope(run) {
+    const sid = callerSessionId(run)
+    const card = callerTodoOf(run)
+    if (card) {
+      const review = card.reviewSessionId === sid
+      return { projectId: card.projectId || '', agentId: (review ? card.reviewerAgentId : card.agentId) || '' }
+    }
+    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
+    const role = String(ctx?.role || '')
+    if (role && role !== 'chief') return { projectId: ctx.projectId || '', agentId: ctx.agentId || '' }
+    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
+    return { projectId: '', agentId: '' }
+  }
+
   // Acknowledge only this chief's own edits. Other topics and unrelated changes
   // still receive their usual deltas. Keep an uninitialized index cold.
   function syncCallerKnownMemory(topicId, memories, archivedIds = []) {
@@ -1025,11 +1047,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     let changed = false
     for (const mem of memories) {
       if (!mem?.id) continue
-      const visible = mem.status === 'approved' && !mem.archivedAt && (
-        mem.scope === 'global'
-        || (mem.scope === 'project' && topic.projectId && mem.scopeId === topic.projectId)
-        || (mem.scope === 'agent' && agentId && mem.scopeId === agentId)
-      )
+      const visible = mem.status === 'approved' && !mem.archivedAt
+        && memoryInScope(mem, { projectId: topic.projectId, agentId })
       if (visible) {
         knownMemory[mem.id] = memoryContentHash(mem)
         changed = true
@@ -1046,7 +1065,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 30. list_memories
   register({
     name: 'list_memories',
-    description: '列出全局、项目或 Agent 维度的记忆条目。',
+    description: '列出全局、项目或 Agent 维度的记忆条目。总管可读全部；任务卡与执行会话只返回全局、本项目和本 Agent 的记忆，其它 scope/scope_id 返回空。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -1058,31 +1077,38 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         query: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      memories: orchestrator.db.listMemories({
+    execute: async (args, run) => {
+      const memories = orchestrator.db.listMemories({
         scope: args.scope || '',
         scopeId: args.scope_id || '',
         category: args.category || '',
         status: args.status === 'archived' ? '' : args.status || '',
         archived: args.status === 'archived' ? 'only' : 'exclude',
         query: args.query || '',
-      }),
-    }),
+      })
+      // The caller's filters only narrow the result. They never widen the read scope.
+      const readScope = memoryReadScope(run)
+      return ok({ memories: readScope ? memories.filter(mem => memoryInScope(mem, readScope)) : memories })
+    },
   })
 
   // 31. get_memory
   register({
     name: 'get_memory',
-    description: '按 memory_id 读取完整记忆正文。',
+    description: '按 memory_id 读取完整记忆正文。任务卡与执行会话只能读取全局、本项目和本 Agent 的记忆，范围外按不存在处理。',
     readOnly: true,
     inputSchema: {
       type: 'object',
       required: ['memory_id'],
       properties: { memory_id: { type: 'string' } },
     },
-    execute: async args => {
+    execute: async (args, run) => {
       const mem = orchestrator.db.getMemory(args.memory_id)
-      return mem ? ok({ memory: mem }) : fail(`Memory not found: ${args.memory_id}`)
+      const readScope = memoryReadScope(run)
+      // Out of scope answers exactly like a missing id, so ids cannot be probed.
+      return mem && (!readScope || memoryInScope(mem, readScope))
+        ? ok({ memory: mem })
+        : fail(`Memory not found: ${args.memory_id}`)
     },
   })
 

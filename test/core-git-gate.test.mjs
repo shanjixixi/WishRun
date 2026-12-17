@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   captureWorktreeSnapshot,
@@ -26,9 +25,10 @@ import {
   searchProjectFiles,
 } from '../src/core/git-engine.mjs'
 import { readNodeDeclaration, resolveGateNode, runDeterministicTestGate } from '../src/core/gate-runner.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 async function makeTempRepo() {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-git-test-'))
+  const dir = makeTempRoot('ic-git-test-')
   const repoDir = join(dir, 'repo')
   mkdirSync(repoDir, { recursive: true })
   await gitExec(['init', '-b', 'main'], { cwd: repoDir })
@@ -159,7 +159,7 @@ test('git-engine: merge conflict rolls back cleanly and classifies outcome', asy
 })
 
 test('gate-runner: pass, failure extraction, .node-version matching, and process-group timeout kill', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-gate-test-'))
+  const dir = makeTempRoot('ic-gate-test-')
   try {
     // 1. Passing command
     const pass = await runDeterministicTestGate({ command: 'node -e "console.log(\'all green\')"', cwd: dir, timeoutMs: 5000 })

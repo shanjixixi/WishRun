@@ -93,3 +93,8 @@ export function nextStepCommand(h) {
   if (st === 'needs-auth') return s.login ? { kind: translate('harnessMatrix.login'), text: s.login } : (s.install ? { kind: translate('harnessMatrix.install'), text: s.install } : null)
   return null
 }
+
+export function harnessVersionLabel(h) {
+  if (h.status?.installedVersion) return `v${h.status.installedVersion}`
+  return h.version ? translate('harnessMatrix.manifestVersion', { version: h.version }) : ''
+}

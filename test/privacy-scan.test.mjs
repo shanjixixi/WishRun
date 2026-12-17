@@ -3,11 +3,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { RULES, parseDenylist, scanText, scanTree } from '../scripts/privacy-scan.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const j = (...parts) => parts.join('')
 const SCRIPT = fileURLToPath(new URL('../scripts/privacy-scan.mjs', import.meta.url))
@@ -89,7 +89,7 @@ test('privacy-scan: denylist literals and regexes match case-insensitively, are 
 })
 
 test('privacy-scan CLI: tracked files are scanned (content + path), not-public dirs are counted but skipped, denylist output masked', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-privacy-scan-'))
+  const root = makeTempRoot('ic-privacy-scan-')
   try {
     const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' })
     git('init', '-q')
@@ -143,7 +143,7 @@ test('privacy-scan gate: the repository public surface has 0 hits', () => {
 test('privacy-scan gate: goes red when a merge brings back an elided home path or a denylisted project name', () => {
   // Same shape as the two regressions that came in from parallel cards: a `/Users/<elided>/...` input placeholder and
   // a real internal project name inside a test string. Build a git checkout of a clean file, then add each.
-  const root = mkdtempSync(join(tmpdir(), 'ic-privacy-gate-'))
+  const root = makeTempRoot('ic-privacy-gate-')
   try {
     const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' })
     git('init', '-q')
@@ -168,7 +168,7 @@ test('privacy-scan gate: goes red when a merge brings back an elided home path o
 })
 
 test('privacy-scan: scanTree defaults to the scanned root denylist file and reports which one loaded', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-privacy-scan-'))
+  const root = makeTempRoot('ic-privacy-scan-')
   try {
     writeFileSync(join(root, '.privacy-denylist'), 'zedcorp\n')
     writeFileSync(join(root, 'a.md'), 'ZEDCORP\n')

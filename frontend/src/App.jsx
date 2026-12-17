@@ -1,25 +1,28 @@
 import { t as translate, useI18n } from './lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createQuotaAutoRefresh, mergeQuotaRows } from './lib/quota-auto-refresh.js'
 import {
-  BookOpen,
-  Bot,
-  CalendarClock,
-  Compass,
+  Ellipsis,
   FolderPlus,
-  Gauge,
-  Hammer,
-  ScanEye,
-  KanbanSquare,
   Keyboard,
   LogOut,
   Menu,
-  MessageSquare,
-  Moon,
-  Search,
-  Settings,
-  Sun,
   X,
 } from 'lucide-react'
+import {
+  LampMoonIcon,
+  LampSunIcon,
+  OrbitAgentsIcon,
+  OrbitBoardIcon,
+  OrbitBuildIcon,
+  OrbitKnowledgeIcon,
+  OrbitQuotaIcon,
+  OrbitReviewIcon,
+  OrbitScheduleIcon,
+  OrbitSearchIcon,
+  OrbitSettingsIcon,
+  OrbitTopicIcon,
+} from './components/Icons.jsx'
 import {
   AUTH_REQUIRED_EVENT,
   applyThemePref,
@@ -53,6 +56,18 @@ import { matchesSidebarToggleKey } from './lib/workbench-layout.js'
 import { matchesShortcutsKey } from './lib/shortcuts.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
+import { runThemeTransition } from './lib/theme-transition.js'
+import { usePresence } from './lib/motion.js'
+import {
+  createAchievementCrossTabSync,
+  createGlobalCompletionObserver,
+  readDailyAchievementRecord,
+  readDailyAchievementRecordAsync,
+  recordDailyCompletionsAtomic,
+  resetDailyAchievementRecord,
+} from './lib/achievements.js'
+import AchievementCelebration from './components/AchievementCelebration.jsx'
+import WelcomeTransition from './components/WelcomeTransition.jsx'
 
 import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
@@ -86,15 +101,15 @@ import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
 import WorkbenchView from './components/WorkbenchView.jsx'
 
 const PRIMARY_NAV = [
-  { id: 'workbench', get label() { return translate('nav.workbench') }, get shortLabel() { return translate('nav.workbench') }, icon: KanbanSquare },
-  { id: 'agents', get label() { return translate('nav.agents') }, shortLabel: 'Agent', icon: Bot },
-  { id: 'schedules', get label() { return translate('nav.schedules') }, get shortLabel() { return translate('nav.scheduleShort') }, icon: CalendarClock },
-  { id: 'knowledge', get label() { return translate('nav.knowledge') }, get shortLabel() { return translate('nav.knowledge') }, icon: BookOpen },
+  { id: 'workbench', get label() { return translate('nav.workbench') }, get shortLabel() { return translate('nav.workbench') }, icon: OrbitBoardIcon },
+  { id: 'agents', get label() { return translate('nav.agents') }, shortLabel: 'Agent', icon: OrbitAgentsIcon },
+  { id: 'schedules', get label() { return translate('nav.schedules') }, get shortLabel() { return translate('nav.scheduleShort') }, icon: OrbitScheduleIcon },
+  { id: 'knowledge', get label() { return translate('nav.knowledge') }, get shortLabel() { return translate('nav.knowledge') }, icon: OrbitKnowledgeIcon },
   // #78: quota & usage is its own page (the workbench quota strip and pause banner open it, not Settings).
-  { id: QUOTA_VIEW_ID, get label() { return translate('nav.quota') }, get shortLabel() { return translate('nav.quotaShort') }, icon: Gauge },
+  { id: QUOTA_VIEW_ID, get label() { return translate('nav.quota') }, get shortLabel() { return translate('nav.quotaShort') }, icon: OrbitQuotaIcon },
 ]
 
-const SETTINGS_NAV = { id: 'settings', get label() { return translate('nav.settings') }, get shortLabel() { return translate('nav.settings') }, icon: Settings }
+const SETTINGS_NAV = { id: 'settings', get label() { return translate('nav.settings') }, get shortLabel() { return translate('nav.settings') }, icon: OrbitSettingsIcon }
 
 const ALL_NAV = [...PRIMARY_NAV, SETTINGS_NAV]
 
@@ -177,6 +192,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const { confirmSettings, load: loadUpdateStatus } = updates
   const [systemInfo, setSystemInfo] = useState(null)
   const [bootError, setBootError] = useState('')
+  const [autoQuotaRefreshError, setAutoQuotaRefreshError] = useState('')
+  const autoQuotaLock = useRef({ busy: false, generation: 0 })
+  const publishQuota = useCallback((result, automatic = false) => {
+    setState(prev => {
+      if (!prev) return prev
+      // A first bulk check can materialize previously synthetic presets.
+      const rows = prev.quotaProviders?.length ? prev.quotaProviders : (result.providers || []).filter(row => row.createdAt != null)
+      return { ...prev, quotaProviders: mergeQuotaRows(rows, result) }
+    })
+    if (!result.errors?.length) setAutoQuotaRefreshError('')
+    else if (automatic) setAutoQuotaRefreshError(result.errors.length)
+  }, [])
   const [sseStatus, setSseStatus] = useState('connected')
 
   const [view, setView] = useState('workbench')
@@ -212,12 +239,107 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [sidebarRail, setSidebarRail] = useState(() => readSidebarRail())
   const isMobile = useIsMobile()
   const [manualGuideOpen, setManualGuideOpen] = useState(false)
+  // #146 Phone top bar: language / theme / sign-out live in one tray behind 「更多」 so the bar stays one row.
+  const [topbarToolsOpen, setTopbarToolsOpen] = useState(false)
+  const topbarToolsPresence = usePresence(isMobile && topbarToolsOpen, 125, 'ic-pop-exit')
+  const topbarToolsClosing = isMobile && topbarToolsPresence.closing
+  const topbarToolsRef = useRef(null)
   const [cmdOpen, setCmdOpen] = useState(false)
   const [projectModal, setProjectModal] = useState({ open: false, project: null })
   const [createTodoOpen, setCreateTodoOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [toasts, setToasts] = useState([])
+  const [achievementEvent, setAchievementEvent] = useState(null)
+  const achievementObserverRef = useRef(null)
+  if (!achievementObserverRef.current) achievementObserverRef.current = createGlobalCompletionObserver()
+  const achievementSyncRef = useRef(null)
+  const achievementQueueRef = useRef(Promise.resolve())
+  const globalDoneSyncRef = useRef(Promise.resolve())
+  const lastGlobalDoneCountRef = useRef(null)
+  const handleCloseAchievement = useCallback(() => setAchievementEvent(null), [])
+
+  const recordAchievementCompletions = useCallback(cards => {
+    if (!Array.isArray(cards) || !cards.length) return
+    achievementQueueRef.current = achievementQueueRef.current
+      .then(async () => {
+        const sync = achievementSyncRef.current
+        const res = await recordDailyCompletionsAtomic(cards, { sync })
+        if (res.milestone && !sync?.hasPeerClaimed(res.day, res.milestone)) {
+          setAchievementEvent({
+            id: `${res.day}:${res.milestone}:${Date.now()}`,
+            day: res.day,
+            milestone: res.milestone,
+            tier: res.tier,
+            count: res.count,
+            cardTitle: res.card?.title || '',
+          })
+        }
+      })
+      .catch(() => {})
+  }, [])
+
+  // Unscoped global done observer: independent of boardScope, activeProjectId, and todoLimit.
+  const syncGlobalDoneAchievements = useCallback((baseline = false) => {
+    globalDoneSyncRef.current = globalDoneSyncRef.current
+      .then(async () => {
+        const res = await rpc('list-todos-page', { projectId: '', phase: 'done', limit: 200 })
+        const list = Array.isArray(res?.todos) ? res.todos : []
+        const observer = achievementObserverRef.current
+        if (baseline || !observer.isInitialized()) {
+          observer.seedBaseline(list, { hasMore: Boolean(res?.hasMore) })
+          return
+        }
+        const newlyDone = observer.reconcileGlobalDone(list, { hasMore: Boolean(res?.hasMore) })
+        if (newlyDone.length > 0) recordAchievementCompletions(newlyDone)
+      })
+      .catch(() => {})
+    return globalDoneSyncRef.current
+  }, [recordAchievementCompletions])
+
+  useEffect(() => {
+    const sync = createAchievementCrossTabSync({
+      onPeerClaim: msg => {
+        if (!msg?.day || !msg?.milestone) return
+        setAchievementEvent(prev => {
+          if (!prev || prev.day !== msg.day || prev.milestone !== msg.milestone) return prev
+          // Tie-break fallback races deterministically by tabId: lower tabId keeps the banner.
+          if (msg.tabId && sync.tabId && msg.tabId < sync.tabId) return null
+          return prev
+        })
+      },
+    })
+    achievementSyncRef.current = sync
+    if (typeof window !== 'undefined') {
+      window.__icAchievements = {
+        tabId: sync.tabId,
+        read: () => readDailyAchievementRecord(),
+        readAsync: () => readDailyAchievementRecordAsync(),
+        record: cards => recordDailyCompletionsAtomic(cards, { sync }),
+        reset: () => resetDailyAchievementRecord(),
+        dismiss: () => setAchievementEvent(null),
+      }
+    }
+    return () => {
+      sync.dispose()
+      achievementSyncRef.current = null
+    }
+  }, [])
+
+  // Pause CSS animations globally when the browser tab is hidden/backgrounded.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const syncVis = () => {
+      if (document.hidden) document.documentElement.dataset.pageHidden = 'true'
+      else delete document.documentElement.dataset.pageHidden
+    }
+    syncVis()
+    document.addEventListener('visibilitychange', syncVis)
+    return () => {
+      document.removeEventListener('visibilitychange', syncVis)
+      delete document.documentElement.dataset.pageHidden
+    }
+  }, [])
 
   const [themePref, setThemePref] = useState(() => readStoredThemePref())
   const [resolvedTheme, setResolvedTheme] = useState(() => applyThemePref(readStoredThemePref()).resolved)
@@ -247,23 +369,44 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     return applied
   }, [])
 
-  const handleThemeChange = useCallback(nextPref => {
-    const { pref, resolved } = applyThemePref(nextPref)
-    setThemePref(pref)
-    setResolvedTheme(resolved)
-  }, [])
+  const handleThemeChange = useCallback((nextPref, originEvent) => {
+    const safePref = (nextPref === 'light' || nextPref === 'dark' || nextPref === 'system') ? nextPref : 'system'
+    const prefersDark = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+    const nextResolved = safePref === 'system' ? (prefersDark ? 'dark' : 'light') : safePref
+    const prevResolved = document.documentElement?.dataset?.theme || resolvedTheme
+    runThemeTransition({
+      prevResolved,
+      nextResolved,
+      origin: originEvent,
+      applyAndCommit: () => {
+        const res = applyThemePref(safePref)
+        setThemePref(res.pref)
+        setResolvedTheme(res.resolved)
+        return res
+      },
+    })
+  }, [resolvedTheme])
 
   // Sync system color scheme when pref is 'system'
   useEffect(() => {
     if (themePref !== 'system' || !window.matchMedia) return () => {}
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const onChange = () => {
-      const { resolved } = applyThemePref('system')
-      setResolvedTheme(resolved)
+      const prevResolved = document.documentElement?.dataset?.theme || resolvedTheme
+      const nextResolved = mq.matches ? 'dark' : 'light'
+      runThemeTransition({
+        prevResolved,
+        nextResolved,
+        applyAndCommit: () => {
+          const res = applyThemePref('system')
+          setResolvedTheme(res.resolved)
+          return res
+        },
+      })
     }
     mq.addEventListener?.('change', onChange)
     return () => mq.removeEventListener?.('change', onChange)
-  }, [themePref])
+  }, [themePref, resolvedTheme])
 
   // IME guard for every input/textarea: the Enter that commits a Chinese candidate never submits.
   useEffect(() => installGlobalImeGuard(document), [])
@@ -320,14 +463,26 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       return prev.some(stale) ? prev.filter(toast => !stale(toast)) : prev
     })
     executeNotificationPlan(notifyCenterRef.current.ingest(snap), { notify, onOpen: openNotificationTarget })
+    if (snap?.todoCounts) {
+      const globalDoneCount = Number(snap.todoCounts.byPhase?.done || 0)
+      const prevGlobalDone = lastGlobalDoneCountRef.current
+      lastGlobalDoneCountRef.current = globalDoneCount
+      if (prevGlobalDone !== null && globalDoneCount > prevGlobalDone) {
+        syncGlobalDoneAchievements(false)
+      }
+    }
     // #59: a topic that arrives with only its newest message keeps the chat window seen earlier.
-    setState(mergeTopicWindows(snap, windowCacheRef.current))
+    const next = mergeTopicWindows(snap, windowCacheRef.current)
+    setState(prev => ({
+      ...next,
+      quotaProviders: mergeQuotaRows(next.quotaProviders || [], { providers: prev?.quotaProviders }),
+    }))
     setActiveProjectId(prev => {
       if (prev && (snap.projects || []).some(p => p.id === prev)) return prev
       return snap.projects?.[0]?.id || ''
     })
     setActiveTopicId(prev => nextActiveTopicId(prev, snap))
-  }, [notify, openNotificationTarget, confirmSettings])
+  }, [notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements])
 
   const refreshState = useCallback(async () => {
     try {
@@ -357,6 +512,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     Promise.all([
       rpc('get-state', {}),
       fetchSystemInfo().catch(() => null),
+      syncGlobalDoneAchievements(true),
     ]).then(([snap, info]) => {
       if (!active) return
       applySnapshot(snap)
@@ -373,6 +529,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       evt => {
         const type = String(evt?.type || '')
         if (type === 'core.todo.deleted') closeRemovedTodo(evt.data?.todoId)
+        if (type === 'core.todo.completed' || type === 'core.todo.merged') {
+          const completed = achievementObserverRef.current.observeLiveEvent(evt)
+          if (completed.length > 0) recordAchievementCompletions(completed)
+        }
         if (type === 'core.settings.updated') {
           confirmSettings(evt.data)
           return
@@ -410,7 +570,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         if (status === 'connected') {
           // The first settings frame can confirm the same switch value but miss a newer release.
           loadUpdateStatus()
-          if (reconnecting) refreshState()
+          if (reconnecting) {
+            refreshState()
+            syncGlobalDoneAchievements(false)
+          }
         }
         reconnecting = status !== 'connected'
       },
@@ -421,7 +584,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       if (debounceTimer) clearTimeout(debounceTimer)
       closeSse()
     }
-  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo])
+  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements])
 
   const projects = state?.projects || []
   const topics = state?.topics || []
@@ -560,10 +723,20 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     setIncomingCardRef({ card, seq: Date.now() })
   }, [])
 
+  const quotaInterval = state?.settings?.quotaAutoRefreshMin
+  useEffect(() => createQuotaAutoRefresh({
+    intervalMin: quotaInterval,
+    lock: autoQuotaLock.current,
+    refresh: () => rpc('refresh-all-quotas', {}),
+    onSuccess: result => publishQuota(result, true),
+    onError: error => setAutoQuotaRefreshError(String(error?.message || error)),
+  }), [quotaInterval, publishQuota])
+
   const handleRefreshQuotas = useCallback(async () => {
     setRefreshingQuotas(true)
     try {
       const res = await rpc('refresh-all-quotas', {})
+      publishQuota(res)
       await refreshState()
       notify(translate('app.checkedCredentialsForEngines', { count: res?.probes?.length || 0 }), 'success')
     } catch (err) {
@@ -571,7 +744,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     } finally {
       setRefreshingQuotas(false)
     }
-  }, [refreshState, notify])
+  }, [refreshState, notify, publishQuota])
 
   // #75: lift a quota pause by hand (clears the agent's quota cooldowns and dispatches the queue at once).
   const handleResumeQuotaPause = useCallback(async agentId => {
@@ -619,8 +792,32 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
   }, [activeTopic?.id, applySnapshot, notify])
 
-  const autoShowOnboarding = Boolean(state && state.settings && state.settings.onboardingCompleted === false)
+  // #146 Once setup is complete the guide opens only by hand, from 设置 → 通用. Opening or closing it by hand does not
+  // write onboardingCompleted; finishing the wizard still saves onboardingCompleted: true and closes it (onCompleted).
+  const onboardingCompleted = state?.settings?.onboardingCompleted
+  const autoShowOnboarding = Boolean(state && state.settings && onboardingCompleted === false)
   const showGuideCard = autoShowOnboarding || manualGuideOpen
+  const openOnboardingGuide = useCallback(() => setManualGuideOpen(true), [])
+
+  useEffect(() => {
+    if (!isMobile) setTopbarToolsOpen(false)
+  }, [isMobile])
+  useEffect(() => {
+    if (!topbarToolsOpen) return undefined
+    const onDown = e => { if (!topbarToolsRef.current?.contains(e.target)) setTopbarToolsOpen(false) }
+    const onKey = e => {
+      if (e.key !== 'Escape') return
+      setTopbarToolsOpen(false)
+      topbarToolsRef.current?.querySelector('.ic-topbar-more')?.focus()
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [topbarToolsOpen])
+
   const isEmptyProjects = Boolean(state) && projects.length === 0
   const isEmptyWorkbench = isEmptyProjects && todos.length === 0 && topics.length === 0 && !activeTopic
 
@@ -688,7 +885,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             <span className="ic-badge accent" role="status"
               title={`${translate('phase.building')} ${state.activeBuilds.length}`}
               aria-label={`${translate('phase.building')} ${state.activeBuilds.length}`}>
-              <Hammer className="ic-activity-icon" size={12} aria-hidden="true" />
+              <OrbitBuildIcon className="ic-activity-icon" size={12} />
               <span className="ic-activity-label">{translate('phase.building')}</span> {state.activeBuilds.length}
             </span>
           )}
@@ -696,7 +893,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             <span className="ic-badge info" role="status"
               title={`${translate('phase.reviewing')} ${state.activeReviews.length}`}
               aria-label={`${translate('phase.reviewing')} ${state.activeReviews.length}`}>
-              <ScanEye className="ic-activity-icon" size={12} aria-hidden="true" />
+              <OrbitReviewIcon className="ic-activity-icon" size={12} />
               <span className="ic-activity-label">{translate('phase.reviewing')}</span> {state.activeReviews.length}
             </span>
           )}
@@ -718,7 +915,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             title={translate('app.searchWorkspaceK')}
             data-testid="topbar-search-trigger"
           >
-            <Search size={14} strokeWidth={1.6} />
+            <OrbitSearchIcon size={14} strokeWidth={1.65} />
             <span className="ic-search-pill-text">{translate('app.searchWorkspace')}</span>
             <span className="ic-kbd ic-search-pill-kbd">⌘K</span>
           </button>
@@ -734,40 +931,57 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             <Keyboard size={16} strokeWidth={1.6} />
           </button>
 
-          <button
-            type="button"
-            className={`ic-btn icon ${showGuideCard ? 'primary' : ''}`}
-            onClick={() => setManualGuideOpen(v => !v)}
-            aria-label={translate('app.quickStart')}
-            title={translate('app.showOrHideQuickStart')}
-          >
-            <Compass size={16} strokeWidth={1.6} />
-          </button>
-
-          <LanguageSwitch compact />
-
-          {auth?.enabled && auth?.authenticated && (
+          {/* #146 Desktop: both wrappers are display:contents, so these stay inline buttons. Phone (<=860px): they
+              fold into one tray behind 「更多」 and the bar keeps a single row whatever badges / inbox / sign-out show. */}
+          <div className="ic-topbar-tools-wrap" ref={topbarToolsRef}>
             <button
               type="button"
-              className="ic-btn icon"
-              onClick={onLogout}
-              aria-label={translate('app.signOut')}
-              title={translate('app.signOut2', { username: auth.username })}
-              data-testid="topbar-logout"
+              className="ic-btn icon ic-topbar-more"
+              onClick={() => setTopbarToolsOpen(v => !v)}
+              aria-expanded={topbarToolsOpen}
+              aria-controls="ic-topbar-tools"
+              aria-label={translate('app.moreTopbarActions')}
+              title={translate('app.moreTopbarActions')}
+              data-testid="topbar-more"
             >
-              <LogOut size={16} strokeWidth={1.6} />
+              <Ellipsis size={16} strokeWidth={1.6} />
             </button>
-          )}
+            <div
+              id="ic-topbar-tools"
+              className={`ic-topbar-tools${topbarToolsOpen ? ' is-open' : ''}${topbarToolsClosing ? ' is-closing' : ''}`}
+              data-testid="topbar-tools"
+              data-presence={topbarToolsOpen ? 'open' : (topbarToolsClosing ? 'closing' : 'closed')}
+              inert={topbarToolsClosing ? true : undefined}
+              onAnimationEnd={topbarToolsPresence.onAnimationEnd}
+              onClick={e => { if (e.target.closest?.('button')) setTopbarToolsOpen(false) }}
+            >
+              <LanguageSwitch compact />
 
-          <button
-            type="button"
-            className="ic-btn icon"
-            onClick={() => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark')}
-            aria-label={translate('app.switchTheme')}
-            title={resolvedTheme === 'dark' ? translate('app.useLightTheme') : translate('app.useDarkTheme')}
-          >
-            {resolvedTheme === 'dark' ? <Sun size={16} strokeWidth={1.6} /> : <Moon size={16} strokeWidth={1.6} />}
-          </button>
+              {auth?.enabled && auth?.authenticated && (
+                <button
+                  type="button"
+                  className="ic-btn icon"
+                  onClick={onLogout}
+                  aria-label={translate('app.signOut')}
+                  title={translate('app.signOut2', { username: auth.username })}
+                  data-testid="topbar-logout"
+                >
+                  <LogOut size={16} strokeWidth={1.6} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="ic-btn icon ic-theme-toggle-btn"
+                onClick={e => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark', e)}
+                aria-label={translate('app.switchTheme')}
+                title={resolvedTheme === 'dark' ? translate('app.useLightTheme') : translate('app.useDarkTheme')}
+                data-testid="topbar-theme"
+              >
+                {resolvedTheme === 'dark' ? <LampSunIcon size={16} strokeWidth={1.65} /> : <LampMoonIcon size={16} strokeWidth={1.65} />}
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -864,7 +1078,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                           className="ic-btn primary"
                           onClick={handleCreateTopic}
                         >
-                          <MessageSquare size={15} strokeWidth={1.7} />
+                          <OrbitTopicIcon size={15} strokeWidth={1.7} />
                           {translate('app.newLeadTopic')}
                         </button>
                         <button
@@ -881,7 +1095,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                           className="ic-btn"
                           onClick={() => handleNavigate('agents')}
                         >
-                          <Bot size={15} strokeWidth={1.6} />
+                          <OrbitAgentsIcon size={15} strokeWidth={1.65} />
                           {translate('app.viewAgentTeam')}
                         </button>
                       </div>
@@ -912,9 +1126,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             ) : view === 'schedules' ? (
               <SchedulesView state={state} notify={notify} />
             ) : view === 'knowledge' ? (
-              <DocsMemoriesView state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus} notify={notify} />
+              <DocsMemoriesView state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus} notify={notify} onStateUpdated={applySnapshot} />
             ) : view === QUOTA_VIEW_ID ? (
-              <QuotaView state={state} onStateUpdated={applySnapshot} notify={notify} />
+              <QuotaView state={state} onStateUpdated={applySnapshot} notify={notify}
+                autoRefreshError={autoQuotaRefreshError} onQuotaResult={publishQuota} />
             ) : (
               <SettingsView
                 state={state}
@@ -929,6 +1144,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                 onAddProject={() => setProjectModal({ open: true, project: null })}
                 onEditProject={p => setProjectModal({ open: true, project: p })}
                 onNavigate={target => handleNavigate(target)}
+                onOpenOnboarding={openOnboardingGuide}
                 notify={notify}
                 auth={auth}
                 onAuthChanged={onAuthChanged}
@@ -985,7 +1201,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       />
 
       <TodoDetailDrawer
-        key={selectedTodoId}
         todoId={selectedTodoId}
         hasQuestion={selectedCard?.hasQuestion}
         missingFromSnapshot={completeList && !selectedCard}
@@ -1037,6 +1252,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       />
 
       <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <AchievementCelebration event={achievementEvent} onClose={handleCloseAchievement} />
+
+      <WelcomeTransition ready={Boolean(state)} suppressed={autoShowOnboarding} />
 
       {confirmDialog}
 

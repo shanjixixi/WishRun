@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { classifyHarnessFailure } from '../src/shared/failure-classifier.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const execFileAsync = promisify(execFile)
 const quiet = { info() {}, warn() {}, error() {} }
@@ -83,7 +83,7 @@ function makeFakeRuntime({ clock = () => Date.now(), hasOutputDefault = true } =
 }
 
 test('Phase 1: 120s zero-output fast-fail cools down dead route using Hermes errors.log hint and fails over immediately', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-p1-fastfail-'))
+  const root = makeTempRoot('ic-p1-fastfail-')
   const repoDir = join(root, 'repo')
   mkdirSync(repoDir, { recursive: true })
   await initGitRepo(repoDir)
@@ -142,7 +142,7 @@ test('Phase 1: 120s zero-output fast-fail cools down dead route using Hermes err
 })
 
 test('Phase 1: Option A Stop+Queue semantics, 10-card wake coalescing without chat flood or truncation, and pause/resume/clear RPCs', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-p1-queue-'))
+  const root = makeTempRoot('ic-p1-queue-')
   const runtime = makeFakeRuntime()
   const events = []
   const engine = createCoreEngine({
@@ -220,7 +220,7 @@ test('Phase 1: Option A Stop+Queue semantics, 10-card wake coalescing without ch
 })
 
 test('Phase 1: liveActivity telemetry (zero DB writes), stable laneEnteredAt FIFO timestamp, memory self-echo & update guard, and overnight autonomy guards', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-p1-live-'))
+  const root = makeTempRoot('ic-p1-live-')
   const repoDir = join(root, 'repo')
   mkdirSync(repoDir, { recursive: true })
   await initGitRepo(repoDir)

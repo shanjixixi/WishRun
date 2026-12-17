@@ -15,7 +15,6 @@ import {
   Rocket,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Terminal,
   Waves,
   Zap,
@@ -27,6 +26,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { OrbitSparkIcon } from './Icons.jsx'
 import { AUTH_MODE_OPTIONS, formatShanghaiTime, rpc } from '../lib/api.js'
 import { formatPauseEta, resumedByLabel } from '../lib/quota-pause.js'
 import {
@@ -37,7 +37,9 @@ import {
   quotaPolicyNotice,
   toSavePayload,
 } from '../lib/quota-view.js'
+import { mergeQuotaRows } from '../lib/quota-auto-refresh.js'
 import TokenUsageDashboard from './TokenUsageDashboard.jsx'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 const TONE_BADGE = { ok: 'success', warn: 'warn', danger: 'danger', muted: '' }
 
@@ -170,7 +172,7 @@ function PolicyNotice({ notice, testId }) {
 
 const AGENT_ICONS = {
   codex: Terminal, hermes: Orbit, claude: Asterisk, kimi: Moon,
-  antigravity: Rocket, gemini: Sparkles, grok: Zap, deepseek: Waves,
+  antigravity: Rocket, gemini: OrbitSparkIcon, grok: Zap, deepseek: Waves,
 }
 
 function DetectedSources({ providers, saving, onAdd, onCustom }) {
@@ -361,16 +363,37 @@ function QuotaProviderForm({ row, onSave, saving, onBack, onClose }) {
   )
 }
 
-function QuotaProviderModal({ row, providers, onSaved, onClose, notify }) {
+function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) {
   const [custom, setCustom] = useState(false)
   const [saving, setSaving] = useState(false)
-  const title = row ? translate('quota.editQuotaMonitor') : custom ? translate('quota.customMonitor') : translate('quota.addQuotaMonitor')
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
+  const shownRow = useRetainedValue(row, Boolean(open))
+  const shownCustom = useRetainedValue(custom, Boolean(open))
+
+  useEffect(() => {
+    if (open) setCustom(false)
+  }, [open, row?.id])
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onKey = e => {
+      if (e.key !== 'Escape' || saving) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      onClose?.()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, saving, onClose])
+
+  if (!mounted) return null
+  const title = shownRow ? translate('quota.editQuotaMonitor') : shownCustom ? translate('quota.customMonitor') : translate('quota.addQuotaMonitor')
   const save = async payload => {
     setSaving(true)
     try {
-      const { provider } = await rpc('save-quota-provider', row ? payload : { ...payload, manualOnly: true })
-      notify?.(row ? translate('quota.saved', { label: payload.label }) : translate('quota.quotaMonitorAdded'), 'success')
-      await onSaved(row ? null : provider.id)
+      const { provider } = await rpc('save-quota-provider', shownRow ? payload : { ...payload, manualOnly: true })
+      notify?.(shownRow ? translate('quota.saved', { label: payload.label }) : translate('quota.quotaMonitorAdded'), 'success')
+      await onSaved(shownRow ? null : provider.id)
       onClose()
     } catch (err) {
       if (err.status === 409) await onSaved()
@@ -382,19 +405,33 @@ function QuotaProviderModal({ row, providers, onSaved, onClose, notify }) {
     }
   }
   return (
-    <div className="ic-backdrop" onClick={saving ? undefined : onClose}>
-      <div className="ic-modal ic-quota-modal" role="dialog" aria-modal="true" aria-label={title} onClick={e => e.stopPropagation()} data-testid="quota-provider-modal">
+    <div
+      className={`ic-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={saving ? undefined : onClose}
+    >
+      <div
+        className={`ic-modal ic-quota-modal${closing ? ' is-closing' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={e => e.stopPropagation()}
+        onAnimationEnd={onAnimationEnd}
+        data-testid="quota-provider-modal"
+        data-presence={closing ? 'closing' : 'open'}
+      >
         <div className="ic-modal-head">
           <div className="ic-modal-title">
-            {row ? <Pencil size={16} /> : <Plus size={16} />}
+            {shownRow ? <Pencil size={16} /> : <Plus size={16} />}
             <span>{title}</span>
           </div>
           <button type="button" className="ic-btn icon ghost" disabled={saving} onClick={onClose} aria-label={translate('common.close')}>
             <X size={16} />
           </button>
         </div>
-        {row || custom ? (
-          <QuotaProviderForm row={row} onSave={save} saving={saving} onClose={onClose} onBack={() => setCustom(false)} />
+        {shownRow || shownCustom ? (
+          <QuotaProviderForm key={shownRow?.id || 'custom'} row={shownRow} onSave={save} saving={saving} onClose={onClose} onBack={() => setCustom(false)} />
         ) : (
           <DetectedSources providers={providers} saving={saving} onAdd={save} onCustom={() => setCustom(true)} />
         )}
@@ -403,8 +440,8 @@ function QuotaProviderModal({ row, providers, onSaved, onClose, notify }) {
   )
 }
 
-function ProviderCard({ row, probe, rpcError, probing, confirmingDelete, onProbe, onEdit, onToggle, onDelete }) {
-  const d = describeQuotaProvider(row, probe, rpcError)
+function ProviderCard({ row, rpcError, probing, confirmingDelete, onProbe, onEdit, onToggle, onDelete }) {
+  const d = describeQuotaProvider(row, null, rpcError)
   const unchecked = !d.checkedAt && !rpcError && !row.status?.status
   const deletable = !isBuiltinQuotaProvider(row)
   const notice = quotaPolicyNotice(row)
@@ -519,9 +556,12 @@ function ProviderCard({ row, probe, rpcError, probing, confirmingDelete, onProbe
  * Settings → 运行环境). Same RPCs as before: list-quota-providers, refresh-all-quotas,
  * refresh-quota-provider, save-quota-provider, delete-quota-provider, get-token-usage, get-diagnostics (quota gate).
  */
-export default function QuotaView({ state, notify, onStateUpdated }) {
-  const [providers, setProviders] = useState([])
-  const [probes, setProbes] = useState({})
+export default function QuotaView({ state, notify, onStateUpdated, autoRefreshError, onQuotaResult }) {
+  const [listed, setListed] = useState([])
+  const providers = listed.length ? mergeQuotaRows(listed, { providers: state?.quotaProviders }) : state?.quotaProviders || []
+  const interval = state?.settings?.quotaAutoRefreshMin ?? 15
+  const options = [0, 5, 10, 15, 20, 30]
+  const [savingInterval, setSavingInterval] = useState(false)
   const [rowErrors, setRowErrors] = useState({})
   const [usage, setUsage] = useState(null)
   const [usageRange, setUsageRange] = useState('7d')
@@ -584,7 +624,7 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
       ])
       if (!mountedRef.current || seq !== loadSeqRef.current) return
       // The empty database returns synthetic presets without timestamps. Only stored rows are monitors.
-      setProviders((qp?.providers || []).filter(p => p.createdAt != null))
+      setListed((qp?.providers || []).filter(p => p.createdAt != null))
       if (uSeq === usageSeqRef.current) {
         committedUsageRangeRef.current = reqRange
         setUsage(u || null)
@@ -643,9 +683,7 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
       const res = await rpc('refresh-all-quotas', {})
       if (!mountedRef.current) return
       const { probes: updated = [], errors = [] } = res
-      const map = Object.fromEntries(updated.map(p => [p.id, p]))
-      setProbes(prev => ({ ...prev, ...map }))
-      if (Array.isArray(res?.providers) && res.providers.length) setProviders(res.providers)
+      onQuotaResult(res)
       setRowErrors(Object.fromEntries(errors.map(({ id }) => [id, translate('quota.noRefreshResult')])))
       await syncAppState()
       if (!mountedRef.current) return
@@ -668,8 +706,7 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
     setProbingIds(prev => ({ ...prev, [p.id]: true }))
     try {
       const res = await rpc('refresh-quota-provider', { id: p.id, provider: p.provider, label: p.label, credentialPath: p.credentialPath, baseUrl: p.baseUrl })
-      if (res?.probe) setProbes(prev => ({ ...prev, [p.id]: res.probe }))
-      if (res?.provider) setProviders(prev => prev.map(row => (row.id === res.provider.id ? res.provider : row)))
+      onQuotaResult({ providers: res.provider ? [res.provider] : [], probes: res.probe ? [{ ...res.probe, id: p.id }] : [] })
       setRowErrors(prev => {
         const next = { ...prev }
         delete next[p.id]
@@ -723,6 +760,9 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
     }
   }
 
+  const autoMessage = typeof autoRefreshError === 'number'
+    ? translate('quota.autoPartial', { count: autoRefreshError }) : autoRefreshError
+  const problem = allError || loadError || autoMessage
   return (
     <div className="ic-page-scroll" data-testid="quota-view">
       <div className="ic-page-inner">
@@ -731,6 +771,26 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
             <div className="ic-eyebrow">QUOTA &amp; USAGE</div>
             <h1 className="ic-page-title">{translate('nav.quota')}</h1>
             <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
+            <label className="ic-row" style={{ gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+              <span>{translate('quota.autoRefresh')}</span>
+              <select className="ic-select sm" style={{ width: 'auto' }} data-testid="quota-auto-refresh"
+                disabled={savingInterval} value={interval} onChange={async e => {
+                  const quotaAutoRefreshMin = Number(e.target.value)
+                  setSavingInterval(true)
+                  try {
+                    const saved = await rpc('save-settings', { quotaAutoRefreshMin })
+                    onStateUpdated(saved.state)
+                  } catch (err) {
+                    notify?.(String(err?.message || err), 'error')
+                  } finally {
+                    setSavingInterval(false)
+                  }
+                }}>
+                {!options.includes(interval) && <option value={interval}>{translate('quota.autoRefreshMinutes', { count: interval })}</option>}
+                {options.map(n => <option key={n} value={n}>{n ? translate('quota.autoRefreshMinutes', { count: n }) : translate('quota.autoRefreshOff')}</option>)}
+              </select>
+              <span className="ic-hint">{translate('quota.autoRefreshVisibleOnly')}</span>
+            </label>
           </div>
           <div className="ic-row ic-quota-page-acts">
             <button type="button" className="ic-btn" onClick={loadAll} disabled={loading} data-testid="quota-reload">
@@ -746,12 +806,12 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
           </div>
         </div>
 
-        {(loadError || allError) && (
+        {problem && (
           <div className="ic-quota-problem is-banner" role="alert" data-testid="quota-page-error">
             <AlertTriangle size={14} strokeWidth={1.8} />
             <div>
-              <div className="ic-quota-problem-reason">{allError ? translate('quota.refreshFailedForAllMonitors', { msg: allError }) : translate('quota.readFailed', { loadError })}</div>
-              <div className="ic-quota-problem-remedy">{translate('quota.suggestion')}{quotaFailureRemedy(allError || loadError)}</div>
+              <div className="ic-quota-problem-reason">{allError ? translate('quota.refreshFailedForAllMonitors', { msg: allError }) : loadError ? translate('quota.readFailed', { loadError }) : translate('quota.autoFailed', { msg: autoMessage })}</div>
+              <div className="ic-quota-problem-remedy">{translate('quota.suggestion')}{quotaFailureRemedy(problem)}</div>
             </div>
           </div>
         )}
@@ -787,7 +847,6 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
                 <ProviderCard
                   key={p.id}
                   row={p}
-                  probe={probes[p.id]}
                   rpcError={rowErrors[p.id] || ''}
                   probing={Boolean(probingIds[p.id]) || probingAll}
                   confirmingDelete={confirmDeleteId === p.id}
@@ -821,20 +880,18 @@ export default function QuotaView({ state, notify, onStateUpdated }) {
         />
       </div>
 
-      {modal.open && (
-        <QuotaProviderModal
-          key={modal.row?.id || 'new'}
-          row={modal.row}
-          providers={providers}
-          onSaved={async id => {
-            addedId.current = id
-            await loadAll()
-            await syncAppState()
-          }}
-          onClose={() => setModal({ open: false, row: null })}
-          notify={notify}
-        />
-      )}
+      <QuotaProviderModal
+        open={modal.open}
+        row={modal.row}
+        providers={providers}
+        onSaved={async id => {
+          addedId.current = id
+          await loadAll()
+          await syncAppState()
+        }}
+        onClose={() => setModal({ open: false, row: null })}
+        notify={notify}
+      />
     </div>
   )
 }

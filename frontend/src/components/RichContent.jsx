@@ -28,6 +28,7 @@ import { parseDocumentHref } from '../lib/doc-ref.js'
 import { fileBasename, normalizeKernelApiUrl } from '../../../src/shared/local-file-kinds.mjs'
 import DocRefCard from './DocRefCard.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 function compactDisplayUrl(url, maxLen = 110) {
   const s = String(url || '')
@@ -58,44 +59,58 @@ function FileLinkIcon({ kind }) {
  * Image lightbox rendered via Portal so enclosing drawers never trap it. #71: optional `gallery`
  * ({ index, count, onPrev, onNext }) pages through the other images of the same message with ←/→.
  */
-export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', external = false, onClose, notify, gallery = null }) {
+export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloadUrl = '', external = false, onClose, notify, gallery = null }) {
+  const isOpen = open !== undefined ? Boolean(open && src) : Boolean(src)
+  const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 150, 'ic-modal-exit')
+  const shown = useRetainedValue({ src, alt, metaText, downloadUrl, external, gallery }, isOpen)
   const [zoom, setZoom] = useState(1)
   const [copyState, setCopyState] = useState('')
   const [linkCopied, setLinkCopied] = useState(false)
   const [failed, setFailed] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
-  const canPage = Boolean(gallery && gallery.count > 1)
-  const dlUrl = deriveDownloadUrl(src, downloadUrl, external)
+
+  const activeSrc = shown?.src || ''
+  const activeAlt = shown?.alt || ''
+  const activeMeta = shown?.metaText || ''
+  const activeDownload = shown?.downloadUrl || ''
+  const activeExternal = Boolean(shown?.external)
+  const activeGallery = shown?.gallery || null
+  const canPage = Boolean(activeGallery && activeGallery.count > 1)
+  const dlUrl = deriveDownloadUrl(activeSrc, activeDownload, activeExternal)
 
   useEffect(() => {
+    if (!isOpen) return
     setFailed(false)
     setZoom(1)
     setRetryKey(0)
-  }, [src])
+  }, [isOpen, src])
 
   useEffect(() => {
+    if (!isOpen) return undefined
     const onKey = e => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
         onClose?.()
-      } else if (e.key === 'ArrowLeft' && canPage) { e.preventDefault(); gallery.onPrev?.() }
-      else if (e.key === 'ArrowRight' && canPage) { e.preventDefault(); gallery.onNext?.() }
+      } else if (e.key === 'ArrowLeft' && canPage) { e.preventDefault(); activeGallery.onPrev?.() }
+      else if (e.key === 'ArrowRight' && canPage) { e.preventDefault(); activeGallery.onNext?.() }
       else if (e.key === '+' || e.key === '=') setZoom(z => Math.min(3, +(z + 0.25).toFixed(2)))
       else if (e.key === '-') setZoom(z => Math.max(0.5, +(z - 0.25).toFixed(2)))
       else if (e.key === '0') setZoom(1)
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose, canPage, gallery])
+  }, [isOpen, onClose, canPage, activeGallery])
 
-  const shownSrc = retryKey > 0 && !String(src).startsWith('data:') && !String(src).startsWith('blob:')
-    ? `${src}${String(src).includes('?') ? '&' : '?'}retry=${retryKey}`
-    : src
+  if (!mounted || !activeSrc) return null
+
+  const shownSrc = retryKey > 0 && !String(activeSrc).startsWith('data:') && !String(activeSrc).startsWith('blob:')
+    ? `${activeSrc}${String(activeSrc).includes('?') ? '&' : '?'}retry=${retryKey}`
+    : activeSrc
 
   const handleCopyImg = async () => {
-    const res = await copyImage(src)
+    const res = await copyImage(activeSrc)
     if (res.ok) {
       setCopyState(res.mode === 'image' ? translate('content.imageCopied') : translate('content.linkCopied'))
       notify?.(res.message, 'success')
@@ -106,7 +121,7 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
   }
 
   const handleCopyLink = async () => {
-    const res = await copyImageLink(src)
+    const res = await copyImageLink(activeSrc)
     if (res.ok) {
       setLinkCopied(true)
       notify?.(res.message, 'success')
@@ -118,21 +133,29 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
 
   const node = (
     <div
-      className="ic-lightbox-backdrop"
+      className={`ic-lightbox-backdrop${closing ? ' is-closing' : ''}`}
       role="dialog"
       aria-modal="true"
-      aria-label={alt || translate('content.imagePreview')}
+      aria-label={activeAlt || translate('content.imagePreview')}
+      data-testid="image-lightbox"
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
       onClick={onClose}
     >
-      <div className="ic-lightbox-frame" onClick={e => e.stopPropagation()}>
+      <div
+        className={`ic-lightbox-frame${closing ? ' is-closing' : ''}`}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="ic-lightbox-bar">
           <div style={{ minWidth: 0, flex: 1 }}>
-            <span className="ic-lightbox-caption" title={alt || src}>{alt || translate('content.imagePreview')}</span>
-            {(metaText || canPage) && (
+            <span className="ic-lightbox-caption" title={activeAlt || activeSrc}>{activeAlt || translate('content.imagePreview')}</span>
+            {(activeMeta || canPage) && (
               <div className="ic-hint ic-mono">
-                {canPage && <span data-testid="lightbox-counter">{gallery.index + 1} / {gallery.count}</span>}
-                {canPage && metaText ? ' · ' : ''}
-                {metaText}
+                {canPage && <span data-testid="lightbox-counter">{activeGallery.index + 1} / {activeGallery.count}</span>}
+                {canPage && activeMeta ? ' · ' : ''}
+                {activeMeta}
               </div>
             )}
           </div>
@@ -169,7 +192,7 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
               {linkCopied ? translate('content.linkCopied') : translate('content.copyLink')}
             </button>
             {dlUrl && (
-              <a className="ic-btn sm" href={dlUrl} download={alt || fileBasename(metaText || src)} title={translate('content.downloadOriginal')}>
+              <a className="ic-btn sm" href={dlUrl} download={activeAlt || fileBasename(activeMeta || activeSrc)} title={translate('content.downloadOriginal')}>
                 <Download size={14} />
                 {translate('preview.download')}
               </a>
@@ -178,9 +201,9 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
               {copyState ? <Check size={14} /> : <Copy size={14} />}
               {copyState || translate('content.copyImage')}
             </button>
-            {external && (
+            {activeExternal && (
               <a
-                href={src}
+                href={activeSrc}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="ic-btn sm"
@@ -200,7 +223,7 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
             <button
               type="button"
               className="ic-lightbox-nav is-prev"
-              onClick={() => gallery.onPrev?.()}
+              onClick={() => activeGallery.onPrev?.()}
               aria-label={translate('content.previousImage')}
               title={translate('content.previousImage2')}
               data-testid="lightbox-prev"
@@ -212,7 +235,7 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
             <button
               type="button"
               className="ic-lightbox-nav is-next"
-              onClick={() => gallery.onNext?.()}
+              onClick={() => activeGallery.onNext?.()}
               aria-label={translate('content.nextImage')}
               title={translate('content.nextImage2')}
               data-testid="lightbox-next"
@@ -225,7 +248,7 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
               <ImageIcon size={22} />
               <div className="ic-media-broken-text">
                 <strong>{translate('content.fullImageFailedToLoad')}</strong>
-                <span className="ic-hint ic-mono ic-break-url" title={metaText || src}>{compactDisplayUrl(metaText || src)}</span>
+                <span className="ic-hint ic-mono ic-break-url" title={activeMeta || activeSrc}>{compactDisplayUrl(activeMeta || activeSrc)}</span>
               </div>
               <button
                 type="button"
@@ -241,11 +264,11 @@ export function ImageLightbox({ src, alt = '', metaText = '', downloadUrl = '', 
             </div>
           ) : (
             <img
-              key={`${src}#${retryKey}`}
+              key={`${activeSrc}#${retryKey}`}
               src={shownSrc}
-              alt={alt || translate('content.previewImage')}
-              referrerPolicy={external ? 'no-referrer' : undefined}
-              className={`ic-lightbox-img ${/\.svg(?:[?#]|$)/i.test(src) || /\.svg(?:[?#]|$)/i.test(metaText) || src.includes('image/svg') ? 'is-svg' : ''}`}
+              alt={activeAlt || translate('content.previewImage')}
+              referrerPolicy={activeExternal ? 'no-referrer' : undefined}
+              className={`ic-lightbox-img ${/\.svg(?:[?#]|$)/i.test(activeSrc) || /\.svg(?:[?#]|$)/i.test(activeMeta) || activeSrc.includes('image/svg') ? 'is-svg' : ''}`}
               style={{ transform: `scale(${zoom})` }}
               onError={() => setFailed(true)}
             />
@@ -448,17 +471,16 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
           </span>
         )}
       </span>
-      {lightbox && (
-        <ImageLightbox
-          src={resolved.src}
-          alt={alt}
-          metaText={metaText || resolved.localPath || ''}
-          downloadUrl={dlUrl}
-          external={resolved.external}
-          onClose={() => setLightbox(false)}
-          notify={notify}
-        />
-      )}
+      <ImageLightbox
+        open={lightbox}
+        src={resolved.src}
+        alt={alt}
+        metaText={metaText || resolved.localPath || ''}
+        downloadUrl={dlUrl}
+        external={resolved.external}
+        onClose={() => setLightbox(false)}
+        notify={notify}
+      />
     </>
   )
 }
@@ -671,24 +693,21 @@ export default function RichContent({ content, projectId = '', baseDir = '', rep
           )
         })}
       </div>
-      {previewFile && (
-        <FilePreviewDrawer
-          target={previewFile}
-          onClose={() => setPreviewFile(null)}
-          notify={notify}
-          renderMarkdown={props => <RichContent {...props} notify={notify} />}
-        />
-      )}
-      {previewImage && (
-        <ImageLightbox
-          src={previewImage.src}
-          alt={previewImage.alt}
-          metaText={previewImage.metaText}
-          downloadUrl={previewImage.downloadUrl}
-          onClose={() => setPreviewImage(null)}
-          notify={notify}
-        />
-      )}
+      <FilePreviewDrawer
+        target={previewFile}
+        onClose={() => setPreviewFile(null)}
+        notify={notify}
+        renderMarkdown={props => <RichContent {...props} notify={notify} />}
+      />
+      <ImageLightbox
+        open={Boolean(previewImage)}
+        src={previewImage?.src || ''}
+        alt={previewImage?.alt || ''}
+        metaText={previewImage?.metaText || ''}
+        downloadUrl={previewImage?.downloadUrl || ''}
+        onClose={() => setPreviewImage(null)}
+        notify={notify}
+      />
     </>
   )
 }

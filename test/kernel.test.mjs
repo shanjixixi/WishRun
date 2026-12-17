@@ -1,7 +1,7 @@
 // Standalone workbench kernel primitive tests (zero external plugin dependency).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createEventBus, matchesPattern } from '../src/events.mjs'
@@ -11,13 +11,14 @@ import { safeJoin, MIME } from '../src/http.mjs'
 import { canonicalPath, isInsideStudioPlugins, DEFAULT_PORT } from '../src/config.mjs'
 import { createCoreEngine, MCP_SERVER_NAME } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const silentLog = () => {
   const lines = []
   const push = level => (message, data) => lines.push({ level, message, data })
   return { lines, info: push('info'), warn: push('warn'), error: push('error') }
 }
-const tempDir = () => mkdtempSync(join(tmpdir(), 'infinite-code-test-'))
+const tempDir = () => makeTempRoot('infinite-code-test-')
 
 test('logger & limits: createLogger formats structured lines and RUN_TIMEOUT_MS is 120 s', () => {
   const lines = []

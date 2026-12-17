@@ -1,14 +1,14 @@
 // IC_TOPBAR_EVIDENCE=1 node --test test/mobile-topbar.test.mjs regenerates the screenshots and measurements.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
@@ -67,7 +67,7 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-topbar-'))
+  const root = makeTempRoot('ic-topbar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -126,7 +126,7 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

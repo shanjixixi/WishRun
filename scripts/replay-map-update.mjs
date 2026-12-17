@@ -8,11 +8,12 @@
 // no copy of it lives in this repo. Exit status: 0 when every frame of every *strict* file maps equally, 1 otherwise.
 // A file is strict unless prefixed with `info:` (used for frame sets that contain kinds K6-1 newly maps).
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { pathToFileURL } from 'node:url'
+import { makeRegisteredTemp } from '../src/shared/temp-registry.mjs'
 
 const root = resolve(new URL('..', import.meta.url).pathname)
 const argv = process.argv.slice(2)
@@ -26,7 +27,8 @@ for (let i = 0; i < argv.length; i++) {
 }
 if (!files.length) files.push('evidence/acp-frames.jsonl')
 
-const scratch = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'replay-map-update-'))
+// #150: registered (this process as holder) so a killed run leaves a dir the hygiene sweep can reclaim.
+const scratch = makeRegisteredTemp('ic-replay-map-update-', { base: process.env.TMPDIR || tmpdir(), worktree: root })
 try {
   const tar = execFileSync('git', ['-C', root, 'archive', baseline, 'src', 'package.json'], { maxBuffer: 64 * 1024 * 1024 })
   execFileSync('tar', ['-x', '-C', scratch], { input: tar })

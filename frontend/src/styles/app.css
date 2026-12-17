@@ -196,6 +196,16 @@ code, pre, .ic-mono {
   flex: none;
 }
 
+/* Card 146 Desktop keeps language / sign-out / theme inline: both wrappers add no box. Phones fold them into a tray. */
+.ic-topbar-tools-wrap,
+.ic-topbar-tools {
+  display: contents;
+}
+
+.ic-topbar-right .ic-btn.ic-topbar-more {
+  display: none;
+}
+
 .ic-topbar-right > .ic-badge .ic-activity-icon {
   display: none;
 }
@@ -2771,6 +2781,42 @@ code, pre, .ic-mono {
   line-height: 1.35;
 }
 
+/* k159 Card detail pending-question options: a long option (a sentence, a repo path, a token without any break
+ * opportunity) wraps inside its button instead of pushing the button past the card and the viewport. Phones stack
+ * the options as full-width rows; desktop keeps them inline and lets a long one wrap at the row width. The card's
+ * title / why / recommendation break long tokens too, and on phones the plan card's note + two actions wrap. */
+.ic-card.ic-question-card {
+  overflow-wrap: anywhere;
+}
+
+.ic-row.ic-question-options {
+  min-width: 0;
+}
+
+.ic-btn.ic-question-option {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  height: auto;
+  padding-block: 4px;
+  justify-content: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.35;
+}
+
+@media (max-width: 860px) {
+  .ic-row.ic-question-options {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ic-card.ic-plan-card > .ic-input-row {
+    flex-wrap: wrap;
+  }
+}
+
 .ic-queue-strip {
   padding: var(--space-2) var(--space-4);
   border-top: 1px solid var(--border-default);
@@ -3986,14 +4032,16 @@ code, pre, .ic-mono {
 }
 
 .ic-board-summary {
-  --summary-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
+  --summary-done: var(--lane-done);
   position: fixed;
   z-index: 40;
   width: 288px;
   padding: var(--space-4);
   overflow: auto;
   overscroll-behavior: contain;
-  background: var(--surface-raised);
+  background: var(--surface-overlay-glass);
+  -webkit-backdrop-filter: blur(var(--overlay-blur));
+  backdrop-filter: blur(var(--overlay-blur));
   border: 1px solid var(--border-default);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-floating);
@@ -4047,27 +4095,19 @@ code, pre, .ic-mono {
   width: 8px;
   height: 8px;
   border-radius: var(--radius-full);
-  background: var(--status-todo);
+  background: var(--lane-todo);
 }
 
 [data-summary-lane="active"] .ic-summary-dot {
-  background: color-mix(in srgb, var(--status-info), var(--status-info-border));
+  background: var(--lane-active);
 }
 
 [data-summary-lane="review"] .ic-summary-dot {
-  background: color-mix(in srgb, var(--status-warn-border) 75%, var(--status-warn));
-}
-
-:root[data-theme="dark"] [data-summary-lane="active"] .ic-summary-dot {
-  background: var(--status-info);
-}
-
-:root[data-theme="dark"] [data-summary-lane="review"] .ic-summary-dot {
-  background: var(--status-warn);
+  background: var(--lane-review);
 }
 
 [data-summary-lane="done"] .ic-summary-dot {
-  background: var(--summary-done);
+  background: var(--lane-done);
 }
 
 .ic-summary-row small,
@@ -8660,6 +8700,30 @@ code, pre, .ic-mono {
   color: var(--text-secondary);
 }
 
+/* Card 147 (written without the hash sign: three hex digits trip the token-only hex check).
+ * Done cards: 「已完成 N 分钟/小时/天」 at the right end of the foot's last line. The tail wraps instead of
+ * shrinking: when topic + age do not fit, the age drops to its own line (still right-aligned) and the topic keeps
+ * the width it had before. Inside .ic-todo-card-facts it is the last flex item, pushed right the same way. */
+.ic-todo-card-foot-tail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-width: 0;
+}
+
+.ic-todo-card-done-age {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 18px;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Touch (<= 860px): scope switch, topic-row tail controls and card topic line get 40px tap boxes. */
 @media (max-width: 860px) {
   .ic-sidebar .ic-section-head.ic-topic-section-head {
@@ -8687,9 +8751,10 @@ code, pre, .ic-mono {
     transform: translateY(-50%);
   }
 
-  /* Keep a full 40px hit box inside the row borders. Only the title may shrink. */
+  /* Keep a >= 44px touch target inside topic rows while keeping only the title shrinkable. */
   .ic-sidebar .ic-nav-item.ic-topic-row {
-    height: 42px;
+    height: 44px;
+    min-height: 44px;
     padding-inline: 6px 0;
   }
 
@@ -8729,14 +8794,14 @@ code, pre, .ic-mono {
     order: 2;
     position: relative;
     width: 24px;
-    height: 40px;
+    height: 44px;
   }
 
   .ic-topic-tail .ic-topic-auto::after {
     content: '';
     position: absolute;
     inset: 0 0 0 auto;
-    width: 40px;
+    width: 44px;
   }
 
   /* Use the idle dot's empty slot when the status label competes with a long title. */
@@ -8754,10 +8819,20 @@ code, pre, .ic-mono {
   .ic-topic-tail .ic-topic-del {
     order: 4;
     min-width: 40px;
+    height: 44px;
+    min-height: 44px;
   }
 
   .ic-topic-tail .ic-topic-pin {
     order: 5;
+    min-width: 40px;
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .ic-topic-tail .ic-topic-restore {
+    min-height: 44px;
+    min-width: 44px;
   }
 
   .ic-topic-tail :is(.ic-topic-auto, .ic-topic-del, .ic-topic-pin) svg {
@@ -8777,7 +8852,8 @@ code, pre, .ic-mono {
 
   .ic-topic-tail :is(.ic-topic-assign-btn, .ic-topic-unassigned) {
     width: 40px;
-    height: 40px;
+    height: 44px;
+    min-height: 44px;
     justify-content: center;
   }
 
@@ -11952,10 +12028,10 @@ code, pre, .ic-mono {
   .ic-inbox-popover { right: 12px; }
   .ic-set-dir-row { min-width: 0; max-width: none; width: 100%; }
 }
+/* Card 146 The planet and the status dot stay side by side (no column stacking): the "More" tray leaves room at 320px. */
 @media (max-width: 355px) {
   .ic-topbar { padding-inline: 4px; gap: 2px; }
   .ic-topbar-left { gap: 4px; min-width: 72px; }
-  .ic-topbar-brand { flex-direction: column; gap: 2px; }
 }
 /* Keep the planet and the connection indicator when extra inbox/logout actions need the space. */
 @container identity (max-width: 164px) {
@@ -13500,10 +13576,54 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
     width: 40px;
     flex: none;
   }
+  /* Card 146 One row only: wrapping left a lone icon on a second line and centred the logo between the two lines.
+     Group order: activity badges | approval inbox | search | "More" (language, sign-out, theme in a tray). */
   .ic-topbar-right {
     gap: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
+  }
+  .ic-topbar-tools-wrap {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+  }
+  .ic-topbar-right .ic-btn.ic-topbar-more {
+    display: inline-flex;
+  }
+  .ic-topbar-tools {
+    display: none;
+  }
+  .ic-topbar-tools.is-open,
+  .ic-topbar-tools.is-closing {
+    display: flex;
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    z-index: 60;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-modal);
+    transform-origin: top right;
+  }
+  .ic-topbar-tools.is-open .ic-btn.icon,
+  .ic-topbar-tools.is-closing .ic-btn.icon {
+    width: 42px;
+    height: 42px;
+  }
+  .ic-topbar-tools.is-open {
+    animation: ic-pop-enter 170ms var(--ease-enter) both;
+  }
+  .ic-topbar-tools.is-closing {
+    pointer-events: none;
+    animation: ic-pop-exit 125ms var(--ease-exit) both;
+  }
+  /* The pending pill's hit area reaches 4px past each side; keep it off the neighbouring search target. */
+  .ic-topbar-right .ic-inbox-wrap:has(> .ic-inbox-pill) {
+    margin-inline: 4px;
   }
   .ic-topbar-right > .ic-badge {
     padding-inline: 3px;
@@ -13517,17 +13637,8 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
   }
 }
 
-/* Stack both counts in one column without shrinking the 40px touch targets. */
-@media (max-width: 389px) {
-  .ic-topbar-right:has(> .ic-badge + .ic-badge):not(:has(.ic-inbox-pill, [data-testid="topbar-logout"])) {
-    display: grid;
-    grid-auto-flow: column;
-    grid-template-rows: auto auto;
-    row-gap: 2px;
-  }
-  .ic-topbar-right > .ic-badge + .ic-badge { margin-inline-start: 0; }
-  .ic-topbar-right > :not(.ic-badge) { grid-row: span 2; }
-}
+/* Card 146 The <=389px rule that stacked both activity counts in one column is gone: with language / theme / sign-out
+   in the "More" tray the counts fit side by side down to 320px, so every phone width keeps a single row. */
 
 @media (max-width: 600px) {
   .ic-settings-minimal .ic-settings-nav-bar .ic-settings-tabs {
@@ -13793,6 +13904,1140 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 .ic-quota-probe-risk > svg {
   vertical-align: -2px;
   margin-right: 3px;
+}
+
+/* ==========================================================================
+ * k148 Card detail drawer head on phones
+ * The head is one flex row: title block (badges + title) and the action group (ask lead / export / refresh /
+ * close), which never shrinks. On a 360-430px phone the actions took about half of the row and squeezed a
+ * long title into a narrow left column. At <= 860px the actions drop to their own right-aligned row under the
+ * title so the title gets the whole head width; desktop keeps the single row (the base rule below is the old
+ * inline style of the title block, unchanged).
+ * Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay the last rule.
+ * ========================================================================== */
+.ic-drawer-head-main {
+  min-width: 0;
+  flex: 1;
+}
+
+@media (max-width: 860px) {
+  /* The 40px buttons carry their own air: no extra row gap, a slim bottom padding. */
+  .ic-drawer > .ic-modal-head {
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding-bottom: var(--space-1);
+  }
+
+  .ic-drawer > .ic-modal-head > .ic-drawer-head-main {
+    flex: 1 1 100%;
+  }
+
+  .ic-drawer > .ic-modal-head > .ic-drawer-head-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+
+  /* Paths and long English tokens in a title break inside the full-width row instead of being clipped. */
+  .ic-drawer > .ic-modal-head .ic-modal-title {
+    overflow-wrap: anywhere;
+  }
+
+  /* A branch name longer than the row wraps inside its badge: touch screens never show the hover title. */
+  .ic-drawer > .ic-modal-head .ic-drawer-branch {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .ic-drawer > .ic-modal-head .ic-drawer-branch > svg {
+    flex-shrink: 0;
+  }
+}
+
+/* ==========================================================================
+ * k149 Global UI polish & motion system: lamp-switch theme transition, tactile send press,
+ * four-lane ProgressRing, WishRun orbital icons, achievement celebration, welcome-back
+ * transition, upgraded thinking/building motion, unified overlay transitions, topic tree rail.
+ * Token-only, compositor-only keyframes, zero transition-all, strict reduced-motion fallbacks.
+ * ========================================================================== */
+
+/* Pause all looping CSS animations when tab is hidden or element is scrolled offscreen. */
+:root[data-page-hidden="true"] *,
+:root[data-page-hidden="true"] *::before,
+:root[data-page-hidden="true"] *::after,
+[data-offscreen="true"],
+[data-offscreen="true"] *,
+[data-offscreen="true"] *::before,
+[data-offscreen="true"] *::after {
+  animation-play-state: paused !important;
+}
+
+/* 1. Lamp-switch light/dark theme transition (View Transitions API + safe fallback) */
+::view-transition,
+::view-transition-group(root),
+::view-transition-image-pair(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  pointer-events: none;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+:root[data-theme-transition="fallback"] body,
+:root[data-theme-transition="fallback"] .ic-shell,
+:root[data-theme-transition="fallback"] .ic-topbar,
+:root[data-theme-transition="fallback"] .ic-sidebar,
+:root[data-theme-transition="fallback"] .ic-main,
+:root[data-theme-transition="fallback"] .ic-chat-pane,
+:root[data-theme-transition="fallback"] .ic-board-pane,
+:root[data-theme-transition="fallback"] .ic-todo-card,
+:root[data-theme-transition="fallback"] .ic-composer-box,
+:root[data-theme-transition="fallback"] .ic-modal,
+:root[data-theme-transition="fallback"] .ic-drawer {
+  transition:
+    background-color 340ms var(--ease-enter),
+    color 300ms var(--ease-enter),
+    border-color 300ms var(--ease-enter),
+    box-shadow 340ms var(--ease-enter);
+}
+
+.ic-theme-veil {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 98;
+  background: radial-gradient(
+    circle at var(--ic-vt-x, 95%) var(--ic-vt-y, 26px),
+    color-mix(in srgb, var(--surface-base) 26%, transparent) 0%,
+    color-mix(in srgb, var(--surface-base) 14%, transparent) 55%,
+    transparent 100%
+  );
+  animation: ic-theme-veil-fade var(--motion-theme) var(--ease-enter) forwards;
+}
+
+@keyframes ic-theme-veil-fade {
+  0% { opacity: 0.95; transform: scale(0.985); }
+  100% { opacity: 0; transform: scale(1.02); }
+}
+
+.ic-theme-toggle-btn svg {
+  transition: transform var(--motion-enter) var(--ease-spring-snappy);
+}
+
+.ic-theme-toggle-btn:hover svg {
+  transform: rotate(-14deg) scale(1.08);
+}
+
+.ic-theme-toggle-btn:active svg {
+  transform: rotate(12deg) scale(0.92);
+}
+
+/* 2. Physical tactile press + elastic spring rebound on primary send button */
+.ic-send-btn {
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-press-out) var(--ease-spring-press),
+    box-shadow var(--motion-press-out) var(--ease-enter);
+  will-change: transform;
+}
+
+.ic-send-btn-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--motion-press-out) var(--ease-spring-press);
+}
+
+.ic-send-btn.is-ready:not(:disabled) {
+  box-shadow: var(--shadow-send-ready);
+}
+
+.ic-send-btn.is-ready:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.03);
+}
+
+/* Press & rebound classes are only applied by JS after an enabled initiation, so they finish smoothly
+ * even when real form submission immediately flips the button into sending/disabled. */
+.ic-send-btn.is-ready:not(:disabled):active,
+.ic-send-btn.is-pressing {
+  transform: translateY(1px) scale(var(--motion-press-scale));
+  box-shadow: var(--shadow-send-pressed);
+  transition-duration: var(--motion-press-in);
+  transition-timing-function: var(--ease-exit);
+}
+
+.ic-send-btn.is-ready:not(:disabled):active .ic-send-btn-glyph,
+.ic-send-btn.is-pressing .ic-send-btn-glyph {
+  transform: translateY(1px) scale(0.92);
+  transition-duration: var(--motion-press-in);
+}
+
+.ic-send-btn.is-rebounding {
+  animation: ic-send-rebound 260ms var(--ease-spring-press) both;
+}
+
+.ic-send-btn.is-rebounding .ic-send-btn-glyph {
+  animation: ic-send-launch-icon 260ms var(--ease-enter) both;
+}
+
+.ic-send-btn:disabled:not(.is-pressing):not(.is-rebounding) {
+  transform: none;
+  animation: none;
+}
+
+@keyframes ic-send-rebound {
+  0% { transform: translateY(1px) scale(0.89); }
+  48% { transform: translateY(-1.5px) scale(1.07); }
+  78% { transform: translateY(0.3px) scale(0.99); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes ic-send-launch-icon {
+  0% { transform: translateY(1px) scale(0.92); }
+  50% { transform: translateY(-2px) scale(1.06); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+/* 3. Multi-segment four-lane ProgressRing locked to BoardSummary lane semantics */
+.ic-progress-ring {
+  overflow: visible;
+}
+
+.ic-progress-ring-seg {
+  transition:
+    stroke-dasharray 280ms var(--ease-enter),
+    stroke-dashoffset 280ms var(--ease-enter),
+    opacity 200ms var(--ease-standard);
+}
+
+.ic-progress-ring-seg.is-empty {
+  opacity: 0;
+}
+
+.ic-progress-ring-seg.is-todo {
+  stroke: var(--lane-todo);
+}
+
+.ic-progress-ring-seg.is-active {
+  stroke: var(--lane-active);
+}
+
+.ic-progress-ring-seg.is-review {
+  stroke: var(--lane-review);
+}
+
+.ic-progress-ring-seg.is-done {
+  stroke: var(--lane-done);
+}
+
+/* 4. WishRun Orbital brand icon alignment & subtle BrandMark hover polish */
+.ic-brand-icon {
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.ic-topbar-brand svg {
+  transition: transform var(--motion-enter) var(--ease-spring-snappy);
+}
+
+.ic-topbar-brand:hover svg {
+  transform: scale(1.05) rotate(-4deg);
+}
+
+/* 5. Achievement celebration banner + full-viewport fireworks canvas */
+.ic-fireworks-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 215;
+}
+
+.ic-achievement-layer {
+  position: fixed;
+  top: calc(var(--topbar-height) + 14px);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  padding: 0 var(--space-4);
+  pointer-events: none;
+  z-index: 220;
+}
+
+.ic-achievement-card {
+  position: relative;
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: min(440px, calc(100vw - 24px));
+  padding: 14px 14px 16px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--accent-border);
+  background: var(--surface-overlay-glass);
+  -webkit-backdrop-filter: blur(var(--overlay-blur));
+  backdrop-filter: blur(var(--overlay-blur));
+  box-shadow: var(--shadow-modal);
+  color: var(--text-primary);
+  overflow: hidden;
+  cursor: pointer;
+  animation: ic-achievement-enter 320ms var(--ease-enter) both;
+}
+
+.ic-achievement-card.is-closing {
+  pointer-events: none;
+  animation: ic-achievement-exit 180ms var(--ease-exit) both;
+}
+
+.ic-achievement-card.is-tier-ten {
+  border-color: var(--lane-review);
+}
+
+.ic-achievement-card.is-tier-century {
+  border-color: var(--accent-block);
+}
+
+.ic-achievement-crest {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-lg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  border: 1px solid var(--accent-border);
+}
+
+.ic-achievement-card.is-tier-ten .ic-achievement-crest {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  border-color: var(--status-warn-border);
+}
+
+.ic-achievement-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ic-achievement-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ic-achievement-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.ic-achievement-card.is-tier-ten .ic-achievement-badge {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.ic-achievement-count {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.ic-achievement-title {
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-heading);
+}
+
+.ic-achievement-quote {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.48;
+  color: var(--text-primary);
+}
+
+.ic-achievement-meta {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-achievement-close {
+  flex: none;
+  margin-top: -2px;
+  margin-right: -2px;
+}
+
+.ic-achievement-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: var(--accent-block);
+  transform-origin: left center;
+  animation: ic-achievement-timer 4200ms linear forwards;
+}
+
+.ic-achievement-card:hover .ic-achievement-progress,
+.ic-achievement-card:focus-within .ic-achievement-progress {
+  animation-play-state: paused;
+}
+
+@keyframes ic-achievement-enter {
+  0% { opacity: 0; transform: translateY(-12px) scale(0.96); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes ic-achievement-exit {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-10px) scale(0.97); }
+}
+
+@keyframes ic-achievement-timer {
+  0% { transform: scaleX(1); }
+  100% { transform: scaleX(0); }
+}
+
+/* 6. First-open Welcome Back orbital transition (strictly pointer-events: none stage) */
+.ic-welcome-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at 50% 44%,
+    color-mix(in srgb, var(--surface-base) 74%, transparent) 0%,
+    color-mix(in srgb, var(--surface-base) 28%, transparent) 52%,
+    transparent 100%
+  );
+  animation: ic-welcome-in 260ms var(--ease-enter) both;
+}
+
+.ic-welcome-overlay.is-leaving {
+  animation: ic-welcome-out 260ms var(--ease-exit) both;
+}
+
+.ic-welcome-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 28px 16px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-default);
+  background: var(--surface-overlay-glass);
+  -webkit-backdrop-filter: blur(var(--overlay-blur));
+  backdrop-filter: blur(var(--overlay-blur));
+  box-shadow: var(--shadow-modal);
+  text-align: center;
+  animation: ic-welcome-card-in 360ms var(--ease-enter) both;
+}
+
+.ic-welcome-overlay.is-leaving .ic-welcome-card {
+  animation: ic-welcome-card-out 240ms var(--ease-exit) both;
+}
+
+.ic-welcome-emblem {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ic-welcome-orbit-ring {
+  position: absolute;
+  inset: -4px;
+  border-radius: var(--radius-full);
+  border: 1.5px solid var(--accent-border);
+  opacity: 0.72;
+  animation: ic-welcome-ring-bloom 900ms var(--ease-enter) both;
+}
+
+.ic-welcome-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ic-welcome-title {
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-heading);
+  letter-spacing: 0.02em;
+}
+
+.ic-welcome-sub {
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.ic-welcome-skip {
+  appearance: none;
+  pointer-events: auto;
+  margin-top: 2px;
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.ic-welcome-skip:hover {
+  color: var(--text-primary);
+  background: var(--surface-control-hover);
+}
+
+.ic-welcome-skip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@keyframes ic-welcome-in {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes ic-welcome-out {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes ic-welcome-card-in {
+  0% { opacity: 0; transform: translateY(10px) scale(0.96); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes ic-welcome-card-out {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-10px) scale(0.97); }
+}
+
+@keyframes ic-welcome-ring-bloom {
+  0% { opacity: 0; transform: scale(0.76) rotate(-20deg); }
+  55% { opacity: 0.85; transform: scale(1.06) rotate(8deg); }
+  100% { opacity: 0.35; transform: scale(1.12) rotate(16deg); }
+}
+
+/* 7a. Thinking & building motion upgrades (compositor-only, restrained orbital energy) */
+.ic-live-status.is-active {
+  gap: 8px;
+  padding: 4px 2px 2px;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+}
+
+.ic-thinking-orbit {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ic-thinking-orbit-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-full);
+  border: 1.5px solid var(--border-default);
+  border-top-color: var(--text-accent);
+  border-right-color: var(--accent-border);
+  animation: ic-beam-spin 1.5s linear infinite;
+  will-change: transform;
+}
+
+.ic-thinking-orbit-core {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--text-accent);
+  animation: ic-orb-core 1.5s ease-in-out infinite;
+}
+
+.ic-thinking-cadence {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.ic-thinking-cadence > span {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: var(--radius-full);
+  background: var(--text-accent);
+  opacity: 0.35;
+  animation: ic-cadence-pulse 1.35s ease-in-out infinite;
+}
+
+.ic-thinking-cadence > span:nth-child(2) {
+  animation-delay: 180ms;
+}
+
+.ic-thinking-cadence > span:nth-child(3) {
+  animation-delay: 360ms;
+}
+
+@keyframes ic-cadence-pulse {
+  0%, 80%, 100% { transform: scale(0.72); opacity: 0.3; }
+  40% { transform: scale(1.15); opacity: 0.95; }
+}
+
+.ic-thinking-box.is-thinking-live {
+  position: relative;
+  border-color: var(--accent-border);
+}
+
+.ic-thinking-box.is-thinking-live .ic-thinking-icon.is-active {
+  color: var(--text-accent);
+  animation: ic-thinking-breathe 1.8s ease-in-out infinite;
+}
+
+.ic-card-live-icon.is-thinking {
+  color: var(--text-accent);
+  animation: ic-thinking-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes ic-thinking-breathe {
+  0%, 100% { transform: scale(0.92); opacity: 0.65; }
+  50% { transform: scale(1.08); opacity: 1; }
+}
+
+/* Enhanced building card beam luminosity + dual-arc flow */
+.ic-todo-card.has-fx .ic-card-beam {
+  opacity: 0.44;
+}
+
+:root[data-theme="dark"] .ic-todo-card.has-fx .ic-card-beam {
+  opacity: 0.56;
+}
+
+.ic-todo-card.has-fx .ic-card-beam::before {
+  animation-duration: 3.1s;
+}
+
+/* 7b. Unified silky enter/exit transitions for modals, drawers, command palette, popovers & tabs */
+.ic-backdrop,
+.ic-drawer-backdrop,
+.ic-lightbox-backdrop {
+  animation: ic-scrim-enter var(--motion-enter) var(--ease-enter) both;
+}
+
+.ic-backdrop.is-closing,
+.ic-drawer-backdrop.is-closing,
+.ic-lightbox-backdrop.is-closing {
+  pointer-events: none;
+  animation: ic-scrim-exit var(--motion-exit) var(--ease-exit) both;
+}
+
+.ic-modal,
+.ic-lightbox-frame,
+.ic-guide-dock {
+  animation: ic-modal-enter var(--motion-enter) var(--ease-enter) both;
+  will-change: transform, opacity;
+}
+
+.ic-modal.is-closing,
+.ic-lightbox-frame.is-closing,
+.ic-guide-dock.is-closing {
+  pointer-events: none;
+  animation: ic-modal-exit var(--motion-exit) var(--ease-exit) both;
+}
+
+.ic-drawer,
+.ic-file-preview-drawer,
+.ic-att-preview {
+  animation: ic-drawer-enter var(--motion-sheet) var(--ease-drawer) both;
+  will-change: transform, opacity;
+}
+
+.ic-drawer.is-closing,
+.ic-file-preview-drawer.is-closing,
+.ic-att-preview.is-closing {
+  pointer-events: none;
+  animation: ic-drawer-exit var(--motion-sheet-exit) var(--ease-exit) both;
+}
+
+.ic-board-summary {
+  animation: ic-pop-enter 170ms var(--ease-enter) both;
+  transform-origin: top left;
+}
+
+.ic-board-summary.is-closing,
+.ic-inbox-popover.is-closing,
+.ic-new-menu.is-closing,
+.ic-filter-pop.is-closing,
+.ic-effort-menu.is-closing,
+.ic-model-picker.is-closing,
+.ic-ctx-panel.is-closing,
+.ic-rail-pop.is-closing,
+.ic-topic-ctx-pop.is-closing,
+.ic-topic-assign-pop.is-closing,
+.ic-combobox-menu.is-closing,
+.ic-field-hint-pop.is-closing {
+  pointer-events: none;
+  animation: ic-pop-exit 125ms var(--ease-exit) both;
+}
+
+.ic-new-menu,
+.ic-rail-pop,
+.ic-inbox-popover,
+.ic-filter-pop,
+.ic-ctx-panel,
+.ic-effort-menu,
+.ic-model-picker,
+.ic-topic-ctx-pop,
+.ic-topic-assign-pop,
+.ic-combobox-menu,
+.ic-field-hint-pop {
+  animation: ic-pop-enter 170ms var(--ease-enter) both;
+}
+
+.ic-tab-panel-anim {
+  animation: ic-panel-fade 180ms var(--ease-enter) both;
+}
+
+.ic-toast {
+  animation: ic-toast-enter 220ms var(--ease-enter) both;
+}
+
+@keyframes ic-scrim-enter {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes ic-scrim-exit {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes ic-modal-enter {
+  0% { opacity: 0; transform: translateY(var(--motion-shift-sm)) scale(var(--motion-scale-enter)); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes ic-modal-exit {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(4px) scale(0.98); }
+}
+
+@keyframes ic-drawer-enter {
+  0% { opacity: 0; transform: translateX(28px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes ic-drawer-exit {
+  0% { opacity: 1; transform: translateX(0); }
+  100% { opacity: 0; transform: translateX(24px); }
+}
+
+@keyframes ic-pop-enter {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes ic-pop-exit {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-3px) scale(0.985); }
+}
+
+@keyframes ic-panel-fade {
+  0% { opacity: 0; transform: translateY(5px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes ic-toast-enter {
+  0% { opacity: 0; transform: translateY(8px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* 9. Sidebar lead-topics left tree index track (purely decorative, aligned with row gaps) */
+.ic-topic-tree {
+  position: relative;
+}
+
+.ic-sidebar .ic-nav-item.ic-topic-row {
+  gap: 6px;
+}
+
+.ic-topic-row:not(.is-running):not(.is-archived) .ic-sb-icon {
+  display: none;
+}
+
+.ic-topic-row.is-running .ic-sb-icon {
+  width: 10px;
+}
+
+.ic-topic-tree-rail {
+  position: relative;
+  flex: 0 0 16px;
+  width: 16px;
+  align-self: stretch;
+  pointer-events: none;
+}
+
+.ic-topic-tree-trunk {
+  position: absolute;
+  left: 4px;
+  top: -3px;
+  bottom: -3px;
+  width: 1.5px;
+  border-radius: var(--radius-full);
+  background: var(--border-default);
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.ic-topic-tree-rail.is-pos-first .ic-topic-tree-trunk {
+  top: 50%;
+}
+
+.ic-topic-tree-rail.is-pos-last .ic-topic-tree-trunk {
+  bottom: 50%;
+}
+
+.ic-topic-tree-rail.is-pos-only .ic-topic-tree-trunk {
+  top: calc(50% - 6px);
+  bottom: calc(50% - 6px);
+  opacity: 0.65;
+}
+
+.ic-topic-tree-rail.is-tier-archived .ic-topic-tree-trunk {
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--border-default) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+.ic-topic-tree-branch {
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 7px;
+  height: 1.5px;
+  transform: translateY(-50%);
+  border-radius: 0 var(--radius-full) var(--radius-full) 0;
+  background: var(--border-default);
+  transition: background-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-enter);
+}
+
+.ic-topic-tree-rail.is-depth-1 .ic-topic-tree-branch {
+  width: 9px;
+}
+
+.ic-topic-tree-node {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-full);
+  background: var(--surface-panel);
+  border: 1.5px solid var(--border-strong);
+  transition:
+    transform var(--motion-fast) var(--ease-spring-snappy),
+    border-color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.ic-topic-tree-rail.is-depth-1 .ic-topic-tree-node {
+  left: 12px;
+}
+
+/* Tier-specific restrained status nodes */
+.ic-topic-tree-rail.is-tier-pinned .ic-topic-tree-node {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 1.5px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: var(--text-heading);
+  border-color: var(--text-heading);
+}
+
+.ic-topic-tree-rail.is-tier-waiting .ic-topic-tree-node {
+  width: 6px;
+  height: 6px;
+  background: var(--status-warn);
+  border-color: var(--status-warn);
+  box-shadow: 0 0 0 2.5px var(--status-warn-bg);
+}
+
+.ic-topic-tree-rail.is-tier-running .ic-topic-tree-node {
+  width: 6.5px;
+  height: 6.5px;
+  background: var(--surface-panel);
+  border-color: var(--accent-block-deep);
+  box-shadow: 0 0 0 2.5px var(--accent-soft);
+  animation: ic-tree-node-pulse 1.9s ease-in-out infinite;
+}
+
+.ic-topic-tree-rail.is-tier-archived .ic-topic-tree-node {
+  width: 5px;
+  height: 5px;
+  background: transparent;
+  border-color: var(--border-default);
+}
+
+.ic-topic-tree-rail.is-tier-unassigned .ic-topic-tree-node {
+  border-color: var(--status-warn-border);
+}
+
+/* Active & hover/focus-visible highlight along branch and node */
+.ic-topic-row:hover .ic-topic-tree-branch,
+.ic-topic-row:focus-visible .ic-topic-tree-branch {
+  background: var(--border-strong);
+}
+
+.ic-topic-row:hover .ic-topic-tree-node,
+.ic-topic-row:focus-visible .ic-topic-tree-node {
+  border-color: var(--text-primary);
+  transform: translate(-50%, -50%) scale(1.22);
+}
+
+.ic-topic-row:hover .ic-topic-tree-rail.is-tier-pinned .ic-topic-tree-node,
+.ic-topic-row:focus-visible .ic-topic-tree-rail.is-tier-pinned .ic-topic-tree-node {
+  transform: translate(-50%, -50%) rotate(45deg) scale(1.18);
+}
+
+.ic-topic-row.active .ic-topic-tree-branch {
+  background: var(--accent-block-deep);
+}
+
+.ic-topic-row.active .ic-topic-tree-node {
+  width: 6.5px;
+  height: 6.5px;
+  background: var(--accent-block-deep);
+  border-color: var(--accent-block-deep);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-block) 22%, transparent);
+}
+
+.ic-topic-row.active .ic-topic-tree-rail.is-tier-pinned .ic-topic-tree-node {
+  background: var(--accent-block-deep);
+  border-color: var(--accent-block-deep);
+}
+
+.ic-topic-tree .ic-topic-group-sep {
+  position: relative;
+}
+
+.ic-topic-tree .ic-topic-group-sep::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: currentColor;
+  opacity: 0.72;
+  flex: none;
+}
+
+@keyframes ic-tree-node-pulse {
+  0%, 100% { transform: translate(-50%, -50%) scale(0.92); opacity: 0.85; }
+  50% { transform: translate(-50%, -50%) scale(1.16); opacity: 1; }
+}
+
+@media (max-width: 860px) {
+  .ic-achievement-layer {
+    top: calc(var(--topbar-height) + 10px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    justify-content: center;
+    padding: 0 var(--space-3);
+  }
+
+  .ic-sidebar .ic-nav-item.ic-topic-row {
+    gap: 4px;
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .ic-sidebar .ic-nav-item.ic-topic-row .ic-topic-tail button,
+  .ic-sidebar .ic-nav-item.ic-topic-row .ic-topic-tail .ic-btn.icon.sm,
+  .ic-sidebar .ic-nav-item.ic-topic-row .ic-topic-tail .ic-topic-restore {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .ic-topic-tree-rail {
+    flex: 0 0 14px;
+    width: 14px;
+  }
+
+  .ic-topic-tree-trunk {
+    left: 3px;
+  }
+
+  .ic-topic-tree-branch {
+    left: 3px;
+    width: 6px;
+  }
+
+  .ic-topic-tree-rail.is-depth-1 .ic-topic-tree-branch {
+    width: 7.5px;
+  }
+
+  .ic-topic-tree-node {
+    left: 9px;
+  }
+
+  .ic-topic-tree-rail.is-depth-1 .ic-topic-tree-node {
+    left: 10.5px;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .ic-sidebar .ic-nav-item.ic-topic-row {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .ic-topic-row .ic-topic-tail button {
+    min-height: 44px;
+  }
+}
+
+/* Global reduced-motion contract (TONE-MOT-004): zero spatial transform/loops, subtle opacity only */
+@media (prefers-reduced-motion: reduce) {
+  .ic-theme-veil,
+  .ic-welcome-overlay,
+  .ic-welcome-card,
+  .ic-welcome-orbit-ring,
+  .ic-send-btn.is-rebounding,
+  .ic-send-btn.is-rebounding .ic-send-btn-glyph,
+  .ic-thinking-orbit-ring,
+  .ic-thinking-orbit-core,
+  .ic-thinking-cadence > span,
+  .ic-thinking-box.is-thinking-live .ic-thinking-icon.is-active,
+  .ic-card-live-icon.is-thinking,
+  .ic-loading-ring,
+  .ic-topic-tree-rail.is-tier-running .ic-topic-tree-node,
+  .ic-inbox-popover.is-closing,
+  .ic-new-menu.is-closing,
+  .ic-filter-pop.is-closing,
+  .ic-effort-menu.is-closing,
+  .ic-model-picker.is-closing,
+  .ic-ctx-panel.is-closing,
+  .ic-rail-pop.is-closing,
+  .ic-topic-ctx-pop,
+  .ic-topic-ctx-pop.is-closing,
+  .ic-topic-assign-pop,
+  .ic-topic-assign-pop.is-closing,
+  .ic-combobox-menu,
+  .ic-combobox-menu.is-closing,
+  .ic-field-hint-pop,
+  .ic-field-hint-pop.is-closing,
+  .ic-topbar-tools.is-open,
+  .ic-topbar-tools.is-closing,
+  .ic-backdrop,
+  .ic-backdrop.is-closing,
+  .ic-drawer-backdrop,
+  .ic-drawer-backdrop.is-closing,
+  .ic-lightbox-backdrop,
+  .ic-lightbox-backdrop.is-closing,
+  .ic-modal,
+  .ic-modal.is-closing,
+  .ic-lightbox-frame,
+  .ic-lightbox-frame.is-closing,
+  .ic-drawer,
+  .ic-drawer.is-closing,
+  .ic-file-preview-drawer,
+  .ic-file-preview-drawer.is-closing,
+  .ic-att-preview,
+  .ic-att-preview.is-closing,
+  .ic-guide-dock,
+  .ic-guide-dock.is-closing,
+  .ic-board-summary,
+  .ic-board-summary.is-closing,
+  .ic-new-menu,
+  .ic-rail-pop,
+  .ic-inbox-popover,
+  .ic-filter-pop,
+  .ic-ctx-panel,
+  .ic-effort-menu,
+  .ic-model-picker,
+  .ic-tab-panel-anim,
+  .ic-toast,
+  .ic-achievement-card,
+  .ic-achievement-card.is-closing {
+    animation: none !important;
+  }
+
+  .ic-send-btn,
+  .ic-send-btn:hover,
+  .ic-send-btn:active,
+  .ic-send-btn.is-pressing,
+  .ic-send-btn-glyph,
+  .ic-theme-toggle-btn svg,
+  .ic-topbar-brand svg,
+  .ic-progress-ring-seg,
+  .ic-topic-tree-trunk,
+  .ic-topic-tree-branch,
+  .ic-topic-tree-node {
+    transition-duration: 0ms !important;
+  }
+
+  .ic-send-btn.is-ready:hover:not(:disabled),
+  .ic-send-btn.is-ready:not(:disabled):active,
+  .ic-send-btn.is-pressing,
+  .ic-send-btn.is-pressing .ic-send-btn-glyph,
+  .ic-theme-toggle-btn:hover svg,
+  .ic-theme-toggle-btn:active svg,
+  .ic-topbar-brand:hover svg {
+    transform: none !important;
+  }
+
+  .ic-thinking-cadence > span {
+    opacity: 0.72;
+    transform: none;
+  }
+
+  /* Reduced-motion achievement card still displays clearly with static decorative crest */
+  .ic-achievement-crest {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
 }
 
 /* ==========================================================================

@@ -6,14 +6,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel, stubCli } from './helpers/spawn-env.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const MAIN_PATH = join(HERE, '..', 'main.mjs')
@@ -84,7 +84,7 @@ function readTopicsRaw(dbPath) {
 }
 
 test('#63 boot: residual running=1 is reset, active_run_id cleared, one system message with meta.kind=run_interrupted, diagnostics count it', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k63-'))
+  const root = makeTempRoot('ic-k63-')
   const dataDir = join(root, 'data')
   const ws = join(root, 'ws')
   let engine = null
@@ -127,7 +127,7 @@ test('#63 boot: residual running=1 is reset, active_run_id cleared, one system m
 })
 
 test('#63 usability: after the reset a new message really launches a turn (queued:false); pre-fix control stays queued forever', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k63-use-'))
+  const root = makeTempRoot('ic-k63-use-')
   const dataDir = join(root, 'data')
   const ws = join(root, 'ws')
   let engine = null
@@ -180,7 +180,7 @@ test('#63 usability: after the reset a new message really launches a turn (queue
 })
 
 test('#63 no harm: a live in-process topic run keeps running=true and is never stopped across watchdog/schedule/quota ticks', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k63-live-'))
+  const root = makeTempRoot('ic-k63-live-')
   const runtime = makeRuntime()
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, log: quiet, drainOnStartup: false })
   try {
@@ -211,7 +211,7 @@ test('#63 no harm: a live in-process topic run keeps running=true and is never s
 })
 
 test('#63 --no-engine shape (no runtime, no adapters, no drain) still resets topics: the topic phase does not depend on an engine', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k63-noeng-'))
+  const root = makeTempRoot('ic-k63-noeng-')
   const dataDir = join(root, 'data')
   const ws = join(root, 'ws')
   let engine = null
@@ -282,7 +282,7 @@ async function rpc(port, name, input) {
 }
 
 test('#63 real main.mjs (engine mode, stub harness): boot resets the topic, get-state shows running=false, a new message does not pile up in topicQueue', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k63-proc-'))
+  const root = makeTempRoot('ic-k63-proc-')
   const home = join(root, 'home')
   const dataDir = join(home, 'data')
   const workspace = join(home, 'workspace')

@@ -1,8 +1,7 @@
 // #71 首启向导：引擎体检纯函数（真实诊断形状）、示例项目种子（真内核 RPC）、组件不变量。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -16,6 +15,7 @@ import {
   retargetPrimary,
   summarizeEngines,
 } from '../frontend/src/lib/onboarding.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -94,7 +94,7 @@ test('retargetPrimary：换引擎清掉上个引擎的 provider/effort/endpoint�
 })
 
 test('示例项目种子：真内核 RPC 建出 workspace 空目录 + 一张 question 卡（交给日常助理），delete-project 一键删干净', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k71-demo-'))
+  const root = makeTempRoot('ic-k71-demo-')
   let engine = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet, drainOnStartup: false })

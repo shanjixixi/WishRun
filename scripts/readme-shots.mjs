@@ -60,7 +60,8 @@ console.log('通过  ·  收藏筛选 / 空星表 / 恢复全部')
   return { repoPath, worktreePath, branchName, baseSha, reviewSha, testGate }
 }
 
-async function seed({ base, dataDir }, root) {
+// seed, render and compress are reused by scripts/site-assets.mjs so the site and README share one capture.
+export async function seed({ base, dataDir }, root) {
   const call = async (name, input) => {
     const { result, error } = await rpc(base, name, input)
     assert.ok(result, name + ' ' + JSON.stringify(error))
@@ -135,7 +136,7 @@ async function seed({ base, dataDir }, root) {
   return { topicId, detail, headSha }
 }
 
-async function render({ evaluate, send }, base, { topicId, detail, headSha }) {
+export async function render({ evaluate, send }, base, { topicId, detail, headSha }) {
   const shots = new Map()
   const wait = expr => waitFor(() => evaluate(expr), 10000, expr)
   const click = selector => evaluate(`document.querySelector('${selector}').click()`)
@@ -175,7 +176,7 @@ async function render({ evaluate, send }, base, { topicId, detail, headSha }) {
   return shots
 }
 
-function compress(input) {
+export function compress(input) {
   // Palette compression only. Keep every pixel at the original 2x resolution.
   return execFileSync('python3', ['-c', `
 import sys

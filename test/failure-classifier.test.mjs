@@ -3,8 +3,7 @@
 // end-to-end run.failed -> timeline / topic message / get-todo-detail remedy propagation.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { ERRORS, MAX_REMEDY_LENGTH, getErrorEntry, getErrorRemedy } from '../src/shared/errors.mjs'
 import {
@@ -16,6 +15,7 @@ import {
 } from '../src/shared/failure-classifier.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function waitFor(predicate, { timeoutMs = 4000, intervalMs = 15, label = 'condition' } = {}) {
   return new Promise((resolve, reject) => {
@@ -261,7 +261,7 @@ test('kernel error registry integration and unknown fallback', () => {
 })
 
 test('end-to-end: run.failed carries remedy, writes timeline & topic system message, and enriches get-todo-detail', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-remedy-e2e-'))
+  const dir = makeTempRoot('ic-remedy-e2e-')
   let nextFailure = null
   const failingAdapter = {
     engine: 'hermes',
@@ -391,7 +391,7 @@ test('end-to-end: run.failed carries remedy, writes timeline & topic system mess
 })
 
 test('todo error block matches timeline run.failed code and never shows engine remedy for gate or merge failures', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-remedy-gate-'))
+  const dir = makeTempRoot('ic-remedy-gate-')
   let nextFailure = null
   const failingAdapter = {
     engine: 'hermes',

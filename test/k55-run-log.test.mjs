@@ -3,14 +3,14 @@
 // the loop-watch summary the drawer's 「运行」 tab shows.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { MAX_CHAT_ENTRIES, MAX_RUN_LOG_ENTRIES, clampBuildChat } from '../src/core/diff-budget.mjs'
 import {
   DEFAULT_LOOP_THRESHOLD, RUN_LOG_EVENT, aggregateRunLog, formatElapsed, mergeRunLog, splitToolTitle, summarizeToolInput, summarizeToolOutput, toolSignature,
 } from '../src/shared/run-log.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -53,7 +53,7 @@ function makeRuntime() {
 }
 
 async function setup() {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k55-'))
+  const root = makeTempRoot('ic-k55-')
   const dataDir = join(root, 'data')
   const workspaceDir = join(root, 'ws')
   mkdirSync(workspaceDir, { recursive: true })

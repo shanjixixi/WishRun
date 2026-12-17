@@ -1,53 +1,58 @@
 // #72 scripts/export-public-tree.mjs: exclusion rules, README row drop, manifest, and the bidirectional verify.
 // Everything runs in a throwaway git repo under the OS temp dir; the real repo is only read for the rule check.
+// #152 the official site (site/**) and the tests / scripts / skill / probe that read it stay in the dev repo only.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { MANIFEST, buildExport, classify, dropExcludedRows, unlinkExcluded, verifyExport, writeExport } from '../scripts/export-public-tree.mjs'
+import {
+  EXCLUDE_RULES, MANIFEST, buildExport, classify, dropExcludedRows, lsTree, unlinkExcluded, verifyExport, writeExport,
+} from '../scripts/export-public-tree.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
-const SCRIPT = join(dirname(dirname(fileURLToPath(import.meta.url))), 'scripts', 'export-public-tree.mjs')
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const SCRIPT = join(ROOT, 'scripts', 'export-public-tree.mjs')
 const gitIn = (cwd, ...args) => execFileSync('git', ['-c', 'user.email=dev@invalid', '-c', 'user.name=dev', '-c', 'commit.gpgsign=false', '-C', cwd, ...args], { encoding: 'utf8' })
 
-function fixtureRepo() {
-  const root = mkdtempSync(join(tmpdir(), 'ic72-export-'))
+const FIXTURE_72 = {
+  '.gitignore': '*.log\n',
+  'README.md': [
+    '| 文档 | 用途 |', '| --- | --- |',
+    '| [架构](docs/ARCHITECTURE.md) | 保留 |',
+    '| [审计](docs/oss-pre-public-audit.md) | 去掉 |',
+    '| [证据](evidence/k1/README.md) | 去掉 |',
+    '| [混合](docs/ARCHITECTURE.md) · [证据](evidence/k1/README.md) | 保留 |',
+    '', '见 [证据](evidence/k1/README.md)。', '',
+  ].join('\n'),
+  // #82: the English README goes through the same row drop.
+  'README.en.md': [
+    '| Document | Use |', '| --- | --- |',
+    '| [Architecture](docs/ARCHITECTURE.md) | keep |',
+    '| [Audit](docs/oss-pre-public-audit.md) | drop |',
+    '', 'See [evidence](evidence/k1/README.md).', '',
+  ].join('\n'),
+  'docs/ARCHITECTURE.md': '# A\n\n[录屏](../evidence/k1/a.png)\n',
+  'docs/oss-pre-public-audit.md': '# internal\n',
+  'evidence/k1/README.md': '# k1\n',
+  'acp-probe/acp-mcp-probe.mjs': '// probe\n',
+  'acp-probe/out/summary.json': '{}\n',
+  'src/x.mjs': 'export const x = 1\n',
+  'run.log': 'tracked runtime artifact\n',
+}
+
+function fixtureRepo(files = FIXTURE_72) {
+  const root = makeTempRoot('ic-ic72-export-')
   const repo = join(root, 'repo')
-  const files = {
-    '.gitignore': '*.log\n',
-    'README.md': [
-      '| 文档 | 用途 |', '| --- | --- |',
-      '| [架构](docs/ARCHITECTURE.md) | 保留 |',
-      '| [审计](docs/oss-pre-public-audit.md) | 去掉 |',
-      '| [证据](evidence/k1/README.md) | 去掉 |',
-      '| [混合](docs/ARCHITECTURE.md) · [证据](evidence/k1/README.md) | 保留 |',
-      '', '见 [证据](evidence/k1/README.md)。', '',
-    ].join('\n'),
-    // #82: the English README goes through the same row drop.
-    'README.en.md': [
-      '| Document | Use |', '| --- | --- |',
-      '| [Architecture](docs/ARCHITECTURE.md) | keep |',
-      '| [Audit](docs/oss-pre-public-audit.md) | drop |',
-      '', 'See [evidence](evidence/k1/README.md).', '',
-    ].join('\n'),
-    'docs/ARCHITECTURE.md': '# A\n\n[录屏](../evidence/k1/a.png)\n',
-    'docs/oss-pre-public-audit.md': '# internal\n',
-    'evidence/k1/README.md': '# k1\n',
-    'acp-probe/acp-mcp-probe.mjs': '// probe\n',
-    'acp-probe/out/summary.json': '{}\n',
-    'src/x.mjs': 'export const x = 1\n',
-    'run.log': 'tracked runtime artifact\n',
-  }
   for (const [p, c] of Object.entries(files)) {
     mkdirSync(dirname(join(repo, p)), { recursive: true })
     writeFileSync(join(repo, p), c)
   }
   gitIn(root, 'init', '-q', repo)
   gitIn(repo, 'add', '-A')
-  gitIn(repo, 'add', '-f', 'run.log')
+  if ('run.log' in files) gitIn(repo, 'add', '-f', 'run.log')
   gitIn(repo, 'commit', '-q', '-m', 'fixture')
   return { root, repo }
 }
@@ -155,4 +160,142 @@ test('#72 CLI refuses a target inside the repo or a non-empty target (exit 2)', 
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// #152 官网源码只留本机：site/** 与读取它的官网专用测试、素材脚本、技能和探针一起排除出公开树。
+const SITE_REASON = '官网源码只保留本机，不随公开树发布'
+// Current members of the site-tooling rule in this repo (sorted, as the manifest lists them).
+const SITE_TOOLING_NOW = [
+  '.agents/skills/site-assets/SKILL.md', '.agents/tools/site-perf-probe', 'scripts/site-assets.json', 'scripts/site-assets.mjs',
+  'test/site-render.test.mjs', 'test/site.test.mjs',
+]
+const isSiteOnly = p => p.startsWith('site/') || SITE_TOOLING_NOW.includes(p) || p.startsWith('.agents/skills/site-assets/')
+// A retained file still depends on the site when a line names a site/ path, the bare string 'site', or a site-only file.
+// Code and config files skip comment-only lines (a comment cannot break a run); Markdown counts every line, after the
+// export's link transforms. The exporter, the verify script and this test name those paths as data.
+const NAMES_SITE_AS_DATA = new Set(['scripts/export-public-tree.mjs', 'scripts/verify-public-tree.sh', 'test/export-public-tree.test.mjs'])
+const SITE_REF = /(?:^|[^\w.-])site\/|['"`]site['"`]|site\.test\.mjs|site-render\.test\.mjs|site-assets|site-perf-probe/
+const SCANNED = /\.(?:md|mjs|js|jsx|cjs|json|sh|ya?ml|css|html)$|^\.agents\/tools\/[^/]+$/
+const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|#)/
+function siteReferences(paths, read) {
+  const hits = []
+  for (const p of paths) {
+    if (NAMES_SITE_AS_DATA.has(p) || !SCANNED.test(p)) continue
+    const markdown = p.endsWith('.md')
+    read(p).split('\n').forEach((line, i) => {
+      if (!markdown && COMMENT_LINE.test(line)) return
+      if (SITE_REF.test(line)) hits.push(`${p}:${i + 1}: ${line.trim().slice(0, 120)}`)
+    })
+  }
+  return hits
+}
+
+test('#152 classify: site/** and the site-only tooling are excluded after the #72 rules; look-alikes stay', () => {
+  assert.deepEqual(EXCLUDE_RULES.map(r => r.id), ['evidence', 'local-runtime', 'internal-audit', 'acp-probe-captures', 'site', 'site-tooling'])
+  assert.equal(EXCLUDE_RULES.find(r => r.id === 'site').reason, SITE_REASON)
+  const e = (path, mode = '100644') => ({ path, mode, type: 'blob', sha: '0'.repeat(40) })
+  const lookAlikes = [
+    'site.md', 'docs/site/a.md', 'website/index.html', 'test/site-other.test.mjs', 'scripts/readme-shots.mjs',
+    '.agents/skills/site-assets-old/SKILL.md', '.agents/tools/site-perf-probe-v2',
+  ]
+  const { exported, excluded } = classify([
+    e('site/index.html'), e('site/assets/board-800.avif'), e('site/x.log'),
+    ...SITE_TOOLING_NOW.map(p => e(p, p.startsWith('.agents/tools/') ? '100755' : '100644')),
+    e('.agents/skills/site-assets/references/notes.md'),
+    ...lookAlikes.map(p => e(p)),
+  ], { ignored: new Set(['site/x.log']) })
+  assert.deepEqual(exported.map(x => x.path), lookAlikes)
+  // First match wins: a tracked-but-ignored file under site/ is counted by the site rule, not by gitignored.
+  assert.deepEqual(excluded.get('site').paths, ['site/index.html', 'site/assets/board-800.avif', 'site/x.log'])
+  assert.deepEqual(excluded.get('gitignored').paths, [])
+  assert.deepEqual(excluded.get('site-tooling').paths, [...SITE_TOOLING_NOW, '.agents/skills/site-assets/references/notes.md'])
+  assert.equal(excluded.get('site').listPaths, false, 'the public manifest counts site/ files without naming them')
+  assert.equal(excluded.get('site-tooling').listPaths, true)
+})
+
+test('#152 export: site/ leaves the tree, links to it become text, counts balance and verify passes', () => {
+  const { root, repo } = fixtureRepo({
+    'README.md': [
+      '| 文档 | 用途 |', '| --- | --- |',
+      '| [架构](docs/ARCHITECTURE.md) | 保留 |',
+      '| [官网源码](site/) | 去掉 |',
+      '| [官网素材](scripts/site-assets.json) · [技能](.agents/skills/site-assets/SKILL.md) | 去掉 |',
+      '', '官网见 [首页](site/index.html#hero)。', '',
+    ].join('\n'),
+    'docs/ARCHITECTURE.md': '# A\n\n![官网](../site/assets/logo.svg) [技能目录](../.agents/skills/site-assets/)\n',
+    'site/index.html': '<!doctype html>\n',
+    'site/assets/logo.svg': '<svg/>\n',
+    'test/site.test.mjs': "const site = new URL('../site/', import.meta.url)\n",
+    'scripts/site-assets.mjs': '// pipeline\n',
+    'scripts/site-assets.json': '{}\n',
+    '.agents/skills/site-assets/SKILL.md': '---\nname: site-assets\n---\n',
+    '.agents/tools/site-perf-probe': '#!/bin/sh\n',
+    'scripts/readme-shots.mjs': '// seed is reused by scripts/site-assets.mjs\nexport const seed = 1\n',
+    'src/x.mjs': 'export const x = 1\n',
+  })
+  try {
+    const target = join(root, 'out')
+    const result = buildExport(repo)
+    writeExport(target, result)
+    const m = result.manifest
+    assert.deepEqual(m.counts, { sourceBlobs: 11, exportedBlobs: 4, excludedBlobs: 7, transformedFiles: 2 })
+    assert.deepEqual(m.files.map(f => f.path), ['README.md', 'docs/ARCHITECTURE.md', 'scripts/readme-shots.mjs', 'src/x.mjs'])
+    assert.equal(m.excluded.site.reason, SITE_REASON)
+    assert.equal(m.excluded.site.count, 2)
+    assert.equal(m.excluded.site.paths, undefined, 'site paths are counted, not listed')
+    assert.deepEqual(m.excluded['site-tooling'].paths, [
+      '.agents/skills/site-assets/SKILL.md', '.agents/tools/site-perf-probe', 'scripts/site-assets.json', 'scripts/site-assets.mjs', 'test/site.test.mjs',
+    ])
+    assert.deepEqual(m.transforms.map(t => [t.path, t.rules, t.droppedLines, t.unlinked]), [
+      ['README.md', ['drop-table-rows-linking-excluded', 'unlink-excluded-targets'], [4, 5], 1],
+      ['docs/ARCHITECTURE.md', ['unlink-excluded-targets'], undefined, 2],
+    ])
+    assert.deepEqual(m.danglingLinks, { total: 0, byFile: {} })
+    // A comment naming a site-only file is a mention, not a link: reported, left as is.
+    assert.deepEqual(m.mentionsOfExcludedFiles, { 'scripts/site-assets.mjs': ['scripts/readme-shots.mjs'] })
+    assert.equal(readFileSync(join(target, 'README.md'), 'utf8'), '| 文档 | 用途 |\n| --- | --- |\n| [架构](docs/ARCHITECTURE.md) | 保留 |\n\n官网见 首页。\n')
+    assert.equal(readFileSync(join(target, 'docs/ARCHITECTURE.md'), 'utf8'), '# A\n\n官网 技能目录\n')
+    for (const p of ['site', 'test/site.test.mjs', 'scripts/site-assets.mjs', 'scripts/site-assets.json', '.agents']) assert.ok(!existsSync(join(target, p)), p)
+
+    gitIn(target, 'init', '-q')
+    gitIn(target, 'add', '-A')
+    gitIn(target, 'commit', '-q', '-m', 'baseline')
+    const v = verifyExport(target, repo)
+    assert.deepEqual(v.problems, [])
+    assert.equal(v.committedBlobs, 5)
+    assert.deepEqual(siteReferences(m.files.map(f => f.path), p => readFileSync(join(target, p), 'utf8')), [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('#152 real tree: site/** and the site-only tooling stay out; nothing retained reads or links them', () => {
+  if (existsSync(join(ROOT, MANIFEST))) {
+    // Inside an exported public tree: the files are already gone, so check what was shipped.
+    const m = JSON.parse(readFileSync(join(ROOT, MANIFEST), 'utf8'))
+    assert.equal(m.excluded.site?.reason, SITE_REASON)
+    const paths = m.files.map(f => f.path)
+    assert.deepEqual(paths.filter(isSiteOnly), [])
+    assert.ok(!existsSync(join(ROOT, 'site')), 'site/ must not exist in the public tree')
+    assert.deepEqual(siteReferences(paths, p => readFileSync(join(ROOT, p), 'utf8')), [])
+    return
+  }
+  const headSite = lsTree(ROOT, 'HEAD').filter(e => e.path.startsWith('site/')).length
+  assert.ok(headSite > 0, 'the dev repo keeps site/')
+  const { manifest: m, files } = buildExport(ROOT)
+  assert.equal(m.excluded.site?.reason, SITE_REASON)
+  assert.equal(m.excluded.site.count, headSite)
+  assert.equal(m.excluded.site.paths, undefined)
+  assert.deepEqual(m.excluded['site-tooling']?.paths, SITE_TOOLING_NOW)
+  assert.deepEqual(m.files.map(f => f.path).filter(isSiteOnly), [])
+  assert.deepEqual(m.danglingLinks, { total: 0, byFile: {} })
+  const content = new Map(files.map(f => [f.path, f.content]))
+  assert.deepEqual(siteReferences([...content.keys()], p => content.get(p).toString('utf8')), [])
+})
+
+test('#152 verify-public-tree.sh asserts site/ and the site-only tooling are absent from the export', () => {
+  const line = readFileSync(join(ROOT, 'scripts', 'verify-public-tree.sh'), 'utf8').split('\n')
+    .find(l => l.startsWith('step internal-absent assert_absent '))
+  const args = line.trim().split(/\s+/).slice(3)
+  for (const p of ['site', ...SITE_TOOLING_NOW.map(p => p.replace(/\/SKILL\.md$/, ''))]) assert.ok(args.includes(p), `${p} not in: ${line}`)
 })

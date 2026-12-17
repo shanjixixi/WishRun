@@ -2,12 +2,12 @@
 // 断言打真实入口：createCoreEngine.dispatchRpc（与前端同一 RPC 名）+ 真附件存储，运行时用内存假引擎。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { storeAttachment } from '../src/attachments.mjs'
 import { distillProvisionalTitle, isDefaultTopicTitle } from '../src/core/title-generator.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -49,7 +49,7 @@ function makeFakeRuntime() {
 }
 
 function boot(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k76-'))
+  const root = makeTempRoot('ic-k76-')
   const dataDir = join(root, 'data')
   const events = []
   const runtime = makeFakeRuntime()

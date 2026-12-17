@@ -9,13 +9,13 @@
 //
 // Skips (with the reason) only when no Chromium / Chrome binary exists on this machine.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, sleep, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const JUDGE = readFileSync(new URL('./helpers/k84-clip-judge.js', import.meta.url), 'utf8')
@@ -26,7 +26,7 @@ const CHROMIUM = findChromium()
 renderTest('#84 quota strip: no control is cut off by a clipping ancestor at 360/390/430 (and 768/1024 stay intact)',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 90000 },
   async signal => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-k84-'))
+    const root = makeTempRoot('ic-k84-')
     const [port, mcpPort, debugPort] = await freePorts(3)
     const { proc: kernel, dataDir, base } = startKernel({ repo: REPO, root, port, mcpPort })
     let browser = null
@@ -84,7 +84,7 @@ renderTest('#84 quota strip: no control is cut off by a clipping ancestor at 360
     } finally {
       unwatch()
       page?.close()
-      await stop(browser?.proc, 'SIGKILL')
+      await stop(browser?.proc)
       await stop(kernel, 'SIGTERM')
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
     }

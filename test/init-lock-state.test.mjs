@@ -3,9 +3,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { STUDIO_PLUGINS_ROOT } from '../src/config.mjs'
@@ -16,13 +15,14 @@ import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { CONNECT_EVENTS, PLUGIN_EVENTS, createSessionRuntime } from '../src/session-runtime.mjs'
 import { RUN_TIMEOUT_MS } from '../src/shared/limits.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const MAIN_PATH = fileURLToPath(new URL('../main.mjs', import.meta.url))
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
 const modeOf = p => statSync(p).mode & 0o777
 
 function makeTempDir(prefix = 'infinite-code-init-') {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const dir = makeTempRoot(prefix)
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
 

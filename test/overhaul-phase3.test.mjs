@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DEFAULT_QUOTA_PROVIDERS,
@@ -20,6 +19,7 @@ import { expandHomePath } from '../src/core/credential-paths.mjs'
 import { matchQuotaProvidersForAgent, quotaExhaustionFromProviders } from '../src/core/failover.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { describeQuotaProvider, isBuiltinQuotaProvider, quotaResetAt, toSavePayload } from '../frontend/src/lib/quota-view.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -113,7 +113,7 @@ test('phase3 parsers: Kimi, Grok, DeepSeek, Antigravity, Codex, Claude, OpenRout
 })
 
 test('phase3 probeSingleQuotaProvider: real HTTP probes, ~/ credentialPath expansion, exhausted detection & merge preservation', async () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'ic-p3-home-'))
+  const fakeHome = makeTempRoot('ic-p3-home-')
   try {
     mkdirSync(join(fakeHome, '.hermes'), { recursive: true })
     writeFileSync(join(fakeHome, '.hermes', '.env'), 'DEEPSEEK_API_KEY=sk-ds-test-123456\nKIMI_CODE_API_KEY=sk-kimi-test-999999\n')
@@ -171,7 +171,7 @@ test('phase3 probeSingleQuotaProvider: real HTTP probes, ~/ credentialPath expan
 })
 
 test('phase3 orchestrator: redacts apiKey on UI RPCs, preserves stored key on edit, materializes defaults, exposes get-quota-gate', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-p3-orch-'))
+  const root = makeTempRoot('ic-p3-orch-')
   const engine = createCoreEngine({
     dataDir: join(root, 'data'),
     workspaceDir: join(root, 'ws'),

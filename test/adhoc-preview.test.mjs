@@ -3,8 +3,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -13,6 +12,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
@@ -86,7 +86,7 @@ async function prepareDelivery(root, beforeBuildFinish) {
 }
 
 test('临时卡构建收尾时卡号目录已移走，标为失败且不补建', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-moved-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-moved-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const { todo } = await prepareDelivery(root, cwd => renameSync(cwd, join(root, 'moved')))
   assert.equal(todo.phase, 'failed')
@@ -96,7 +96,7 @@ test('临时卡构建收尾时卡号目录已移走，标为失败且不补建',
 })
 
 test('临时卡真实交付、审查摘要、运行文本与关联文档物化同一张本卡图片', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-delivery-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-delivery-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const { todo, document, listed } = await prepareDelivery(root)
   const db = openCoreDb({ dataDir: join(root, 'data') })
@@ -121,7 +121,7 @@ test('临时卡真实交付、审查摘要、运行文本与关联文档物化�
 })
 
 test('编辑已有文档沿用关联卡目录，普通项目忽略交付对象中的目录字段', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-doc-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-doc-'))
   const workspaceDir = join(root, 'ws')
   const core = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir })
   t.after(async () => {
@@ -155,7 +155,7 @@ renderTest('临时卡详情点击交付相对链接，预览卡号目录中的�
   skip: !binary && '未找到 Chromium 或 Chrome',
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ic-adhoc-preview-')))
+  const root = realpathSync(makeTempRoot('ic-adhoc-preview-'))
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -199,7 +199,7 @@ renderTest('临时卡详情点击交付相对链接，预览卡号目录中的�
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

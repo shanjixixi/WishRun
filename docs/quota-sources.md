@@ -17,7 +17,7 @@
 | 列表名称 | provider | 关联 harness | 命令行 | 凭据文件（按顺序取第一个存在的） |
 | --- | --- | --- | --- | --- |
 | Codex | `codex` | `codex-acp` | `codex` | `$CODEX_HOME/auth.json`、`~/.codex/auth.json`、`$XDG_CONFIG_HOME/codex/auth.json` |
-| Hermes Agent | `hermes` | `hermes-acp` | `hermes` | `$HERMES_HOME` 与 `~/.hermes` 下的 `config.yaml`、`.env`、`auth.json` |
+| Hermes Agent | `hermes` | `hermes-acp` | `hermes` | 所选 Hermes profile 下的 `config.yaml`、`.env`、`auth.json`（选择规则见下文「Hermes profile 与 Kimi 地区归属」） |
 | Claude Code | `claude` | `claude-acp` | `claude` | `$CLAUDE_CONFIG_DIR/.credentials.json`、`~/.claude/.credentials.json`、`~/.claude.json`（Linux 另查 XDG） |
 | Kimi Code | `kimi` | `kimi-acp` | `kimi` | `$KIMI_SHARE_DIR/credentials/kimi-code.json`、`~/.kimi/credentials/kimi-code.json`、`~/.kimi/config.json`、`~/.kimi/config.toml` 等 |
 | Antigravity | `antigravity` | `antigravity-cli` | `agy`（必需） | `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`、`~/.gemini/oauth_creds.json`、`$XDG_CONFIG_HOME/gemini/credentials.json` |
@@ -31,6 +31,32 @@ Antigravity 与 Gemini CLI 共用同一组 Google OAuth 凭据文件：
 - 本机没有 `agy` 时，不列 Antigravity；凭据文件归给 Gemini CLI 行。
 
 Windows 下命令行依次尝试 `.exe`、`.cmd`、`.bat` 和无后缀。
+
+## Hermes profile 与 Kimi 地区归属
+
+模型目录、额度与凭据读取、编排器的额度探测和 Hermes 错误日志提示，都用同一个 profile 解析函数：`src/harness/detect-specs.mjs` 的 `resolveHermesProfile()`。它按 Hermes v1.0.4 的规则选择 profile（`hermes_cli/main.py` 的 `_apply_profile_override`）：
+
+1. 启动参数里的 `-p` / `--profile` 优先；`default` 表示根目录。
+2. `HERMES_HOME` 指向 `<根>/profiles/<名>` 时固定选这个 profile，不再看 `active_profile`。
+3. `HERMES_HOME` 指向根目录或未设置（使用 `~/.hermes`）时，读根目录的 `active_profile`。
+
+选择器指向不存在、已删除或越界的 profile 时，结果是「未知」：不读取任何 Hermes 凭据，也不改读根目录或其他 profile。Hermes 额度行会标注「所选 Hermes profile 无效或不存在」，错误提示也不使用任何 `errors.log`。Hermes 自身的 `errors.log` 写在所选 profile 的 `logs/` 目录下。
+
+每条探测结果都带 `sourceRef`，说明凭据来源：`configured`（已保存的密钥）、`credential-path`（指定的凭据文件）、`env:<变量名>`、`native:<客户端>`、`hermes:<profile 名>[:<变量名或 provider id>]`。不含密钥、路径或指纹。网络失败时，只有来源相同的上一次余额才会显示为「过期」；来源变了，比如换了 profile，就不再沿用旧余额。
+
+Kimi 按 Hermes 的两个 provider 区分地区（`hermes_cli/auth.py`、`plugins/model-providers/kimi-coding`）：
+
+| 来源变量 | Hermes provider | 默认额度接口 |
+| --- | --- | --- |
+| `KIMI_API_KEY`、`KIMI_CODING_API_KEY` | `kimi-coding` | `api.moonshot.ai` 余额（美元） |
+| `KIMI_CN_API_KEY` | `kimi-coding-cn` | `api.moonshot.cn` 余额（人民币） |
+
+- `sk-kimi-` 开头的密钥走 Kimi Code 用量接口（`api.kimi.com/coding`），与 Hermes 一致。
+- `KIMI_BASE_URL` 只用于 `kimi-coding`。所选 profile 的 `.env` 优先于进程环境变量。设置后按它的主机判断地区，主机不认识（如自建代理）就算未知。
+- `KIMI_CODE_API_KEY`、`MOONSHOT_API_KEY` 不对应任何 Hermes provider，地区未知，只有 `sk-kimi-` 前缀时才能确定接口。
+- 地区未知时**不发请求**：状态为「仅凭据」（`ready`），不显示余额，备注提示在编辑中填写额度接口。显式填写的额度接口始终优先。
+- 额度行的 provider 可以写 Hermes 名或别名。`kimi-coding`、`kimi-for-coding`、`moonshot` 只认 `kimi-coding` 的凭据；`kimi-coding-cn`、`kimi-cn`、`moonshot-cn` 只认 `kimi-coding-cn` 的凭据。`kimi` 是通用行，按「进程环境变量 → 原生 Kimi CLI → 所选 Hermes profile」的顺序取第一个找到的凭据。原生 Kimi CLI 账户保留自己的来源标签，只供通用行使用。
+- 所有凭据探测都只说明找到了凭据，不代表余额、实际推理路由或额度已恢复。额度暂停的自动恢复仍要求读到真实余额或窗口（`status === 'ok'`）。
 
 ## Antigravity 额度源的合规风险
 

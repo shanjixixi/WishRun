@@ -77,10 +77,43 @@ interface HarnessAdapter {
   丢弃会话或重启进程时也不保留。无法关联到当前会话的请求答 `cancelled`。
   `builder` 和 `reviewer` 禁止派生子 Agent。`reviewer` 还拒绝文件修改、命中写命令规则的操作、缺失或无法识别的
   `kind`（含 `other`）以及没有明确命令的 `execute`。工具标题和选项名称不能作为自动放行的依据。
+  写命令规则（`REVIEWER_WRITE_RE`）是黑名单，已知边界：`git merge` 前缀只排除精确的只读子命令 `git merge-base`（#145 起放行，
+  含复合命令）；`git merge`、`git merge-tree`（含 `--write-tree`）、`git merge-file` 以及 `git merge-base-x` 这类同前缀名
+  仍按写命令拒绝。黑名单没列出的写法（如 `>` 重定向、`cp`/`mv`）不在这一层拦截。
+  例外是内核自己的只读 MCP 工具（`REVIEWER_KERNEL_MCP_READ_TOOLS`，如 `get_todo_detail`、`get_todo_diff`）：`kind` 缺失或为
+  `other`，且调用实际携带的所有身份字段（`name`、`toolName`、`tool`、`rawInput.tool`、`title`，`undefined`/`null` 视为未携带）
+  都是同一个字符串、精确等于 `mcp__infinite-code__<工具>` 时放行。不只看优先选出的工具名和标题：任一字段不一致、不是字符串、
+  为空或带空白就拒绝。`ask_user` 等写工具照旧拒绝。
+  kimi-acp 的权限请求只带 `{toolCallId, title, content}`，`rawInput` 要到应答之后才发（#145 录帧见
+  `test/fixtures/recorded/kimi-acp-review-permission.jsonl`）。因此仅对 kimi 引擎的审查会话，适配器从同一 `toolCallId`
+  的 `tool_call_update` 里读取最新一段完整参数 JSON（`content` 的唯一文本块），取其中的字符串 `command`。调用自己声明了
+  `rawInput`/`input`/`command` 时以声明为准；参数不完整、不是 JSON 或 `toolCallId` 对不上时，照旧按无法确认命令拒绝。
   按选项的 `kind` 匹配策略，`allow` 优先选 `allow_once`（其次 `allow_always`），`reject` 优先选 `reject_once`（其次 `reject_always`）。
   对应一侧没有选项就答 `cancelled`，不跨到另一侧。会话内的决定记一条 `info` 日志，并对该会话发
   `status{phase:'working', message:'permission allowed|rejected|cancelled …: <工具标题>'}`（connect 流上是 `status.update`）。
   **只有 agent 主动发起 `session/request_permission` 时，这层护栏才生效。** agent 在自身模式下直接执行的写操作不会经过这里。
+- **问题与模型警告不代答（#132）**：仅对 Hermes，权限请求先按 Hermes 自己的结构分类（`classifyPermissionRequest`）。澄清卡
+  （`toolCallId` 为 `clarify-*`，或 `kind` 为 `other` 且 `rawInput` 带 `question` 与 `choices`）和受保护模型的确认卡
+  （`model-confirm-*`，或 `kind` 为 `other` 且 `rawInput` 带 `model` 与 `guards`）不走角色策略；不按选项形状猜测。内核没有在请求挂起期间把问题交给
+  用户的通道，一律选卡片自带的显式否定项（Skip / Cancel，即 `reject_once`），没有就答 `cancelled`；Hermes 记为跳过或未确认。
+  状态行为 `permission skipped|rejected|cancelled … [clarify|model-confirm] — <原因>: <标题>`。Hermes 的普通执行和编辑审批、
+  以及其他引擎的全部权限卡（无论有几个 `allow_once`、工具参数长什么样）照旧按策略作答。
+  Hermes 进程在 `initialize` 声明 `clientCapabilities.elicitation.form`，澄清因此改走 `elicitation/create`，一律答
+  `{action:'decline'}`（会话不属于本进程或正在停止时答 `cancel`），从不 `accept`。需要用户决定的事由 agent 在收到跳过后改走
+  WishRun 的显式交互（话题回复或 `ask_user`）。
+- **选模标识（#132）**：`resolveModelTarget` 只在前缀可确认时拆 `provider:model`，不确认就不编造：值（或拆字段拼回后）精确等于
+  会话宣告的选项；`custom:` 族取最长的已宣告 `custom:<name>`、或 provider 字段点名的同一端点，旧 `custom:<name>/<model>` 需
+  `custom:<name>` 或其冒号写法已宣告，否则整串保留（Hermes 未配置该名时把余下部分当裸 `custom` 端点的模型）；会话宣告过的
+  provider 前缀取最长者；显式 provider 字段。模型以字段本身为前缀时（如 #132 前目录直选按首个冒号猜出的 `demo` + `demo:7b`）
+  视为自编码值，未确认就整串交给引擎。其余冒号属于模型，`ollama` + `demo:7b` 保持原样。Hermes 的非显式目标走 Hermes
+  自己的选择器 `session/set_config_option{configId:'model'}`，由 Hermes 的 `parse_model_input` 拆分；显式字段或没有选择器时走
+  `/model <model> --provider <provider>`（不带 `--provider` 的 `/model p:m` 在 Hermes 里不切 provider）。回读比对时只有 `ollama`
+  与 `custom:ollama` 同一，其他命名 `custom:<x>` 与同名标准 provider `<x>` 不等同。回读不一致、延后到下一轮（`deferred`）、被拒和
+  模型警告取消都不算生效。
+- **推理档位回读（#132）**：只认本次 `set_config_option` 的回读（回包里的选项列表，或请求期间到达的 `config_option_update`）。
+  缺回包、缺档位选项或当前值为空记 `effortReadback: 'missing'`、状态 `failed`，不用请求值或旧值补；回读与请求不同记 `mismatch`。
+  Hermes 的 `default` 把档位交回 profile，回读到任一值即确认。供应商实际收到的档位 ACP 看不到（Hermes 按路由映射，如 Kimi K3 的
+  medium 发 high），`wireEffortStatus` 恒为 `unknown`，内核不另存档位白名单。模型切换先失败时，档位记 `failed`（未设置）。
 
 - **权限的第二条控制面（mode）**：manifest 的 `mode` 非空时，每次 new/resume/load 之后发 `session/set_mode`。agent 在
   `modes.availableModes` 里没给这个 id 就不发，记警告并发 `status`；`set_mode` 报错同样只记警告，不影响开会话。

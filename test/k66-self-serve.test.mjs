@@ -2,8 +2,7 @@
 // + `.agents/tools` 脚本索引 + 三段独立预算（仓库技能优先）+ 名称/路径穿越拒绝 + 两个评审 RPC。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES } from '../src/core/index.mjs'
 import { buildWorkerPrompt, SELF_SERVE_RULE_TITLE, SKILL_WRITE_RULE } from '../src/core/prompts.mjs'
@@ -26,6 +25,7 @@ import {
   TOOL_INDEX_HEADING,
   TOOL_INDEX_MAX_CHARS,
 } from '../src/core/skill-ledger.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -61,8 +61,9 @@ test('#66 worker prompt authorises memory + skill + tool writes (worktree mode k
   for (const needle of ['manage_memory', 'memory_token', 'pending', 'scope=project', 'scope=agent', '.agents/skills/<name>/SKILL.md', '.agents/tools/<name>', '合入基准分支后成为团队技能']) {
     assert.ok(discipline.includes(needle), `missing ${needle}`)
   }
-  // The authorisation comes after the existing brief rule (numbering/order of older rules untouched).
-  assert.ok(discipline.indexOf('update_topic_brief') < discipline.indexOf(SELF_SERVE_RULE_TITLE))
+  // The authorisation comes after the existing brief note (numbering/order of older rules untouched).
+  const briefIdx = discipline.indexOf('话题简报由总管维护')
+  assert.ok(briefIdx >= 0 && briefIdx < discipline.indexOf(SELF_SERVE_RULE_TITLE))
 
   const ws = buildWorkerPrompt({
     todo: { ...todo, worktreePath: '', kind: 'research' },
@@ -82,7 +83,7 @@ test('#66 worker prompt authorises memory + skill + tool writes (worktree mode k
 })
 
 test('#66 global skill library: pending → approved, hash-bound approval, approved not overwritable, reject', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k66-lib-'))
+  const root = makeTempRoot('ic-k66-lib-')
   try {
     const lib = createSkillLibrary({ dataDir: root })
     assert.deepEqual(lib.listGlobalSkills(), [])
@@ -121,7 +122,7 @@ test('#66 global skill library: pending → approved, hash-bound approval, appro
 })
 
 test('#66 illegal names and path traversal are refused; symlinked entries are ignored', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k66-bad-'))
+  const root = makeTempRoot('ic-k66-bad-')
   try {
     const lib = createSkillLibrary({ dataDir: root })
     for (const bad of ['../evil', 'a/b', '.inbox', 'Upper', '-lead', '', 'a'.repeat(65), 'x\u0000y', '..']) {
@@ -158,7 +159,7 @@ test('#66 illegal names and path traversal are refused; symlinked entries are ig
 })
 
 test('#66 tools index: name + first comment, symlinks/non-scripts skipped, hard length cap', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k66-tools-'))
+  const root = makeTempRoot('ic-k66-tools-')
   try {
     const dir = join(root, '.agents', 'tools')
     mkdirSync(dir, { recursive: true })
@@ -221,7 +222,7 @@ test('#66 budgets are independent: repo skills keep their 1600-char index, same-
 })
 
 test('#66 skill-ledger degrades on a non-git directory instead of throwing', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k66-nogit-'))
+  const root = makeTempRoot('ic-k66-nogit-')
   try {
     assert.equal(await isGitRepoPath(root), false)
     assert.equal(await isGitRepoPath(join(root, 'missing')), false)
@@ -235,7 +236,7 @@ test('#66 skill-ledger degrades on a non-git directory instead of throwing', asy
 })
 
 test('#66 workspace project end-to-end: card A writes memory + inbox skill + tool; card B prompt sees the approved ones only', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k66-e2e-'))
+  const root = makeTempRoot('ic-k66-e2e-')
   const runtime = createFakeRuntime()
   const dataDir = join(root, 'data')
   const plain = join(root, 'plain-project')

@@ -3,25 +3,20 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
+  existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
-import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { STUDIO_PLUGINS_ROOT } from '../src/config.mjs'
 import { formatDoctorReport, runDoctor } from '../src/doctor.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const MAIN_MJS = join(REPO_ROOT, 'main.mjs')
 
 function makeTempWorkspace() {
-  const root = mkdtempSync(join(tmpdir(), 'infinite-code-doctor-'))
+  const root = makeTempRoot('infinite-code-doctor-')
   const cleanup = () => rmSync(root, { recursive: true, force: true })
   return { root, cleanup }
 }

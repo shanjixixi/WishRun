@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -20,6 +20,7 @@ import { DEFAULT_TEST_GATE_TIMEOUT_SEC, RUN_TIMEOUT_MS } from '../src/shared/lim
 import { applyLiveSnapshot, applyStreamEvent, emptyLiveStream } from '../frontend/src/lib/chat-stream.js'
 import { QUOTA_RESUMED_BY_LABEL, resumedByLabel } from '../frontend/src/lib/quota-pause.js'
 import { summarizeAutomatedWake } from '../frontend/src/lib/workbench-ui.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -109,7 +110,7 @@ test('#1 auto-title: distillProvisionalTitle + first user message auto-naming + 
   assert.equal(distillProvisionalTitle('@大总管 能不能优化一下北辰台任务中心的性能？'), '优化一下北辰台任务中心的性能')
   assert.ok(distillProvisionalTitle('这是一段非常非常非常非常非常长的话题描述需要被自动截断').length <= 18)
 
-  const root = mkdtempSync(join(tmpdir(), 'ic-wf-title-'))
+  const root = makeTempRoot('ic-wf-title-')
   const events = []
   const runtime = makeFakeRuntime()
   const engine = createCoreEngine({
@@ -165,7 +166,7 @@ test('#1 auto-title: distillProvisionalTitle + first user message auto-naming + 
 
 test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP cancel grace escape', async () => {
   let now = 1_700_000_000_000
-  const root = mkdtempSync(join(tmpdir(), 'ic-wf-wd-'))
+  const root = makeTempRoot('ic-wf-wd-')
   const repoDir = await initTempGitRepo(root)
   const events = []
   const runtime = makeFakeRuntime({ clock: () => now })
@@ -299,7 +300,7 @@ test('#4 + #6 + #7 + #8: budgets, quota classifier, self-healing, reviewModelSta
   assert.equal(snapFolded.reasoning, 'think')
 
   // #8: session-runtime reasoning snapshot + DB persistence + tail=1 messages query.
-  const rtDir = mkdtempSync(join(tmpdir(), 'ic-wf-rt-'))
+  const rtDir = makeTempRoot('ic-wf-rt-')
   try {
     const emitter = new EventEmitter()
     let releasePrompt = null
@@ -334,7 +335,7 @@ test('#4 + #6 + #7 + #8: budgets, quota classifier, self-healing, reviewModelSta
   }
 
   // #6 self-healing + MCP release_agent_cooldown + #7 reviewModelState + #4 get-todo-conversation RPC
-  const root = mkdtempSync(join(tmpdir(), 'ic-wf-q7-'))
+  const root = makeTempRoot('ic-wf-q7-')
   const repoDir = await initTempGitRepo(root)
   const runtime = makeFakeRuntime()
   const events = []
@@ -411,7 +412,7 @@ test('#4 + #6 + #7 + #8: budgets, quota classifier, self-healing, reviewModelSta
 test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, ephemeral caches, review_stale preservation, INCONCLUSIVE nudge, reviewing restart resume, merge worktree auto-cleanup', async () => {
   assert.equal(parseReviewVerdict('看起来还不错但忘了写裁决行').verdict, 'INCONCLUSIVE')
 
-  const root = mkdtempSync(join(tmpdir(), 'ic-wf-p0-'))
+  const root = makeTempRoot('ic-wf-p0-')
   const repoDir = await initTempGitRepo(root)
   const runtime = makeFakeRuntime()
   const engine = createCoreEngine({
@@ -613,7 +614,7 @@ test('review-fix regressions: stale review stub/digest, run-log review src, chat
   assert.equal(wake.tone, 'warn')
 
   // 4. DB migration backfill sets is_user_named=1 for legacy custom titles and 0 for default titles.
-  const migRoot = mkdtempSync(join(tmpdir(), 'ic-wf-mig-'))
+  const migRoot = makeTempRoot('ic-wf-mig-')
   try {
     const dataDir = join(migRoot, 'data')
     const rt1 = makeFakeRuntime()
@@ -643,7 +644,7 @@ test('review-fix regressions: stale review stub/digest, run-log review src, chat
 
   // 5. INCONCLUSIVE Turn-1 findings preserved when Turn-2 nudge replies tersely; nudge runtime.run() throw degrades cleanly;
   //    import_github_project schema exposes test_timeout_sec; reviewing restart resume respects reviewer quota pause.
-  const root = mkdtempSync(join(tmpdir(), 'ic-wf-revfix-'))
+  const root = makeTempRoot('ic-wf-revfix-')
   const repoDir = await initTempGitRepo(root)
   const runtime = makeFakeRuntime()
   const engine = createCoreEngine({

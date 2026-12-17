@@ -6,8 +6,7 @@
 //                    through createPluginContext + createSessionRuntime + createMcpBridge.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ENGINE_RE, HARNESS_MODES, META_KEY, pinnedVersion, validateHarnessManifest } from '../src/harness/manifest.mjs'
@@ -32,6 +31,7 @@ import {
   normalizeUsage,
 } from '../src/session-runtime.mjs'
 import { MCP_TOKEN_RE, MEMORY_TOKEN_RE, compileRedactPatterns, hasSecret, redactText } from '../src/shared/redact.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const SCHEMA = JSON.parse(readFileSync(join(REPO, 'test', 'fixtures', 'acp-schema-v1.36.1.json'), 'utf8'))
@@ -45,7 +45,7 @@ const silentLog = () => {
   return { lines, info: rec('info'), warn: rec('warn'), error: rec('error') }
 }
 
-const tempDir = prefix => mkdtempSync(join(process.env.TMPDIR || tmpdir(), prefix))
+const tempDir = prefix => makeTempRoot(prefix)
 
 async function waitFor(fn, { timeoutMs = 60000, intervalMs = 50, label = 'condition' } = {}) {
   const started = Date.now()

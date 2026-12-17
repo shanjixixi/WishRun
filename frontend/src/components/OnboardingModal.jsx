@@ -16,6 +16,7 @@ import { DEMO_AGENT_ID, seedDemoProject } from '../../../src/shared/demo-seed.mj
 
 import { BrandMark } from './BrandIllustrations.jsx'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+import { usePresence } from '../lib/motion.js'
 
 // Command → words (split at spaces) → segments (split after '/'). Each segment is kept whole, so a pinned package can
 // only wrap after a scope slash (`@agentclientprotocol/` + `codex-acp@2.14.1`), never at its own hyphens.
@@ -108,6 +109,8 @@ export default function OnboardingModal({
     }
   }, [open])
 
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
+
   // Bring the step that just opened into view inside the scrolling guide body (the last step opens below the fold).
   const bodyRef = useRef(null)
   useEffect(() => {
@@ -115,7 +118,19 @@ export default function OnboardingModal({
     bodyRef.current?.querySelector('.ic-guide-step.current')?.scrollIntoView?.({ block: 'nearest' })
   }, [open, step])
 
-  if (!open) return null
+  useEffect(() => {
+    if (!open || isAutoOnboarding) return undefined
+    const onKey = e => {
+      if (e.key !== 'Escape' || busy || pickerOpen) return
+      if (document.querySelector('.ic-backdrop, .ic-drawer-backdrop, .ic-lightbox-backdrop, [role="dialog"], [role="alertdialog"]')) return
+      e.preventDefault()
+      onDismiss?.()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, isAutoOnboarding, busy, pickerOpen, onDismiss])
+
+  if (!mounted) return null
 
   const recheck = () => {
     cancelDiagRef.current?.()
@@ -327,16 +342,25 @@ export default function OnboardingModal({
 
   return (
     <>
-      <aside className="ic-guide-dock" aria-label={translate('guide.firstLaunchSetup')} data-testid="onboarding-guide">
+      <aside
+        className={`ic-guide-dock${closing ? ' is-closing' : ''}`}
+        aria-label={translate('guide.firstLaunchSetup')}
+        data-testid="onboarding-guide"
+        data-guide-mode={isAutoOnboarding ? 'auto' : 'manual'}
+        data-presence={closing ? 'closing' : 'open'}
+        inert={closing ? true : undefined}
+        onAnimationEnd={onAnimationEnd}
+      >
         <div className="ic-guide-card" role="region" aria-label={translate('guide.quickStartGuide')}>
           <div className="ic-guide-band">
             <span className="ic-row" style={{ gap: '6px', color: 'var(--text-heading)' }}>
               <BrandMark size={16} variant="mono" />
               <span className="ic-eyebrow">{translate('guide.getStarted')}</span>
             </span>
+            {/* #146 Reopened from settings: closing only hides the card, setup stays complete. */}
             <button type="button" className="ic-btn ghost sm" onClick={skipWizard} disabled={busy} data-testid="guide-skip">
               <X size={13} />
-              {translate('guide.skipSetup')}
+              {isAutoOnboarding ? translate('guide.skipSetup') : translate('guide.closeGuide')}
             </button>
           </div>
 
@@ -609,7 +633,7 @@ export default function OnboardingModal({
       </aside>
 
       <DirectoryPickerModal
-        open={pickerOpen}
+        open={open && pickerOpen}
         title={translate('guide.chooseTheFirstProjectRepository')}
         initialPath={repoPath}
         onSelect={p => {

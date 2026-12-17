@@ -1,8 +1,9 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Check, Folder, FolderGit2, RefreshCw, X } from 'lucide-react'
 import { listLocalDirectory } from '../lib/api.js'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 export default function DirectoryPickerModal({
   open,
@@ -31,20 +32,57 @@ export default function DirectoryPickerModal({
     }
   }
 
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
+  const shownTitle = useRetainedValue(title, Boolean(open))
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  // Directory loading is strictly keyed to [open, initialPath]: parent SSE re-renders that recreate
+  // inline `onClose` callbacks must never re-fetch `/api/fs/list` or clobber the user's typed path.
   useEffect(() => {
     if (!open) return
     loadDir(initialPath || '')
   }, [open, initialPath])
 
-  if (!open) return null
+  // Escape dismissal is managed independently so updating `onClose` never triggers a directory reload.
+  useEffect(() => {
+    if (!open) return undefined
+    const onKey = e => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      onCloseRef.current?.()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open])
+
+  if (!mounted) return null
 
   return (
-    <div className="ic-backdrop" onClick={onClose}>
-      <div className="ic-modal" role="dialog" aria-modal="true" aria-label={title} onClick={e => e.stopPropagation()}>
+    <div
+      className={`ic-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={e => {
+        e.stopPropagation()
+        onClose?.()
+      }}
+    >
+      <div
+        className={`ic-modal${closing ? ' is-closing' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={shownTitle}
+        data-testid="directory-picker-modal"
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="ic-modal-head">
           <div className="ic-modal-title">
             <Folder size={17} />
-            <span>{title}</span>
+            <span>{shownTitle}</span>
           </div>
           <button type="button" className="ic-btn icon ghost" onClick={onClose} aria-label={translate('common.close')}>
             <X size={16} />

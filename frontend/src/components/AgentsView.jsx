@@ -17,9 +17,9 @@ import {
   Shield,
   SlidersHorizontal,
   Snowflake,
-  Sparkles,
   Trash2,
 } from 'lucide-react'
+import { OrbitSparkIcon } from './Icons.jsx'
 import {
   copyText,
   formatContextWindowLabel,
@@ -760,7 +760,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                 <div className="ic-card ic-agent-section">
                   <div className="ic-agent-section-head">
                     <div className="ic-card-title">
-                      <Sparkles size={15} />
+                      <OrbitSparkIcon size={15} />
                       {translate('agents.avatarRole')}
                     </div>
                   </div>

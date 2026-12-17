@@ -603,6 +603,7 @@ function initSchema(db) {
   ensureColumn(db, 'settings', 'quota_fail_limit', `INTEGER NOT NULL DEFAULT ${DEFAULT_QUOTA_FAIL_LIMIT}`)
   ensureColumn(db, 'settings', 'quota_auto_resume', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'settings', 'quota_probe_interval_ms', `INTEGER NOT NULL DEFAULT ${DEFAULT_QUOTA_PROBE_INTERVAL_MS}`)
+  ensureColumn(db, 'settings', 'quota_auto_refresh_min', 'INTEGER NOT NULL DEFAULT 15')
   ensureColumn(db, 'todos', 'quota_fail_count', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'todos', 'quota_blocked_at', 'INTEGER NOT NULL DEFAULT 0')
   // #79: AUTO (autopilot) default for newly created topics. Only new topics read it; existing
@@ -702,7 +703,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   const dbPath = join(dataDir, DB_FILENAME)
   const db = new DatabaseSync(dbPath)
   initSchema(db)
-
+  ensureColumn(db, 'quota_providers', 'config_version', "TEXT NOT NULL DEFAULT ''")
   const ts = nowMs()
   // A workspace can move between launches. DB-only clients do not override the kernel's workspace.
   const adhoc = db.prepare(`
@@ -792,6 +793,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     quotaFailLimit: clampQuotaFailLimit(row.quota_fail_limit, DEFAULT_QUOTA_FAIL_LIMIT),
     quotaAutoResume: Boolean(row.quota_auto_resume),
     quotaProbeIntervalMs: clampQuotaProbeMs(row.quota_probe_interval_ms, DEFAULT_QUOTA_PROBE_INTERVAL_MS),
+    quotaAutoRefreshMin: normalizeQuotaAutoRefreshMin(row.quota_auto_refresh_min),
     newTopicAutopilotDefault: Boolean(row.new_topic_autopilot_default ?? true),
     updateCheckEnabled: Boolean(row.update_check_enabled ?? true),
     allowedHosts: typeof row.allowed_hosts === 'string' ? row.allowed_hosts : '',
@@ -1095,7 +1097,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     updatedAt: Number(row.updated_at || 0),
   })
 
-  const mapQuotaProvider = row => row && ({
+  const mapQuotaProvider = row => row && Object.defineProperty({
     id: row.id,
     provider: row.provider,
     label: row.label || row.provider,
@@ -1109,7 +1111,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     lastCheckedAt: Number(row.last_checked_at || 0),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
-  })
+  }, 'configVersion', { value: row.config_version })
 
   const mapUsage = row => row && ({
     id: row.id,
@@ -1200,6 +1202,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       quotaFailLimit: patch.quotaFailLimit !== undefined ? clampQuotaFailLimit(patch.quotaFailLimit, cur.quotaFailLimit) : cur.quotaFailLimit,
       quotaAutoResume: patch.quotaAutoResume !== undefined ? Boolean(patch.quotaAutoResume) : cur.quotaAutoResume,
       quotaProbeIntervalMs: patch.quotaProbeIntervalMs !== undefined ? clampQuotaProbeMs(patch.quotaProbeIntervalMs, cur.quotaProbeIntervalMs) : cur.quotaProbeIntervalMs,
+      quotaAutoRefreshMin: normalizeQuotaAutoRefreshMin(patch.quotaAutoRefreshMin, cur.quotaAutoRefreshMin),
       newTopicAutopilotDefault: patch.newTopicAutopilotDefault !== undefined ? Boolean(patch.newTopicAutopilotDefault) : cur.newTopicAutopilotDefault,
       updateCheckEnabled: patch.updateCheckEnabled !== undefined ? Boolean(patch.updateCheckEnabled) : cur.updateCheckEnabled,
       allowedHosts: patch.allowedHosts !== undefined ? normalizeAllowedHostsSetting(patch.allowedHosts) : cur.allowedHosts,
@@ -1221,7 +1224,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         default_clone_root = ?, charter = ?, memory_enabled = ?, onboarding_completed = ?, retention_days = ?,
         confirm_unreviewed_merge = ?, build_stall_watchdog = ?, build_stall_warn_ms = ?,
         build_stall_heal_ms = ?, build_stall_cooldown_ms = ?, context_warn_percent = ?, chief_reply_max_chars = ?,
-        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, new_topic_autopilot_default = ?, update_check_enabled = ?, allowed_hosts = ?,
+        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, quota_auto_refresh_min = ?, new_topic_autopilot_default = ?, update_check_enabled = ?, allowed_hosts = ?,
         notify_popup = ?, notify_sound = ?, notify_browser = ?, topic_auto_archive = ?, topic_auto_archive_days = ?, max_auto_reworks = ?, test_gate_timeout_sec = ?, updated_at = ?
       WHERE id = 1
     `).run(
@@ -1231,7 +1234,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.confirmUnreviewedMerge ? 1 : 0, next.buildStallWatchdog ? 1 : 0,
       next.buildStallWarnMs, next.buildStallHealMs, next.buildStallCooldownMs,
       next.contextWarnPercent, next.chiefReplyMaxChars,
-      next.quotaFailLimit, next.quotaAutoResume ? 1 : 0, next.quotaProbeIntervalMs,
+      next.quotaFailLimit, next.quotaAutoResume ? 1 : 0, next.quotaProbeIntervalMs, next.quotaAutoRefreshMin,
       next.newTopicAutopilotDefault ? 1 : 0, next.updateCheckEnabled ? 1 : 0, next.allowedHosts,
       next.notifyPopup ? 1 : 0, next.notifySound ? 1 : 0, next.notifyBrowser ? 1 : 0,
       next.topicAutoArchive ? 1 : 0, next.topicAutoArchiveDays, next.maxAutoReworks, next.testGateTimeoutSec, next.updatedAt,
@@ -3902,7 +3905,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (existing) {
       db.prepare(`
         UPDATE quota_providers SET provider = ?, label = ?, harness = ?, auth_mode = ?, credential_path = ?,
-          api_key = ?, base_url = ?, enabled = ?, status_json = ?, last_checked_at = ?, updated_at = ?
+          api_key = ?, base_url = ?, enabled = ?, status_json = ?, last_checked_at = ?, updated_at = ?,
+          config_version = hex(randomblob(16))
         WHERE id = ?
       `).run(
         String(input.provider ?? existing.provider),
@@ -3921,8 +3925,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       db.prepare(`
         INSERT INTO quota_providers (
           id, provider, label, harness, auth_mode, credential_path, api_key, base_url,
-          enabled, status_json, last_checked_at, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+          enabled, status_json, last_checked_at, created_at, updated_at, config_version
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,hex(randomblob(16)))
       `).run(
         id,
         String(input.provider || 'custom'),
@@ -3939,6 +3943,30 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       )
     }
     return getQuotaProvider(id)
+  }
+
+  // Serialize only the read/merge/write, never the network request. Configuration
+  // saves rotate the version even for a same-millisecond delete and recreation.
+  function saveQuotaProbeResultIfCurrent(snapshot, probe, merge) {
+    const checkedAt = probe.checkedAt
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      let current = getQuotaProvider(snapshot.id)
+      if (current && current.configVersion === snapshot.configVersion
+        && Number.isFinite(checkedAt) && checkedAt > current.lastCheckedAt
+        && checkedAt > Number(current.status?.checkedAt || 0)) {
+        const status = merge(current.status, probe)
+        current = mapQuotaProvider(db.prepare(`
+          UPDATE quota_providers SET status_json = ?, last_checked_at = ?, updated_at = ?
+          WHERE id = ? AND config_version = ? RETURNING *
+        `).get(JSON.stringify(status), checkedAt, nowMs(), snapshot.id, snapshot.configVersion))
+      }
+      db.exec('COMMIT')
+      return current
+    } catch (error) {
+      try { db.exec('ROLLBACK') } catch {}
+      throw error
+    }
   }
 
   function deleteQuotaProvider(id) {
@@ -4580,9 +4608,28 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return safeParseJson(db.prepare('SELECT build_intent_json FROM todos WHERE id = ?').get(todoId)?.build_intent_json, null)
   }
 
+  // #138: databases migrated before the scope mapping still hold memories with the legacy scope 'chief'.
+  // No session reads that scope (listInjectableMemories knows global / project / agent only), so hand them
+  // to the chief the kernel resolves today: the agent whose id (never its name) is settings.chiefAgentId,
+  // else the agent holding the chief role. Writes memories.scope / scope_id of those rows only; a later open
+  // finds none. Without any chief to own them the rows stay as they are (still shown as a legacy scope) and
+  // the next open tries again, instead of binding them to an id no session will ever ask for.
+  // scripts/migrate-from-legacy.mjs (resolveTargetChiefId) picks the chief by the same rule.
+  function repairLegacyChiefMemoryScope() {
+    const pending = Number(db.prepare("SELECT COUNT(*) AS n FROM memories WHERE scope = 'chief'").get()?.n || 0)
+    if (!pending) return { repaired: 0, deferred: 0, chiefAgentId: '' }
+    const configured = String(getSettings()?.chiefAgentId || '').trim()
+    const chief = (configured && getAgent(configured)) || listAgents().find(a => a.role === 'chief')
+    if (!chief) return { repaired: 0, deferred: pending, chiefAgentId: '' }
+    const res = db.prepare("UPDATE memories SET scope = 'agent', scope_id = ? WHERE scope = 'chief'").run(chief.id)
+    return { repaired: Number(res.changes || 0), deferred: 0, chiefAgentId: chief.id }
+  }
+  const legacyChiefMemoryRepair = repairLegacyChiefMemoryScope()
+
   return {
     db,
     dbPath,
+    legacyChiefMemoryRepair,
     dataDir: resolve(dataDir),
     listTables,
     getSettings,
@@ -4697,6 +4744,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listQuotaProviders,
     getQuotaProvider,
     saveQuotaProvider,
+    saveQuotaProbeResultIfCurrent,
     deleteQuotaProvider,
     recordUsage,
     listUsageRecords,
@@ -4772,3 +4820,11 @@ function serializeQuestion(phase, question) {
   const kept = questionForPhase(phase, question)
   return kept ? JSON.stringify(kept) : null
 }
+
+export function normalizeQuotaAutoRefreshMin(value, fallback = 15) {
+  return Number.isInteger(value) && (value === 0 || (value >= 5 && value <= 30)) ? value : fallback
+}
+
+// #138: the chief a brand-new database starts with (settings.chief_agent_id seed + the built-in chief agent).
+// The migration script's dry-run uses it to predict the chief of a target openCoreDb has not created yet.
+export const DEFAULT_CHIEF_AGENT_ID = DEFAULT_BUILTINS.find(a => a.role === 'chief').id

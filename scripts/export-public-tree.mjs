@@ -22,10 +22,23 @@ import { fileURLToPath } from 'node:url'
 export const MANIFEST = 'PUBLIC-TREE-MANIFEST.json'
 const SCHEMA = 'infinite-code/public-tree-manifest@1'
 
-/** Ordered exclusion rules; the first match wins. `paths: true` lists every excluded path in the manifest. */
+/**
+ * Files that exist only to build, test or measure the official site (site/). They read site/, so they stay in the dev
+ * repo with it. An entry ending in `/` is a directory; any other entry matches that path or anything below it.
+ */
+export const SITE_TOOLING = Object.freeze([
+  'test/site.test.mjs', 'test/site-render.test.mjs', 'scripts/site-assets.mjs', 'scripts/site-assets.json',
+  '.agents/skills/site-assets/', '.agents/tools/site-perf-probe',
+])
+const underSiteTooling = p => SITE_TOOLING.some(x => (x.endsWith('/') ? p.startsWith(x) : p === x || p.startsWith(`${x}/`)))
+
+/**
+ * Ordered exclusion rules; the first match wins. `paths: true` lists every excluded path in the manifest. `dirs` are the
+ * directories a rule removes as a whole, so Markdown links to the directory itself are unlinked too.
+ */
 export const EXCLUDE_RULES = Object.freeze([
-  { id: 'evidence', reason: '真实进程取证件，不随公开树发布', match: p => p.startsWith('evidence/'), paths: false },
-  { id: 'local-runtime', reason: '本机运行时产物目录', match: p => p.startsWith('.local/'), paths: true },
+  { id: 'evidence', reason: '真实进程取证件，不随公开树发布', match: p => p.startsWith('evidence/'), paths: false, dirs: ['evidence/'] },
+  { id: 'local-runtime', reason: '本机运行时产物目录', match: p => p.startsWith('.local/'), paths: true, dirs: ['.local/'] },
   {
     id: 'internal-audit', reason: '内部审计与公开准备件',
     match: p => ['docs/evidence-redaction-report.md', 'docs/oss-pre-public-audit.md', 'docs/public-export.md'].includes(p),
@@ -34,6 +47,12 @@ export const EXCLUDE_RULES = Object.freeze([
   {
     id: 'acp-probe-captures', reason: 'acp-probe/ 下除探针源码外的本机实测输出',
     match: p => p.startsWith('acp-probe/') && !/^acp-probe\/[^/]+\.mjs$/.test(p), paths: true,
+  },
+  // #152: the public manifest counts the site's files (and their path-set hash) without naming them.
+  { id: 'site', reason: '官网源码只保留本机，不随公开树发布', match: p => p.startsWith('site/'), paths: false, dirs: ['site/'] },
+  {
+    id: 'site-tooling', reason: '官网专用测试、素材脚本、技能与性能探针：读取 site/，随官网源码只保留本机',
+    match: underSiteTooling, paths: true, dirs: SITE_TOOLING.filter(x => x.endsWith('/')),
   },
 ])
 
@@ -173,7 +192,7 @@ export function unlinkExcluded(file, text, isExcluded) {
 }
 
 function excludedDirsOf(excluded) {
-  const dirs = ['evidence/', '.local/']
+  const dirs = EXCLUDE_RULES.flatMap(r => r.dirs || [])
   for (const { paths } of excluded.values()) for (const p of paths) if (p.endsWith('/')) dirs.push(p)
   return dirs
 }

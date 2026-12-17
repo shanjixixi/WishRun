@@ -8,11 +8,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const MIN = 60 * 1000
@@ -88,7 +88,7 @@ function openEngine({ dataDir, workspaceDir, runtime, clockRef, autonomy = null 
 }
 
 async function setup({ autonomy = null, maxConcurrent = 2, repo = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k64-'))
+  const root = makeTempRoot('ic-k64-')
   const dataDir = join(root, 'data')
   const workspaceDir = join(root, 'ws')
   mkdirSync(workspaceDir, { recursive: true })
@@ -217,6 +217,32 @@ test('#64 wake ledger: after a restart an unanswered wake is resent once (>120 s
     assert.equal(ctx.runtime.runs.length, 3, 'no fourth delivery')
     assert.equal(ctx.db.getWakeLog(row.id).status, 'dropped')
     assert.equal(kinds(ctx.db.getTodo(t.id), 'autonomy.wake.dropped').length, 1)
+  } finally { ctx.close() }
+})
+
+test('#130 wake ledger: while the Chief turn is unconfirmed stopped, no resend (attempts, topic queue and runs stay), resent once after confirmation', async () => {
+  const ctx = await setup()
+  try {
+    const t = await ctx.card('未确认停止卡')
+    ctx.db.updateTodo(t.id, { phase: 'review' })
+    await ctx.o.askUser({ todoId: t.id, title: '需要决策' })
+    const [row] = wakesOf(ctx.db, t.id)
+    ctx.restart()
+    await ctx.engine.startupRecovery
+    assert.equal(ctx.db.getWakeLog(row.id).status, 'pending')
+    // The Chief's previous turn could not be confirmed stopped (as after a kernel crash): its messages only queue.
+    const chiefSid = ctx.db.getTopic(ctx.topic.id).sessionId
+    let held = true
+    ctx.runtime.pendingCancellation = sid => (held && sid === chiefSid ? new Promise(() => {}) : null)
+    const look = () => ({ attempts: ctx.db.getWakeLog(row.id).attempts, queue: ctx.db.listTopicQueue(ctx.topic.id).length, runs: ctx.runtime.runs.length })
+    const before = look()
+    for (let i = 0; i < 4; i += 1) await ctx.o.tickAutonomy(ctx.advance(121 * 1000))
+    assert.deepEqual(look(), before, 'no attempt used, nothing queued, nothing sent')
+    assert.equal(ctx.db.getWakeLog(row.id).status, 'pending')
+    held = false
+    await ctx.o.tickAutonomy(ctx.advance(121 * 1000))
+    assert.deepEqual(look(), { ...before, attempts: before.attempts + 1, runs: before.runs + 1 }, 'resent once after confirmation')
+    assert.equal(ctx.db.getWakeLog(row.id).status, 'delivered')
   } finally { ctx.close() }
 })
 
@@ -596,7 +622,7 @@ test('#64 master switch off: wakes are plain sent rows, no resweep / reopen / re
 })
 
 test('#64 migration: a wake_log created before #64 gains the ledger columns and keeps its rows', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k64-mig-'))
+  const root = makeTempRoot('ic-k64-mig-')
   try {
     const dataDir = join(root, 'data')
     mkdirSync(dataDir, { recursive: true })

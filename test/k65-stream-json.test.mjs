@@ -8,8 +8,7 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -28,12 +27,13 @@ import { harnessStatus } from '../src/harness/status.mjs'
 import { createSessionRuntime, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
 import { kernelText } from '../frontend/src/lib/i18n/kernel.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const MOCK = join(REPO, 'test', 'fixtures', 'stream-json-mock.mjs')
 const REC = join(REPO, 'test', 'fixtures', 'stream-json')
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
-const tmp = prefix => mkdtempSync(join(tmpdir(), prefix))
+const tmp = prefix => makeTempRoot(prefix)
 const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
@@ -346,7 +346,7 @@ test('k65 adapter (模拟器): exit codes and error results classify through the
 
 test('k65 adapter (模拟器): no init line within initializeMs / no output within idleMs → HARNESS_STREAM_TIMEOUT, process killed', async () => {
   const pidOf = file => JSON.parse(readFileSync(file, 'utf8')).pid
-  const dir = tmp('k65-to-')
+  const dir = tmp('ic-k65-to-')
   try {
     const f1 = join(dir, 'a.json')
     const a = createStreamJsonAdapter({ manifest: sjManifest({ scenario: 'silent', argvFile: f1, timeouts: { initializeMs: 600, exitGraceMs: 300 } }), log: quiet })
@@ -371,7 +371,7 @@ test('k65 adapter (模拟器): no init line within initializeMs / no output with
 })
 
 test('k65 adapter (模拟器): cancel ends the turn as cancelled; a CLI ignoring SIGTERM is SIGKILLed after exitGraceMs', async () => {
-  const dir = tmp('k65-cancel-')
+  const dir = tmp('ic-k65-cancel-')
   try {
     for (const scenario of ['slow', 'ignore-term']) {
       const f = join(dir, `${scenario}.json`)
@@ -394,7 +394,7 @@ test('k65 adapter (模拟器): cancel ends the turn as cancelled; a CLI ignoring
 })
 
 test('k65 adapter (模拟器): restart semantics — turn 2 is a new process whose prompt carries the turn-1 summary', async () => {
-  const dir = tmp('k65-restart-')
+  const dir = tmp('ic-k65-restart-')
   try {
     for (const mode of ['arg', 'stdin']) {
       const f = join(dir, `${mode}.json`)
@@ -438,7 +438,7 @@ test('k65 adapter (模拟器): MCP — refused without injection, substituted wi
   assert.deepEqual(JSON.parse(vars.mcpServersJson), { 'infinite-code': { type: 'http', url: 'http://127.0.0.1:47101/mcp/tok-1' } })
   assert.equal(vars.mcpUrlJson, '"http://127.0.0.1:47101/mcp/tok-1"')
 
-  const dir = tmp('k65-mcp-')
+  const dir = tmp('ic-k65-mcp-')
   try {
     const f = join(dir, 'argv.json')
     const listedCalls = []
@@ -480,7 +480,7 @@ test('k65 adapter (模拟器): a giant stdout line is dropped and the turn still
 })
 
 test('k65 session-runtime (模拟器): a stream-json run settles once with the assistant message, the runtime needs no change', async () => {
-  const dir = tmp('k65-rt-')
+  const dir = tmp('ic-k65-rt-')
   const adapter = createStreamJsonAdapter({ manifest: sjManifest({ scenario: 'ok' }), log: quiet })
   const emitted = []
   const runtime = createSessionRuntime({ dataDir: dir, adapters: new Map([['mock', adapter]]), defaultAgent: 'mock', log: quiet, defaultCwd: REPO, emitPluginEvent: (type, data) => emitted.push({ type, data }) })
@@ -505,7 +505,7 @@ test('k65 session-runtime (模拟器): a stream-json run settles once with the a
 // ── 6. capability matrix as get-state reports it ───────────────────────────────────────────────────────────────
 test('k65 matrix: get-state.harnesses marks stream-json rows interject=false / checkpoint=restart / compaction as declared', async () => {
   const { createCoreEngine } = await import('../src/core/index.mjs')
-  const dir = tmp('k65-state-')
+  const dir = tmp('ic-k65-state-')
   const core = createCoreEngine({ dataDir: join(dir, 'core'), workspaceDir: dir, registry: createHarnessRegistry({ log: quiet }), adapters: new Map(), log: quiet })
   try {
     const st = await core.dispatchRpc('get-state', {})
@@ -550,7 +550,7 @@ test('k65 settings matrix lib: protocol column and "restart" checkpoint label', 
 
 test('k65 doctor: a missing optional stream-json CLI is listed without WARN; a missing default still FAILs; ACP optional still WARNs', async () => {
   const { runDoctor } = await import('../src/doctor.mjs')
-  const dir = tmp('k65-doctor-')
+  const dir = tmp('ic-k65-doctor-')
   const write = m => { mkdirSync(join(dir, 'h', m.id), { recursive: true }); writeFileSync(join(dir, 'h', m.id, 'harness.json'), JSON.stringify(m)) }
   const acpOk = acpManifest(); acpOk.launch.command = process.execPath
   const sjMissing = sjManifest(); sjMissing.launch.command = '/nonexistent/k65-cli'

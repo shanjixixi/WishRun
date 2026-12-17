@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { waitFor } from './contracts/helpers.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor as waitUi } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 // Only the adapter is held. Both SQLite stores, terminal dispatch, SSE and snapshots are real.
 function fixture(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-chief-session-'))
+  const root = makeTempRoot('ic-chief-session-')
   const handlers = new Set()
   let turnCount = 0
   let turn, web
@@ -148,7 +148,7 @@ function browserTest(name, body) {
       probe.resolve({ exhausted: false })
       unwatch()
       page?.close()
-      await stop(browser?.proc, 'SIGKILL')
+      await stop(browser?.proc)
       await web.close()
     }
   })

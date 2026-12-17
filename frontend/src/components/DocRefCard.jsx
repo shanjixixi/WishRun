@@ -13,6 +13,7 @@ import {
   parseCharCountTitle,
 } from '../lib/doc-ref.js'
 import RichContent from './RichContent.jsx'
+import { usePresence } from '../lib/motion.js'
 
 /**
  * #73: a document reference inside chat Markdown (`[标题](/api/documents/<id> "N 字")`), rendered as a
@@ -68,23 +69,24 @@ export default function DocRefCard({ docId, label = '', linkTitle = '', notify, 
         </span>
         <span className="ic-docref-open">{translate('docRefCard.open')}</span>
       </a>
-      {open && (
-        <DocPreviewDrawer
-          doc={doc}
-          docId={docId}
-          fallbackTitle={title}
-          missing={missing}
-          projectId={projectId}
-          notify={notify}
-          onClose={() => setOpen(false)}
-        />
-      )}
+      <DocPreviewDrawer
+        open={open}
+        doc={doc}
+        docId={docId}
+        fallbackTitle={title}
+        missing={missing}
+        projectId={projectId}
+        notify={notify}
+        onClose={() => setOpen(false)}
+      />
     </>
   )
 }
 
-function DocPreviewDrawer({ doc, docId, fallbackTitle, missing, projectId, notify, onClose }) {
+function DocPreviewDrawer({ open, doc, docId, fallbackTitle, missing, projectId, notify, onClose }) {
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 170, 'ic-drawer-exit')
   useEffect(() => {
+    if (!open) return undefined
     const onKey = e => {
       if (e.key !== 'Escape') return
       e.stopImmediatePropagation()
@@ -92,7 +94,7 @@ function DocPreviewDrawer({ doc, docId, fallbackTitle, missing, projectId, notif
     }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  }, [onClose])
+  }, [open, onClose])
 
   const handleCopy = useCallback(async () => {
     const ok = await copyText(doc?.content || '')
@@ -105,14 +107,23 @@ function DocPreviewDrawer({ doc, docId, fallbackTitle, missing, projectId, notif
     if (!ok) notify?.(translate('docRefCard.downloadsAreUnavailableUseCopyInstead'), 'error')
   }, [doc, notify])
 
+  if (!mounted) return null
+
   const body = (
-    <div className="ic-drawer-backdrop" onClick={e => { e.stopPropagation(); onClose() }}>
+    <div
+      className={`ic-drawer-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={e => { e.stopPropagation(); onClose() }}
+    >
       <aside
-        className="ic-drawer ic-kb-drawer ic-docref-drawer"
+        className={`ic-drawer ic-kb-drawer ic-docref-drawer${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={translate('docRefCard.documentPreview')}
         data-testid="doc-ref-drawer"
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
         <div className="ic-modal-head">

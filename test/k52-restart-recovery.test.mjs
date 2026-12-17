@@ -5,14 +5,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const MAIN_PATH = join(HERE, '..', 'main.mjs')
@@ -87,7 +87,7 @@ function snapshotOf(engine, ids) {
 }
 
 test('#52 restart: building/reviewing/merging cards are failed with a restart note and the queue drains on the new engine', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-restart-'))
+  const root = makeTempRoot('ic-k52-restart-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -173,7 +173,7 @@ test('#52 restart: building/reviewing/merging cards are failed with a restart no
 })
 
 test('#52 restart: queued card without its queue row (crash between shift and start) is re-enqueued and drained', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-requeue-'))
+  const root = makeTempRoot('ic-k52-requeue-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -202,7 +202,7 @@ test('#52 restart: queued card without its queue row (crash between shift and st
 })
 
 test('#52 startup drain is skipped when asked (no-engine/rpc): queued card and its queue row stay intact', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-nodrain-'))
+  const root = makeTempRoot('ic-k52-nodrain-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -234,7 +234,7 @@ test('#52 startup drain is skipped when asked (no-engine/rpc): queued card and i
 })
 
 test('#52 watchdog: DB orphans (no in-memory run) are recovered once stale beyond healMs; fresh or live ones are untouched', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-watchdog-'))
+  const root = makeTempRoot('ic-k52-watchdog-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -302,7 +302,7 @@ test('#52 watchdog: DB orphans (no in-memory run) are recovered once stale beyon
 })
 
 test('#52 startup reconciliation runs exactly once per engine: live in-process runs are never reset by later activity', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-once-'))
+  const root = makeTempRoot('ic-k52-once-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -357,7 +357,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
 for (const healMs of [180_000, 1000]) {
   test(`#52 (a) settle window: empty reply + slow test gate is never an orphan (buildStallHealMs=${healMs})`, async () => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-k52-gate-'))
+    const root = makeTempRoot('ic-k52-gate-')
     const dataDir = join(root, 'data')
     const clockRef = { now: Date.now() }
     let e = null
@@ -399,7 +399,7 @@ for (const healMs of [180_000, 1000]) {
   })
 
   test(`#52 (b) deliverable rejected parks visibly in review (delivered=false) and is never overwritten by the orphan scan (buildStallHealMs=${healMs})`, async () => {
-    const root = mkdtempSync(join(tmpdir(), 'ic-k52-parked-'))
+    const root = makeTempRoot('ic-k52-parked-')
     const dataDir = join(root, 'data')
     const clockRef = { now: Date.now() }
     let e = null
@@ -441,7 +441,7 @@ for (const healMs of [180_000, 1000]) {
 }
 
 test('#52 (a+) settle handler that throws rolls card immediately to failed and cleans settlingRuns (never stuck in building)', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-gate-throw-'))
+  const root = makeTempRoot('ic-k52-gate-throw-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let e = null
@@ -474,7 +474,7 @@ test('#52 (a+) settle handler that throws rolls card immediately to failed and c
 })
 
 test('#52 (b+) rejected deliverable card whose follow-up start throws rolls back safely to review (never stuck in building)', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-parked-orphan-'))
+  const root = makeTempRoot('ic-k52-parked-orphan-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let e = null
@@ -507,7 +507,7 @@ test('#52 (b+) rejected deliverable card whose follow-up start throws rolls back
 })
 
 test('#52 restart of a deliverable-rejected card in review preserves its review state and deliverable reason cleanly', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-parked-restart-'))
+  const root = makeTempRoot('ic-k52-parked-restart-')
   const dataDir = join(root, 'data')
   const clockRef = { now: Date.now() }
   let a = null
@@ -602,7 +602,7 @@ function setPhaseRaw(dbPath, id, phase) {
 }
 
 test('#52 real main.mjs: --no-engine boot reconciles, a locked second instance changes nothing, --rpc boot reconciles after the holder stops', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k52-proc-'))
+  const root = makeTempRoot('ic-k52-proc-')
   const home = join(root, 'home')
   const dataDir = join(home, 'data')
   const workspace = join(home, 'workspace')

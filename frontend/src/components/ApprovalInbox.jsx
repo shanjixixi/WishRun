@@ -1,11 +1,14 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, ChevronRight, Inbox, KanbanSquare, MessageSquare } from 'lucide-react'
+import { CheckCircle2, ChevronRight } from 'lucide-react'
+import { OrbitBoardIcon, OrbitInboxIcon, OrbitTopicIcon } from './Icons.jsx'
 import { collectPendingApprovals } from '../lib/approvals.js'
+import { usePresence } from '../lib/motion.js'
 
 /** Topbar aggregated human-approval inbox pill + popover. Quiet icon when clear, crisp pill when pending. */
 export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
   const [open, setOpen] = useState(false)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
   const wrapRef = useRef(null)
   const items = useMemo(() => collectPendingApprovals(state), [localeTag(), state])
   const count = items.length
@@ -40,7 +43,7 @@ export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
         title={count > 0 ? translate('approvalInbox.itemsNeedYourReplyOrApproval', { count }) : translate('approvalInbox.noDecisionsPending2')}
         data-testid="approval-inbox-btn"
       >
-        <Inbox size={count > 0 ? 14 : 16} strokeWidth={1.7} />
+        <OrbitInboxIcon size={count > 0 ? 14 : 16} strokeWidth={1.7} />
         {count > 0 && (
           <>
             <span className="ic-inbox-pill-text">{translate('approvalInbox.pending')}</span>
@@ -49,8 +52,16 @@ export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
         )}
       </button>
 
-      {open && (
-        <div className="ic-inbox-popover" role="dialog" aria-label={translate('approvalInbox.myApprovals')} data-testid="approval-inbox-popover">
+      {mounted && (
+        <div
+          className={`ic-inbox-popover${closing ? ' is-closing' : ''}`}
+          role="dialog"
+          aria-label={translate('approvalInbox.myApprovals')}
+          data-testid="approval-inbox-popover"
+          data-presence={closing ? 'closing' : 'open'}
+          inert={closing ? true : undefined}
+          onAnimationEnd={onAnimationEnd}
+        >
           <div className="ic-inbox-head">
             <strong>{translate('approvalInbox.myApprovals')}</strong>
             <span className="ic-hint">{count > 0 ? translate('approvalInbox.pending2', { count }) : translate('approvalInbox.allClear')}</span>
@@ -71,7 +82,7 @@ export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
                   data-testid={`approval-item-${item.kind}`}
                 >
                   <span className="ic-inbox-item-icon" aria-hidden="true">
-                    {item.todoId ? <KanbanSquare size={14} /> : <MessageSquare size={14} />}
+                    {item.todoId ? <OrbitBoardIcon size={14} /> : <OrbitTopicIcon size={14} />}
                   </span>
                   <span className="ic-inbox-item-body">
                     <span className="ic-inbox-item-top">

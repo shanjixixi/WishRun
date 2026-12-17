@@ -3,14 +3,14 @@
 // Must fail on the old single-table implementation (`case 'delete': db.deleteTodo(todoId)`).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
 import { isWorktreeRegistered } from './helpers/git-worktree.mjs'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../frontend/src/lib/todo-delete.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 // Every table carrying the card id (`memories` keys it as source_todo_id).
 const TODO_TABLES = {
@@ -113,7 +113,7 @@ function seedTodoRows(db, { projectId, todoId, topicId }) {
 }
 
 test('#45 deleting a running card stops it, removes its worktree + merged branch and leaves no row with its id', async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k45-')))
+  const root = realpathSync.native(makeTempRoot('ic-k45-'))
   const dataDir = join(root, 'data')
   const repoDir = await initRepo(join(root, 'repo'))
   const codex = createHangingAdapter('codex', { hang: true })
@@ -250,7 +250,7 @@ test('#45 deleting a running card stops it, removes its worktree + merged branch
 })
 
 test('#45 a worktree outside worktreesRoot is skipped: directory, uncommitted file and branch are kept', async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ic-k45-ext-')))
+  const root = realpathSync.native(makeTempRoot('ic-k45-ext-'))
   const dataDir = join(root, 'data')
   let engine = null
   try {
@@ -284,7 +284,7 @@ test('#45 a worktree outside worktreesRoot is skipped: directory, uncommitted fi
 })
 
 test('#45 deleteTodoCascade is one transaction; a stale merging card (no merge in flight) is stopped and deleted', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k45-tx-'))
+  const root = makeTempRoot('ic-k45-tx-')
   let engine = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet })

@@ -5,8 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
 import { deflateSync } from 'node:zlib'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
@@ -27,6 +26,7 @@ import {
 } from '../frontend/src/lib/attachments.js'
 import { kernelText } from '../frontend/src/lib/i18n/kernel.js'
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quietLog = () => ({ info() {}, warn() {}, error() {}, debug() {} })
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
@@ -72,7 +72,7 @@ function makePng() {
 }
 
 async function withServer(fn) {
-  const dataDir = mkdtempSync(join(tmpdir(), 'ic-k75-other-'))
+  const dataDir = makeTempRoot('ic-k75-other-')
   const core = createCoreEngine({ dataDir, log: quietLog() })
   const srv = createStandaloneServer({ core, allowLan: true, log: quietLog() })
   const { port } = await srv.listen(0)

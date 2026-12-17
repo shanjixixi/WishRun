@@ -6,13 +6,13 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { createAcpClient } from '../src/acp/client.mjs'
-import { credentialCandidates, hermesHomes } from '../src/core/credential-paths.mjs'
+import { credentialCandidates } from '../src/core/credential-paths.mjs'
 import { runDeterministicTestGate } from '../src/core/gate-runner.mjs'
 import { isPathWithinRoot } from '../src/core/git-engine.mjs'
 import { findExecutable } from '../src/doctor.mjs'
 import { resolveMcpCommand } from '../src/harness/acp/adapter.mjs'
 import { cliInvocation, killTree, pathDirs } from '../src/harness/cli-process.mjs'
-import { authFingerprintFor, resolveNativeBinary, windowsLaunchCommand } from '../src/harness/detect-specs.mjs'
+import { authFingerprintFor, hermesDefaultRoot, resolveNativeBinary, windowsLaunchCommand } from '../src/harness/detect-specs.mjs'
 import { probeHarnessCatalog } from '../src/harness/model-discovery.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { localRequestPath, resolveSafeLocalFile } from '../src/local-files.mjs'
@@ -20,8 +20,15 @@ import { tempDir } from './helpers/temp-dir.mjs'
 import { listsWorktree } from './helpers/git-worktree.mjs'
 
 const platform = 'win32'
+// A directory whose path contains a space (quoting / 8.3 names). #150: the registered root keeps an owned mkdtemp
+// name; the space lives one level down.
+function spaced(root) {
+  const dir = join(root, 'ic win83')
+  mkdirSync(dir)
+  return dir
+}
 function scratch(t) {
-  return tempDir(t, 'ic win83-').root
+  return spaced(tempDir(t, 'ic-win83-').root)
 }
 
 test('Windows PATH and PATHEXT select the same launcher for doctor, detection and stdio MCP', t => {
@@ -97,9 +104,13 @@ test('generic .cmd and .bat allow simple quoted arguments and fail closed on exp
 
 test('Windows credential candidates honour redirected AppData, home overrides and metadata changes', t => {
   const opts = { platform, env: { LOCALAPPDATA: 'D:\\Local', APPDATA: 'E:\\Roaming' }, home: 'C:\\Users\\example' }
-  assert.equal(hermesHomes(opts)[0], 'D:\\Local\\hermes')
+  assert.equal(hermesDefaultRoot(opts), 'D:\\Local\\hermes')
   assert.ok(credentialCandidates('kimi-config', opts).includes('E:\\Roaming\\kimi\\config.toml'))
-  assert.ok(credentialCandidates('hermes', opts).includes('D:\\Local\\hermes\\auth.json'))
+  // #133 Hermes candidates are the selected profile's files only; these drives do not exist here, so the selection
+  // is unknown and nothing else stands in for it.
+  assert.deepEqual(credentialCandidates('hermes', opts), [])
+  const selected = { ...opts, hermesProfile: { home: hermesDefaultRoot(opts), name: 'default' } }
+  assert.ok(credentialCandidates('hermes', selected).includes('D:\\Local\\hermes\\auth.json'))
   const home = scratch(t)
   const env = { HERMES_HOME: join(home, 'profile'), APPDATA: join(home, 'Roaming'), PATH: '' }
   const manifest = { id: 'hermes-acp' }
@@ -191,7 +202,8 @@ test('Windows teardown uses taskkill on the live parent first, with direct kill 
 })
 
 test('gate abort terminates a real child and grandchild and returns 130', async t => {
-  const { root: dir, defer } = tempDir(t, 'ic win83-')
+  const { root, defer } = tempDir(t, 'ic-win83-')
+  const dir = spaced(root)
   writeFileSync(join(dir, '.node-version'), process.version)
   writeFileSync(join(dir, 'start.cjs'), [
     "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'])",

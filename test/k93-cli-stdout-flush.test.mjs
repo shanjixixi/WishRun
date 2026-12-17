@@ -11,19 +11,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
-import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MAIN = join(REPO_ROOT, 'main.mjs')
 const OLD_CUT_POINTS = [7834, 8192, 65536] // offset seen in the card, 22.13 cut, 22.23 cut
 
 function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), 'k93-'))
+  const root = makeTempRoot('ic-k93-')
   const bin = join(root, 'bin')
   mkdirSync(bin, { recursive: true })
   mkdirSync(join(root, 'empty-hermes'), { recursive: true })

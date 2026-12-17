@@ -3,8 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -31,9 +30,10 @@ import {
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const tempDir = () => mkdtempSync(join(tmpdir(), 'ic-http-web-'))
+const tempDir = () => makeTempRoot('ic-http-web-')
 
 const waitFor = async (fn, { timeoutMs = 5000, label = 'condition' } = {}) => {
   const started = Date.now()

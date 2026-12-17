@@ -24,6 +24,7 @@ import {
   stepGalleryIndex,
 } from '../lib/attachments.js'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
+import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 const DOC_ICONS = {
   text: FileText,
@@ -96,15 +97,20 @@ function AttachmentThumb({ att, onOpen }) {
 }
 
 /** Right-side drawer previewing a text / Markdown attachment fetched from its same-origin relative URL. */
-export function AttachmentPreviewDrawer({ att, onClose, notify }) {
-  const href = attachmentHref(att)
-  const info = attachmentTypeInfo(att)
-  const name = att.originalName || att.id
+export function AttachmentPreviewDrawer({ open, att, onClose, notify }) {
+  const isOpen = open !== undefined ? Boolean(open && att) : Boolean(att)
+  const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 170, 'ic-drawer-exit')
+  const shownAtt = useRetainedValue(att, isOpen)
+  const href = shownAtt ? attachmentHref(shownAtt) : ''
+  const info = shownAtt ? attachmentTypeInfo(shownAtt) : { icon: 'text', label: '', markdown: false }
+  const name = shownAtt ? (shownAtt.originalName || shownAtt.id) : ''
   const [state, setState] = useState({ status: 'loading', text: '', truncated: false, error: '' })
+  const shownState = useRetainedValue(state, isOpen)
   const [reload, setReload] = useState(0)
   const closeRef = useRef(null)
 
   useEffect(() => {
+    if (!isOpen || !href) return undefined
     let alive = true
     setState({ status: 'loading', text: '', truncated: false, error: '' })
     fetch(href, { credentials: 'same-origin' })
@@ -117,9 +123,10 @@ export function AttachmentPreviewDrawer({ att, onClose, notify }) {
         if (alive) setState({ status: 'error', text: '', truncated: false, error: String(err?.message || err) })
       })
     return () => { alive = false }
-  }, [href, reload])
+  }, [isOpen, href, reload])
 
   useEffect(() => {
+    if (!isOpen) return undefined
     const onKey = e => {
       if (e.key === 'Escape') {
         e.stopPropagation()
@@ -129,23 +136,32 @@ export function AttachmentPreviewDrawer({ att, onClose, notify }) {
     window.addEventListener('keydown', onKey)
     closeRef.current?.focus?.()
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  }, [isOpen, onClose])
 
-  return (
-    <div className="ic-drawer-backdrop ic-att-preview-backdrop" onClick={onClose}>
+  if (!mounted || !shownAtt || typeof document === 'undefined') return null
+
+  const drawerNode = (
+    <div
+      className={`ic-drawer-backdrop ic-att-preview-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={onClose}
+    >
       <aside
-        className="ic-att-preview"
+        className={`ic-att-preview${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={translate('messageAttachments.preview', { name })}
         data-testid="attachment-preview"
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
         <header className="ic-att-preview-head">
           <span className="ic-att-doc-icon" aria-hidden="true"><AttachmentTypeIcon icon={info.icon} /></span>
           <div className="ic-att-preview-title">
             <strong title={name}>{name}</strong>
-            <span className="ic-hint ic-mono">{[kernelText(info.label), att.size ? formatFileSize(att.size) : ''].filter(Boolean).join(' · ')}</span>
+            <span className="ic-hint ic-mono">{[kernelText(info.label), shownAtt.size ? formatFileSize(shownAtt.size) : ''].filter(Boolean).join(' · ')}</span>
           </div>
           <a className="ic-btn sm" href={href} download={name} title={translate('preview.downloadOriginal')}>
             <Download size={13} />
@@ -156,28 +172,29 @@ export function AttachmentPreviewDrawer({ att, onClose, notify }) {
           </button>
         </header>
         <div className="ic-att-preview-body">
-          {state.status === 'loading' && <div className="ic-hint">{translate('messageAttachments.reading')}</div>}
-          {state.status === 'error' && (
+          {shownState.status === 'loading' && <div className="ic-hint">{translate('messageAttachments.reading')}</div>}
+          {shownState.status === 'error' && (
             <div className="ic-att-preview-error" data-testid="attachment-preview-error">
-              <span>{translate('messageAttachments.previewFailed')}{state.error}{translate('punctuation.close')}</span>
+              <span>{translate('messageAttachments.previewFailed')}{shownState.error}{translate('punctuation.close')}</span>
               <button type="button" className="ic-btn sm" onClick={() => setReload(n => n + 1)}>
                 <RefreshCw size={13} />
                 {translate('preview.retry')}
               </button>
             </div>
           )}
-          {state.status === 'ready' && (
+          {shownState.status === 'ready' && (
             <>
-              {state.truncated && <div className="ic-hint">{translate('messageAttachments.largeFileShowingTheFirst')} {Math.round(state.text.length / 1000)}{translate('messageAttachments.kCharactersDownloadForFullText')}</div>}
+              {shownState.truncated && <div className="ic-hint">{translate('messageAttachments.largeFileShowingTheFirst')} {Math.round(shownState.text.length / 1000)}{translate('messageAttachments.kCharactersDownloadForFullText')}</div>}
               {info.markdown
-                ? <RichContent content={state.text} notify={notify} className="ic-att-preview-md" />
-                : <pre className="ic-code-pre ic-att-preview-pre" data-testid="attachment-preview-text">{state.text || translate('preview.emptyFile')}</pre>}
+                ? <RichContent content={shownState.text} notify={notify} className="ic-att-preview-md" />
+                : <pre className="ic-code-pre ic-att-preview-pre" data-testid="attachment-preview-text">{shownState.text || translate('preview.emptyFile')}</pre>}
             </>
           )}
         </div>
       </aside>
     </div>
   )
+  return createPortal(drawerNode, document.body)
 }
 
 /**
@@ -264,23 +281,23 @@ export default function MessageAttachments({ attachments, notify }) {
           {documents.map(att => <AttachmentDocCard key={att.id} att={att} onPreview={setPreviewing} />)}
         </div>
       )}
-      {/* Portaled to <body>: the user bubble recolours every descendant (on-accent text), and overlays must not
-          inherit that or be clipped by the message list's scroll container. */}
-      {current && typeof document !== 'undefined' && createPortal(
-        <ImageLightbox
-          src={attachmentHref(current)}
-          alt={current.originalName || current.id}
-          metaText={imageMeta(current)}
-          onClose={closeLightbox}
-          notify={notify}
-          gallery={gallery}
-        />,
-        document.body,
-      )}
-      {previewing && typeof document !== 'undefined' && createPortal(
-        <AttachmentPreviewDrawer att={previewing} onClose={() => setPreviewing(null)} notify={notify} />,
-        document.body,
-      )}
+      {/* Portaled to <body> inside ImageLightbox / AttachmentPreviewDrawer: overlays never inherit
+          user-bubble colors and stay mounted through their smooth exit transition. */}
+      <ImageLightbox
+        open={Boolean(current)}
+        src={current ? attachmentHref(current) : ''}
+        alt={current ? (current.originalName || current.id) : ''}
+        metaText={current ? imageMeta(current) : ''}
+        onClose={closeLightbox}
+        notify={notify}
+        gallery={gallery}
+      />
+      <AttachmentPreviewDrawer
+        open={Boolean(previewing)}
+        att={previewing}
+        onClose={() => setPreviewing(null)}
+        notify={notify}
+      />
     </div>
   )
 }

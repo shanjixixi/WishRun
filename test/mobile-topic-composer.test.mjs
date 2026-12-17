@@ -1,12 +1,12 @@
 // Real browser regression for #39 and #41. Exercise the same successful queue RPC as the chat view.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
 const repo = fileURLToPath(new URL('..', import.meta.url))
@@ -66,7 +66,7 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
   { skip: binary ? false : 'no Chromium/Chrome binary found', timeout: 90000 },
   async signal => {
     const [port, mcpPort, debugPort] = await freePorts(3)
-    const root = mkdtempSync(join(tmpdir(), 'ic-mobile-chat-'))
+    const root = makeTempRoot('ic-mobile-chat-')
     // Feed the isolated kernel a catalog with multiple efforts so the real selector is rendered.
     mkdirSync(join(root, 'data'))
     writeFileSync(join(root, 'data', 'model-catalog-cache.json'), JSON.stringify({
@@ -403,7 +403,7 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
     } finally {
       unwatch()
       page?.close()
-      await stop(browser?.proc, 'SIGKILL')
+      await stop(browser?.proc)
       await stop(kernel)
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
     }

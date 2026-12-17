@@ -3,7 +3,7 @@
 // of pre-#58 manifests.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -16,9 +16,10 @@ import { createAcpAdapter, resolveAcpManifest } from '../src/harness/acp/adapter
 import { classifyHarnessAvailability, harnessStatus, HARNESS_STATES, launchOf, resolveOnPath, setupOf } from '../src/harness/status.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { BLOCKED_STATES, capabilityLabel, groupHarnesses, harnessState, isHarnessSelectable, nextStepCommand } from '../frontend/src/lib/harness-matrix.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const silentLog = () => ({ info() {}, warn() {}, error() {}, debug() {} })
-const tempDir = p => mkdtempSync(join(process.env.TMPDIR || tmpdir(), p))
+const tempDir = p => makeTempRoot(p)
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 
 // A pre-#58 manifest: no matrix keys, no setup, a built-in engine.

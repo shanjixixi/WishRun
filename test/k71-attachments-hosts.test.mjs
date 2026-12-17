@@ -7,10 +7,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
@@ -19,7 +18,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { isAllowedHost, isAllowedOrigin, normalizeAllowedHostsInput, parseAllowedHosts } from '../src/http.mjs'
 import { attachmentKind, attachmentHref } from '../src/shared/attachment-types.mjs'
-import { tempDir as managedTempDir } from './helpers/temp-dir.mjs'
+import { makeTempRoot, tempDir as managedTempDir } from './helpers/temp-dir.mjs'
 import {
   attachmentCopyLine,
   isSupportedAttachmentFile,
@@ -30,7 +29,7 @@ import { allowedHostsNeedRestart, buildSettingsPatch, draftsFromSettings, DRAFT_
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const tempDir = prefix => mkdtempSync(join(tmpdir(), prefix))
+const tempDir = prefix => makeTempRoot(prefix)
 
 function crc32(buf) {
   let c = 0xffffffff

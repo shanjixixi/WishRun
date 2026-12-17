@@ -1,8 +1,7 @@
 // Regression coverage for Orca-inspired soul/memory upgrades, multi-agent dispatch, and P0/P1 stability fixes.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
@@ -20,9 +19,10 @@ import {
   snapshotMemoriesForTidy,
   validateTidyUpOps,
 } from '../src/core/memory-ops.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function makeTempDir(prefix = 'ic-orca-') {
-  return mkdtempSync(join(tmpdir(), prefix))
+  return makeTempRoot(prefix)
 }
 
 function makeFakeAdapter({ onPrompt } = {}) {

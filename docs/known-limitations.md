@@ -4,6 +4,21 @@
 
 WishRun 保留现有的 Windows 兼容代码，CI 不再验证 Windows。建议使用 WSL 运行 WishRun，或用 Git Bash 执行 Bash 脚本。直接在 Windows 上运行时，请自行验证所用引擎和脚本的兼容性。
 
+## Hermes 跨进程的停止需要人工确认（#130）
+
+Hermes v1.0.4 把回合放在网关里执行，`hermes acp` 进程退出或 WishRun 内核重启后，原回合可能仍在运行或排队。ACP 协议没有「回合已结束」的会话更新，Hermes 的 `session/resume` / `session/load` 回包也不带运行或排队状态，WishRun 因此拿不到可核实的终态或空闲证明。这类停止一直保持「未确认」，不会因等待、重复停止、进程退出或重连成功而自动放行。卡片详情会列出原因与引擎会话 ID，请在 Hermes 侧确认该会话没有运行或排队的回合，再点「确认已停止」。确认只解除 WishRun 的占位，不向引擎发送任何请求，也不关闭或删除该会话。
+
+停止记录在发起停止时就写入数据库。Hermes 回合在 `session/prompt` 发出前还会写入在飞记录，内核被强杀（SIGKILL、崩溃）后重启时，这条记录转为未确认停止，不会自动续跑。本地放弃的回合（如 `/compact` 超时），以及 `hermes acp` 崩溃导致的构建、审查、总管或执行者回合失败，在确认前都不结算，并保留任务、工作树、并发名额和话题队列。话题的「确认已停止」在话题顶部的提示里。以下情况不在这一保证内：
+
+- **停止记录写库失败**：在飞记录写不进库时回合不会发出（fail-closed，有故障注入测试）。停止记录（`pending_acp_stop`）写库失败仍只记入日志：本内核内的停止照常在内存中保持；这条 UPDATE 与在飞记录是同一条语句，失败时原有的在飞记录留在库里，内核被强杀后会按「内核在原回合运行中退出」恢复为未确认。这一点由代码结构推得，没有做停止记录写库失败的故障注入验证。原回合回包后清除记录的写入如果失败，记录会多留一次，重启后需要人工确认一次。
+- **断电**：记录的持久性依赖 SQLite 的落盘保证。macOS 上 WishRun 没有开启 `PRAGMA fullfsync`，断电时最近一次提交可能丢失。
+- **审查不占构建名额**：这一点与之前相同。审查会话的未确认停止会保留审查 owner、卡片和工作树，但不计入 `maxConcurrentBuilds`。
+- **连接检测跨内核偏保守**：Hermes 连接检测的会话只存在于 adapter 内，内核重启后无从判断它是否已结束。因此上一内核留下的检测记录一律要求人工确认，即使原回合其实已经结束，或者内核恰好在登记之后、`session/prompt` 写出之前被强杀（这时引擎侧查不到该回合，核对后确认即可）。提示里的引擎会话 ID 是发 prompt 之前登记的；会话若在登记之后被重开，检测不会发送，见 ARCHITECTURE。记忆整理用的是运行时会话，不受此限。
+
+### 回滚注意
+
+回滚到不含 #130 的版本不能直接 revert。旧代码不认识 `sessions.inflight_acp_prompt` 和编排库的 `kv_state.maintenance_turns`，还会把 `session/resume` 成功当作已停止的证据：旧 adapter 一次 resume 成功（verified）就会清掉新库里留下的 `pending_acp_stop`，旧编排层随即续跑、重派或另开会话。旧代码还把任何带数值错误码的回包、缺 `stopReason` 的成功回包都当作原回合已结束。因此 adapter、运行时（`session-runtime`）和编排层只能整组回滚到同一版本，不能只回其中一部分；回滚也沿用 fail-closed：下面的核对没有清空就不回滚，宁可推迟。回滚前请先处理全部未确认停止：在引擎侧核实后，在卡片、话题、记忆页和设置页逐一点「确认已停止」，直到这些提示都消失；再核对运行库 `kernel.sqlite` 中 `SELECT id FROM sessions WHERE pending_acp_stop IS NOT NULL OR inflight_acp_prompt IS NOT NULL` 没有结果，话题库 `infinite-code.sqlite` 的 `kv_state` 里没有 `maintenance_turns`。
+
 ## 会话结算的四项已知限制
 
 #57 的四轮审查已验证成功、失败、中断和停止的正常路径。以下四项问题仅在运行库（`kernel.sqlite`）与话题库（`infinite-code.sqlite`）结算不同步的极端时序下观察到，包括话题库或运行库遇到写锁、跨库写入期间重启、停止回执迟到或丢失。#57 已停止，未合入 `main`。下文的「当前行为」仅指 #57 分支 `e1e1c38` 的审查结果（知识库内审查文档），不代表主线已复现或已修复。

@@ -3,8 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { fakeGhEnv } from './helpers/spawn-env.mjs'
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -29,6 +28,7 @@ import { guardRequestHandler } from '../src/shared/runtime-faults.mjs'
 import { doneLaneMore } from '../frontend/src/lib/state-view.js'
 import { isSafeLink } from '../frontend/src/lib/markdown.js'
 import { AUTH_REQUIRED_EVENT, deleteAttachment as apiDeleteAttachment, listLocalDirectory, openSessionStream, saveAuthSettings } from '../frontend/src/lib/api.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const silentLog = { info() {}, warn() {}, error() {} }
 const gitEnv = {
@@ -47,7 +47,7 @@ const initGitRepo = cwd => {
 
 function withTempDir(fn) {
   return async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'ic-audit-fix-'))
+    const dir = makeTempRoot('ic-audit-fix-')
     try {
       await fn(dir)
     } finally {

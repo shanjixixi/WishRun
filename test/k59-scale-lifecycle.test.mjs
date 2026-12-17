@@ -3,8 +3,7 @@
 // （dispatchRpc / tickWatchdog / tickMaintenance），前端纯函数直接 import。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { openCoreDb } from '../src/core/db.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -19,9 +18,10 @@ import {
 } from '../frontend/src/lib/state-view.js'
 import { formatBytes, logFileRows, storageRows } from '../frontend/src/lib/storage-view.js'
 import { collectCompletionEvents } from '../frontend/src/lib/notifications.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
-const tmp = () => mkdtempSync(join(tmpdir(), 'ic-k59-'))
+const tmp = () => makeTempRoot('ic-k59-')
 const DAY = 24 * 60 * 60 * 1000
 
 function withDb(fn) {

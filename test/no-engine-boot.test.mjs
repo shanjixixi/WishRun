@@ -2,12 +2,12 @@
 // 首屏 RPC 正常、能浏览、能建卡（含示例项目种子），派工不是 500 / 挂起，而是以可读错误码 HARNESS_NOT_INSTALLED 收尾。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEMO_AGENT_ID, seedDemoProject } from '../src/shared/demo-seed.mjs'
 import { fetchBounded, freePorts, killOnAbort, sleep, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 
@@ -22,7 +22,7 @@ async function call(base, name, input = {}) {
 }
 
 test('#71 main.mjs --no-engine: browse, create cards, dispatch fails with a readable error code', { timeout: 60000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k71-noengine-'))
+  const root = makeTempRoot('ic-k71-noengine-')
   const [port, mcpPort] = await freePorts(2)
   const { proc: kernel, base } = startKernel({ repo: REPO, root, port, mcpPort })
   const unwatch = killOnAbort(t.signal, () => [kernel])

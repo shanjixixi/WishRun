@@ -6,11 +6,11 @@
 // Text cards and merged code cards complete as before.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
 
@@ -34,7 +34,7 @@ async function addUnmergedWorktree(repoDir, wtPath, branch) {
 }
 
 async function withEngine(fn) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k51-'))
+  const root = makeTempRoot('ic-k51-')
   const dataDir = join(root, 'data')
   let engine = null
   let bridge = null

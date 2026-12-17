@@ -1,8 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -13,18 +12,23 @@ import {
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { applyModelConfig } from '../src/session-runtime.mjs'
 import { buildReviewPrompt, buildWorkerPrompt } from '../src/core/prompts.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {} }
 
 test('Phase 2: normalizeModelTarget overrides stale provider when model carries explicit custom/provider prefix', () => {
+  // #132: the model's own custom:acme wins over the stale field once the session advertises custom:acme; unconfirmed,
+  // the stale field is still dropped but no endpoint is made up (the value goes whole to the engine).
   const fixed = normalizeModelTarget({
     provider: 'custom:demo-gw',
     model: 'custom:acme:deepseek/deepseek-v4.1-flash',
-  })
+  }, { choices: [{ id: 'custom:acme:deepseek/deepseek-v4.1-flash', name: 'deepseek/deepseek-v4.1-flash' }] })
   assert.equal(fixed.provider, 'custom:acme')
   assert.equal(fixed.model, 'deepseek/deepseek-v4.1-flash')
   assert.equal(fixed.displayId, 'custom:acme:deepseek/deepseek-v4.1-flash')
+  assert.deepEqual(normalizeModelTarget({ provider: 'custom:demo-gw', model: 'custom:acme:deepseek/deepseek-v4.1-flash' }),
+    { provider: '', model: 'custom:acme:deepseek/deepseek-v4.1-flash', displayId: 'custom:acme:deepseek/deepseek-v4.1-flash' })
 
   const plain = normalizeModelTarget({ provider: 'custom:example', model: 'bad-primary-m1' })
   assert.equal(plain.provider, 'custom:example')
@@ -34,9 +38,14 @@ test('Phase 2: normalizeModelTarget overrides stale provider when model carries 
   assert.equal(openrouter.provider, 'openrouter')
   assert.equal(openrouter.model, 'anthropic/claude-sonnet-4')
 
-  const explicitNonCustom = normalizeModelTarget({ provider: 'openai', model: 'anthropic:claude-sonnet-5' })
+  // #132 A non-custom colon prefix overrides the stale field only once it is a confirmed provider (an advertised pair
+  // names it); otherwise the colon belongs to the model.
+  const advertised = [{ id: 'anthropic:claude-opus-5', name: 'Anthropic · claude-opus-5' }]
+  const explicitNonCustom = normalizeModelTarget({ provider: 'openai', model: 'anthropic:claude-sonnet-5' }, { choices: advertised })
   assert.equal(explicitNonCustom.provider, 'anthropic')
   assert.equal(explicitNonCustom.model, 'claude-sonnet-5')
+  assert.deepEqual(normalizeModelTarget({ provider: 'openai', model: 'anthropic:claude-sonnet-5' }),
+    { provider: 'openai', model: 'anthropic:claude-sonnet-5', displayId: 'openai:anthropic:claude-sonnet-5' })
 })
 
 test('Phase 2: evaluatePermissionPolicy enforces subagent ban on builder/reviewer and read-only guard on reviewer', () => {
@@ -215,7 +224,7 @@ test('Phase 2: non-Hermes ACP (claude-acp) uses session/set_config_option instea
 
 test('Phase 2: stream-json adapter supports setModel and injects --model / --effort flags cleanly', async () => {
   const spawned = []
-  const dir = mkdtempSync(join(tmpdir(), 'ic-p2-sj-'))
+  const dir = makeTempRoot('ic-p2-sj-')
   try {
     const adapter = createStreamJsonAdapter({
       manifest: {

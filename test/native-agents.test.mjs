@@ -1,14 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { stubCli } from './helpers/spawn-env.mjs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHarnessRegistry } from '../src/harness/registry.mjs'
 import { createAcpAdapter, extractSessionModelMeta } from '../src/harness/acp/adapter.mjs'
 import { createHarnessDiscoveryService, parseAcpSessionModels } from '../src/harness/model-discovery.mjs'
 import { harnessStatus } from '../src/harness/status.mjs'
 import { applyModelConfig } from '../src/session-runtime.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const registry = createHarnessRegistry()
 const api = '["deepseek-official","deepseek-v4-flash"]'
@@ -51,7 +51,7 @@ function rig(t, id, payload, { key = '', ignoreSelection = false } = {}) {
 }
 
 test('native engines resolve without npx and retired engines cannot resurface from disk', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-native-registry-'))
+  const dir = makeTempRoot('ic-native-registry-')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const [id, command, args] of [
     ['dsh-acp', 'dsh', '--profile acp'], ['kimi-acp', 'kimi', 'acp'], ['antigravity-cli', 'agy', 'acp'],

@@ -1,8 +1,10 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
-import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, Plus, RefreshCw, X } from 'lucide-react'
+import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, RefreshCw, X } from 'lucide-react'
+import { OrbitPlusIcon } from './Icons.jsx'
 import { PROJECT_ACCENTS, rpc } from '../lib/api.js'
+import { usePresence } from '../lib/motion.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 
 // #60 New-project wizard: four sources in one dialog, defaults derived, Enter all the way.
@@ -58,6 +60,7 @@ export default function ProjectModal({
   const [autoAnswerRoutine, setAutoAnswerRoutine] = useState(false)
   const [autoMergeAfterReview, setAutoMergeAfterReview] = useState(false)
   const [requireHumanForDeploy, setRequireHumanForDeploy] = useState(true)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
   const [saving, setSaving] = useState(false)
   const [pickerTarget, setPickerTarget] = useState(null)
   // GitHub list state
@@ -69,6 +72,35 @@ export default function ProjectModal({
   const wasOpenRef = useRef(false)
   const initProjectIdRef = useRef('')
   const backdropArmedAtRef = useRef(0)
+  const isDirty = !isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo)
+  const dismissRef = useRef(null)
+  dismissRef.current = () => {
+    if (saving) return
+    if (!isDirty) {
+      onClose?.()
+      return
+    }
+    const now = Date.now()
+    if (now - backdropArmedAtRef.current < 4000) {
+      backdropArmedAtRef.current = 0
+      onClose?.()
+      return
+    }
+    backdropArmedAtRef.current = now
+    notify?.(translate('project.unsavedProjectClickOutsideAgainOr'), 'info')
+  }
+
+  useEffect(() => {
+    if (!open || pickerTarget) return undefined
+    const onKey = e => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !saving) {
+        e.preventDefault()
+        dismissRef.current?.()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, pickerTarget, saving])
 
   // Reset form strictly on `open: false -> true` or switching target project; SSE updates to `agents`
   // or `defaultCloneRoot` while typing must NEVER wipe the form.
@@ -158,7 +190,7 @@ export default function ProjectModal({
     : sourceMode === 'github' ? repoNameOf(githubRepo) : baseName(repoPath)
   const effectiveName = isEdit || nameTouched ? name : (derivedName || name)
 
-  if (!open) return null
+  if (!mounted) return null
 
   const ghFallback = sourceMode === 'github-list' && gh.ok === false
   const visibleRepos = gh.repos
@@ -363,26 +395,28 @@ export default function ProjectModal({
     : isEdit ? translate('project.saveChanges')
       : (sourceMode === 'github-list' && !ghFallback && !selectedRepo) ? translate('project.selectHighlightedRepository') : translate('project.confirmCreation')
 
-  const isDirty = !isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo)
-  const handleBackdropClose = () => {
-    if (!isDirty) { onClose?.(); return }
-    const now = Date.now()
-    if (now - backdropArmedAtRef.current < 4000) {
-      backdropArmedAtRef.current = 0
-      onClose?.()
-      return
-    }
-    backdropArmedAtRef.current = now
-    notify?.(translate('project.unsavedProjectClickOutsideAgainOr'), 'info')
-  }
+  const handleBackdropClose = () => dismissRef.current?.()
 
   return (
     <>
-      <div className="ic-backdrop" onClick={handleBackdropClose}>
-        <div className="ic-modal" role="dialog" aria-modal="true" aria-label={isEdit ? translate('project.editProject') : translate('project.create')} onClick={e => e.stopPropagation()}>
+      <div
+        className={`ic-backdrop${closing ? ' is-closing' : ''}`}
+        data-presence={closing ? 'closing' : 'open'}
+        inert={closing ? true : undefined}
+        onClick={handleBackdropClose}
+      >
+        <div
+          className={`ic-modal${closing ? ' is-closing' : ''}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label={isEdit ? translate('project.editProject') : translate('project.create')}
+          data-presence={closing ? 'closing' : 'open'}
+          onAnimationEnd={onAnimationEnd}
+          onClick={e => e.stopPropagation()}
+        >
           <div className="ic-modal-head">
             <div className="ic-modal-title">
-              <Plus size={17} />
+              <OrbitPlusIcon size={17} />
               <span>{isEdit ? translate('project.editProjectSettings') : translate('project.create')}</span>
               {isEdit && (
                 <span className={`ic-badge ${isWorkspaceEdit ? 'info' : 'accent'}`} data-testid="project-mode-badge" title={isWorkspaceEdit ? translate('project.folderWorkspaceWithoutGitWorktreesBranches') : translate('project.gitRepositoryWithIsolatedWorktreeChecks')}>

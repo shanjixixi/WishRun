@@ -6,11 +6,11 @@ import { zhSource } from './helpers/zh-source.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => zhSource(readFileSync(join(ROOT, rel), 'utf8'))
@@ -57,7 +57,7 @@ test('Orbital Saturn BrandHeroIllustration SSR: square aria-hidden SVG with zero
     return
   }
   const esbuild = createRequire(join(frontendDir, 'package.json'))('esbuild')
-  const tmp = mkdtempSync(join(tmpdir(), 'ic-k89-'))
+  const tmp = makeTempRoot('ic-k89-')
   try {
     const outfile = join(tmp, 'hero.cjs')
     await esbuild.build({

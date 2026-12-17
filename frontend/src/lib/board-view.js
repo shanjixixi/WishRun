@@ -1,7 +1,7 @@
 import { t as translate } from './i18n/index.js'
 // #41 Kanban board view rules (lane folding, done window, filters, chat/board split, shortcuts).
 // Pure functions without JSX or DOM so `node --test` can import them directly.
-import { PHASE_META, TODO_KIND_META } from './api.js'
+import { PHASE_META, TODO_KIND_META, formatShanghaiTime } from './api.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 
 /** localStorage keys (client-only, never sent to the kernel). */
@@ -173,6 +173,54 @@ export function doneCardTimestamp(card) {
   if (Number.isFinite(u) && u > 0) return u
   const c = Number(card.createdAt)
   return Number.isFinite(c) && c > 0 ? c : 0
+}
+
+/**
+ * #147 When a done card was completed. The kernel stamps `laneEnteredAt` only when a card changes lane
+ * (db.mjs updateTodo), so later writes to a done card (archive, tags, timeline, spec edits) move `updatedAt` but
+ * not this; done -> closed stays in the same lane and keeps it too. Stubs without it fall back to doneCardTimestamp.
+ */
+export function doneCompletedAt(card) {
+  if (!card) return 0
+  const lane = Number(card.laneEnteredAt)
+  if (Number.isFinite(lane) && lane > 0) return lane
+  return doneCardTimestamp(card)
+}
+
+const MINUTE_MS = 60 * 1000
+const HOUR_MS = 60 * MINUTE_MS
+const DAY_MS = 24 * HOUR_MS
+
+/**
+ * #147 Bottom-right 「已完成 N 分钟 / 小时 / 天」 on done cards (phase === 'done' only, closed cards are not completed).
+ * Under 1 minute = just now, under 1 hour = whole minutes, under 24 hours = whole hours, otherwise whole days
+ * (all floored). A completion stamp ahead of `now` (clock skew, fresh card before the next tick) counts as just now.
+ */
+export function formatDoneAge(card, now = Date.now()) {
+  if (!card || card.phase !== 'done') return null
+  const at = doneCompletedAt(card)
+  if (!at) return null
+  const ref = Number.isFinite(Number(now)) ? Number(now) : Date.now()
+  const ms = Math.max(0, ref - at)
+  let unit = 'justNow'
+  let n = 0
+  let label
+  if (ms < MINUTE_MS) {
+    label = translate('board.doneJustNow')
+  } else if (ms < HOUR_MS) {
+    unit = 'minutes'
+    n = Math.floor(ms / MINUTE_MS)
+    label = translate('board.doneMinutes', { n })
+  } else if (ms < DAY_MS) {
+    unit = 'hours'
+    n = Math.floor(ms / HOUR_MS)
+    label = translate('board.doneHours', { n })
+  } else {
+    unit = 'days'
+    n = Math.floor(ms / DAY_MS)
+    label = translate('board.doneDays', { n })
+  }
+  return { unit, n, completedAt: at, label, title: translate('board.doneAt', { time: formatShanghaiTime(at) }) }
 }
 
 /** Split done cards into the 7-day window and the older rest. `mode === 'all'` shows everything. */
@@ -429,4 +477,67 @@ export function formatCardLiveActivity(card, nowMs = Date.now()) {
     elapsedText,
     title: [label, toolCount > 0 ? translate('board.toolCalls', { toolCount }) : '', elapsedText ? translate('board.elapsed', { elapsedText }) : ''].filter(Boolean).join(' · '),
   }
+}
+
+export const RING_LANE_ORDER = Object.freeze(['done', 'active', 'review', 'todo'])
+
+const LANE_PHASE_MAP = Object.freeze({
+  todo: ['todo', 'queued', 'confirm'],
+  active: ['building', 'reviewing', 'merging'],
+  review: ['review', 'failed'],
+  done: ['done', 'closed'],
+})
+
+/**
+ * Count cards across the four kanban lanes, honouring server-side paginated done totals when unfiltered.
+ */
+export function boardLaneCounts({ todos = [], progress = null, filtered = false } = {}) {
+  const list = Array.isArray(todos) ? todos : []
+  const todo = list.filter(t => LANE_PHASE_MAP.todo.includes(t.phase)).length
+  const active = list.filter(t => LANE_PHASE_MAP.active.includes(t.phase)).length
+  const review = list.filter(t => LANE_PHASE_MAP.review.includes(t.phase)).length
+  const localDone = list.filter(t => LANE_PHASE_MAP.done.includes(t.phase)).length
+  const done = !filtered && progress && Number.isFinite(Number(progress.done))
+    ? Math.max(localDone, Number(progress.done))
+    : localDone
+  const computedTotal = todo + active + review + done
+  const total = !filtered && progress && Number.isFinite(Number(progress.total))
+    ? Math.max(computedTotal, Number(progress.total))
+    : computedTotal
+  return { todo, active, review, done, total }
+}
+
+/**
+ * Compute proportional SVG arc segments (pathLength=100) for ProgressRing across all four lanes.
+ * Keeps backward compatibility when only `{ done, total }` are provided.
+ */
+export function computeProgressRingSegments({ counts = null, done = 0, total = 0 } = {}) {
+  const raw = counts
+    ? {
+        todo: Math.max(0, Number(counts.todo || 0)),
+        active: Math.max(0, Number(counts.active || 0)),
+        review: Math.max(0, Number(counts.review || 0)),
+        done: Math.max(0, Number(counts.done || 0)),
+      }
+    : {
+        todo: Math.max(0, Number(total || 0) - Number(done || 0)),
+        active: 0,
+        review: 0,
+        done: Math.max(0, Number(done || 0)),
+      }
+  const sum = raw.todo + raw.active + raw.review + raw.done
+  const denom = Math.max(sum, Number(counts?.total ?? total ?? 0), 0)
+  const nonZero = RING_LANE_ORDER.filter(id => raw[id] > 0).length
+  let cursor = 0
+  const segments = RING_LANE_ORDER.map(id => {
+    const count = raw[id]
+    const rawPct = denom > 0 ? (count / denom) * 100 : 0
+    const pct = denom > 0 ? Math.round((count / denom) * 100) : 0
+    const gap = nonZero > 1 && rawPct > 0 ? Math.min(2.4, rawPct * 0.28) : 0
+    const length = rawPct > 0 ? Math.max(1.2, rawPct - gap) : 0
+    const start = cursor
+    cursor += rawPct
+    return { id, count, pct, rawPct, start, length }
+  })
+  return { total: denom, counts: raw, segments }
 }

@@ -1,0 +1,354 @@
+{
+  "systemId": "TN-BRAND-111",
+  "version": "1.2.1",
+  "contentHash": "ecfb08cde93ae1e7",
+  "totalRules": 52,
+  "rules": [
+    {
+      "id": "TONE-001",
+      "level": "MUST",
+      "pattern": "transition-all",
+      "summary": "Ban transition-all / transition: all"
+    },
+    {
+      "id": "TONE-002",
+      "level": "MUST",
+      "pattern": "banned-font-family",
+      "summary": "Ban serif/Songti UI shortcuts and Cal Sans"
+    },
+    {
+      "id": "TONE-003",
+      "level": "MUST",
+      "pattern": "heavy-font-weight",
+      "summary": "Enforce 3-tier weight charter (400 / 500 / 600 only)"
+    },
+    {
+      "id": "TONE-004",
+      "level": "MUST",
+      "pattern": "unguarded-outline-none",
+      "summary": "Require :focus-visible recovery whenever outline-none is used"
+    },
+    {
+      "id": "TONE-005",
+      "level": "MUST",
+      "pattern": "arbitrary-z-index",
+      "summary": "Consume --tone-z-* tokens instead of arbitrary large z-index"
+    },
+    {
+      "id": "TONE-006",
+      "level": "MUST",
+      "pattern": "primitive-neutral-leak",
+      "summary": "Consume Tier-2 semantic tokens instead of raw --tone-neutral-*"
+    },
+    {
+      "id": "TONE-007",
+      "level": "MUST",
+      "pattern": "layout-glass-spam",
+      "summary": "Reserve glass strictly for floating overlays (.tone-glass-bar / .tone-glass-floating / .tone-glass-pill-active); ban layout-card glass, .tone-glass-vessel, tier=\"vessel\", preset=\"card\", and raw backdrop-blur outside overlays"
+    },
+    {
+      "id": "TONE-008",
+      "level": "MUST",
+      "pattern": "deprecated-webgl2-glass",
+      "summary": "Ban removed WebGL2 liquid-glass APIs and attributes"
+    },
+    {
+      "id": "TONE-009",
+      "level": "MUST",
+      "pattern": "micro-typography-floor",
+      "summary": "Enforce 12px typography floor and ban micro uppercase tracked eyebrows"
+    },
+    {
+      "id": "TONE-010",
+      "level": "MUST",
+      "pattern": "font-hotlink",
+      "summary": "Ban hotlinking tonenote.chendahuang.com/fonts/*"
+    },
+    {
+      "id": "TONE-011",
+      "level": "MUST",
+      "pattern": "tailwind-default-palette",
+      "summary": "Ban unmigrated Tailwind default palette utilities (gray/slate/zinc/blue/bg-white/text-black) in favor of --tone-* semantic tokens"
+    },
+    {
+      "id": "TONE-012",
+      "level": "MUST",
+      "pattern": "double-dimming",
+      "summary": "Ban stacking opacity-* / alpha dimming onto --tone-ink-muted or --tone-ink-faint"
+    },
+    {
+      "id": "TONE-013",
+      "level": "MUST",
+      "pattern": "ai-slop-redundant-copy",
+      "summary": "Ban AI-slop microcopy: 12px <p> captions, 01 · numbered eyebrows, uppercase tracked headers, and show-and-tell filler subtitles"
+    },
+    {
+      "id": "TONE-014",
+      "level": "MUST",
+      "pattern": "legacy-radix-or-aschild",
+      "summary": "Ban @radix-ui/* imports and Radix asChild (use @base-ui/react render prop)"
+    },
+    {
+      "id": "TONE-015",
+      "level": "MUST",
+      "pattern": "hardcoded-color-literal",
+      "summary": "Ban hardcoded #hex / rgb() / hsl() colors in Tailwind arbitrary classes, inline styles, and non-token CSS declarations"
+    },
+    {
+      "id": "TONE-016",
+      "level": "MUST",
+      "pattern": "polarity-token-mismatch",
+      "summary": "Isolate inverting --tone-ink-on-primary / --tone-bevel-primary from colored surfaces"
+    },
+    {
+      "id": "TONE-017",
+      "level": "MUST",
+      "pattern": "undefined-tone-var",
+      "summary": "Detect hallucinated or undefined var(--tone-*) references not declared in tokens.css"
+    },
+    {
+      "id": "TONE-018",
+      "level": "SHOULD",
+      "pattern": "tailwind-default-geometry",
+      "summary": "Replace raw Tailwind default radii (rounded-md..3xl) and shadows (shadow-xs..2xl) with --tone-radius-* / --tone-shadow-* tokens"
+    },
+    {
+      "id": "TONE-019",
+      "level": "SHOULD",
+      "pattern": "styled-raw-native-control",
+      "summary": "Adopt Tone* components or .tone-* contract classes instead of heavily hand-styled raw native <button>/<input>/<select>/<textarea>"
+    },
+    {
+      "id": "TONE-020",
+      "level": "SHOULD",
+      "pattern": "nested-border-wireframe",
+      "summary": "Eliminate nested bordered rounded containers (border-in-border wireframe cards) in favor of recessed surface hierarchy"
+    },
+    {
+      "id": "TONE-021",
+      "level": "MUST",
+      "pattern": "banned-hodgepodge-variant",
+      "summary": "Ban retired multi-skin variants and backdoor props across Button, Card, Badge, Accordion, Tabs/Segmented/ToggleGroup/Toolbar, Input/Select, Glass, and Dialog/Popover"
+    },
+    {
+      "id": "TONE-022",
+      "level": "MUST",
+      "pattern": "no-primitive-skin-hack",
+      "summary": "Ban deep [data-slot]/[role] skin override selectors, consumer-side hand-rolled .tone-glass-pill-active fake switchers on <button>, and manual gray-track/solid-block role=tablist switchers"
+    },
+    {
+      "id": "TONE-023",
+      "level": "MUST",
+      "pattern": "no-neon-glow-or-inline-blur",
+      "summary": "Ban neon colored drop-shadow(0 0 ...) glows and inline backdropFilter/WebkitBackdropFilter double-blur hacks"
+    },
+    {
+      "id": "TONE-024",
+      "level": "MUST",
+      "pattern": "no-pastel-status-or-dot-slop",
+      "summary": "Ban pastel status boxes (--tone-*-soft + --tone-*-border on inline tags/badges/notices), retired .tone-badge-dot / <ToneBadge dot>, pulsing status dots, and Sparkles/Wand2 AI tropes; use 1.5px optical linear micro-icons"
+    }
+  ],
+  "runtime": {
+    "visual": [
+      {
+        "id": "TONE-VIS-TOKENS",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "missing-root-tokens",
+        "summary": "Require :root to resolve --tone-bg, --tone-bg-surface, and --tone-ink semantic variables"
+      },
+      {
+        "id": "TONE-VIS-FONT",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "computed-banned-font",
+        "summary": "Reject computed serif, Songti, Arial, or Cal Sans UI font stacks"
+      },
+      {
+        "id": "TONE-VIS-CONTRAST",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "hit-stack-wcag-contrast",
+        "summary": "Enforce real WCAG 2.1 AA contrast (4.5:1 normal / 3.0:1 large) via Range + elementsFromPoint hit-stack backdrop, oklch() parsing, and ::placeholder checks"
+      },
+      {
+        "id": "TONE-VIS-TYPOGRAPHY",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "computed-typography-floor",
+        "summary": "Enforce computed >= 12px floor, 400/500/600 weights only, and zero micro ALL-CAPS eyebrows (exempting zero-size & scaled-down elements)"
+      },
+      {
+        "id": "TONE-VIS-NESTED-CARD",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "nested-bordered-surfaces",
+        "summary": "Detect nested visible bordered/shadowed cards (exempting single-side inset seams & Dark --tone-specular-top) and excessive unframed card walls"
+      },
+      {
+        "id": "TONE-VIS-RAW-CONTROL",
+        "layer": "visual",
+        "severity": "warn",
+        "pattern": "unmigrated-native-control",
+        "summary": "Detect native unstyled form controls that bypass Tone UI tokens or .tone-app floor"
+      },
+      {
+        "id": "TONE-VIS-OVERFLOW",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "horizontal-viewport-overflow",
+        "summary": "Reject horizontal page overflow (> viewportWidth + 2px) and report top-3 widest offending selectors"
+      },
+      {
+        "id": "TONE-VIS-DARK-ELEVATION",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "dark-elevation-monotonicity",
+        "summary": "Verify Dark Mode warm-obsidian elevation rises monotonically from ground to elevated layers with zero white-card glare"
+      },
+      {
+        "id": "TONE-VIS-STATUS-SLOP",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "runtime-status-dots-and-pastel-pills",
+        "summary": "Catch rendered status dots, pulsing indicators, pastel colored status capsules, and repeated icon-badge circles"
+      },
+      {
+        "id": "TONE-VIS-WEIGHT-BALANCE",
+        "layer": "visual",
+        "severity": "warn",
+        "pattern": "heavy-weight-overuse",
+        "summary": "Flag pages where >= 35% of copy is >= 600 weight, >= 75% is >= 500 weight, or >= 3 oversized heavy display numbers compete on screen"
+      },
+      {
+        "id": "TONE-VIS-STUCK",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "stuck-opacity-or-broken-image",
+        "summary": "Catch above-the-fold visible content stuck at alpha < 0.05 (orphaned reveals) and broken images with naturalWidth === 0"
+      },
+      {
+        "id": "TONE-VIS-MOBILE-ERGONOMICS",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "mobile-input-zoom-and-nav-density",
+        "summary": "On mobile viewports (<= 480px), reject < 16px text inputs (iOS auto-zoom) and overcrowded fixed bottom navigation bars"
+      },
+      {
+        "id": "TONE-VIS-DIALOG-ACTIONS",
+        "layer": "visual",
+        "severity": "error",
+        "pattern": "clipped-dialog-submit-actions",
+        "summary": "Verify open form dialogs keep primary submit/footer actions visible inside the viewport and unclipped by inner scroll containers"
+      },
+      {
+        "id": "TONE-VIS-TRACK-PROPORTION",
+        "layer": "visual",
+        "severity": "warn",
+        "pattern": "chunky-slider-or-progress-track",
+        "summary": "Flag overly thick slider (> 6.5px) and progress/meter (> 10.5px) inner tracks that break Tone UI hairline proportion"
+      },
+      {
+        "id": "TONE-VIS-TIGHT-LEADING",
+        "layer": "visual",
+        "severity": "warn",
+        "pattern": "cramped-multiline-leading",
+        "summary": "Flag multiline prose with tight line-height (< 1.4 CJK or < 1.3 Latin) that degrades reading comfort"
+      },
+      {
+        "id": "TONE-VIS-BILINGUAL-LEAK",
+        "layer": "visual",
+        "severity": "warn",
+        "pattern": "untranslated-prose-leak",
+        "summary": "Detect untranslated English sentences leaked inside zh-CN prose outside code blocks and explicit [lang] subtrees"
+      }
+    ],
+    "motion": [
+      {
+        "id": "TONE-MOT-001",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "scale-from-zero",
+        "summary": "Reject scale(0) or near-zero pop-in entrances on UI panels and overlays"
+      },
+      {
+        "id": "TONE-MOT-002",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "non-uniform-scale",
+        "summary": "Reject aspect-distorting non-uniform scale transforms (>= 1.35x ratio) on content containers"
+      },
+      {
+        "id": "TONE-MOT-003",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "scroll-flash-replay",
+        "summary": "Reject scroll reveals that flash visible before hiding and replaying entrance animations"
+      },
+      {
+        "id": "TONE-MOT-004",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "reduced-motion-ignored",
+        "summary": "Enforce prefers-reduced-motion: reduce eliminates spatial transform/scale motion across page load, overlays, and actions"
+      },
+      {
+        "id": "TONE-MOT-005",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "overlay-missing-enter-or-exit",
+        "summary": "Verify dialogs, popovers, sheets, and drawers cleanly transition both entry and exit without abrupt unmount snaps"
+      },
+      {
+        "id": "TONE-MOT-006",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "overlay-rapid-toggle-stuck",
+        "summary": "Verify rapid open/close toggling (60ms cadence) never leaves overlays stuck visible or orphaned"
+      },
+      {
+        "id": "TONE-MOT-007",
+        "layer": "motion",
+        "severity": "error",
+        "pattern": "instant-mode-motion-leak",
+        "summary": "Verify data-tone-motion=\"instant\" collapses all non-infinite UI transitions and animations to true 0ms"
+      },
+      {
+        "id": "TONE-MOT-008",
+        "layer": "motion",
+        "severity": "warn",
+        "pattern": "overlay-timer-desync",
+        "summary": "Flag hardcoded setTimeout unmounts that cut off CSS/WAAPI exit animations > 30ms early"
+      },
+      {
+        "id": "TONE-MOT-009",
+        "layer": "motion",
+        "severity": "warn",
+        "pattern": "runtime-transition-all-or-layout-props",
+        "summary": "Flag live stylesheets or animations transitioning all or layout-reflow properties (width, height, top, left, right, bottom, inset)"
+      },
+      {
+        "id": "TONE-MOT-010",
+        "layer": "motion",
+        "severity": "warn",
+        "pattern": "overlay-a11y-focus-scroll-esc-anchor",
+        "summary": "Verify modal focus trap/return, body scroll lock, Escape dismissal, and anchored popover positioning"
+      },
+      {
+        "id": "TONE-MOT-011",
+        "layer": "motion",
+        "severity": "warn",
+        "pattern": "motion-feel-accidents",
+        "summary": "Flag slower-than-enter exits, uninterruptible loops, missing press feedback, or main-thread script-driven motion"
+      },
+      {
+        "id": "TONE-MOT-012",
+        "layer": "motion",
+        "severity": "warn",
+        "pattern": "interactive-motion-jank-and-reduced-rules",
+        "summary": "Flag missing @media (prefers-reduced-motion) rules, Long Animation Frames (LoAF) jank, static motion films, or runtime errors"
+      }
+    ]
+  }
+}

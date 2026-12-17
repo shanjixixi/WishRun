@@ -1,12 +1,12 @@
 // scripts/export-fixture.mjs: evidence -> test/fixtures/** copy with private values replaced, line count kept.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { exportFixture, sanitizeText } from '../scripts/export-fixture.mjs'
 import { scanText } from '../scripts/privacy-scan.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const j = (...parts) => parts.join('')
 const RECORDED = fileURLToPath(new URL('./fixtures/recorded/', import.meta.url))
@@ -42,7 +42,7 @@ test('export-fixture: long command inventories are trimmed, short ones kept byte
 })
 
 test('export-fixture: refuses to write when a secret-shaped value survives', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-export-fixture-'))
+  const dir = makeTempRoot('ic-export-fixture-')
   try {
     const src = join(dir, 'in.jsonl')
     writeFileSync(src, JSON.stringify({ key: j('s', 'k-', 'A1b2C3d4E5f6G7h8I9j0K1l2M3') }) + '\n')
@@ -54,7 +54,7 @@ test('export-fixture: refuses to write when a secret-shaped value survives', () 
 })
 
 test('export-fixture: refuses to write when sanitizing changes the line count or breaks a JSON line', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-export-fixture-'))
+  const dir = makeTempRoot('ic-export-fixture-')
   try {
     const src = join(dir, 'in.jsonl')
     writeFileSync(src, JSON.stringify({ a: 1 }) + '\n' + JSON.stringify({ b: 2 }) + '\n')

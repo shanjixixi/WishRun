@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { buildComposedPrompt, draftAfterSend, draftAfterWithdraw, emptyComposerDraft, orderedTopicQueue } from '../frontend/src/lib/composer-draft.js'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 test('慢请求成功只移除已发送的内容，保留新输入、新引用和上传中的文件', () => {
   const sent = { text: '原文', cards: [{ id: 'A' }], attachments: [{ localId: 'old' }] }
@@ -59,7 +59,7 @@ const binary = findChromium()
 renderTest('浏览器连按回车只提交一次，迟到的响应不清空其他话题草稿，断线重连补齐状态，手机切换保留输入', {
   skip: binary ? false : 'Chromium unavailable', timeout: 90_000,
 }, async signal => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-chief-ui-'))
+  const root = makeTempRoot('ic-chief-ui-')
   const core = createCoreEngine({ dataDir: root, workspaceDir: root, log: {} })
   const { db } = core
   const hold = Promise.withResolvers()
@@ -171,7 +171,7 @@ renderTest('浏览器连按回车只提交一次，迟到的响应不清空其�
     holdWithdrawal.resolve()
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await web.close()
     core.dispose()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })

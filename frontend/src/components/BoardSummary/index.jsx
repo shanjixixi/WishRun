@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { rpc } from '../../lib/api.js'
 import { DONE_WINDOW_MS } from '../../lib/board-view.js'
 import { t } from '../../lib/i18n/index.js'
+import { usePresence } from '../../lib/motion.js'
 import { boardSummary } from './summary.js'
 
 function ProgressCount({ progress, testId }) {
@@ -88,6 +89,7 @@ function Summary({ model, tapMode }) {
 
 export default function BoardSummaryTab({ active, onSelect, children, title, tapMode, ...model }) {
   const [open, setOpen] = useState(false)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
   const anchor = useRef(null)
   const panel = useRef(null)
   const id = useId()
@@ -96,7 +98,8 @@ export default function BoardSummaryTab({ active, onSelect, children, title, tap
     if (!open) return
     const button = anchor.current
     const card = panel.current
-    const toolbar = button.closest('.ic-subtabs')
+    const toolbar = button?.closest('.ic-subtabs')
+    if (!button || !card || !toolbar) return
     const viewport = window.visualViewport
     const place = () => {
       const r = button.getBoundingClientRect()
@@ -165,9 +168,18 @@ export default function BoardSummaryTab({ active, onSelect, children, title, tap
         {children}
         {tapMode && <ProgressCount progress={model.progress} testId="board-progress" />}
       </button>
-      {open && createPortal(
-        <div ref={panel} className="ic-board-summary" role="region" id={id}
-          aria-label={t('board.summary.title')} data-testid="board-summary">
+      {mounted && createPortal(
+        <div
+          ref={panel}
+          className={`ic-board-summary${closing ? ' is-closing' : ''}`}
+          role="region"
+          id={id}
+          aria-label={t('board.summary.title')}
+          data-testid="board-summary"
+          data-presence={closing ? 'closing' : 'open'}
+          inert={closing ? true : undefined}
+          onAnimationEnd={onAnimationEnd}
+        >
           <Summary model={model} tapMode={tapMode} />
         </div>,
         document.body,

@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { releaseSession } from '../src/harness/acp/session-cleanup.mjs'
 import { detectSpecFor } from '../src/harness/detect-specs.mjs'
 import { createHarnessDiscoveryService } from '../src/harness/model-discovery.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function recordedCaps(id) {
   const url = new URL(`./fixtures/recorded/harness-frames/${id}.jsonl`, import.meta.url)
@@ -33,7 +33,7 @@ test('native model catalogs retain their dedicated discovery strategies', () => 
 })
 
 function discovery(t, id, caps, preview = 'ok') {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-acp-'))
+  const dir = makeTempRoot('ic-acp-')
   const log = join(dir, 'calls')
   const script = `
     const model = { configOptions: [{ id: 'model', currentValue: 'demo', options: [{ value: 'demo', name: 'Demo' }] }] }

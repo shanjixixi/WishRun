@@ -2,12 +2,12 @@
 // Must fail on the old single-table implementation (DELETE FROM projects WHERE id = ?).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
 import { removeWorktree } from '../src/core/git-engine.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const PROJECT_TABLES = ['topics', 'todos', 'todo_queue', 'documents', 'schedules', 'usage_records', 'todo_counters', 'memory_tokens']
 
@@ -65,7 +65,7 @@ function countRows(db, projectId) {
 }
 
 test('#43 delete-project stops running builds, removes worktrees and cascades all 8 project_id tables', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k43-'))
+  const root = makeTempRoot('ic-k43-')
   const dataDir = join(root, 'data')
   const repoDir = await initRepo(join(root, 'repo'))
   const otherRepo = await initRepo(join(root, 'other'))
@@ -198,7 +198,7 @@ test('#43 delete-project stops running builds, removes worktrees and cascades al
 })
 
 test('#43 plain delete-project (no preview) leaves zero rows in all 8 project_id tables', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k43-plain-'))
+  const root = makeTempRoot('ic-k43-plain-')
   let engine = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: { info() {}, warn() {}, error() {} } })
@@ -226,7 +226,7 @@ test('#43 plain delete-project (no preview) leaves zero rows in all 8 project_id
 })
 
 test('#43 deleteProjectCascade is one transaction: a failure rolls every table back', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k43-tx-'))
+  const root = makeTempRoot('ic-k43-tx-')
   let engine = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: { info() {}, warn() {}, error() {} } })
@@ -252,7 +252,7 @@ test('#43 deleteProjectCascade is one transaction: a failure rolls every table b
 })
 
 test('#43 delete-project only removes worktrees under its own worktreesRoot; foreign worktrees and their branches are left untouched', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k43-own-'))
+  const root = makeTempRoot('ic-k43-own-')
   const dataDir = join(root, 'data')
   let engine = null
   try {
@@ -313,7 +313,7 @@ test('#43 delete-project only removes worktrees under its own worktreesRoot; for
 })
 
 test('#43 removeWorktree rmSync fallback only hits a registered worktree inside allowedRoot', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k43-rm-'))
+  const root = makeTempRoot('ic-k43-rm-')
   try {
     const repoDir = await initRepo(join(root, 'repo'))
     const allowedRoot = join(root, 'wt-root')

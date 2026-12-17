@@ -1,6 +1,7 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Brain, Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import { OrbitThinkingIcon } from './Icons.jsx'
 import { copyText, formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
@@ -110,7 +111,7 @@ function TranscriptMessageCard({ msg, markdownProps }) {
       {reasoning && (
         <div className={`ic-thinking-box ${thinkingOpen ? 'is-open' : ''}`}>
           <button type="button" className="ic-thinking-trigger" onClick={() => setThinkingOpen(v => !v)} aria-expanded={thinkingOpen}>
-            <Brain size={12} className="ic-thinking-icon" aria-hidden="true" />
+            <OrbitThinkingIcon size={12} className="ic-thinking-icon" aria-hidden="true" />
             <span className="ic-thinking-label">{translate('chat.reasoning')}</span>
             <span className="ic-thinking-meta ic-mono">{reasoning.length} {translate('chat.chars')}</span>
             <span className="ic-thinking-caret" aria-hidden="true">
@@ -456,7 +457,7 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
               return (
                 <div className="ic-runlog-live" aria-live="polite" data-testid="runlog-live-status">
                   {liveThinking
-                    ? <Brain size={12} aria-hidden="true" />
+                    ? <OrbitThinkingIcon size={12} aria-hidden="true" />
                     : <Wrench size={12} aria-hidden="true" />}
                   <span>
                     {liveStage === 'gate'

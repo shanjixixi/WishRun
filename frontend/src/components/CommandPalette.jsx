@@ -1,22 +1,25 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  BookOpen,
   Code2,
   Cpu,
   FolderGit2,
-  KanbanSquare,
-  MessageSquare,
   MessageSquarePlus,
-  Moon,
-  Palette,
-  Plus,
   RefreshCw,
-  Search,
-  Sparkles,
-  Sun,
   X,
 } from 'lucide-react'
+import {
+  LampMoonIcon,
+  LampSunIcon,
+  OrbitBoardIcon,
+  OrbitKnowledgeIcon,
+  OrbitPaletteIcon,
+  OrbitPlusIcon,
+  OrbitSearchIcon,
+  OrbitSparkIcon,
+  OrbitTopicIcon,
+} from './Icons.jsx'
+import { usePresence } from '../lib/motion.js'
 import { PHASE_META, rpc } from '../lib/api.js'
 import { buildPaletteCommands, filterPaletteCommands, groupPaletteCommands } from '../lib/command-palette.js'
 import { imeGuardProps } from '../lib/ime.js'
@@ -38,14 +41,14 @@ const QUICK_NAV = [
 function actionIcon(item, resolvedTheme) {
   switch (item.kind) {
     case 'new-topic': return <MessageSquarePlus size={14} />
-    case 'new-todo': return <Plus size={14} />
+    case 'new-todo': return <OrbitPlusIcon size={14} />
     case 'new-project': return <FolderGit2 size={14} />
-    case 'toggle-theme': return resolvedTheme === 'dark' ? <Sun size={14} /> : <Moon size={14} />
+    case 'toggle-theme': return resolvedTheme === 'dark' ? <LampSunIcon size={14} /> : <LampMoonIcon size={14} />
     case 'refresh-harnesses': return <RefreshCw size={14} />
-    case 'select-topic': return <MessageSquare size={14} />
+    case 'select-topic': return <OrbitTopicIcon size={14} />
     case 'select-project': return <FolderGit2 size={14} />
     case 'select-model': return <Cpu size={14} />
-    case 'set-palette': return <Palette size={14} />
+    case 'set-palette': return <OrbitPaletteIcon size={14} />
     default: return null
   }
 }
@@ -80,6 +83,7 @@ export default function CommandPalette({
   const [cursor, setCursor] = useState(0)
   const inputRef = useRef(null)
   const itemRefs = useRef([])
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
   useEffect(() => {
     if (!open) return
@@ -173,7 +177,7 @@ export default function CommandPalette({
     itemRefs.current[cursor]?.scrollIntoView?.({ block: 'nearest' })
   }, [cursor, open])
 
-  if (!open) return null
+  if (!mounted) return null
 
   const onKeyDown = e => {
     if (e.nativeEvent?.isComposing) return
@@ -211,9 +215,17 @@ export default function CommandPalette({
   let idxCounter = -1
 
   return (
-    <div className="ic-backdrop" onClick={onClose} data-testid="command-palette-backdrop">
+    <div
+      className={`ic-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={onClose}
+      data-testid="command-palette-backdrop"
+    >
       <div
-        className="ic-modal ic-cmd-modal"
+        className={`ic-modal ic-cmd-modal${closing ? ' is-closing' : ''}`}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         role="dialog"
         aria-modal="true"
         aria-label={translate('commands.commandsSearch')}
@@ -223,7 +235,7 @@ export default function CommandPalette({
       >
         <div className="ic-modal-head" style={{ padding: '12px 16px' }}>
           <div className="ic-input-row" style={{ flex: 1 }}>
-            <Search size={16} style={{ color: 'var(--ic-text-muted)', flexShrink: 0 }} />
+            <OrbitSearchIcon size={16} style={{ color: 'var(--ic-text-muted)', flexShrink: 0 }} />
             <input
               ref={inputRef}
               className="ic-input"
@@ -300,7 +312,7 @@ export default function CommandPalette({
                         onClick={() => runAction({ kind: 'todo-hit', todoId: t.id })}
                       >
                         <span className="ic-nav-item-left">
-                          <KanbanSquare size={14} />
+                          <OrbitBoardIcon size={14} />
                           <span className="ic-nav-item-label">#{t.number} {t.title}</span>
                         </span>
                         <span className={`ic-badge ${PHASE_META[t.phase]?.tone || ''}`}>
@@ -328,7 +340,7 @@ export default function CommandPalette({
                         onClick={() => runAction({ kind: 'select-topic', topicId: tp.id })}
                       >
                         <span className="ic-nav-item-left">
-                          <MessageSquare size={14} />
+                          <OrbitTopicIcon size={14} />
                           <span className="ic-nav-item-label">{tp.title}</span>
                         </span>
                       </button>
@@ -353,7 +365,7 @@ export default function CommandPalette({
                         onClick={() => runAction({ kind: 'navigate', view: 'knowledge', opts: { tab: 'documents', id: doc.id } })}
                       >
                         <span className="ic-nav-item-left">
-                          <BookOpen size={14} />
+                          <OrbitKnowledgeIcon size={14} />
                           <span className="ic-nav-item-label">{doc.title}</span>
                         </span>
                       </button>
@@ -378,7 +390,7 @@ export default function CommandPalette({
                         onClick={() => runAction({ kind: 'navigate', view: 'knowledge', opts: { tab: 'memories', id: m.id } })}
                       >
                         <span className="ic-nav-item-left">
-                          <Sparkles size={14} />
+                          <OrbitSparkIcon size={14} />
                           <span className="ic-nav-item-label">{m.title}</span>
                         </span>
                         <span className="ic-badge">{m.category}</span>
@@ -395,7 +407,7 @@ export default function CommandPalette({
                     <div key={`${hit.path}:${hit.line}:${idx}`} className="ic-queue-item">
                       <span className="ic-row" style={{ minWidth: 0, flex: 1 }}>
                         <Code2 size={14} style={{ flexShrink: 0, color: 'var(--ic-accent)' }} />
-                        <span className="ic-mono" style={{ fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <span className="ic-mono" style={{ fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {hit.path}:{hit.line} — {hit.text}
                         </span>
                       </span>

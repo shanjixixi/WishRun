@@ -32,6 +32,8 @@ export default function ModelPicker({
   onSelect,
   onClose,
   panelRef,
+  closing = false,
+  onAnimationEnd,
 }) {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(-1)
@@ -97,10 +99,13 @@ export default function ModelPicker({
   return (
     <div
       ref={panelRef}
-      className="ic-model-picker"
+      className={`ic-model-picker${closing ? ' is-closing' : ''}`}
       role="dialog"
       aria-label={translate('models.changeModelForThisTopic')}
       data-testid="model-picker"
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onAnimationEnd={onAnimationEnd}
       style={{ left: `${place.left}px`, bottom: `${place.bottom}px`, width: `${place.width}px`, maxHeight: `${place.maxHeight}px` }}
       onKeyDown={onKeyDown}
     >

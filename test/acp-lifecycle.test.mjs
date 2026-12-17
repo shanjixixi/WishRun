@@ -1,10 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createAcpClient } from '../src/acp/client.mjs'
 import { HERMES_ACP_MANIFEST } from '../src/adapters/hermes-acp.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -15,7 +16,7 @@ import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createSessionRuntime, TERMINAL_CONNECT_EVENTS, TERMINAL_PLUGIN_EVENTS } from '../src/session-runtime.mjs'
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
 import { exited, waitFor } from './helpers/real-render.mjs'
-import { spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
+import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const log = { info() {}, warn() {}, error() {}, debug() {} }
@@ -55,7 +56,8 @@ async function heldPrompts(t, { engine = 'fake', mcpListed, open, configOptions,
         abandonPrompt(id, onReply) {
           abandoned.push(id)
           const req = requests.get(id)
-          if (req) { req.onLateReply = onReply; req.reject(new Error('abandoned')) }
+          // The late frame as the client hands it over; by default the original turn's cancelled reply.
+          if (req) { req.onLateReply = (frame = { result: { stopReason: 'cancelled' } }) => onReply(frame); req.reject(new Error('abandoned')) }
         },
         notify(method, { sessionId }) { wire.push([method, sessionId]) },
         async dispose() { wire.push(['dispose']) },
@@ -803,91 +805,296 @@ for (const watchdogInFlight of [false, true]) {
   })
 }
 
-test('G13 Hermes 网关探测有总时限，过期应答不能解除新探测的占位', async t => {
-  const { adapter, requests, tick, calls } = await heldPrompts(t, { engine: 'hermes' })
+test('G13 Hermes 回收无响应进程后不发恢复探测或取消，等待与重复停止都不放行，仅用户确认解除', async t => {
+  const { adapter, tick, calls, wire } = await heldPrompts(t, { engine: 'hermes' })
   const rejected = assert.rejects(adapter.prompt('a', 'wait'), /ACP cancel grace expired/)
   await tick(0)
   await adapter.cancel('a')
   const first = adapter.waitForCancellation('a')
+  assert.deepEqual(adapter.acknowledgeStop('a'), { acknowledged: 0, pending: 1 }, 'still inside the grace: only the reply may confirm')
+  assert.deepEqual(adapter.heldStops('a'), [])
   await tick(100)
   await rejected
   await tick(100)
-  assert.equal(calls.at(-1).method, 'session/resume')
-  const late = requests.get('acp-1')
-  await tick(1000)
   assert.equal(await first, 'abandoned')
-  const retry = adapter.waitForCancellation('a')
-  await tick(0)
-  late.resolve({})
-  await tick(0)
-  assert.ok(adapter.pendingCancellation('a'))
-  assert.equal(adapter.hasSession('a'), false)
-  requests.get('acp-1').resolve({})
-  assert.equal(await retry, 'verified')
-  assert.equal(adapter.hasSession('a'), true)
+  assert.equal(adapter.pid, null, 'the unresponsive process was recycled')
+  const sent = wire.length
+  for (let i = 0; i < 3; i++) {
+    await adapter.cancel('a')
+    assert.equal(await adapter.waitForCancellation('a'), 'abandoned')
+    await tick(1000)
+  }
+  // Nothing goes to a replacement process: no resume probe, no cancel, no session/new.
+  assert.deepEqual(calls.filter(c => c.method !== 'session/prompt'), [])
+  assert.deepEqual(wire.slice(sent), [])
+  assert.equal(adapter.pid, null)
+  assert.deepEqual(adapter.heldStops('a').map(s => [s.acpSessionId, s.reason]), [['acp-1', 'process-exited']])
+  await assert.rejects(adapter.createSession({ sessionId: 'a' }), /未确认停止/)
+  const pending = adapter.pendingCancellation('a')
+  assert.ok(pending)
+  assert.deepEqual(adapter.acknowledgeStop('a', { acpSessionId: 'other' }), { acknowledged: 0, pending: 1 })
+  assert.deepEqual(adapter.acknowledgeStop('a'), { acknowledged: 1, pending: 0 })
+  assert.equal(await pending, 'acknowledged')
+  assert.equal(adapter.pendingCancellation('a'), null)
+  assert.deepEqual(adapter.heldStops('a'), [])
+  assert.deepEqual(wire.slice(sent), [], 'the acknowledgement sends nothing to the engine')
   await adapter.dispose()
 })
 
-for (const busy of [true, false]) {
-  test(`G13 Hermes 跨进程停止，网关${busy ? '持续忙时保留卡片和工作树' : '恢复空闲后才允许复用会话'}`, { timeout: 15000 }, async t => {
+test('G13 Hermes 同进程两个宽限都未应答时可人工确认，确认后迟到的原回合应答不再结算或关闭会话', async t => {
+  const { adapter, tick, requests, wire } = await heldPrompts(t, { engine: 'hermes', cleanup: true })
+  const expired = assert.rejects(adapter.prompt('a', 'wait'), /ACP cancel grace expired/)
+  const busy = adapter.prompt('b', 'keeps the shared process busy')
+  await tick(0)
+  await adapter.cancel('a')
+  await tick(100)
+  await expired
+  await tick(100)
+  assert.equal(adapter.pid, 123, 'another turn is running: the process is kept')
+  assert.equal(await adapter.waitForCancellation('a'), 'abandoned')
+  assert.deepEqual(adapter.heldStops('a').map(s => [s.acpSessionId, s.reason]), [['acp-1', 'cancel-unanswered']])
+  const pending = adapter.pendingCancellation('a')
+  assert.deepEqual(adapter.acknowledgeStop('a'), { acknowledged: 1, pending: 0 })
+  assert.equal(await pending, 'acknowledged')
+  const sent = wire.length
+  requests.get('acp-1').onLateReply()
+  requests.get('acp-1').onLateReply()
+  await tick(0)
+  assert.deepEqual(wire.slice(sent), [], 'no close or delete after the user took over')
+  assert.equal(adapter.pendingCancellation('a'), null)
+  assert.equal((await adapter.createSession({ sessionId: 'a' })).sessionId, 'acp-4')
+  requests.get('acp-2').resolve({ stopReason: 'end_turn' })
+  await busy
+  await adapter.dispose()
+})
+
+// #130 round 8: a Hermes session/prompt answer settles its turn only as a terminal answer: a valid stopReason, or
+// Hermes' terminal admitted_turn_failed. A success without a stopReason or any other JSON-RPC error (the gateway's
+// unknown-outcome error) proves nothing, whether it answers the request in flight or arrives late after both graces.
+const UNKNOWN_EXECUTION = { code: -32603, message: 'Internal error', data: { details: 'unknown_execution: do not resend accepted input; outcome unknown' } }
+const ADMITTED_TURN_FAILED = { code: -32603, message: 'Internal error', data: { details: 'admitted_turn_failed' } }
+const rpcError = error => Object.assign(new Error(error.message), { code: error.code, data: error.data })
+
+test('#130 第八轮 Hermes 回包不是终态（缺 stopReason、结果未知的 JSON-RPC 错误）不清停止，在飞与迟到两条路径都保持未确认；admitted_turn_failed 与本地命令 /model、/compress 的错误正常结算', async t => {
+  const { adapter, tick, requests, calls } = await heldPrompts(t, { engine: 'hermes' })
+  const held = id => adapter.heldStops(id).map(s => [s.acpSessionId, s.reason])
+  // In flight: a success without a stopReason is no end_turn; the unknown-outcome error holds too.
+  const noReason = adapter.prompt('a', 'x')
+  const unknown = adapter.prompt('b', 'y')
+  const failed = adapter.prompt('idle', 'z')
+  await tick(0)
+  requests.get('acp-1').resolve({})
+  requests.get('acp-2').reject(rpcError(UNKNOWN_EXECUTION))
+  requests.get('acp-3').reject(rpcError(ADMITTED_TURN_FAILED))
+  await assert.rejects(noReason, /没有有效的 stopReason/)
+  await assert.rejects(unknown, /Internal error/)
+  await assert.rejects(failed, /Internal error/)
+  assert.deepEqual(held('a'), [['acp-1', 'reply-unverified']])
+  assert.deepEqual(held('b'), [['acp-2', 'reply-unverified']])
+  assert.ok(adapter.pendingCancellation('a') && adapter.pendingCancellation('b'))
+  assert.deepEqual(adapter.inflightGatewayPrompts(), [], 'the in-flight records went with the answers')
+  // Hermes' terminal branch ended that turn: nothing to hold, nothing to confirm.
+  assert.deepEqual(held('idle'), [])
+  assert.equal(adapter.pendingCancellation('idle'), null)
+  // Held: nothing further goes to the old session until the user confirms.
+  const sent = calls.length
+  assert.deepEqual(await adapter.prompt('a', 'again'), { stopReason: 'cancelled', usage: null })
+  assert.equal(calls.length, sent, 'no second prompt on the held session')
+  for (const id of ['a', 'b']) assert.deepEqual(adapter.acknowledgeStop(id), { acknowledged: 1, pending: 0 })
+  assert.equal(adapter.pendingCancellation('a'), null)
+
+  // Hermes answers /model and /compress itself (session.mutate, before any prompt.submit): an error answering one
+  // admitted no gateway turn and settles it. A slash command that submits (/retry) is a turn like any other text.
+  for (const [text, details] of [['/model other-model', 'model_resolution_failed'], ['/compress', 'compression_failed']]) {
+    const local = adapter.prompt('idle', text)
+    await tick(0)
+    requests.get('acp-3').reject(rpcError({ code: -32603, message: 'Internal error', data: { details } }))
+    await assert.rejects(local, /Internal error/)
+    assert.deepEqual(held('idle'), [], `${text}: no gateway turn behind it`)
+    assert.equal(adapter.pendingCancellation('idle'), null)
+  }
+  const submitted = adapter.prompt('idle', '/retry')
+  await tick(0)
+  requests.get('acp-3').reject(rpcError(UNKNOWN_EXECUTION))
+  await assert.rejects(submitted, /Internal error/)
+  assert.deepEqual(held('idle'), [['acp-3', 'reply-unverified']])
+  assert.deepEqual(adapter.acknowledgeStop('idle'), { acknowledged: 1, pending: 0 })
+
+  // Late: both graces passed (another turn keeps the process); a late answer that is not terminal settles nothing.
+  const expired = assert.rejects(adapter.prompt('a', 'wait'), /ACP cancel grace expired/)
+  const busy = adapter.prompt('b', 'keeps the shared process busy')
+  await tick(0)
+  await adapter.cancel('a')
+  await tick(100)
+  await expired
+  await tick(100)
+  assert.equal(await adapter.waitForCancellation('a'), 'abandoned')
+  const late = requests.get('acp-1').onLateReply
+  late({ result: {} })
+  late({ error: UNKNOWN_EXECUTION })
+  await tick(0)
+  assert.deepEqual(held('a'), [['acp-1', 'cancel-unanswered']])
+  const pending = adapter.pendingCancellation('a')
+  assert.ok(pending)
+  assert.deepEqual(adapter.acknowledgeStop('a'), { acknowledged: 1, pending: 0 })
+  assert.equal(await pending, 'acknowledged')
+  requests.get('acp-2').resolve({ stopReason: 'end_turn' })
+  await busy
+  await adapter.dispose()
+})
+
+// The generic ACP path keeps its #114/#116 semantics: the agent runs the turn in its own process, so any answer
+// settles it, and a stop past both graces waits for the reply or the process; it is not offered for acknowledgement.
+test('#130 第八轮 通用 ACP 保持原语义：回包即结算（含缺 stopReason、数值错误），两个宽限后不提供人工确认，迟到回包结算', async t => {
+  const { adapter, tick, requests } = await heldPrompts(t)
+  const bare = adapter.prompt('a', 'x')
+  const failed = adapter.prompt('b', 'y')
+  await tick(0)
+  requests.get('acp-1').resolve({})
+  requests.get('acp-2').reject(rpcError(UNKNOWN_EXECUTION))
+  assert.deepEqual(await bare, { stopReason: 'end_turn', usage: null })
+  await assert.rejects(failed, /Internal error/)
+  for (const id of ['a', 'b']) {
+    assert.equal(adapter.pendingCancellation(id), null)
+    assert.deepEqual(adapter.heldStops(id), [])
+  }
+  const expired = assert.rejects(adapter.prompt('a', 'wait'), /ACP cancel grace expired/)
+  const busy = adapter.prompt('b', 'keeps the shared process busy')
+  await tick(0)
+  await adapter.cancel('a')
+  await tick(100)
+  await expired
+  await tick(100)
+  assert.equal(adapter.pid, 123, 'another turn is running: the process is kept')
+  assert.equal(await adapter.waitForCancellation('a'), 'abandoned')
+  assert.deepEqual(adapter.heldStops('a'), [], 'not offered for acknowledgement')
+  const pending = adapter.pendingCancellation('a')
+  assert.ok(pending, 'still waiting for the reply')
+  assert.deepEqual(adapter.acknowledgeStop('a'), { acknowledged: 0, pending: 1 })
+  requests.get('acp-1').onLateReply({ result: {} })
+  assert.equal(await pending, 'replied')
+  assert.equal(adapter.pendingCancellation('a'), null)
+  requests.get('acp-2').resolve({ stopReason: 'end_turn' })
+  await busy
+  await adapter.dispose()
+})
+
+const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
+
+// Another client of the same fake Hermes gateway: does session/resume of `acpId` answer success right now?
+async function probeGatewayResume(t, root, env, acpId) {
+  const client = createAcpClient({ command: process.execPath, args: [FAKE_AGENT], cwd: root, env, log })
+  t.after(() => client.dispose())
+  await client.start()
+  await client.initialize()
+  const result = await client.request('session/resume', { sessionId: acpId, cwd: root, mcpServers: [] }, { timeoutMs: 3000 })
+  await client.dispose()
+  return result
+}
+
+function initGitRepo(repoPath) {
+  mkdirSync(repoPath)
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoPath })
+  execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base', '--allow-empty'], { cwd: repoPath })
+}
+
+// #130 P0: Hermes v1.0.4 mounts a session on session/resume even while its turn is still running or queued, and a
+// cancel from another process never reaches that turn. Neither may count as a stop.
+for (const state of ['running', 'queued', 'completed']) {
+  const label = { running: '仍在运行', queued: '仍在排队', completed: '已在网关侧结束' }[state]
+  test(`G13 Hermes 停止后进程退出，网关回合${label}：恢复成功不算停止，不清工作树不续跑，用户确认后只结算一次`, { timeout: 20000 }, async t => {
     const { root, defer } = tempDir(t, 'ic-gateway-stop-')
     const busyFile = join(root, 'busy')
     const frames = join(root, 'agent.jsonl')
     const manifest = structuredClone(HERMES_ACP_MANIFEST)
-    manifest.launch = { command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))] }
+    manifest.launch = { command: process.execPath, args: [FAKE_AGENT] }
     Object.assign(manifest._meta['infinite-code'].timeouts, { cancelMs: 80, exitGraceMs: 100, reattachRetries: 6, reattachRetryMs: 80 })
-    const adapter = createAcpAdapter({ manifest, log, cwd: root, env: {
-      FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_IGNORE_CANCEL: busy ? 'always' : 'owner',
-    } })
+    const env = {
+      FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_GATEWAY: '1', FAKE_ACP_IGNORE_CANCEL: 'always',
+      ...(state === 'queued' ? { FAKE_ACP_HANG_STATE: 'queued' } : {}),
+    }
+    const adapter = createAcpAdapter({ manifest, log, cwd: root, env })
     defer(() => adapter.dispose())
     const { core, runtime, forwarder, close } = await openCore(root, adapter)
     defer(close)
     const { db, orchestrator: o } = core
-    const project = db.createProject({ name: 'G13', repoPath: join(root, 'project'), mode: 'workspace' })
+    const repoPath = join(root, 'project')
+    initGitRepo(repoPath)
+    const project = db.createProject({ name: 'G13', repoPath, mode: 'repo' })
     const { id: todoId } = db.createTodo({ projectId: project.id, title: 'hang', kind: 'code' })
     const { sessionId } = await o.startBuild({ todoId })
     await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
-    const original = readFileSync(busyFile, 'utf8')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    const { worktreePath } = db.getTodo(todoId)
+    assert.ok(worktreePath && await isWorktreeRegistered(repoPath, worktreePath))
+    const draft = join(worktreePath, 'draft')
+    writeFileSync(draft, '未提交')
     const pid = adapter.pid
     await runtime.stop(sessionId)
-    assert.equal(await runtime.waitForStop(sessionId), !busy)
-    await forwarder.drain()
+    assert.equal(await runtime.waitForStop(sessionId), false)
+    await waitFor(() => adapter.pid === null, 4000, 'unresponsive process recycled')
+    if (state === 'completed') writeFileSync(busyFile, '')
+    // The counterexample: right now another client's resume of the same session succeeds.
+    assert.deepEqual(await probeGatewayResume(t, root, env, original), {})
     const reads = () => readFileSync(frames, 'utf8').trim().split('\n').map(JSON.parse)
-    const next = reads().filter(f => f.pid !== pid && f.method?.startsWith('session/'))
-    assert.equal(next[0]?.method, 'session/cancel')
-    assert.ok(next.filter(f => f.method === 'session/resume').length >= 2)
-    assert.ok(next.every(f => f.params.sessionId === original))
-    if (busy) {
-      assert.equal(db.getTodo(todoId).phase, 'building')
-      assert.ok(runtime.pendingCancellation(sessionId))
-      await assert.rejects(o.cancelBuild({ todoId, discard: true }), /停止超时/)
-      assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
-      await assert.rejects(adapter.createSession({ sessionId }), /未确认停止/)
-      assert.equal(reads().filter(f => f.method === 'session/prompt').length, 1)
-      writeFileSync(busyFile, '')
-      assert.equal(await runtime.waitForStop(sessionId), true)
-      await forwarder.drain()
-    } else assert.equal(existsSync(busyFile), false)
-    assert.equal(db.getTodo(todoId).phase, 'todo')
+    if (state !== 'completed') {
+      assert.deepEqual(reads().filter(f => f.method === 'resume-while-busy').map(f => [f.params.sessionId, f.params.state]), [[original, state]])
+    }
+    for (let i = 0; i < 2; i++) {
+      await runtime.stop(sessionId)
+      assert.equal(await runtime.waitForStop(sessionId), false)
+      await o.tickWatchdog(Date.now() + 3600000)
+      await o.tickAutonomy(Date.now() + 3600000)
+    }
+    await forwarder.drain()
+    assert.equal(db.getTodo(todoId).phase, 'building')
+    assert.ok(runtime.pendingCancellation(sessionId))
+    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /引擎未确认停止.*确认已停止/)
+    await assert.rejects(o.deleteTodoSafely({ todoId }), /停止/)
+    assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
+    await assert.rejects(adapter.createSession({ sessionId }), /未确认停止/)
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+    const { todo: detail } = await o.getTodoDetail({ todoId })
+    assert.equal(detail.stopUnconfirmed.acknowledgeable, true)
+    assert.deepEqual(detail.stopUnconfirmed.sessions.map(s => [s.role, s.held.map(h => [h.acpSessionId, h.reason])]), [['build', [[original, 'process-exited']]]])
+    assert.match(detail.stopUnconfirmed.reason, /重连成功不代表已停止/)
+    // Not one wire request on the old session from a process other than its own, apart from the probe client.
+    const probePids = new Set(reads().filter(f => f.method === 'initialize' && f.pid !== pid).map(f => f.pid))
+    assert.equal(probePids.size, 1)
+    assert.deepEqual(reads().filter(f => f.pid !== pid && !probePids.has(f.pid) && f.method), [])
+    assert.equal(reads().filter(f => f.method === 'session/prompt').length, 1)
+    const stopped = () => db.getTodo(todoId).timeline.filter(e => /用户确认原回合已在引擎侧结束/.test(e.event || ''))
+    assert.equal(stopped().length, 0)
+    if (state !== 'completed') writeFileSync(busyFile, '')
+    await o.confirmStopped({ todoId })
+    await forwarder.drain()
+    assert.equal(stopped().length, 1)
     assert.equal(runtime.pendingCancellation(sessionId), null)
+    assert.equal(db.getTodo(todoId).phase, 'todo')
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    await assert.rejects(o.confirmStopped({ todoId }), /没有需要人工确认的停止/)
+    const runs = runtime.db.prepare('SELECT status FROM runs WHERE session_id = ? ORDER BY created_at').all(sessionId).map(r => r.status)
+    assert.deepEqual(runs, ['stopped'], 'one terminal for the stopped run')
     assert.equal((await runtime.run(sessionId, 'next', { wait: true })).status, 'completed')
+    // The acknowledged session comes back through resume (context kept), never by a second session/new.
     assert.equal(reads().filter(f => f.method === 'session/new').length, 1)
+    assert.ok(reads().some(f => f.method === 'session/resume' && f.params.sessionId === original && !probePids.has(f.pid)))
     assert.deepEqual(forwarder.failures, [])
   })
 }
 
-async function gatewayFixture(t, { git = false } = {}) {
+async function gatewayFixture(t, { git = false, env = {}, coreOptions = {}, timeouts = {} } = {}) {
   const { root, defer } = tempDir(t, 'ic-gateway-boot-')
   const busyFile = join(root, 'busy')
   const frames = join(root, 'frames.jsonl')
   const manifest = structuredClone(HERMES_ACP_MANIFEST)
-  manifest.launch = { command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))] }
-  Object.assign(manifest._meta['infinite-code'].timeouts, { cancelMs: 80, exitGraceMs: 100, reattachRetries: 2, reattachRetryMs: 20 })
+  manifest.launch = { command: process.execPath, args: [FAKE_AGENT] }
+  Object.assign(manifest._meta['infinite-code'].timeouts, { cancelMs: 80, exitGraceMs: 100, reattachRetries: 2, reattachRetryMs: 20, ...timeouts })
+  const agentEnv = { FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_IGNORE_CANCEL: 'always', ...env }
   const boot = async () => {
-    const adapter = createAcpAdapter({ manifest, log, cwd: root, env: {
-      FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_IGNORE_CANCEL: 'always',
-    } })
-    const live = await openCore(root, adapter)
+    const adapter = createAcpAdapter({ manifest, log, cwd: root, env: agentEnv })
+    const live = await openCore(root, adapter, coreOptions)
     let closed = false
     const close = async () => {
       if (closed) return
@@ -898,55 +1105,89 @@ async function gatewayFixture(t, { git = false } = {}) {
       live.close()
       await adapter.dispose()
     }
+    // A kernel that dies without shutdown() (SIGKILL, power loss): its databases stop taking writes at once and its
+    // `hermes acp` child goes with it. Nothing still in its memory reaches the next kernel.
+    const crash = async () => {
+      closed = true
+      const pid = adapter.pid
+      live.close()
+      if (pid) {
+        process.kill(pid, 'SIGKILL')
+        await waitFor(() => adapter.pid === null, 4000, '查看进程随内核退出')
+      }
+      await adapter.dispose()
+    }
     defer(close)
-    return { adapter, ...live, close }
+    return { adapter, ...live, close, crash }
   }
   const first = await boot()
   const repoPath = join(root, 'project')
-  if (git) {
-    mkdirSync(repoPath)
-    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoPath })
-    execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base', '--allow-empty'], { cwd: repoPath })
-  }
+  if (git) initGitRepo(repoPath)
   const project = first.core.db.createProject({ name: 'G13', repoPath, mode: git ? 'repo' : 'workspace' })
   const { id: todoId } = first.core.db.createTodo({ projectId: project.id, title: 'hang', kind: 'code' })
   const read = () => readFileSync(frames, 'utf8').trim().split('\n').map(JSON.parse)
-  return { first, todoId, boot, busyFile, read, repoPath, root }
+  return { first, todoId, boot, busyFile, read, repoPath, root, agentEnv }
 }
 
-for (const busy of [true, false]) {
-  test(`第六轮 G13 关停超时后跨内核确认原网关会话，${busy ? '仍忙时禁止新回合和清理' : '已空闲才重新安排续跑'}`, { timeout: 15000 }, async t => {
-    const { first, todoId, boot, busyFile, read } = await gatewayFixture(t)
+for (const state of ['running', 'queued', 'completed']) {
+  const label = { running: '仍在运行', queued: '仍在排队', completed: '已在网关侧结束' }[state]
+  test(`第六轮 G13 关停超时后跨内核恢复，网关回合${label}：不发取消或恢复探测，不清工作树不续跑，用户确认后才安排续跑`, { timeout: 20000 }, async t => {
+    const env = { FAKE_ACP_GATEWAY: '1', ...(state === 'queued' ? { FAKE_ACP_HANG_STATE: 'queued' } : {}) }
+    const { first, todoId, boot, busyFile, read, repoPath, root, agentEnv } = await gatewayFixture(t, { git: true, env })
     const { sessionId } = await first.core.orchestrator.startBuild({ todoId })
     await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
-    const original = readFileSync(busyFile, 'utf8')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    const { worktreePath } = first.core.db.getTodo(todoId)
+    assert.ok(worktreePath && await isWorktreeRegistered(repoPath, worktreePath))
+    const draft = join(worktreePath, 'draft')
+    writeFileSync(draft, '未提交')
     const pid = first.adapter.pid
     await first.close()
-    if (!busy) writeFileSync(busyFile, '')
+    if (state === 'completed') writeFileSync(busyFile, '')
     const next = await boot()
     const o = next.core.orchestrator
+    const { db } = next.core
     const report = await next.core.startupRecovery
-    assert.equal(report.autonomy.resumesScheduled, busy ? 0 : 1)
-    if (busy) await o.tickAutonomy(Date.now() + 61000)
+    assert.equal(report.autonomy.resumesScheduled, 0)
+    for (const offset of [61000, 3600000]) {
+      await o.tickAutonomy(Date.now() + offset)
+      await o.tickWatchdog(Date.now() + offset)
+    }
+    await next.runtime.stop(sessionId)
+    assert.equal(await next.runtime.waitForStop(sessionId), false)
     await next.forwarder.drain()
-    const after = read().filter(f => f.pid !== pid && f.method?.startsWith('session/'))
-    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
-    assert.equal(after[0]?.method, 'session/cancel')
-    assert.ok(after.some(f => f.method === 'session/resume'))
-    assert.ok(after.every(f => f.params.sessionId === original))
-    assert.equal(next.core.db.getTodo(todoId).sessionId, sessionId)
-    if (!busy) {
-      assert.equal(next.runtime.pendingCancellation(sessionId), null)
-      return
+    // The new kernel neither cancels nor resumes the old gateway session on its own.
+    assert.deepEqual(read().filter(f => f.pid !== pid && f.method?.startsWith('session/')), [])
+    if (state !== 'completed') {
+      assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
+      assert.deepEqual(read().filter(f => f.method === 'resume-while-busy').map(f => f.params.state), [state])
     }
     assert.ok(next.runtime.pendingCancellation(sessionId))
+    assert.equal(db.getTodo(todoId).phase, 'building')
+    assert.equal(db.getTodo(todoId).sessionId, sessionId)
     assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
-    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /停止/)
-    assert.equal(read().filter(f => f.method === 'session/new').length, 1)
-    writeFileSync(busyFile, '')
-    await o.cancelBuild({ todoId })
-    assert.equal(next.core.db.getTodo(todoId).phase, 'todo')
+    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /引擎未确认停止/)
+    await assert.rejects(o.deleteTodoSafely({ todoId }), /停止/)
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
+    assert.match(db.getTodo(todoId).timeline.map(e => e.event).join('\n'), /内核重启后无法确认原回合已结束，保留任务和工作树，暂停自动续跑：内核重启前原回合未确认结束.*确认已停止/)
+    const { todo: detail } = await o.getTodoDetail({ todoId })
+    assert.deepEqual(detail.stopUnconfirmed.sessions.map(s => s.held.map(h => [h.acpSessionId, h.reason])), [[[original, 'kernel-restart']]])
+    if (state !== 'completed') writeFileSync(busyFile, '')
+    await o.confirmStopped({ todoId })
+    await next.forwarder.drain()
     assert.equal(next.runtime.pendingCancellation(sessionId), null)
+    assert.equal(next.runtime.db.prepare('SELECT pending_acp_stop FROM sessions WHERE id = ?').get(sessionId).pending_acp_stop, null)
+    assert.equal(db.getTodo(todoId).phase, 'failed')
+    for (const offset of [61000, 122000]) {
+      await o.tickAutonomy(Date.now() + offset)
+      await next.forwarder.drain()
+    }
+    await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后续跑')
+    assert.equal(db.getTodo(todoId).phase, 'building')
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    assert.deepEqual(next.forwarder.failures, [])
   })
 }
 
@@ -1033,11 +1274,1069 @@ test('第八轮 关闭自动续跑后跨内核重复停止释放唯一名额', {
   const other = db.createTodo({ projectId: db.getTodo(todoId).projectId, title: 'hang other', kind: 'code' })
   assert.equal((await o.startBuild({ todoId: other.id })).queued, true)
   writeFileSync(busyFile, '')
+  // A repeated stop is not evidence either: the slot stays held until the user confirms.
   await next.runtime.stop(sessionId)
+  await next.runtime.stop(sessionId)
+  await o.drainTodoQueue()
+  await next.forwarder.drain()
+  assert.ok(next.runtime.pendingCancellation(sessionId))
+  assert.equal(db.getTodo(other.id).phase, 'queued')
+  await o.confirmStopped({ todoId })
   await next.forwarder.drain()
   assert.equal(next.runtime.pendingCancellation(sessionId), null)
   assert.equal(db.getTodo(todoId).phase, 'failed')
   await waitFor(() => db.getTodo(other.id).phase === 'building', 4000, '释放名额')
+})
+
+// #130 round 2: the stop record is written when the stop is issued, not by runtime.shutdown(). A kernel that dies
+// without shutting down still leaves it for the next kernel (the graceful path is the 第六轮 test above).
+test('#130 第二轮 停止发起即持久化：内核未调用 shutdown 直接退出，重建后不续跑、不新建会话、不发第二个 prompt，确认后才放行', { timeout: 20000 }, async t => {
+  const { first, todoId, boot, busyFile, read, repoPath } = await gatewayFixture(t, { git: true, env: { FAKE_ACP_GATEWAY: '1' } })
+  const { sessionId } = await first.core.orchestrator.startBuild({ todoId })
+  await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const { worktreePath } = first.core.db.getTodo(todoId)
+  const draft = join(worktreePath, 'draft')
+  writeFileSync(draft, '未提交')
+  const record = rt => rt.db.prepare('SELECT pending_acp_stop FROM sessions WHERE id = ?').get(sessionId).pending_acp_stop
+  assert.equal(record(first.runtime), null, 'a turn nobody asked to stop has no stop record')
+  const pid = first.adapter.pid
+  const stopping = first.runtime.stop(sessionId)
+  assert.equal(record(first.runtime), original, 'on record as soon as the stop is issued, before anything is awaited')
+  assert.deepEqual(await stopping, { ok: true, stopped: true })
+  await first.crash()
+  // Booting is not evidence either: the record survives a second kernel that also dies without shutting down.
+  const second = await boot()
+  assert.equal((await second.core.startupRecovery).autonomy.resumesScheduled, 0)
+  assert.equal(record(second.runtime), original)
+  await second.crash()
+  const next = await boot()
+  const { db, orchestrator: o } = next.core
+  const report = await next.core.startupRecovery
+  assert.equal(report.autonomy.resumesScheduled, 0)
+  assert.deepEqual(next.runtime.stopStatus(sessionId).held.map(h => [h.acpSessionId, h.reason]), [[original, 'kernel-restart']])
+  for (const offset of [61000, 3600000]) {
+    await o.tickAutonomy(Date.now() + offset)
+    await o.tickWatchdog(Date.now() + offset)
+    await o.drainTodoQueue()
+  }
+  await next.runtime.stop(sessionId)
+  assert.equal(await next.runtime.waitForStop(sessionId), false)
+  await next.forwarder.drain()
+  assert.equal(record(next.runtime), original, 'a restart, a repeated stop or a wait never clears it')
+  assert.throws(() => next.runtime.remove(sessionId), /尚未确认停止/)
+  assert.equal(record(next.runtime), original)
+  assert.equal(db.getTodo(todoId).phase, 'building')
+  assert.equal(db.getTodo(todoId).sessionId, sessionId)
+  assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
+  await assert.rejects(o.cancelBuild({ todoId, discard: true }), /引擎未确认停止/)
+  await assert.rejects(o.deleteTodoSafely({ todoId }), /停止/)
+  assert.equal(readFileSync(draft, 'utf8'), '未提交')
+  assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+  // The new kernel sent nothing at all: no session/new, resume, cancel or second prompt.
+  assert.deepEqual(read().filter(f => f.pid !== pid && f.method?.startsWith('session/')), [])
+  assert.equal(read().filter(f => f.method === 'session/new').length, 1)
+  assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
+  writeFileSync(busyFile, '')
+  await o.confirmStopped({ todoId })
+  await next.forwarder.drain()
+  assert.equal(next.runtime.pendingCancellation(sessionId), null)
+  assert.equal(record(next.runtime), null)
+  assert.equal(db.getTodo(todoId).phase, 'failed')
+  for (const offset of [61000, 122000]) {
+    await o.tickAutonomy(Date.now() + offset)
+    await next.forwarder.drain()
+  }
+  await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后续跑')
+  assert.equal(readFileSync(draft, 'utf8'), '未提交')
+  assert.deepEqual(next.forwarder.failures, [])
+})
+
+// #130 round 2: removing a session whose gateway turn is running cancels it, which records a stop; the session row
+// (and with it the record) stays until that stop is confirmed, and a kernel that dies right after still restores it.
+test('#130 第二轮 删除运行中的网关会话：取消即留下停止记录，会话行与记录保留，内核直接退出后仍恢复为未确认', { timeout: 20000 }, async t => {
+  const { first, todoId, boot, busyFile } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1' } })
+  const { sessionId } = await first.core.orchestrator.startBuild({ todoId })
+  await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const record = rt => rt.db.prepare('SELECT pending_acp_stop FROM sessions WHERE id = ?').get(sessionId)?.pending_acp_stop
+  assert.throws(() => first.runtime.remove(sessionId), /尚未确认停止/)
+  assert.equal(record(first.runtime), original)
+  assert.ok(first.runtime.pendingCancellation(sessionId))
+  await first.crash()
+  const next = await boot()
+  assert.equal(record(next.runtime), original)
+  assert.deepEqual(next.runtime.stopStatus(sessionId).held.map(h => [h.acpSessionId, h.reason]), [[original, 'kernel-restart']])
+  assert.equal(next.core.db.getTodo(todoId).phase, 'building')
+  writeFileSync(busyFile, '')
+  await next.core.orchestrator.confirmStopped({ todoId })
+  assert.equal(record(next.runtime), null)
+  assert.equal(next.runtime.remove(sessionId).ok, true, 'removable once the stop is confirmed')
+})
+
+// #130 round 2: the viewing `hermes acp` process dies under a running gateway turn with no stop requested. The local
+// run fails (ACP_EXIT) while the adapter holds that turn unconfirmed; the failure must not settle the card, release
+// its owner, worktree or build slot, or start the next card until the user confirms. A question (owner already gone)
+// still holds the slot through the stop itself. Reviews never take a build slot; their owner and card are kept.
+for (const stage of ['build', 'question', 'review']) {
+  const label = { build: '构建', question: '提问后构建', review: '审查' }[stage]
+  test(`#130 第二轮 未先停止直接 SIGKILL 查看进程，${label}的 run.failed 挂起：名额、owner 与工作树保留，第二张卡不启动，确认后只结算一次`, { timeout: 20000 }, async t => {
+    const coreOptions = { quotaExhaustionProbe: async () => ({ exhausted: false, detail: '' }) }
+    const { first, todoId, busyFile, read, repoPath, root } = await gatewayFixture(t, { git: true, env: { FAKE_ACP_GATEWAY: '1' }, coreOptions })
+    const { db, orchestrator: o } = first.core
+    const { runtime, forwarder, adapter } = first
+    db.updateSettings({ maxConcurrentBuilds: 1 })
+    const field = stage === 'review' ? 'reviewSessionId' : 'sessionId'
+    if (stage === 'review') {
+      const branchName = 'review-test'
+      const wt = await ensureWorktree({ repoPath, worktreePath: join(root, 'data', 'worktrees', 'review'), branchName })
+      db.updateTodo(todoId, { phase: 'review', worktreePath: wt.worktreePath, branchName, baseSha: wt.baseSha })
+      await o.runIndependentReview({ todoId })
+    } else await o.startBuild({ todoId })
+    await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    const { worktreePath, [field]: sid, projectId } = db.getTodo(todoId)
+    const draft = join(worktreePath, 'draft')
+    writeFileSync(draft, '未提交')
+    if (stage === 'question') await o.askUser({ todoId, title: '请确认' })
+    const phase = db.getTodo(todoId).phase
+    const other = db.createTodo({ projectId, title: 'other', kind: 'code' })
+    if (stage === 'build') assert.equal((await o.startBuild({ todoId: other.id })).queued, true, 'the only slot is taken')
+    const runs = () => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sid).map(r => r.status)
+    process.kill(adapter.pid, 'SIGKILL')
+    await waitFor(() => runs().includes('failed'), 4000, '本地 run.failed')
+    await forwarder.drain()
+    assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'process-exited']])
+    assert.equal(runtime.db.prepare('SELECT pending_acp_stop FROM sessions WHERE id = ?').get(sid).pending_acp_stop, original)
+    if (stage === 'question') {
+      assert.equal((await o.startBuild({ todoId: other.id })).queued, true, 'the held stop keeps the slot')
+      // The orphan scan sees a card the database shows as building with no in-memory run. With an unconfirmed stop
+      // on its session it is not an orphan: it is neither failed nor handed to a resume.
+      db.updateTodo(todoId, { phase: 'building' })
+      await o.tickWatchdog(Date.now() + 3600000)
+      assert.equal(db.getTodo(todoId).phase, 'building')
+      assert.ok(!db.getTodo(todoId).timeline.some(e => /孤儿/.test(e.event || '')))
+      db.updateTodo(todoId, { phase: 'confirm' })
+    }
+    // Deleting the session row would delete the stop record with it (retireCardSession, topic and project removal).
+    assert.throws(() => runtime.remove(sid), /尚未确认停止/)
+    for (const offset of [61000, 3600000]) {
+      await o.tickWatchdog(Date.now() + offset)
+      await o.tickAutonomy(Date.now() + offset)
+      await o.drainTodoQueue()
+      await forwarder.drain()
+    }
+    const settled = () => db.getTodo(todoId).timeline.filter(e => e.kind === 'run.failed')
+    assert.deepEqual(settled(), [], 'not settled while the stop is unconfirmed')
+    assert.equal(db.getTodo(todoId).phase, phase)
+    assert.equal(db.getTodo(todoId)[field], sid)
+    if (stage === 'build') assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true, 'owner kept')
+    if (stage === 'review') await assert.rejects(o.runIndependentReview({ todoId }), /停止/)
+    else assert.equal(db.getTodo(other.id).phase, 'queued')
+    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /停止/)
+    await assert.rejects(o.deleteTodoSafely({ todoId }), /停止/)
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+    assert.equal(read().filter(f => f.method === 'session/new').length, 1, 'no new session')
+    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1, 'no second prompt')
+    if (stage !== 'question') {
+      assert.match(db.getTodo(todoId).timeline.map(e => e.event).join('\n'), /会话异常结束，但原回合未确认结束.*引擎进程已退出.*确认已停止/)
+    }
+    const { todo: detail } = await o.getTodoDetail({ todoId })
+    assert.equal(detail.stopUnconfirmed.acknowledgeable, true)
+    writeFileSync(busyFile, '')
+    await o.confirmStopped({ todoId })
+    await forwarder.drain()
+    assert.equal(runtime.pendingCancellation(sid), null)
+    assert.equal(runtime.db.prepare('SELECT pending_acp_stop FROM sessions WHERE id = ?').get(sid).pending_acp_stop, null)
+    await assert.rejects(o.confirmStopped({ todoId }), /没有需要人工确认的停止/)
+    // The held run.failed is released by the confirmation and settles asynchronously, once.
+    if (stage === 'question') assert.equal(db.getTodo(todoId).phase, 'confirm')
+    else await waitFor(() => db.getTodo(todoId).phase === 'failed', 4000, '确认后结算原失败')
+    if (stage !== 'review') {
+      // Not phase === 'building': the second card's prompt is answered at once and it moves on, a poll can miss it.
+      await waitFor(() => db.getTodo(other.id).phase !== 'queued', 4000, '确认后释放名额')
+      await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '第二张卡启动')
+      assert.notEqual(read().filter(f => f.method === 'session/prompt').at(-1).params.sessionId, original)
+    }
+    await o.tickAutonomy(Date.now() + 61000)
+    await forwarder.drain()
+    assert.equal(settled().length, stage === 'question' ? 0 : 1, 'settled exactly once')
+    assert.deepEqual(runs(), ['failed'])
+    assert.deepEqual(forwarder.failures, [])
+  })
+}
+
+// #130 round 3: a chief or executor turn is held like a card's run. Its viewing process dies under the running gateway
+// turn; the failure waits for the confirmation, a new message only queues, nothing drains, fails over or opens a
+// fresh session, and the topic's own 确认已停止 releases it.
+for (const executor of [false, true]) {
+  test(`#130 第三轮 ${executor ? '执行者' : '总管'}回合的查看进程崩溃：新消息只进队列，不换新会话、不发第二个 prompt，话题内确认后才发送`, { timeout: 20000 }, async t => {
+    const coreOptions = { quotaExhaustionProbe: async () => ({ exhausted: false, detail: '' }) }
+    const { first, busyFile, read } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1' }, coreOptions })
+    const { db, orchestrator: o } = first.core
+    const { runtime, forwarder, adapter } = first
+    const topicId = db.createTopic({ title: 'hold' }).id
+    if (executor) db.setTopicExecutor(topicId, 'agent-builder')
+    const sessionOf = () => (executor ? db.getTopic(topicId).executorSessions['agent-builder'] : db.getTopic(topicId).sessionId)
+    await o.sendTopicMessage({ topicId, content: 'hang 话题回合' })
+    await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    const sid = sessionOf()
+    const sessions = () => runtime.listSessions({ limit: 500 }).length
+    const before = sessions()
+    const runs = () => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sid).map(r => r.status)
+    process.kill(adapter.pid, 'SIGKILL')
+    await waitFor(() => runs().includes('failed'), 4000, '本地 run.failed')
+    await forwarder.drain()
+    assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'process-exited']])
+    assert.equal(db.getTopic(topicId).running, true, 'the held turn keeps the topic')
+    assert.equal((await o.sendTopicMessage({ topicId, content: '排队消息' })).queued, true)
+    for (const offset of [61000, 3600000]) {
+      await o.tickWatchdog(Date.now() + offset)
+      await o.tickAutonomy(Date.now() + offset)
+      await forwarder.drain()
+    }
+    const failedMessages = () => db.listTopicMessages(topicId).messages.filter(m => m.meta?.kind === 'run_failed')
+    assert.deepEqual(failedMessages(), [], 'not settled while the stop is unconfirmed')
+    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1, 'no second prompt')
+    assert.equal(read().filter(f => f.method === 'session/new').length, 1, 'no new engine session')
+    assert.equal(sessions(), before, 'no fresh kernel session')
+    assert.equal(sessionOf(), sid)
+    assert.deepEqual(db.listTopicQueue(topicId).map(q => q.text), ['排队消息'])
+    assert.ok(db.listTopicMessages(topicId).messages.some(m => m.meta?.kind === 'stop_unconfirmed'))
+    const view = (await first.core.dispatchRpc('get-state', { activeTopicId: topicId })).topics.find(tp => tp.id === topicId)
+    assert.equal(view.stopUnconfirmed.acknowledgeable, true)
+    assert.deepEqual(view.stopUnconfirmed.sessions.map(s => [s.role, s.held.map(h => h.reason)]), [[executor ? 'executor' : 'chief', ['process-exited']]])
+    writeFileSync(busyFile, '')
+    await first.core.dispatchRpc('confirm-topic-stopped', { topicId })
+    await forwarder.drain()
+    await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后发送队列')
+    assert.match(read().filter(f => f.method === 'session/prompt').at(-1).params.prompt[0].text, /排队消息/)
+    assert.equal(sessionOf(), sid, 'the queued message continues the same session')
+    assert.equal(runtime.pendingCancellation(sid), null)
+    assert.equal(failedMessages().length, 1, 'settled exactly once')
+    await assert.rejects(first.core.dispatchRpc('confirm-topic-stopped', { topicId }), /没有需要人工确认的停止/)
+    assert.deepEqual(forwarder.failures, [])
+  })
+}
+
+test('#130 第三轮 总管回合查看进程崩溃且被判为额度耗尽：确认前不自动切换备用模型、不开新会话，确认后才切换', { timeout: 20000 }, async t => {
+  const coreOptions = { quotaExhaustionProbe: async () => ({ exhausted: true, detail: 'stub' }) }
+  const { first, busyFile, read } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1' }, coreOptions })
+  const { db, orchestrator: o } = first.core
+  const { runtime, forwarder, adapter } = first
+  db.saveAgent({ ...db.getAgent('agent-chief'), autoFallback: true, modelConfigs: ['model-0', 'model-1'].map(id => ({ id, harness: 'hermes-acp', model: '' })) })
+  const topicId = db.createTopic({ title: 'fallback' }).id
+  await o.sendTopicMessage({ topicId, content: 'hang 话题回合' })
+  await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+  const sid = db.getTopic(topicId).sessionId
+  const before = runtime.listSessions({ limit: 500 }).length
+  const switched = () => db.listTopicMessages(topicId).messages.filter(m => /自动切换至/.test(m.content || ''))
+  process.kill(adapter.pid, 'SIGKILL')
+  await waitFor(() => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sid).some(r => r.status === 'failed'), 4000, '本地 run.failed')
+  for (const offset of [0, 61000, 3600000]) {
+    await forwarder.drain()
+    await o.tickWatchdog(Date.now() + offset)
+    await o.tickAutonomy(Date.now() + offset)
+  }
+  await forwarder.drain()
+  assert.deepEqual(switched(), [], 'no fallback while the old turn may still run')
+  assert.equal(runtime.listSessions({ limit: 500 }).length, before, 'no fresh session')
+  assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
+  assert.equal(db.getTopic(topicId).sessionId, sid)
+  writeFileSync(busyFile, '')
+  await first.core.dispatchRpc('confirm-topic-stopped', { topicId })
+  await forwarder.drain()
+  await waitFor(() => switched().length === 1, 4000, '确认后切换备用模型')
+  await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '备用模型重试')
+  assert.equal(runtime.listSessions({ limit: 500 }).length, before + 1, 'the fallback opens its fresh session only now')
+  assert.deepEqual(forwarder.failures, [])
+})
+
+test('#130 第三轮 内核在总管回合运行中直接退出：在飞记录转为未确认，新消息只排队，删除话题与项目都在删库前被拒，确认后发送', { timeout: 20000 }, async t => {
+  const { first, boot, busyFile, read, root } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1' } })
+  const repoPath = join(root, 'tp')
+  mkdirSync(repoPath)
+  const project = first.core.db.createProject({ name: 'topic-hold', repoPath, mode: 'workspace' })
+  const topicId = first.core.db.createTopic({ title: 'hold', projectId: project.id }).id
+  await first.core.orchestrator.sendTopicMessage({ topicId, content: 'hang 话题回合' })
+  await waitFor(() => existsSync(busyFile), 4000, 'gateway busy')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const sid = first.core.db.getTopic(topicId).sessionId
+  const record = rt => rt.db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid)
+  // On record as in flight from the moment the prompt went out; not a stop (nobody asked for one).
+  assert.deepEqual({ ...record(first.runtime) }, { pending_acp_stop: null, inflight_acp_prompt: original })
+  const pid = first.adapter.pid
+  await first.crash()
+  const next = await boot()
+  const { db, orchestrator: o } = next.core
+  assert.deepEqual({ ...record(next.runtime) }, { pending_acp_stop: original, inflight_acp_prompt: null })
+  assert.deepEqual(next.runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'kernel-crash']])
+  assert.equal(db.getTopic(topicId).running, false)
+  // The boot note says what holds, not "ready to send" (round 7).
+  const interrupted = db.listTopicMessages(topicId).messages.filter(m => m.meta?.kind === 'run_interrupted')
+  assert.equal(interrupted.length, 1)
+  assert.match(interrupted[0].content, /^上次运行已随内核中断（未正常收尾），原回合的停止仍待确认：新消息只进队列，请先在话题中「确认已停止」。$/)
+  assert.equal(interrupted[0].meta.stopUnconfirmed, true)
+  assert.equal((await o.sendTopicMessage({ topicId, content: '重启后的消息' })).queued, true)
+  await o.tickAutonomy(Date.now() + 61000)
+  await next.forwarder.drain()
+  // Neither 继续发送 nor a queue drain goes around the old turn; the queue is left as it is (not paused, no failure).
+  await assert.rejects(o.resumeTopicQueue(topicId), /确认已停止/)
+  await assert.rejects(next.core.dispatchRpc('compact-topic-session', { topicId }), /暂不能压缩/)
+  assert.equal(await o.drainTopicQueue(topicId), null)
+  assert.equal(db.getTopic(topicId).queuePaused, false)
+  assert.ok(!db.listTopicMessages(topicId).messages.some(m => m.meta?.kind === 'queue_launch_failed'))
+  assert.deepEqual(db.listTopicQueue(topicId).map(q => q.text), ['重启后的消息'])
+  await assert.rejects(o.deleteTopicSafely({ topicId }), /确认已停止/)
+  await assert.rejects(o.deleteProjectSafely({ projectId: project.id }), /确认已停止/)
+  assert.ok(db.getTopic(topicId), 'topic kept')
+  assert.ok(db.getProject(project.id), 'project kept')
+  assert.equal(record(next.runtime).pending_acp_stop, original, 'session row and record kept')
+  assert.deepEqual(read().filter(f => f.pid !== pid && f.method?.startsWith('session/')), [], 'the new kernel sent nothing')
+  writeFileSync(busyFile, '')
+  await o.confirmTopicStopped({ topicId })
+  await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后发送')
+  assert.match(read().filter(f => f.method === 'session/prompt').at(-1).params.prompt[0].text, /重启后的消息/)
+  assert.equal(db.getTopic(topicId).sessionId, sid)
+  assert.deepEqual(next.forwarder.failures, [])
+})
+
+// #130 round 3: a Hermes turn this process gives up locally (/compact or /compress past compactMs, an internal /model
+// past sessionNewMs) may still run in the gateway, where a resume of the same session answers success. It becomes an
+// unconfirmed stop on record before the timeout cleanup; neither recycling the process nor a successful resume
+// releases it, only the user's acknowledgement.
+for (const kind of ['/compact', '/compress', '/model']) {
+  test(`#130 第三轮 本地超时放弃的 Hermes 回合（${kind}）转为未确认停止：忙时恢复成功也不放行，不发第二个 prompt`, { timeout: 20000 }, async t => {
+    const env = { FAKE_ACP_GATEWAY: '1', ...(kind === '/model' ? { FAKE_ACP_HANG_SLASH_MODEL: '1' } : { FAKE_ACP_HANG_COMPACT: '1' }) }
+    const { first, busyFile, read, root, agentEnv } = await gatewayFixture(t, { env, timeouts: { compactMs: 300, sessionNewMs: 300 } })
+    const { runtime } = first
+    const { id: sid } = runtime.createSession({ title: 'abandon', cwd: root })
+    const done = kind === '/model'
+      ? runtime.run(sid, 'hello', { wait: true, modelConfig: { model: 'other-model' } })
+      : runtime.run(sid, kind, { wait: true })
+    assert.equal((await done).status, 'failed')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'prompt-abandoned']])
+    const record = () => ({ ...runtime.db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid) })
+    assert.deepEqual(record(), { pending_acp_stop: original, inflight_acp_prompt: null })
+    // The counterexample: right now another client's resume of the same session succeeds.
+    assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
+    assert.ok(read().some(f => f.method === 'resume-while-busy' && f.params.sessionId === original))
+    const prompts = () => read().filter(f => f.method === 'session/prompt' && f.params.sessionId === original).length
+    const sent = prompts()
+    assert.equal((await runtime.run(sid, 'next', { wait: true })).status, 'failed')
+    assert.equal(await runtime.waitForStop(sid), false)
+    assert.equal(prompts(), sent, 'no second prompt on the old session')
+    assert.equal(read().filter(f => f.method === 'session/new').length, 1, 'no replacement session')
+    assert.ok(!read().some(f => f.method === 'session/resume' && f.params.sessionId === original && f.pid === first.adapter.pid))
+    assert.throws(() => runtime.remove(sid), /尚未确认停止/)
+    assert.deepEqual(record(), { pending_acp_stop: original, inflight_acp_prompt: null })
+    writeFileSync(busyFile, '')
+    assert.equal(runtime.acknowledgeStop(sid).ok, true)
+    assert.deepEqual(record(), { pending_acp_stop: null, inflight_acp_prompt: null })
+    assert.equal(runtime.pendingCancellation(sid), null)
+  })
+}
+
+// #130 round 3: the real kernel is SIGKILLed while its gateway turn runs and nobody asked it to stop, so no stop or
+// shutdown code ever ran. The in-flight record written when session/prompt went out is all the next kernel has; it
+// must become an unconfirmed stop instead of an ordinary interruption that restart-resume would pick up.
+async function freePort() {
+  const server = createServer()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  await new Promise(resolve => server.close(resolve))
+  return port
+}
+
+for (const state of ['running', 'queued']) {
+  const label = { running: '仍在运行', queued: '仍在排队' }[state]
+  test(`#130 第三轮 真实内核在网关回合${label}时被 SIGKILL（事先未停止）：重启后转为未确认停止，不续跑、不新建会话、不发第二个 prompt，确认后才放行`, { timeout: 60000 }, async t => {
+    const { root, defer } = tempDir(t, 'ic-kernel-kill-')
+    const workspace = join(root, 'workspace')
+    const dataDir = join(root, 'data')
+    const bin = join(root, 'bin')
+    mkdirSync(workspace)
+    mkdirSync(bin)
+    const busyFile = join(root, 'busy')
+    const frames = join(root, 'frames.jsonl')
+    // The Hermes manifest runs "<bin> acp --accept-hooks"; with node as the bin, ./acp in the workspace is the fake.
+    writeFileSync(join(workspace, 'acp'), `import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)})\n`)
+    symlinkSync(execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'))
+    const repoPath = join(root, 'project')
+    initGitRepo(repoPath)
+    const seed = createCoreEngine({ dataDir, workspaceDir: workspace, runtime: null, adapters: new Map(), log, startupRecovery: false })
+    const project = seed.db.createProject({ name: 'kill', repoPath, mode: 'repo' })
+    const { id: todoId } = seed.db.createTodo({ projectId: project.id, title: 'hang', kind: 'code' })
+    // The real kernel picks the adapter by harness; run the builder on the (fake) Hermes gateway.
+    seed.db.saveAgent({ ...seed.db.getAgent('agent-builder'), harness: 'hermes-acp', modelConfigs: [{ id: 'cfg-hermes', harness: 'hermes-acp', model: '' }] })
+    seed.dispose()
+    const agentEnv = {
+      FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_GATEWAY: '1', FAKE_ACP_IGNORE_CANCEL: 'always',
+      ...(state === 'queued' ? { FAKE_ACP_HANG_STATE: 'queued' } : {}),
+    }
+    const port = await freePort()
+    const child = spawnTestKernel([
+      fileURLToPath(new URL('../main.mjs', import.meta.url)), '--port', String(port), '--mcp-port', String(await freePort()),
+      '--no-build-web', '--data-dir', dataDir, '--workspace', workspace,
+    ], {
+      env: cleanKernelEnv({ HOME: root, PATH: bin, INFINITE_CODE_HOME: root, INFINITE_CODE_HERMES_BIN: process.execPath, FAKE_ACP_LIST: '1', ...agentEnv }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    defer(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await exited(child) })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    child.stderr.on('data', chunk => { output += chunk })
+    await waitFor(() => /listening on http:\/\/127\.0\.0\.1:/.test(output), 15000, '内核监听')
+    const res = await fetch(`http://127.0.0.1:${port}/api/rpc/todo-action`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { todoId, action: 'start_build' } }),
+    })
+    assert.equal(res.status, 200, await res.text())
+    await waitFor(() => existsSync(busyFile), 15000, 'gateway busy')
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    const read = () => readFileSync(frames, 'utf8').trim().split('\n').map(JSON.parse)
+    const killedPid = read().find(f => f.method === 'session/prompt').pid
+    const sqlite = join(dataDir, 'kernel.sqlite') // the session runtime's store
+    const peek = () => {
+      const raw = new DatabaseSync(sqlite, { readOnly: true })
+      try { return raw.prepare('SELECT id, pending_acp_stop, inflight_acp_prompt FROM sessions WHERE inflight_acp_prompt IS NOT NULL OR pending_acp_stop IS NOT NULL').all() } finally { raw.close() }
+    }
+    // Written when session/prompt went out, by the real kernel, before anything could stop it.
+    const [inflight] = peek()
+    assert.equal(inflight.inflight_acp_prompt, original)
+    assert.equal(inflight.pending_acp_stop, null)
+    child.kill('SIGKILL')
+    await exited(child)
+    // A new kernel on the same data directory.
+    const manifest = structuredClone(HERMES_ACP_MANIFEST)
+    manifest.launch = { command: process.execPath, args: [FAKE_AGENT] }
+    Object.assign(manifest._meta['infinite-code'].timeouts, { cancelMs: 80, exitGraceMs: 100, reattachRetries: 2, reattachRetryMs: 20 })
+    const adapter = createAcpAdapter({ manifest, log, cwd: root, env: agentEnv })
+    const next = await openCore(root, adapter)
+    defer(async () => { next.core.beginShutdown(); await next.runtime.shutdown(); await next.forwarder.drain(); next.close(); await adapter.dispose() })
+    const { db, orchestrator: o } = next.core
+    const sessionId = db.getTodo(todoId).sessionId
+    assert.equal(sessionId, inflight.id)
+    const report = await next.core.startupRecovery
+    assert.equal(report.autonomy.resumesScheduled, 0)
+    assert.deepEqual(next.runtime.stopStatus(sessionId).held.map(h => [h.acpSessionId, h.reason]), [[original, 'kernel-crash']])
+    for (const offset of [61000, 3600000]) {
+      await o.tickAutonomy(Date.now() + offset)
+      await o.tickWatchdog(Date.now() + offset)
+      await o.drainTodoQueue()
+    }
+    await next.forwarder.drain()
+    assert.equal(db.getTodo(todoId).phase, 'building')
+    assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
+    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /引擎未确认停止/)
+    const { worktreePath } = db.getTodo(todoId)
+    assert.ok(worktreePath && await isWorktreeRegistered(repoPath, worktreePath))
+    assert.deepEqual(read().filter(f => f.pid !== killedPid && f.method?.startsWith('session/')), [], 'no resume, new session or prompt')
+    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
+    const { todo: detail } = await o.getTodoDetail({ todoId })
+    assert.match(detail.stopUnconfirmed.reason, /内核在原回合运行中退出/)
+    writeFileSync(busyFile, '')
+    await o.confirmStopped({ todoId })
+    await next.forwarder.drain()
+    assert.equal(next.runtime.pendingCancellation(sessionId), null)
+    assert.deepEqual(peek(), [])
+    assert.equal(db.getTodo(todoId).phase, 'failed')
+    for (const offset of [61000, 122000]) {
+      await o.tickAutonomy(Date.now() + offset)
+      await next.forwarder.drain()
+    }
+    await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后续跑')
+    assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+    assert.deepEqual(next.forwarder.failures, [])
+  })
+}
+
+// #130 round 5: maintenance turns. A memory tidy-up and a harness probe each open a temporary engine session outside
+// any card or topic; while the previous turn of that kind is unconfirmed (here: its cancel went unanswered, or its
+// process died, and a resume of the same session answers success while the gateway is busy), the next one opens no
+// session and sends no prompt, in this kernel and the next, until the user confirms that exact session.
+const maintenance = (db, kind) => db.getKv('maintenance_turns', {})?.[kind] || null
+
+for (const cause of ['timeout', 'exit']) test(`#130 第五轮 记忆整理${cause === 'timeout' ? '超时' : '的查看进程退出'}且原回合未确认：忙时恢复成功也不放行，第二次整理被拒（会话数与 prompt 数不增长），内核重启后仍被拒，确认准确会话后才放行`, { timeout: 30000 }, async t => {
+  const hangFile = join(tempDir(t, 'ic-tidy-hang-').root, 'hang')
+  writeFileSync(hangFile, '1')
+  const { first, boot, busyFile, read, root, agentEnv } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1', FAKE_ACP_HANG_FILE: hangFile } })
+  for (const title of ['甲', '乙']) first.core.db.saveMemory({ scope: 'global', title, content: title + '测试条目' })
+  const sessions = rt => rt.listSessions({ limit: 500 }).length
+  const prompts = () => read().filter(f => f.method === 'session/prompt').length
+  const tidy = first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: cause === 'timeout' ? 500 : 8000 })
+  if (cause === 'exit') {
+    await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'tidy turn in the gateway')
+    process.kill(first.adapter.pid, 'SIGKILL')
+  }
+  const result = await tidy
+  assert.equal(result.ok, false)
+  assert.match(result.message, cause === 'timeout' ? /超时.*引擎未确认停止，已保留整理会话/ : /未完成.*引擎未确认停止，已保留整理会话/)
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const rec = maintenance(first.core.db, 'tidy')
+  assert.equal(rec.via, 'runtime')
+  const sid = rec.sessionId
+  assert.equal(first.runtime.db.prepare('SELECT session_role FROM sessions WHERE id = ?').get(sid).session_role, 'tidy')
+  // After a timeout both cancel graces go unanswered and the unresponsive process is recycled (G13): either way the
+  // stop is held as process-exited, as in the reviewer's probe.
+  assert.deepEqual(first.runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'process-exited']])
+  // The counterexample: another client's resume of the same session succeeds while the turn still runs.
+  assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
+  assert.ok(read().some(f => f.method === 'resume-while-busy' && f.params.sessionId === original))
+  const before = { sessions: sessions(first.runtime), prompts: prompts() }
+  await assert.rejects(first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 500 }), /尚未确认停止.*确认已停止/)
+  assert.deepEqual({ sessions: sessions(first.runtime), prompts: prompts() }, before, 'no second session, no second prompt')
+  assert.throws(() => first.runtime.remove(sid), /尚未确认停止/, 'the session is kept')
+  const view = (await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(view.map(v => [v.kind, v.sessionId, v.acknowledgeable]), [['tidy', sid, true]])
+
+  await first.crash()
+  const next = await boot()
+  assert.equal(maintenance(next.core.db, 'tidy').sessionId, sid, 'found again after the kernel restart')
+  assert.ok(next.runtime.pendingCancellation(sid))
+  await assert.rejects(next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 500 }), /尚未确认停止/)
+  assert.deepEqual({ sessions: sessions(next.runtime), prompts: prompts() }, before)
+  const nextView = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(nextView.map(v => [v.kind, v.sessionId, v.held.map(h => h.reason)]), [['tidy', sid, ['kernel-restart']]])
+  await assert.rejects(next.core.dispatchRpc('confirm-maintenance-stopped', { kind: 'tidy', sessionId: `${sid}x` }), /不一致/)
+  assert.ok(next.runtime.pendingCancellation(sid), 'a wrong session ID releases nothing')
+  rmSync(hangFile)
+  writeFileSync(busyFile, '')
+  await next.core.dispatchRpc('confirm-maintenance-stopped', { kind: 'tidy', sessionId: sid })
+  assert.equal(maintenance(next.core.db, 'tidy'), null)
+  assert.equal(next.runtime.pendingCancellation(sid), null)
+  assert.ok(!next.runtime.getSession(sid), 'the confirmed temporary session goes')
+  assert.deepEqual((await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [])
+  await next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 })
+  assert.equal(prompts(), before.prompts + 1, 'the next tidy-up runs only now')
+  assert.equal(maintenance(next.core.db, 'tidy'), null)
+  assert.equal(sessions(next.runtime), before.sessions - 1)
+  assert.deepEqual(next.forwarder.failures, [])
+})
+
+// A Hermes harness probed through the core (probe-harness), on the gateway fake. Every probe prompt hangs while
+// `hangFile` exists. `wrap` may stand in front of the adapter the core probes with (the runtime keeps the real one).
+function probeGateway(t, prefix, { env = {}, timeouts = {}, wrap = a => a } = {}) {
+  const { root, defer } = tempDir(t, prefix)
+  const hangFile = join(root, 'hang')
+  writeFileSync(hangFile, '1')
+  const busyFile = join(root, 'busy')
+  const frames = join(root, 'frames.jsonl')
+  const manifest = structuredClone(HERMES_ACP_MANIFEST)
+  manifest.launch = { command: process.execPath, args: [FAKE_AGENT] }
+  Object.assign(manifest._meta['infinite-code'].timeouts, { cancelMs: 80, exitGraceMs: 100, ...timeouts })
+  const agentEnv = { FAKE_ACP_LOG: frames, FAKE_ACP_BUSY_FILE: busyFile, FAKE_ACP_IGNORE_CANCEL: 'always', FAKE_ACP_GATEWAY: '1', FAKE_ACP_HANG_FILE: hangFile, ...env }
+  const registry = { get: id => (id === manifest.id ? manifest : null), list: () => [manifest] }
+  const boot = async () => {
+    const adapter = createAcpAdapter({ manifest, log, cwd: root, env: agentEnv })
+    const live = await openCore(root, adapter, { registry, adapters: new Map([['hermes', wrap(adapter)]]) })
+    let closed = false
+    defer(async () => { if (closed) return; closed = true; live.close(); await adapter.dispose() })
+    // A kernel that dies without shutdown(): its databases stop taking writes at once (so nothing still running in it,
+    // such as a probe's own cleanup, records anything more) and its `hermes acp` child goes with it.
+    const crash = async () => {
+      closed = true
+      const pid = adapter.pid
+      live.close()
+      if (pid) {
+        process.kill(pid, 'SIGKILL')
+        await waitFor(() => adapter.pid === null, 4000, '查看进程随内核退出')
+      }
+      await adapter.dispose()
+    }
+    return { adapter, ...live, crash }
+  }
+  const read = () => readFileSync(frames, 'utf8').trim().split('\n').map(JSON.parse)
+  const counts = () => ({ opened: read().filter(f => f.method === 'session/new').length, prompts: read().filter(f => f.method === 'session/prompt').length })
+  return { root, manifest, kind: `probe:${manifest.id}`, hangFile, busyFile, agentEnv, boot, read, counts }
+}
+
+test('#130 第五轮 Hermes 连接检测的回合未确认：再次检测被拒（不开会话、不发 prompt），内核重启后仍被拒，确认准确会话后才放行', { timeout: 30000 }, async t => {
+  const { root, manifest, kind, hangFile, busyFile, agentEnv, boot, counts } = probeGateway(t, 'ic-probe-hold-')
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'probe turn in the gateway')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const sid = maintenance(first.core.db, kind).sessionId
+  process.kill(first.adapter.pid, 'SIGKILL')
+  await probing
+  // From here a probe that is let through answers at once, so a missing guard fails fast instead of hanging.
+  rmSync(hangFile)
+  const rec = maintenance(first.core.db, kind)
+  assert.equal(rec.sessionId, sid)
+  assert.equal(rec.acpSessionId, original)
+  assert.ok(rec.heldAt)
+  assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
+  const before = counts()
+  await assert.rejects(first.core.orchestrator.probeHarness({ id: manifest.id }), /尚未确认停止/)
+  assert.deepEqual(counts(), before, 'no second probe session or prompt')
+  const view = (await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(view.map(v => [v.kind, v.sessionId, v.held.map(h => h.reason), v.acknowledgeable]), [[kind, sid, ['process-exited'], true]])
+
+  await first.crash()
+  const next = await boot()
+  await assert.rejects(next.core.orchestrator.probeHarness({ id: manifest.id }), /尚未确认停止/)
+  assert.deepEqual(counts(), before)
+  const nextView = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(nextView.map(v => [v.kind, v.sessionId, v.held.map(h => [h.acpSessionId, h.reason])]), [[kind, sid, [[original, 'kernel-restart']]]])
+  await assert.rejects(next.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: 'probe-other' }), /不一致/)
+  writeFileSync(busyFile, '')
+  await next.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: sid })
+  assert.equal(maintenance(next.core.db, kind), null)
+  const probed = await next.core.orchestrator.probeHarness({ id: manifest.id })
+  assert.equal(probed.status.state, 'available')
+  assert.equal(counts().prompts, before.prompts + 1, 'the next probe runs only now')
+  assert.equal(maintenance(next.core.db, kind), null)
+})
+
+// #130 round 6: the whole kernel dies while a maintenance prompt is in flight, before the turn's own cleanup ran.
+// The next kernel can only show what went on record before the frame was sent: it must name the real engine session.
+test('#130 第六轮 连接检测的 prompt 在飞时整内核崩溃（探针收尾未执行）：新内核显示真实引擎会话 ID，忙时恢复成功也不放行，确认前不开会话、不发 prompt', { timeout: 30000 }, async t => {
+  const { root, manifest, kind, hangFile, busyFile, agentEnv, boot, counts } = probeGateway(t, 'ic-probe-crash-')
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  probing.catch(() => {})
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'probe turn in the gateway')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const inFlight = maintenance(first.core.db, kind)
+  assert.match(inFlight.sessionId, /^probe-/)
+  assert.equal(inFlight.acpSessionId, original, 'the engine session is on record while the prompt is in flight')
+  await first.crash()
+  await probing.catch(() => {}) // the dead kernel's leftover; its database is closed, so it records nothing
+  rmSync(hangFile)
+  assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
+  const next = await boot()
+  const rec = maintenance(next.core.db, kind)
+  assert.deepEqual([rec.sessionId, rec.acpSessionId, rec.heldAt], [inFlight.sessionId, original, undefined], 'the probe cleanup never ran')
+  const before = counts()
+  await assert.rejects(next.core.orchestrator.probeHarness({ id: manifest.id }), /尚未确认停止/)
+  assert.deepEqual(counts(), before, 'no second probe session or prompt')
+  const [view, ...more] = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(more, [])
+  assert.deepEqual([view.kind, view.sessionId, view.acknowledgeable, view.held.map(h => [h.acpSessionId, h.reason])],
+    [kind, rec.sessionId, true, [[original, 'kernel-crash']]])
+  assert.ok(view.reason.includes(original), view.reason)
+  await assert.rejects(next.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: original }), /不一致/)
+  assert.ok(maintenance(next.core.db, kind), 'the engine id is not the confirmation key')
+  writeFileSync(busyFile, '')
+  await next.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: rec.sessionId })
+  const probed = await next.core.orchestrator.probeHarness({ id: manifest.id })
+  assert.equal(probed.status.state, 'available')
+  assert.equal(counts().prompts, before.prompts + 1, 'the next probe runs only now')
+  assert.equal(maintenance(next.core.db, kind), null)
+})
+
+test('#130 第六轮 连接检测的引擎会话在发送前被重开：prompt 不发往台账之外的会话（不发送、不留待确认记录）', { timeout: 20000 }, async t => {
+  // The probe's process goes away right after its session opened; prompt() then reopens the session, and a resume
+  // that fails gives it a new engine id the record does not name.
+  const { manifest, kind, hangFile, boot, read } = probeGateway(t, 'ic-probe-reopen-', {
+    env: { FAKE_ACP_RESUME_FAIL: '1' },
+    wrap: adapter => Object.create(adapter, {
+      createSession: {
+        async value(o) {
+          const opened = await adapter.createSession(o)
+          const pid = adapter.pid
+          process.kill(pid, 'SIGKILL')
+          await waitFor(() => adapter.pid !== pid, 4000, 'probe process gone')
+          return opened
+        },
+      },
+    }),
+  })
+  rmSync(hangFile) // a prompt that is let through answers at once
+  const first = await boot()
+  const res = await first.core.orchestrator.probeHarness({ id: manifest.id })
+  const frames = read()
+  assert.equal(frames.filter(f => f.method === 'session/resume').length, 1)
+  assert.equal(frames.filter(f => f.method === 'session/new').length, 2, 'reopened as a new engine session')
+  assert.equal(frames.filter(f => f.method === 'session/prompt').length, 0, 'nothing sent where the record does not point')
+  assert.notEqual(res.status.state, 'available')
+  assert.equal(maintenance(first.core.db, kind), null, 'nothing went out, nothing is held')
+})
+
+test('#130 第六轮 记忆整理的 prompt 在飞时整内核崩溃：新内核显示真实引擎会话 ID（内核在原回合运行中退出），确认前不开会话、不发 prompt', { timeout: 30000 }, async t => {
+  const hangFile = join(tempDir(t, 'ic-tidy-crash-').root, 'hang')
+  writeFileSync(hangFile, '1')
+  const { first, boot, busyFile, read } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1', FAKE_ACP_HANG_FILE: hangFile } })
+  for (const title of ['甲', '乙']) first.core.db.saveMemory({ scope: 'global', title, content: title + '测试条目' })
+  const sessions = rt => rt.listSessions({ limit: 500 }).length
+  const prompts = () => read().filter(f => f.method === 'session/prompt').length
+  const tidy = first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 3000 })
+  tidy.catch(() => {})
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'tidy turn in the gateway')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const sid = maintenance(first.core.db, 'tidy').sessionId
+  await first.crash()
+  await tidy.catch(() => {}) // the dead kernel's leftover; its databases are closed, so it records nothing
+  rmSync(hangFile)
+  const next = await boot()
+  assert.equal(maintenance(next.core.db, 'tidy').sessionId, sid)
+  const before = { sessions: sessions(next.runtime), prompts: prompts() }
+  await assert.rejects(next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 }), /尚未确认停止/)
+  assert.deepEqual({ sessions: sessions(next.runtime), prompts: prompts() }, before, 'no second session, no second prompt')
+  const [view, ...more] = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(more, [])
+  assert.deepEqual([view.kind, view.sessionId, view.acknowledgeable, view.held.map(h => [h.acpSessionId, h.reason])],
+    ['tidy', sid, true, [[original, 'kernel-crash']]])
+  writeFileSync(busyFile, '')
+  await next.core.dispatchRpc('confirm-maintenance-stopped', { kind: 'tidy', sessionId: sid })
+  await next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 })
+  assert.equal(prompts(), before.prompts + 1, 'the next tidy-up runs only now')
+  assert.equal(maintenance(next.core.db, 'tidy'), null)
+})
+
+// #130 round 7: the probe's cancel outlived both graces (another turn kept the process alive, so it was not recycled)
+// and the original prompt answered late. That reply is the turn's own terminal evidence: the held record is finished on
+// record in this kernel, so the next kernel neither reports it again nor asks for a confirmation.
+test('#130 第七轮 连接检测取消超过宽限后原回合迟到应答：台账在重启前落库清除，重建内核不再提示未确认，无需人工确认即可检测', { timeout: 30000 }, async t => {
+  const { root, manifest, kind, hangFile, busyFile, boot, read, counts } = probeGateway(t, 'ic-probe-late-', {
+    env: { FAKE_ACP_IGNORE_CANCEL: '', FAKE_ACP_CANCEL_DELAY_MS: '1200' },
+  })
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  probing.catch(() => {})
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'probe turn in the gateway')
+  const sid = maintenance(first.core.db, kind).sessionId
+  // Another turn on the same `hermes acp` process keeps it alive through the cancel graces.
+  const keep = first.runtime.createSession({ title: 'keep-alive', cwd: root })
+  first.runtime.run(keep.id, 'hang keep-alive')
+  await waitFor(() => read().filter(f => f.method === 'session/prompt').length === 2, 4000, 'keep-alive turn in the gateway')
+  await first.adapter.cancel(sid)
+  await probing
+  await waitFor(() => first.adapter.heldStops(sid).length === 1, 4000, 'both cancel graces passed')
+  assert.ok(maintenance(first.core.db, kind).heldAt, 'the probe ended with its stop held')
+  assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed.map(v => [v.kind, v.held.map(h => h.reason)]),
+    [[kind, ['cancel-unanswered']]])
+  await waitFor(() => first.adapter.pendingCancellation(sid) === null, 4000, 'late reply of the original turn')
+  assert.equal(maintenance(first.core.db, kind), null, 'finished on record before any restart')
+  assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [])
+  await first.crash()
+  rmSync(hangFile)
+  const next = await boot()
+  assert.equal(maintenance(next.core.db, kind), null)
+  assert.deepEqual((await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [], 'not reported again (kernel-restart)')
+  const before = counts()
+  const probed = await next.core.orchestrator.probeHarness({ id: manifest.id })
+  assert.equal(probed.status.state, 'available', 'checked again without any confirmation')
+  assert.equal(counts().prompts, before.prompts + 1)
+  assert.equal(maintenance(next.core.db, kind), null)
+})
+
+// The outcome of a call that must be refused at once. A probe let through would instead wait on the gateway or on a
+// test gate, so a missing guard fails here quickly rather than by the test's timeout.
+const outcomeSoon = (call, ms = 1500) => Promise.race([call.then(() => 'resolved', err => err), new Promise(r => setTimeout(r, ms, 'pending'))])
+
+// #130 round 9: the first probe's prompt is in flight. No stop exists yet (pendingCancellation is empty), but the turn
+// runs in the gateway; only the adapter's in-flight record shows it. Neither a second probe nor a confirmation may
+// take the record.
+test('#130 第九轮 连接检测的 prompt 仍在飞（尚无停止记录）：第二次检测被拒，session/new、session/prompt 数量与原台账不变；确认 RPC 同样被拒', { timeout: 30000 }, async t => {
+  const { manifest, kind, busyFile, boot, counts } = probeGateway(t, 'ic-probe-inflight-')
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  probing.catch(() => {})
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'probe turn in the gateway')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const rec = maintenance(first.core.db, kind)
+  const sid = rec.sessionId
+  assert.deepEqual([rec.acpSessionId, rec.heldAt], [original, undefined])
+  assert.deepEqual(first.adapter.inflightGatewayPrompts().map(p => p.kernelId), [sid])
+  assert.equal(first.adapter.pendingCancellation(sid), null, 'no stop yet: only the in-flight record shows the turn')
+  const before = counts()
+  const second = await outcomeSoon(first.core.orchestrator.probeHarness({ id: manifest.id }))
+  assert.ok(second instanceof Error && second.status === 409 && /仍在运行或尚未确认停止/.test(second.message), String(second))
+  assert.deepEqual(counts(), before, 'no second probe session or prompt')
+  assert.deepEqual(maintenance(first.core.db, kind), rec, 'the record stays as it was')
+  const confirm = await outcomeSoon(first.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: sid }))
+  assert.ok(confirm instanceof Error && /仍在运行或尚未收尾/.test(confirm.message), String(confirm))
+  assert.deepEqual(maintenance(first.core.db, kind), rec)
+  assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [], 'a running turn is not listed')
+  assert.deepEqual(counts(), before)
+  process.kill(first.adapter.pid, 'SIGKILL')
+  await probing
+  assert.ok(maintenance(first.core.db, kind).heldAt, 'the probe ended with its stop held (process-exited)')
+})
+
+// #130 round 9: the confirmation is the user's only for a stop the probe ended with. While the prompt is in flight it
+// is refused; so it is once the stop is held but the probe has not wound up yet (its record has no heldAt). Only then,
+// and only with the exact session id.
+test('#130 第九轮 确认 RPC 只认已收尾的检测：在飞时被拒、停止已挂起但检测未收尾（无 heldAt）时被拒，收尾后错 ID 被拒、准确会话 ID 确认成功', { timeout: 30000 }, async t => {
+  const windUp = Promise.withResolvers()
+  const { manifest, kind, hangFile, busyFile, boot, counts } = probeGateway(t, 'ic-probe-confirm-', {
+    // The probe's own cleanup waits here, after its stop is already held.
+    wrap: adapter => Object.create(adapter, {
+      discardSession: { async value(...args) { await windUp.promise; return adapter.discardSession(...args) } },
+    }),
+  })
+  t.after(() => windUp.resolve())
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  probing.catch(() => {})
+  await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'probe turn in the gateway')
+  const [original] = readFileSync(busyFile, 'utf8').split(':')
+  const rec = maintenance(first.core.db, kind)
+  const sid = rec.sessionId
+  const confirmSoon = sessionId => outcomeSoon(first.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId }))
+  let refused = await confirmSoon(sid)
+  assert.ok(refused instanceof Error && /仍在运行或尚未收尾/.test(refused.message), `in flight: ${refused}`)
+  assert.deepEqual(maintenance(first.core.db, kind), rec)
+
+  process.kill(first.adapter.pid, 'SIGKILL')
+  // From here a probe that is let through answers at once, so a missing guard fails fast instead of hanging.
+  rmSync(hangFile)
+  await waitFor(() => first.adapter.heldStops(sid).length === 1 && !first.adapter.inflightGatewayPrompts().length, 4000, 'stop held, nothing in flight')
+  assert.deepEqual(first.adapter.heldStops(sid).map(s => [s.acpSessionId, s.reason]), [[original, 'process-exited']])
+  assert.equal(maintenance(first.core.db, kind).heldAt, undefined, 'the probe has not wound up yet')
+  refused = await confirmSoon(sid)
+  assert.ok(refused instanceof Error && /仍在运行或尚未收尾/.test(refused.message), `held, not wound up: ${refused}`)
+  assert.deepEqual(maintenance(first.core.db, kind), rec, 'the record stays as it was')
+  assert.deepEqual(first.adapter.heldStops(sid).length, 1, 'nothing acknowledged')
+  const before = counts()
+  const second = await outcomeSoon(first.core.orchestrator.probeHarness({ id: manifest.id }))
+  assert.ok(second instanceof Error && second.status === 409, String(second))
+  assert.deepEqual(counts(), before)
+
+  windUp.resolve()
+  await probing
+  const held = maintenance(first.core.db, kind)
+  assert.deepEqual([held.sessionId, held.acpSessionId, Boolean(held.heldAt)], [sid, original, true])
+  const view = (await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
+  assert.deepEqual(view.map(v => [v.kind, v.sessionId, v.held.map(h => h.reason), v.acknowledgeable]), [[kind, sid, ['process-exited'], true]])
+  await assert.rejects(first.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: original }), /不一致/)
+  assert.ok(maintenance(first.core.db, kind), 'the engine id is not the confirmation key')
+  writeFileSync(busyFile, '')
+  await first.core.dispatchRpc('confirm-maintenance-stopped', { kind, sessionId: sid })
+  assert.equal(maintenance(first.core.db, kind), null)
+  assert.deepEqual(first.adapter.heldStops(sid), [])
+  assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [])
+  const probed = await first.core.orchestrator.probeHarness({ id: manifest.id })
+  assert.equal(probed.status.state, 'available')
+  assert.equal(counts().prompts, before.prompts + 1, 'the next probe runs only now')
+  assert.equal(maintenance(first.core.db, kind), null)
+})
+
+// #130 round 9: before its prompt is in flight a probe shows in neither the in-flight record nor a stop: while its
+// session opens there is no record yet, and between writing the record and sending, nothing in flight. A second probe
+// in either window would take over and send a second prompt.
+test('#130 第九轮 连接检测在发出 prompt 之前（会话打开中、已写台账未发送）：第二次检测被拒，不开会话、不发 prompt、台账不变', { timeout: 30000 }, async t => {
+  const opening = Promise.withResolvers()
+  const sending = Promise.withResolvers()
+  const at = new Set()
+  const { manifest, kind, hangFile, boot, counts } = probeGateway(t, 'ic-probe-starting-', {
+    wrap: adapter => Object.create(adapter, {
+      createSession: { async value(o) { at.add('opening'); await opening.promise; return adapter.createSession(o) } },
+      prompt: { async value(...args) { at.add('sending'); await sending.promise; return adapter.prompt(...args) } },
+    }),
+  })
+  t.after(() => { opening.resolve(); sending.resolve() })
+  rmSync(hangFile) // a prompt that is let through answers at once
+  const first = await boot()
+  const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
+  probing.catch(() => {})
+  await waitFor(() => at.has('opening'), 4000, 'first probe opening its session')
+  assert.equal(maintenance(first.core.db, kind), null, 'no record yet')
+  let second = await outcomeSoon(first.core.orchestrator.probeHarness({ id: manifest.id }))
+  assert.ok(second instanceof Error && second.status === 409 && /正在进行/.test(second.message), `opening: ${second}`)
+  assert.deepEqual(counts(), { opened: 0, prompts: 0 })
+
+  opening.resolve()
+  await waitFor(() => at.has('sending'), 4000, 'first probe about to send')
+  const rec = maintenance(first.core.db, kind)
+  assert.ok(rec?.sessionId, 'on record before its prompt')
+  assert.deepEqual(first.adapter.inflightGatewayPrompts(), [])
+  assert.equal(first.adapter.pendingCancellation(rec.sessionId), null)
+  second = await outcomeSoon(first.core.orchestrator.probeHarness({ id: manifest.id }))
+  assert.ok(second instanceof Error && second.status === 409 && /正在进行/.test(second.message), `recorded, not sent: ${second}`)
+  assert.deepEqual(counts(), { opened: 1, prompts: 0 })
+  assert.deepEqual(maintenance(first.core.db, kind), rec, 'the record stays as it was')
+
+  sending.resolve()
+  const res = await probing
+  assert.equal(res.status.state, 'available')
+  assert.equal(maintenance(first.core.db, kind), null)
+  const next = await first.core.orchestrator.probeHarness({ id: manifest.id })
+  assert.equal(next.status.state, 'available', 'the probe that ended leaves no start behind')
+  assert.deepEqual(counts(), { opened: 2, prompts: 2 })
+})
+
+// #130 round 8: the real `hermes acp` wire. The gateway answers the turn's session/prompt, but not with a terminal
+// answer, while the turn is still running or queued there (busy file): a success without a stopReason, or its
+// JSON-RPC error for a turn whose outcome is unknown. The answer settles nothing: the stop is held on record, the run
+// fails once, nothing goes to the engine, fails over or is cleaned up until the user confirms. Hermes' terminal
+// admitted_turn_failed is the one error that settles at once (its quota failover included).
+const UNVERIFIED_ANSWERS = { 'no-stop-reason': '成功回包缺 stopReason', 'unknown-execution': '结果未知的 JSON-RPC 错误' }
+async function answerFixture(t, answer, { env = {}, ...options } = {}) {
+  const { root: aux } = tempDir(t, 'ic-answer-')
+  const answerFile = join(aux, 'answer')
+  writeFileSync(answerFile, answer) // one shot: only the original turn gets this answer
+  return gatewayFixture(t, { ...options, env: { FAKE_ACP_GATEWAY: '1', FAKE_ACP_PROMPT_ANSWER_FILE: answerFile, ...env } })
+}
+
+for (const [answer, label] of Object.entries(UNVERIFIED_ANSWERS)) {
+  for (const state of ['running', 'queued']) {
+    test(`#130 第八轮 Hermes ${label}而网关回合仍${state === 'running' ? '在运行' : '在排队'}：停止与记录保留，原 run 只有一个终态，不发第二个 prompt、不开新会话，确认后才放行`, { timeout: 20000 }, async t => {
+      const { first, busyFile, read, root, agentEnv } = await answerFixture(t, answer, { env: state === 'queued' ? { FAKE_ACP_HANG_STATE: 'queued' } : {} })
+      const { runtime, adapter } = first
+      const { id: sid } = runtime.createSession({ title: 'unverified', cwd: root })
+      const done = await runtime.run(sid, 'hello', { wait: true })
+      assert.equal(done.status, 'failed')
+      if (answer === 'no-stop-reason') assert.match(done.error, /没有有效的 stopReason/)
+      const [original, busy = 'running'] = readFileSync(busyFile, 'utf8').split(':')
+      assert.equal(busy, state, 'the gateway turn is still on')
+      // Adapter and runtime: held under its own reason, the stop on record, the in-flight record gone with the answer.
+      assert.deepEqual(adapter.heldStops(sid).map(h => [h.acpSessionId, h.reason]), [[original, 'reply-unverified']])
+      assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'reply-unverified']])
+      const record = () => ({ ...runtime.db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid) })
+      assert.deepEqual(record(), { pending_acp_stop: original, inflight_acp_prompt: null })
+      assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {}, 'a resume answers success meanwhile')
+      const prompts = () => read().filter(f => f.method === 'session/prompt').length
+      assert.equal((await runtime.run(sid, 'next', { wait: true })).status, 'failed')
+      assert.equal(await runtime.waitForStop(sid), false)
+      assert.equal(prompts(), 1, 'no second prompt')
+      assert.equal(read().filter(f => f.method === 'session/new').length, 1, 'no new session')
+      assert.throws(() => runtime.remove(sid), /尚未确认停止/)
+      const row = () => ({ ...runtime.db.prepare('SELECT status FROM runs WHERE id = ?').get(done.run_id) })
+      assert.deepEqual(row(), { status: 'failed' })
+      writeFileSync(busyFile, '')
+      assert.equal(runtime.acknowledgeStop(sid).ok, true)
+      assert.deepEqual(record(), { pending_acp_stop: null, inflight_acp_prompt: null })
+      assert.equal(runtime.pendingCancellation(sid), null)
+      assert.equal((await runtime.run(sid, 'after confirm', { wait: true })).status, 'completed')
+      assert.equal(prompts(), 2)
+      assert.equal(read().filter(f => f.method === 'session/prompt').at(-1).params.sessionId, original, 'the same session continues')
+      assert.deepEqual(row(), { status: 'failed' }, 'the original run keeps its one terminal')
+    })
+  }
+
+  test(`#130 第八轮 构建回合收到${label}：run.failed 挂起，名额、owner 与工作树保留，第二张卡不启动，确认后只结算一次`, { timeout: 20000 }, async t => {
+    const coreOptions = { quotaExhaustionProbe: async () => ({ exhausted: false, detail: '' }) }
+    const { first, todoId, busyFile, read, repoPath } = await answerFixture(t, answer, { git: true, coreOptions })
+    const { db, orchestrator: o } = first.core
+    const { runtime, forwarder } = first
+    db.updateSettings({ maxConcurrentBuilds: 1 })
+    await o.startBuild({ todoId })
+    await waitFor(() => db.getTodo(todoId).sessionId, 4000, 'build session')
+    const { worktreePath, sessionId: sid, projectId, phase } = db.getTodo(todoId)
+    const runs = () => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sid).map(r => r.status)
+    await waitFor(() => runs().includes('failed'), 4000, '回包后本地 run.failed')
+    await forwarder.drain()
+    const [original] = readFileSync(busyFile, 'utf8').split(':')
+    assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'reply-unverified']])
+    const draft = join(worktreePath, 'draft')
+    writeFileSync(draft, '未提交')
+    const other = db.createTodo({ projectId, title: 'other', kind: 'code' })
+    assert.equal((await o.startBuild({ todoId: other.id })).queued, true, 'the held stop keeps the only slot')
+    for (const offset of [61000, 3600000]) {
+      await o.tickWatchdog(Date.now() + offset)
+      await o.tickAutonomy(Date.now() + offset)
+      await o.drainTodoQueue()
+      await forwarder.drain()
+    }
+    const settled = () => db.getTodo(todoId).timeline.filter(e => e.kind === 'run.failed')
+    assert.deepEqual(settled(), [], 'not settled while the stop is unconfirmed')
+    assert.equal(db.getTodo(todoId).phase, phase)
+    assert.equal(db.getTodo(todoId).sessionId, sid)
+    assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true, 'owner kept')
+    assert.equal(db.getTodo(other.id).phase, 'queued')
+    await assert.rejects(o.cancelBuild({ todoId, discard: true }), /停止/)
+    assert.equal(readFileSync(draft, 'utf8'), '未提交')
+    assert.ok(await isWorktreeRegistered(repoPath, worktreePath))
+    assert.equal(read().filter(f => f.method === 'session/new').length, 1, 'no new session')
+    assert.equal(read().filter(f => f.method === 'session/prompt').length, 1, 'no second prompt')
+    assert.match(db.getTodo(todoId).timeline.map(e => e.event).join('\n'), /会话异常结束，但原回合未确认结束.*回包不能证明它已结束.*确认已停止/)
+    writeFileSync(busyFile, '')
+    await o.confirmStopped({ todoId })
+    await forwarder.drain()
+    assert.equal(runtime.pendingCancellation(sid), null)
+    await waitFor(() => db.getTodo(todoId).phase === 'failed', 4000, '确认后结算原失败')
+    // The second card starts once the slot is free. Its prompt is answered at once (the fake agent echoes) and the card
+    // moves on to review, so wait for its prompt to go out instead of polling for the brief building phase.
+    await waitFor(() => db.getTodo(other.id).phase !== 'queued' && read().filter(f => f.method === 'session/prompt').length === 2, 4000, '确认后释放名额')
+    assert.notEqual(read().filter(f => f.method === 'session/prompt').at(-1).params.sessionId, original, 'the second card runs in its own session')
+    await o.tickAutonomy(Date.now() + 61000)
+    await forwarder.drain()
+    assert.equal(settled().length, 1, 'settled exactly once')
+    assert.deepEqual(runs(), ['failed'])
+    assert.deepEqual(forwarder.failures, [])
+  })
+}
+
+for (const answer of ['unknown-execution', 'admitted-turn-failed']) {
+  const terminal = answer === 'admitted-turn-failed'
+  test(terminal
+    ? '#130 第八轮 Hermes 终态错误 admitted_turn_failed 正常结算：不留停止或在飞记录，额度耗尽时立即切换备用模型，无需人工确认'
+    : '#130 第八轮 总管回合收到结果未知的 JSON-RPC 错误且被判为额度耗尽：确认前不切换备用模型、不开新会话，确认后才切换', { timeout: 20000 }, async t => {
+    const coreOptions = { quotaExhaustionProbe: async () => ({ exhausted: true, detail: 'stub' }) }
+    const { first, busyFile, read } = await answerFixture(t, answer, { coreOptions })
+    const { db, orchestrator: o } = first.core
+    const { runtime, forwarder } = first
+    db.saveAgent({ ...db.getAgent('agent-chief'), autoFallback: true, modelConfigs: ['model-0', 'model-1'].map(id => ({ id, harness: 'hermes-acp', model: '' })) })
+    const topicId = db.createTopic({ title: 'fallback' }).id
+    const base = runtime.listSessions({ limit: 500 }).length
+    await o.sendTopicMessage({ topicId, content: '话题回合' })
+    await waitFor(() => db.getTopic(topicId).sessionId, 4000, 'chief session')
+    const sid = db.getTopic(topicId).sessionId
+    await waitFor(() => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sid).some(r => r.status === 'failed'), 4000, '本地 run.failed')
+    const switched = () => db.listTopicMessages(topicId).messages.filter(m => /自动切换至/.test(m.content || ''))
+    const prompts = () => read().filter(f => f.method === 'session/prompt').length
+    const record = () => ({ ...runtime.db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid) })
+    if (terminal) {
+      // The gateway's terminal branch ended the turn: nothing is held, and the failure settles at once.
+      await waitFor(() => switched().length === 1, 4000, '立即切换备用模型')
+      await waitFor(() => prompts() === 2, 4000, '备用模型重试')
+      assert.deepEqual(runtime.stopStatus(sid).held, [])
+      assert.equal(runtime.pendingCancellation(sid), null)
+      assert.deepEqual(record(), { pending_acp_stop: null, inflight_acp_prompt: null })
+      assert.ok(!db.listTopicMessages(topicId).messages.some(m => m.meta?.kind === 'stop_unconfirmed'))
+      // The busy file may name the fallback's own turn (its prompt text contains "hang"), never the original one.
+      const originalAcp = read().find(f => f.method === 'session/prompt').params.sessionId
+      assert.notEqual((existsSync(busyFile) ? readFileSync(busyFile, 'utf8') : '').split(':')[0], originalAcp, 'the original turn is not left on')
+    } else {
+      for (const offset of [0, 61000, 3600000]) {
+        await forwarder.drain()
+        await o.tickWatchdog(Date.now() + offset)
+        await o.tickAutonomy(Date.now() + offset)
+      }
+      await forwarder.drain()
+      const [original] = readFileSync(busyFile, 'utf8').split(':')
+      assert.deepEqual(runtime.stopStatus(sid).held.map(h => [h.acpSessionId, h.reason]), [[original, 'reply-unverified']])
+      assert.deepEqual(record(), { pending_acp_stop: original, inflight_acp_prompt: null })
+      assert.deepEqual(switched(), [], 'no fallback while the old turn may still run')
+      assert.equal(runtime.listSessions({ limit: 500 }).length, base + 1, 'no fresh session')
+      assert.equal(prompts(), 1)
+      assert.equal(db.getTopic(topicId).sessionId, sid)
+      writeFileSync(busyFile, '')
+      await first.core.dispatchRpc('confirm-topic-stopped', { topicId })
+      await forwarder.drain()
+      await waitFor(() => switched().length === 1, 4000, '确认后切换备用模型')
+      await waitFor(() => prompts() === 2, 4000, '备用模型重试')
+    }
+    assert.equal(runtime.listSessions({ limit: 500 }).length, base + 2, 'the fallback opens its own fresh session')
+    assert.deepEqual(forwarder.failures, [])
+  })
+}
+
+test('#130 第五轮 在飞记录写库失败时不发送：回合按失败结束，没有 session/prompt、在飞或停止记录；写库恢复后正常发送', { timeout: 15000 }, async t => {
+  const { first, read, root } = await gatewayFixture(t, { env: { FAKE_ACP_GATEWAY: '1' } })
+  const { runtime } = first
+  const { id: sid } = runtime.createSession({ title: 'persist', cwd: root })
+  const record = () => ({ ...runtime.db.prepare('SELECT pending_acp_stop, inflight_acp_prompt FROM sessions WHERE id = ?').get(sid) })
+  const prompts = () => read().filter(f => f.method === 'session/prompt').length
+  // Fault injection on the runtime's own connection: setting an in-flight record aborts.
+  runtime.db.exec(`CREATE TEMP TRIGGER k130_inflight_fail BEFORE UPDATE OF inflight_acp_prompt ON sessions
+    WHEN NEW.inflight_acp_prompt IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected write failure'); END`)
+  const failed = await runtime.run(sid, 'hello', { wait: true })
+  assert.equal(failed.status, 'failed')
+  assert.match(JSON.stringify(failed), /无法记录在飞回合/)
+  assert.equal(prompts(), 0, 'nothing sent without a record')
+  assert.deepEqual(record(), { pending_acp_stop: null, inflight_acp_prompt: null })
+  assert.equal(runtime.pendingCancellation(sid), null)
+  runtime.db.exec('DROP TRIGGER k130_inflight_fail')
+  const ok = await runtime.run(sid, 'hello', { wait: true })
+  assert.equal(ok.status, 'completed')
+  assert.equal(prompts(), 1)
+  assert.deepEqual(record(), { pending_acp_stop: null, inflight_acp_prompt: null })
 })
 
 for (const action of ['自动派发', '答复', '丢弃']) {
@@ -1071,6 +2370,9 @@ for (const action of ['自动派发', '答复', '丢弃']) {
     assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
     writeFileSync(busyFile, '')
     await o.tickAutonomy(Date.now() + 61000)
+    assert.ok(next.runtime.pendingCancellation(sessionId), 'an idle gateway proves nothing to the new kernel')
+    await assert.rejects(o.answerQuestion({ todoId, optionId: 'opt-1' }), /停止/)
+    await o.confirmStopped({ todoId })
     assert.equal(next.runtime.pendingCancellation(sessionId), null)
     assert.equal(db.getTodo(todoId).phase, 'confirm')
     assert.equal((await o.answerQuestion({ todoId, optionId: 'opt-1' })).ok, true)
@@ -1095,6 +2397,11 @@ test('第七轮 审查等待网关确认时补充，停止后先续审', { timeo
   await o.messageTodo({ todoId, note: '等待确认停止时补充' })
   const queued = db.getTodoQueueItem(todoId)
   writeFileSync(busyFile, '')
+  await o.tickAutonomy(Date.now() + 61000)
+  await o.drainTodoQueue()
+  assert.ok(next.runtime.pendingCancellation(before.reviewSessionId), 'an idle gateway proves nothing to the new kernel')
+  assert.equal(read().filter(f => f.method === 'session/prompt').length, 1)
+  await o.confirmStopped({ todoId })
   for (const offset of [61000, 122000]) {
     await o.tickAutonomy(Date.now() + offset)
     await o.drainTodoQueue()
@@ -1164,10 +2471,10 @@ for (const repeat of [false, true]) {
   })
 }
 
-test('第七轮 Hermes 首次探测超时，重复停止合并探测并释放名额', async t => {
+test('第七轮 Hermes 回收无响应进程后重复停止、看门狗与自主续跑都不放行，用户确认后释放名额且迟到结果不重复结算', async t => {
   const ctx = await buildFixture(t, { engine: 'hermes' })
   ctx.defer(ctx.close)
-  const { adapter, runtime, o, todoId, tick, calls, requests, forwarder, db } = ctx
+  const { adapter, runtime, o, todoId, tick, calls, requests, forwarder, db, wire } = ctx
   const { sessionId } = await o.startBuild({ todoId })
   await forwarder.drain()
   const old = calls[0].sessionId
@@ -1180,25 +2487,33 @@ test('第七轮 Hermes 首次探测超时，重复停止合并探测并释放名
   requests.get('acp-2').resolve({ stopReason: 'end_turn' })
   assert.equal((await other).stopReason, 'end_turn')
   await tick(100)
-  const probes = () => calls.filter(c => c.method === 'session/resume').map(c => c.sessionId)
-  assert.deepEqual(probes(), [old])
-  const expired = requests.get(old)
-  await tick(1000)
-  assert.ok(runtime.pendingCancellation(sessionId))
+  await forwarder.drain()
+  assert.equal(adapter.pid, null, 'idle shared process recycled after the unanswered cancel')
+  const sent = wire.length
   await Promise.all([runtime.stop(sessionId), runtime.stop(sessionId)])
   await tick(0)
   await o.tickWatchdog(Date.now() + 3600000)
   await o.tickAutonomy(Date.now() + 3600000)
-  assert.deepEqual(probes(), [old, old])
-  expired.resolve({})
-  await tick(0)
+  await tick(1000)
+  assert.deepEqual(calls.filter(c => c.method === 'session/resume'), [])
+  assert.deepEqual(wire.slice(sent), [])
   assert.ok(runtime.pendingCancellation(sessionId))
   assert.equal(db.getTodo(todoId).phase, 'building')
-  requests.get(old).resolve({})
+  assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
+  const runs = () => runtime.db.prepare('SELECT status FROM runs WHERE session_id = ?').all(sessionId).map(r => r.status)
+  assert.deepEqual(runs(), ['stopped'])
+  await o.confirmStopped({ todoId })
   await tick(0)
   await forwarder.drain()
   assert.equal(runtime.pendingCancellation(sessionId), null)
   assert.equal(db.getTodo(todoId).phase, 'todo')
+  // A result the gone process could still have written finds no stop: no second terminal, no cleanup.
+  requests.get(old).onLateReply()
+  await tick(0)
+  await forwarder.drain()
+  assert.deepEqual(runs(), ['stopped'])
+  assert.equal(db.getTodo(todoId).timeline.filter(e => /用户确认原回合已在引擎侧结束/.test(e.event || '')).length, 1)
+  assert.deepEqual(wire.slice(sent), [])
   assert.deepEqual(forwarder.failures, [])
   await adapter.dispose()
 })

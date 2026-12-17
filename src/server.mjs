@@ -895,7 +895,8 @@ import { listDetectedQuotaSources, refreshQuotaMonitors, saveQuotaMonitor } from
 function dispatchWorkbenchRpc(core, name, body, quotaDetection) {
   switch (name) {
     case 'list-detected-quota-sources':
-      return { sources: listDetectedQuotaSources(quotaDetection) }
+      // #133 Without a test override, detect Hermes credentials in the profile the model catalog reads.
+      return { sources: listDetectedQuotaSources(quotaDetection || { hermesProfile: core.orchestrator?.hermesProfile?.() }) }
     case 'save-quota-provider':
       return saveQuotaMonitor(core, body?.input || {})
     case 'refresh-all-quotas':

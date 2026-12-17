@@ -1,0 +1,69 @@
+#!/bin/sh
+# 在本工作树与 N-1 个同提交临时克隆里并发跑真实 IC_RENDER_TRACE=lock npm test，汇总各自渲染锁命名空间、锁超时与系统临时目录新增项，跑完删除克隆。
+# usage: .agents/tools/render-lock-stress [N=3] [out-dir]   (exit 0 = every run rc=0 with no render lock timeout)
+#        IC_RENDER_TRACE=1 .agents/tools/render-lock-stress 3   also traces browser cleanup (grep 'cleanup SIGKILL' in run*.log)
+set -eu
+cd "$(dirname "$0")/../.."
+REPO=$(pwd -P)
+N=${1:-3}
+case "$N" in ''|0|*[!0-9]*) echo "N must be a positive integer" >&2; exit 2 ;; esac
+OUT=${2:-$(mktemp -d "${TMPDIR:-/tmp}/render-lock-stress.XXXXXX")}
+mkdir -p "$OUT"
+git diff --quiet HEAD || echo "warning: uncommitted changes are not copied into the clones" >&2
+for p in $(pgrep -f 'node --test' || true); do echo "warning: another node --test is running (pid $p); timings will include its load" >&2; done
+
+CLONES=$(mktemp -d "${TMPDIR:-/tmp}/render-lock-clones.XXXXXX")
+trap 'rm -rf "$CLONES"' EXIT
+trap 'exit 130' INT TERM
+MODULES=
+if [ -d frontend/node_modules ]; then MODULES=$(cd frontend/node_modules && pwd -P); fi
+HEAD_SHA=$(git rev-parse HEAD)
+repos=$REPO
+i=1
+while [ "$i" -lt "$N" ]; do
+  i=$((i + 1))
+  git clone -q --shared "$REPO" "$CLONES/clone-$i"
+  git -C "$CLONES/clone-$i" checkout -q -B render-lock-stress "$HEAD_SHA"
+  if [ -n "$MODULES" ]; then ln -s "$MODULES" "$CLONES/clone-$i/frontend/node_modules"; fi
+  repos="$repos $CLONES/clone-$i"
+done
+
+# Chrome for Testing on macOS writes into DARWIN_USER_TEMP_DIR even when TMPDIR points elsewhere.
+TMPS=$(node -p "require('node:os').tmpdir()")
+if [ "$(uname)" = Darwin ]; then
+  DT=$(getconf DARWIN_USER_TEMP_DIR | sed 's#/$##')
+  [ "$DT" = "$TMPS" ] || TMPS="$TMPS
+$DT"
+fi
+snapshot() { echo "$TMPS" | while IFS= read -r d; do ls -A "$d" | sed "s#^#$d/#"; done | sort; }
+snapshot > "$OUT/tmp-before.txt"
+
+i=0
+pids=
+for repo in $repos; do
+  i=$((i + 1))
+  (
+    started=$(date +%s)
+    if (cd "$repo" && IC_RENDER_TRACE="${IC_RENDER_TRACE:-lock}" npm test > "$OUT/run$i.log" 2>&1); then rc=0; else rc=$?; fi
+    echo "run$i rc=$rc wall=$(($(date +%s) - started))s" > "$OUT/run$i.rc"
+  ) &
+  pids="$pids $!"
+done
+# shellcheck disable=SC2086
+wait $pids
+sleep 2
+snapshot > "$OUT/tmp-after.txt"
+comm -13 "$OUT/tmp-before.txt" "$OUT/tmp-after.txt" > "$OUT/tmp-new.txt"
+
+cat "$OUT"/run*.rc
+logs=$(i=0; for _ in $repos; do i=$((i + 1)); printf '%s ' "$OUT/run$i.log"; done)
+# shellcheck disable=SC2086
+.agents/tools/render-lock-trace $logs > "$OUT/summary.json"
+node -e '
+  const s = require(process.argv[1])
+  for (const r of s.runs) console.log(`${r.log}: pass=${r.pass} fail=${r.fail} skipped=${r.skipped} lockTimeouts=${r.lockTimeouts} acquisitions=${r.acquisitions} waitMax=${r.waitedS.max}s heldSum=${r.heldS.sum}s overlaps=${r.sameNamespaceOverlaps} browserSpawns=${r.browserSpawns} cleanupSigkills=${r.cleanupSigkills} ns=${r.namespaces.join(",")}`)
+  console.log("parallel hold seconds:", JSON.stringify(s.crossOverlapS))
+' "$OUT/summary.json"
+echo "new temp entries: $(wc -l < "$OUT/tmp-new.txt" | tr -d ' ') total, $(grep -cE '/(com\.google\.chrome\.for\.testing|org\.chromium\.Chromium)\.' "$OUT/tmp-new.txt" || true) chromium, $(grep -c '/infinite-code-render-' "$OUT/tmp-new.txt" || true) render-lock (list: $OUT/tmp-new.txt)"
+echo "logs and summary: $OUT"
+! grep -qv ' rc=0 ' "$OUT"/run*.rc && node -e 'process.exit(require(process.argv[1]).runs.every(r => r.lockTimeouts === 0) ? 0 : 1)' "$OUT/summary.json"

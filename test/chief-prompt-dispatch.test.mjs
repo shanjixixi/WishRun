@@ -3,8 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'
@@ -18,9 +17,10 @@ import {
   formatTodoDigest,
 } from '../src/core/prompts.mjs'
 import { formatActiveWorkSnapshot } from '../src/core/memory-ops.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 function makeTempDir(prefix = 'ic-dispatch-') {
-  return mkdtempSync(join(tmpdir(), prefix))
+  return makeTempRoot(prefix)
 }
 
 function initGitRepo(dir) {

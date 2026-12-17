@@ -10,7 +10,6 @@ import { deflateSync } from 'node:zlib'
 import { request as httpRequest } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
@@ -27,10 +26,11 @@ import {
   resolveImageSrc,
 } from '../frontend/src/lib/markdown.js'
 import * as frontendApi from '../frontend/src/lib/api.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 const { copyImage, copyImageLink, copyTextSafe, resolveAbsoluteUrl } = frontendApi
 
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
-const makeTempDir = prefix => mkdtempSync(join(tmpdir(), prefix))
+const makeTempDir = prefix => makeTempRoot(prefix)
 
 // Minimal valid 1x1 PNG generator (real CRC + zlib IDAT + IEND)
 function crc32(buf) {

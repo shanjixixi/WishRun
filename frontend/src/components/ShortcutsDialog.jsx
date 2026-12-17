@@ -2,10 +2,12 @@ import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef } from 'react'
 import { Keyboard, X } from 'lucide-react'
 import { SHORTCUTS } from '../lib/shortcuts.js'
+import { usePresence } from '../lib/motion.js'
 
 /** ⌘/ cheat sheet of the global shortcuts. Esc or the backdrop closes it. */
 export default function ShortcutsDialog({ open, onClose }) {
   const closeRef = useRef(null)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
   useEffect(() => {
     if (!open) return undefined
@@ -21,21 +23,25 @@ export default function ShortcutsDialog({ open, onClose }) {
     return () => window.removeEventListener('keydown', onKey, true)
   }, [open, onClose])
 
-  if (!open) return null
+  if (!mounted) return null
   return (
     <div
-      className="ic-backdrop ic-confirm-backdrop"
+      className={`ic-backdrop ic-confirm-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
       onClick={e => {
         e.stopPropagation()
         onClose?.()
       }}
     >
       <div
-        className="ic-modal ic-shortcuts"
+        className={`ic-modal ic-shortcuts${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={translate('app.keyboardShortcuts')}
         data-testid="shortcuts-dialog"
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
         <div className="ic-modal-head">

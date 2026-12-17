@@ -1,9 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setPasswordInDb } from '../src/auth.mjs'
 import { createCoreEngine, DB_FILENAME, openCoreDb, readUpdateCheckEnabled } from '../src/core/index.mjs'
@@ -14,6 +13,7 @@ import { BRAND_NAME } from '../src/shared/brand.mjs'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { fetchBounded, freePorts, sleep, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const api = 'https://api.github.com/repos/wuyangfan234/WishRun'
 const releases = 'https://github.com/wuyangfan234/WishRun/releases/'
@@ -24,7 +24,7 @@ const release = {
 const day = 86_400_000
 
 function sandbox(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'ic-updates-'))
+  const dir = makeTempRoot('ic-updates-')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
 }

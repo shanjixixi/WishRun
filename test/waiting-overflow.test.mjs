@@ -1,13 +1,13 @@
 // IC_WAITING_EVIDENCE=1 node --test test/waiting-overflow.test.mjs
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { evidenceOut, REPO_ROOT } from './helpers/evidence-out.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
 const evidence = process.env.IC_WAITING_EVIDENCE === '1' && evidenceOut('k86-waiting-overflow')
@@ -65,7 +65,7 @@ renderTest('#86 待决策长选项完整换行，短选项同行，推荐答复�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-waiting-'))
+  const root = makeTempRoot('ic-waiting-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -129,7 +129,7 @@ renderTest('#86 待决策长选项完整换行，短选项同行，推荐答复�
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

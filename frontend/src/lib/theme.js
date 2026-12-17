@@ -6,9 +6,10 @@ export const PALETTE_STORAGE_KEY = 'infinite-code:palette'
 export const DEFAULT_PALETTE = 'moon'
 
 export const LEGACY_PALETTE_ALIASES = Object.freeze({
-  oasis: 'pine',
-  sage: 'pine',
-  lime: 'pine',
+  pine: 'tide',
+  oasis: 'tide',
+  sage: 'tide',
+  lime: 'tide',
   orange: 'clay',
   pink: 'clay',
   cyan: 'iris',
@@ -21,7 +22,7 @@ export const PALETTES = [
   { id: 'iris', get label() { return translate('theme.iris') }, source: 'Radix Colors', get note() { return translate('theme.slateIris') }, swatches: ['#fcfcfd', '#5b5bd6', '#1c2024'] },
   { id: 'clay', get label() { return translate('theme.clay') }, source: 'Radix Colors', get note() { return translate('theme.sandBrown') }, swatches: ['#fdfdfc', '#815e46', '#21201c'] },
   { id: 'graphite', get label() { return translate('theme.graphite') }, source: 'Tailwind CSS', get note() { return translate('theme.zincMinimalGraphite') }, swatches: ['#fafafa', '#18181b', '#18181b'] },
-  { id: 'pine', get label() { return translate('theme.pine') }, source: 'Radix Colors', get note() { return translate('theme.sageJade') }, swatches: ['#fbfdfc', '#208368', '#1a211e'] },
+  { id: 'tide', get label() { return translate('theme.tide') }, get source() { return translate('brand.name') }, get note() { return translate('theme.skyCharcoalBlue') }, swatches: ['#fffefb', '#00668c', '#1d1c1c'] },
 ]
 
 const PALETTE_IDS = new Set(PALETTES.map(p => p.id))

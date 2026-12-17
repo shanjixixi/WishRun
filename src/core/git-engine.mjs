@@ -394,7 +394,7 @@ export async function isWorktreeClean(worktreePath) {
   return res.stdout.trim().length === 0
 }
 
-function isBootstrapSymlinkEntry(wt, relEntry, repoPath) {
+export function isBootstrapSymlinkEntry(wt, relEntry, repoPath) {
   if (!repoPath || !relEntry) return false
   const cleaned = String(relEntry).replace(/^"|"$/g, '').replace(/\/$/, '')
   const name = basename(cleaned)

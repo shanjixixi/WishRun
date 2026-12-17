@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, buildChiefInstructions, buildReviewPrompt, buildWorkerPrompt } from '../src/core/index.mjs'
 import { buildKnownMemoryMap, computeMemoryDelta } from '../src/core/memory-ops.mjs'
@@ -10,13 +9,14 @@ import { buildMemoryHome } from '../src/core/memory-home.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { freePorts, startKernel, stop, waitFor, rpc, fetchBounded } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
 const rule = { category: 'convention', title: '发布规范', content: '发布前执行项目门禁 cedar-36' }
 const pref = { scope: 'global', category: 'preference', title: '语言', content: '使用简体中文回复' }
 
 function setup(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ic-memory-'))
+  const root = makeTempRoot('ic-memory-')
   const received = []
   const adapter = {
     createSession() {}, onUpdate() { return () => {} },
@@ -316,7 +316,7 @@ test('#36 decisions and pitfalls only flag conflicts within the same owner and c
 })
 
 test('#36 isolated --no-engine kernel persists the project rule in a brand-new agent’s first input', { timeout: 30000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-memory-e2e-'))
+  const root = makeTempRoot('ic-memory-e2e-')
   const [port, mcpPort] = await freePorts(2)
   const { proc, base } = startKernel({ repo: process.cwd(), root, port, mcpPort })
   t.after(async () => { await stop(proc); rmSync(root, { recursive: true, force: true }) })

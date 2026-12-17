@@ -1,8 +1,10 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
-import { ListChecks, Plus, Trash2, X } from 'lucide-react'
+import { ListChecks, Trash2, X } from 'lucide-react'
+import { OrbitPlusIcon } from './Icons.jsx'
 import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
+import { usePresence } from '../lib/motion.js'
 
 export default function CreateTodoModal({
   open,
@@ -26,6 +28,7 @@ export default function CreateTodoModal({
   const [saving, setSaving] = useState(false)
   const wasOpenRef = useRef(false)
   const backdropArmedAtRef = useRef(0)
+  const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
   // Reset form strictly on `open: false -> true` transition; SSE updates to projects/agents while open
   // must NEVER wipe user input.
@@ -51,7 +54,7 @@ export default function CreateTodoModal({
     setAcceptance([''])
   }, [open, defaultProjectId, projects, agents])
 
-  if (!open) return null
+  if (!mounted) return null
 
   const isDirty = Boolean(title.trim() || spec.trim() || tagsText.trim() || acceptance.some(s => s.trim()))
   const handleBackdropClose = () => {
@@ -111,11 +114,24 @@ export default function CreateTodoModal({
   }
 
   return (
-    <div className="ic-backdrop" onClick={handleBackdropClose}>
-      <div className="ic-modal wide" role="dialog" aria-modal="true" aria-label={translate('board.newCard')} onClick={e => e.stopPropagation()}>
+    <div
+      className={`ic-backdrop${closing ? ' is-closing' : ''}`}
+      data-presence={closing ? 'closing' : 'open'}
+      inert={closing ? true : undefined}
+      onClick={handleBackdropClose}
+    >
+      <div
+        className={`ic-modal wide${closing ? ' is-closing' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={translate('board.newCard')}
+        data-presence={closing ? 'closing' : 'open'}
+        onAnimationEnd={onAnimationEnd}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="ic-modal-head">
           <div className="ic-modal-title">
-            <Plus size={17} />
+            <OrbitPlusIcon size={17} />
             <span>{translate('board.newCard')}</span>
           </div>
           <button type="button" className="ic-btn icon ghost" onClick={onClose} aria-label={translate('common.close')}>
@@ -220,7 +236,7 @@ export default function CreateTodoModal({
                   className="ic-btn sm"
                   onClick={() => setAcceptance(prev => [...prev, ''])}
                 >
-                  <Plus size={13} />
+                  <OrbitPlusIcon size={13} />
                   {translate('newCard.addCriterion')}
                 </button>
               </div>

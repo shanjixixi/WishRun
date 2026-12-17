@@ -1,7 +1,6 @@
 // IC_SIDEBAR_EVIDENCE=1 node --test test/mobile-sidebar.test.mjs saves the measured release build.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { openCoreDb } from '../src/core/db.mjs'
 import { TOPIC_PAGE_STEP } from '../frontend/src/lib/state-view.js'
@@ -9,6 +8,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { evidenceOut, REPO_ROOT } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
 const evidence = process.env.IC_SIDEBAR_EVIDENCE === '1' && evidenceOut('k109-mobile-sidebar')
@@ -87,7 +87,7 @@ renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 90000,
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = mkdtempSync(join(tmpdir(), 'ic-sidebar-'))
+  const root = makeTempRoot('ic-sidebar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -240,7 +240,7 @@ renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全
   } finally {
     unwatch()
     page?.close()
-    await stop(browser?.proc, 'SIGKILL')
+    await stop(browser?.proc)
     await stop(kernel?.proc)
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }

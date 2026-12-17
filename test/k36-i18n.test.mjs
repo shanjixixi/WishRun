@@ -69,6 +69,11 @@ test('切换时持久化并更新已导入的导航、筛选、列头和状态�
     assert.equal(isAutomatedWakeMessage({ role: 'user', content: '[infinite-code 自动唤醒 | gate_failed]\n任务 #1 (test)' }), true)
     assert.equal(kernelText('用户名或密码错误'), 'Incorrect username or password')
     assert.equal(kernelText('日志原文 /tmp/项目'), '日志原文 /tmp/项目')
+    // #130: both compaction-timeout texts the kernel writes (k56) are recognised; the templates follow the kernel text.
+    assert.equal(kernelText('压缩超时：引擎在 compactMs=300000 ms 内没有完成（耗时 300012 ms），未更新上下文用量，请稍后重试'),
+      'Compaction exceeded compactMs=300000 ms (300012 ms elapsed). Context usage was not updated; try again later.')
+    assert.equal(kernelText('压缩超时：引擎在 compactMs=300 ms 内没有完成（耗时 305 ms），该回合已转为未确认停止；请先在话题中「确认已停止」，确认前不会再压缩或发送'),
+      'Compaction exceeded compactMs=300 ms (305 ms elapsed). The turn is now an unconfirmed stop: confirm it stopped in the topic first. Nothing is compacted or sent until then.')
     assert.equal(quotaName({ id: 'qp-kimi', provider: 'kimi', label: '自定义额度' }), '自定义额度')
     assert.equal(roleName({ id: 'agent-builder', roleLabel: '自定义岗位' }), '自定义岗位')
   } finally {

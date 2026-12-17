@@ -4,8 +4,7 @@
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import {
@@ -22,6 +21,7 @@ import {
   topicStatsTitle,
   writeTopicScope,
 } from '../frontend/src/lib/topic-scope.js'
+import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const read = rel => zhSource(readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8'))
@@ -140,7 +140,7 @@ test('#80 卡片 topicId → 话题标题；无 topicId 不显示；找不到 / 
 })
 
 test('#80 真引擎：get-state 的卡片 stub 透出 topicId；update-topic 归属/取消归属后 state 正确且其他字段不变', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'ic-k80-'))
+  const root = makeTempRoot('ic-k80-')
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), log: quiet, startupRecovery: false, drainOnStartup: false })
   try {
     const { project: pa } = await engine.dispatchRpc('add-project', { name: 'k80-a', defaultBranch: 'main', ownerAgentId: 'agent-builder' })

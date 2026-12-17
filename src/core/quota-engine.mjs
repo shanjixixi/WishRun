@@ -5,16 +5,20 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { buildAugmentedEnv, resolveBinary } from './git-engine.mjs'
 import {
   credentialCandidates,
   discoverHermesCredential,
+  discoverHermesKimiCredential,
   expandHomePath,
-  hermesHomes,
+  kimiKeyRegion,
   readDotEnvFirst,
   readJsonFirst,
   readTomlKey,
+  readTomlKeyWithBaseUrl,
+  selectedHermesProfile,
   usesMacKeychain,
 } from './credential-paths.mjs'
 
@@ -50,7 +54,8 @@ function pathHint(file) {
     ? `…/${parent}/${name}` : `…/${name}`
 }
 
-export function listDetectedQuotaSources({ env = buildAugmentedEnv(), home = homedir(), platform = process.platform } = {}) {
+// #133 hermesProfile: the { home, name } selected for model discovery (undefined = resolve from env/home).
+export function listDetectedQuotaSources({ env = buildAugmentedEnv(), home = homedir(), platform = process.platform, hermesProfile } = {}) {
   const sources = []
   const suffixes = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
   for (const [provider, label, harness, binary] of LOCAL_AGENTS) {
@@ -58,7 +63,7 @@ export function listDetectedQuotaSources({ env = buildAugmentedEnv(), home = hom
     // The two clients share Gemini OAuth files. Only attribute them to Antigravity if agy exists.
     if (provider === 'antigravity' && !cli) continue
     if (provider === 'gemini' && !cli && sources.some(s => s.provider === 'antigravity')) continue
-    const files = credentialCandidates(provider, { env, home, platform })
+    const files = credentialCandidates(provider, { env, home, platform, hermesProfile })
     if (provider === 'kimi') files.push(...credentialCandidates('kimi-config', { env, home, platform }))
     const credential = files.find(file => {
       try { return statSync(file, { throwIfNoEntry: false })?.isFile() } catch { return false }
@@ -866,10 +871,13 @@ export function mergeQuotaProbeResult(prevStatus, nextProbe) {
     delete next.lastValidCheckedAt
     return next
   }
+  // #133 A snapshot only stands in for the same credential source (e.g. never one Hermes profile's balance
+  // under another profile's failing key). Rows written before #133 have no sourceRef and match only each other.
   const prevHasSnapshot = Boolean(
     prev
     && (prev.status === 'ok' || prev.stale === true)
-    && (prev.balance || (Array.isArray(prev.windows) && prev.windows.length > 0)),
+    && (prev.balance || (Array.isArray(prev.windows) && prev.windows.length > 0))
+    && String(prev.sourceRef || '') === String(next.sourceRef || ''),
   )
   if (next.status === 'error' && prevHasSnapshot) {
     return {
@@ -977,37 +985,80 @@ function extractSecretFromFile(filePath, provider) {
   return meta.exists ? { secret: '', file: filePath, meta } : null
 }
 
-function discoverKimiLocalSecret(over) {
+// #133 A quota row may name a Hermes Kimi provider or one of its aliases (hermes_cli/auth.py _PROVIDER_ALIASES);
+// it then only takes credentials of that provider. 'kimi' stays WishRun's generic monitor (any Kimi credential).
+const KIMI_ROW_PROVIDERS = Object.freeze({
+  kimi: '',
+  'kimi-coding': 'kimi-coding', 'kimi-for-coding': 'kimi-coding', moonshot: 'kimi-coding',
+  'kimi-coding-cn': 'kimi-coding-cn', 'kimi-cn': 'kimi-coding-cn', 'moonshot-cn': 'kimi-coding-cn',
+})
+
+/** '' for the generic Kimi monitor, the Hermes provider id for an alias row, undefined when not Kimi. */
+export function kimiRowProvider(provider) {
+  const key = String(provider || '').trim().toLowerCase()
+  return Object.hasOwn(KIMI_ROW_PROVIDERS, key) ? KIMI_ROW_PROVIDERS[key] : undefined
+}
+
+// Process variables, in lookup order, with the Hermes provider each one feeds (hermes acp inherits this
+// environment). KIMI_CODE_API_KEY and MOONSHOT_API_KEY feed no engine provider: their region is unknown.
+const KIMI_ENV_SOURCES = Object.freeze([
+  ['KIMI_CODE_API_KEY', '', 'unknown', ''],
+  ['KIMI_API_KEY', 'kimi-coding', 'global', 'KIMI_BASE_URL'],
+  ['KIMI_CODING_API_KEY', 'kimi-coding', 'global', 'KIMI_BASE_URL'],
+  ['KIMI_CN_API_KEY', 'kimi-coding-cn', 'cn', ''],
+  ['MOONSHOT_API_KEY', '', 'unknown', ''],
+])
+
+function discoverKimiLocalSecret(over, rowProvider = '') {
   const { env } = over
-  for (const k of ['KIMI_CODE_API_KEY', 'KIMI_API_KEY', 'MOONSHOT_API_KEY']) {
+  const accept = id => !rowProvider || id === rowProvider
+  for (const [k, providerId, region, baseUrlEnv] of KIMI_ENV_SOURCES) {
+    if (!accept(providerId)) continue
     const v = String(env?.[k] || '').trim()
-    if (v) return { secret: v, envVar: k, source: 'env_var', sourceLabel: '本机环境变量直连' }
+    if (v) {
+      return {
+        secret: v, envVar: k, region: kimiKeyRegion(v, region, baseUrlEnv ? env?.[baseUrlEnv] : ''),
+        source: 'env_var', sourceLabel: '本机环境变量直连', ref: `env:${k}`,
+      }
+    }
   }
-  const cred = readJsonFirst(credentialCandidates('kimi', over))
-  const tok = String(cred?.data?.access_token || cred?.data?.token || cred?.data?.api_key || '').trim()
-  if (tok) return { secret: tok, file: cred.path, source: 'credential_file', sourceLabel: '本机 Kimi CLI 凭据直连' }
-  for (const cfg of credentialCandidates('kimi-config', over)) {
-    const k = readTomlKey(cfg, ['api_key', 'kimi_api_key', 'KIMI_CODE_API_KEY'])
-    if (k) return { secret: k, file: cfg, source: 'credential_file', sourceLabel: '本机 Kimi 配置直连' }
+  // Native Kimi CLI accounts keep their own label and only feed the generic monitor.
+  if (!rowProvider) {
+    const cred = readJsonFirst(credentialCandidates('kimi', over))
+    const tok = String(cred?.data?.access_token || cred?.data?.token || cred?.data?.api_key || '').trim()
+    if (tok) {
+      // credentials/kimi-code.json is the CLI's Kimi Code login; other files say nothing about the endpoint.
+      const region = basename(cred.path) === 'kimi-code.json' ? 'code' : kimiKeyRegion(tok, 'unknown')
+      return { secret: tok, file: cred.path, region, source: 'credential_file', sourceLabel: '本机 Kimi CLI 凭据直连', ref: 'native:kimi-cli' }
+    }
+    for (const cfg of credentialCandidates('kimi-config', over)) {
+      const hit = readTomlKeyWithBaseUrl(cfg, ['api_key', 'kimi_api_key', 'KIMI_CODE_API_KEY'])
+      if (hit) {
+        return {
+          secret: hit.key, file: cfg, region: kimiKeyRegion(hit.key, 'unknown', hit.baseUrl),
+          source: 'credential_file', sourceLabel: '本机 Kimi 配置直连', ref: 'native:kimi-config',
+        }
+      }
+    }
   }
-  const hermes = discoverHermesCredential('kimi', over)
-  if (hermes) return { secret: hermes.secret, source: 'local', sourceLabel: hermes.sourceLabel }
+  const hermes = discoverHermesKimiCredential({ ...over, accept })
+  if (hermes) return { secret: hermes.secret, region: hermes.region, source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   return null
 }
 
 function discoverDeepSeekLocalSecret(over) {
   const fromEnv = String(over.env?.DEEPSEEK_API_KEY || '').trim()
-  if (fromEnv) return { secret: fromEnv, envVar: 'DEEPSEEK_API_KEY', source: 'env_var', sourceLabel: '本机环境变量直连' }
+  if (fromEnv) return { secret: fromEnv, envVar: 'DEEPSEEK_API_KEY', source: 'env_var', sourceLabel: '本机环境变量直连', ref: 'env:DEEPSEEK_API_KEY' }
   const hermes = discoverHermesCredential('deepseek', over)
-  if (hermes) return { secret: hermes.secret, source: 'local', sourceLabel: hermes.sourceLabel }
+  if (hermes) return { secret: hermes.secret, source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   return null
 }
 
 function discoverOpenRouterLocalSecret(over) {
   const fromEnv = String(over.env?.OPENROUTER_API_KEY || '').trim()
-  if (fromEnv) return { secret: fromEnv, envVar: 'OPENROUTER_API_KEY', source: 'env_var', sourceLabel: '本机环境变量直连' }
+  if (fromEnv) return { secret: fromEnv, envVar: 'OPENROUTER_API_KEY', source: 'env_var', sourceLabel: '本机环境变量直连', ref: 'env:OPENROUTER_API_KEY' }
   const hermes = discoverHermesCredential('openrouter', over)
-  if (hermes) return { secret: hermes.secret, source: 'local', sourceLabel: hermes.sourceLabel }
+  if (hermes) return { secret: hermes.secret, source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   return null
 }
 
@@ -1028,18 +1079,19 @@ function discoverGrokLocalAuth(over) {
         file: hit.path,
         source: 'credential_file',
         sourceLabel: '本机 Grok 凭据直连',
+        ref: 'native:grok',
       }
     }
     const directTok = String(parsed?.access_token || parsed?.token || parsed?.api_key || '').trim()
     if (directTok) {
-      return { secret: directTok, email: String(parsed?.email || ''), expired: false, file: hit.path, source: 'credential_file', sourceLabel: '本机 Grok 凭据直连' }
+      return { secret: directTok, email: String(parsed?.email || ''), expired: false, file: hit.path, source: 'credential_file', sourceLabel: '本机 Grok 凭据直连', ref: 'native:grok' }
     }
   }
   const hermes = discoverHermesCredential('grok', over)
-  if (hermes) return { secret: hermes.secret, email: '', expired: false, file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel }
+  if (hermes) return { secret: hermes.secret, email: '', expired: false, file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   for (const k of ['GROK_API_KEY', 'XAI_API_KEY']) {
     const v = String(over.env?.[k] || '').trim()
-    if (v) return { secret: v, email: '', expired: false, envVar: k, source: 'env_var', sourceLabel: '本机环境变量直连' }
+    if (v) return { secret: v, email: '', expired: false, envVar: k, source: 'env_var', sourceLabel: '本机环境变量直连', ref: `env:${k}` }
   }
   return null
 }
@@ -1054,18 +1106,18 @@ function discoverCodexLocalAuth(over) {
     const email = String(parsed?.email || parsed?.account?.email || parsed?.user?.email || '').trim()
     const plan = String(parsed?.plan_type || parsed?.plan || '').trim()
     if (accessToken) {
-      return { accessToken, accountId, email, plan, file: hit.path, apiKeyOnly: false, metadataOnly: false, source: 'credential_file', sourceLabel: '本机 Codex 凭据直连' }
+      return { accessToken, accountId, email, plan, file: hit.path, apiKeyOnly: false, metadataOnly: false, source: 'credential_file', sourceLabel: '本机 Codex 凭据直连', ref: 'native:codex' }
     }
     if (parsed?.OPENAI_API_KEY) {
-      return { accessToken: '', accountId: '', email, plan, file: hit.path, apiKeyOnly: true, metadataOnly: false, source: 'credential_file' }
+      return { accessToken: '', accountId: '', email, plan, file: hit.path, apiKeyOnly: true, metadataOnly: false, source: 'credential_file', ref: 'native:codex' }
     }
     if (email || plan) {
-      return { accessToken: '', accountId: '', email, plan, file: hit.path, apiKeyOnly: false, metadataOnly: true, source: 'credential_file' }
+      return { accessToken: '', accountId: '', email, plan, file: hit.path, apiKeyOnly: false, metadataOnly: true, source: 'credential_file', ref: 'native:codex' }
     }
   }
   const hermes = discoverHermesCredential('codex', over)
   if (hermes) {
-    return { accessToken: hermes.secret, accountId: hermes.accountId || '', email: '', plan: '', file: hermes.file || '', apiKeyOnly: false, metadataOnly: false, source: 'local', sourceLabel: hermes.sourceLabel }
+    return { accessToken: hermes.secret, accountId: hermes.accountId || '', email: '', plan: '', file: hermes.file || '', apiKeyOnly: false, metadataOnly: false, source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   }
   return null
 }
@@ -1073,7 +1125,7 @@ function discoverCodexLocalAuth(over) {
 async function discoverClaudeLocalAuth(over, allowHostDiscovery) {
   const fromEnvOAuth = String(over.env?.CLAUDE_CODE_OAUTH_TOKEN || '').trim()
   if (fromEnvOAuth && fromEnvOAuth.startsWith('sk-ant-oat')) {
-    return { token: fromEnvOAuth, plan: '', envVar: 'CLAUDE_CODE_OAUTH_TOKEN', source: 'env_var', sourceLabel: '本机环境变量直连' }
+    return { token: fromEnvOAuth, plan: '', envVar: 'CLAUDE_CODE_OAUTH_TOKEN', source: 'env_var', sourceLabel: '本机环境变量直连', ref: 'env:CLAUDE_CODE_OAUTH_TOKEN' }
   }
   const hit = readJsonFirst(credentialCandidates('claude', over))
   if (hit) {
@@ -1088,6 +1140,7 @@ async function discoverClaudeLocalAuth(over, allowHostDiscovery) {
         file: hit.path,
         source: 'credential_file',
         sourceLabel: '本机 Claude 凭据直连',
+        ref: 'native:claude',
       }
     }
   }
@@ -1107,6 +1160,7 @@ async function discoverClaudeLocalAuth(over, allowHostDiscovery) {
           plan: String(oauth?.subscriptionType || '').trim(),
           source: 'local',
           sourceLabel: '本机钥匙串直连',
+          ref: 'native:claude-keychain',
         }
       }
     } catch {
@@ -1115,17 +1169,17 @@ async function discoverClaudeLocalAuth(over, allowHostDiscovery) {
   }
   const hermes = discoverHermesCredential('claude', over)
   if (hermes) {
-    return { token: hermes.secret, plan: '', file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel }
+    return { token: hermes.secret, plan: '', file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   }
   if (hit) {
     const meta = readSafeAccountMetadata(hit.path)
     if (meta.exists) {
-      return { token: '', metadataOnly: true, file: hit.path, accountHint: meta.accountHint, plan: meta.plan, source: 'credential_file', sourceLabel: '本机 Claude 凭据文件' }
+      return { token: '', metadataOnly: true, file: hit.path, accountHint: meta.accountHint, plan: meta.plan, source: 'credential_file', sourceLabel: '本机 Claude 凭据文件', ref: 'native:claude' }
     }
   }
   const apiKeyEnv = String(over.env?.ANTHROPIC_API_KEY || '').trim()
   if (apiKeyEnv) {
-    return { token: '', metadataOnly: true, envVar: 'ANTHROPIC_API_KEY', source: 'env_var', sourceLabel: '本机环境变量' }
+    return { token: '', metadataOnly: true, envVar: 'ANTHROPIC_API_KEY', source: 'env_var', sourceLabel: '本机环境变量', ref: 'env:ANTHROPIC_API_KEY' }
   }
   return null
 }
@@ -1138,11 +1192,11 @@ function discoverGeminiLocalOAuth(over) {
     const expiry = Number(parsed?.expiry_date || 0)
     if (token) {
       const expired = expiry > 0 && expiry < Date.now() - 30_000
-      return { token: expired ? '' : token, expired, file: hit.path, source: 'credential_file', sourceLabel: '本机 Gemini 凭据直连' }
+      return { token: expired ? '' : token, expired, file: hit.path, source: 'credential_file', sourceLabel: '本机 Gemini 凭据直连', ref: 'native:gemini' }
     }
   }
   const hermes = discoverHermesCredential('antigravity', over)
-  if (hermes) return { token: hermes.secret, expired: false, file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel }
+  if (hermes) return { token: hermes.secret, expired: false, file: hermes.file || '', source: 'local', sourceLabel: hermes.sourceLabel, ref: hermes.ref }
   return null
 }
 
@@ -1188,16 +1242,37 @@ async function probeDeepSeekDirect(secret, endpoint, opts) {
   }
 }
 
+const KIMI_CODE_USAGES_URL = 'https://api.kimi.com/coding/v1/usages'
+const KIMI_QUOTA_URLS = Object.freeze({
+  code: KIMI_CODE_USAGES_URL,
+  cn: 'https://api.moonshot.cn/v1/users/me/balance',
+  global: 'https://api.moonshot.ai/v1/users/me/balance',
+})
+
+/**
+ * #133 Quota URL for a Kimi credential. An explicitly configured endpoint wins; the preset Kimi Code URL counts as
+ * automatic. Otherwise the region the credential is served from decides ('code' | 'cn' | 'global'); an unknown
+ * region yields '' and nothing is requested — never a guessed endpoint.
+ */
+export function kimiQuotaUrl(endpoint, region) {
+  const explicit = String(endpoint || '').trim()
+  if (explicit && explicit !== KIMI_CODE_USAGES_URL) return explicit
+  return Object.hasOwn(KIMI_QUOTA_URLS, region) ? KIMI_QUOTA_URLS[region] : ''
+}
+
 async function probeKimiDirect(secret, endpoint, opts) {
-  const { source = 'direct', sourceLabel = 'Kimi 官方直连', fetchImpl = fetch, timeoutMs = 10000 } = opts
+  const { source = 'direct', sourceLabel = 'Kimi 官方直连', fetchImpl = fetch, timeoutMs = 10000, region = 'unknown' } = opts
   const checkedAt = Date.now()
   if (!secret) {
     return { configured: false, status: 'unconfigured', source: 'none', sourceLabel: 'Kimi 官方接口', windows: [], balance: '', exhausted: false, error: '未检测到本机 Kimi 凭据，请登录 Kimi CLI 或点击编辑填入 Key', checkedAt }
   }
-  const defaultKimiCodingUrl = 'https://api.kimi.com/coding/v1/usages'
-  let url = endpoint || (secret.startsWith('sk-kimi-') ? defaultKimiCodingUrl : 'https://api.moonshot.cn/v1/users/me/balance')
-  if (url === defaultKimiCodingUrl && !secret.startsWith('sk-kimi-')) {
-    url = 'https://api.moonshot.cn/v1/users/me/balance'
+  const url = kimiQuotaUrl(endpoint, region)
+  if (!url) {
+    // A found credential is not a balance: stay 'ready' (credential only), report no numbers, request nothing.
+    return {
+      configured: true, status: 'ready', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '',
+      note: '无法确定该 Kimi 凭据对应的地区或额度接口，未发起查询；可在编辑中填写额度接口', checkedAt,
+    }
   }
   try {
     const res = await fetchJsonWithTimeout(url, {
@@ -1215,13 +1290,15 @@ async function probeKimiDirect(secret, endpoint, opts) {
       const avail = res.data?.data?.available_balance ?? res.data?.available_balance
       if (avail !== undefined && avail !== null) {
         const numVal = Number(avail)
+        // The international platform (api.moonshot.ai) bills in USD, the China platform in CNY.
+        const currency = new URL(url).hostname.toLowerCase() === 'api.moonshot.ai' ? '$' : '¥'
         const out = {
           configured: true,
           status: 'ok',
           source,
           sourceLabel: 'Moonshot 官方直连',
           plan: 'Open Platform',
-          balance: `¥${numVal.toFixed(2)}`,
+          balance: `${currency}${numVal.toFixed(2)}`,
           numericBalance: numVal,
           windows: [],
           error: '',
@@ -1578,6 +1655,10 @@ function finalizeProbeEnvelope(providerConfig, raw, extra = {}) {
     exhausted: Boolean(raw.exhausted),
     error: raw.error || '',
     checkedAt: Number(raw.checkedAt || Date.now()),
+    // #133 Where the credential came from ('' when none was used): configured | credential-path | env:<VAR> |
+    // native:<client> | hermes:<profile>[:<variable or provider id>]. For Kimi, also the region it is served from.
+    sourceRef: raw.sourceRef || extra.sourceRef || '',
+    ...(extra.kimiRegion ? { kimiRegion: extra.kimiRegion } : {}),
   }
 }
 
@@ -1585,19 +1666,24 @@ function finalizeProbeEnvelope(providerConfig, raw, extra = {}) {
  * Probe a single quota provider using real vendor balance/usage APIs with 3-tier credential discovery:
  *   1. Explicitly configured apiKey / credentialPath on the provider row
  *   2. Local CLI credentials / macOS Keychain / Antigravity loopback RPC / environment variables
- *   3. Local Hermes auth.json / .env credentials
+ *   3. The selected Hermes profile's auth.json / .env credentials
+ *
+ * #133 `hermesProfile` is the { home, name } the caller's model discovery selected (null = unknown, so no Hermes
+ * source is read); when omitted the shared resolver selects it from env/home plus `hermesArgs` and `cwd`.
+ * Every result carries `sourceRef` naming where its credential came from (never a secret, path or fingerprint).
  *
  * When `home` is overridden to a synthetic test directory (home !== homedir()), host-global discovery
  * (macOS Keychain & ps/lsof Antigravity process scan) is disabled unless `allowHostDiscovery: true`.
  */
 export async function probeSingleQuotaProvider(
   providerConfig = {},
-  { env = process.env, home = homedir(), platform = process.platform, fetchImpl = fetch, timeoutMs = 10000, profile = '', allowHostDiscovery } = {},
+  { env = process.env, home = homedir(), platform = process.platform, fetchImpl = fetch, timeoutMs = 10000, hermesProfile, hermesArgs, cwd, allowHostDiscovery } = {},
 ) {
   const provider = String(providerConfig.provider || providerConfig.providerType || '').toLowerCase()
   const isRealHost = home === homedir()
   const hostDiscovery = allowHostDiscovery !== undefined ? Boolean(allowHostDiscovery) : isRealHost
-  const over = { env, home, platform, profile }
+  const over = { env, home, platform, hermesProfile, hermesArgs, cwd }
+  const kimiRow = kimiRowProvider(provider)
   const { apiKey: configuredKey, headers } = quotaCredentials(providerConfig.apiKey || providerConfig.secretValue)
   const endpoint = String(providerConfig.baseUrl || providerConfig.endpoint || '').trim()
   const credPath = expandHomePath(providerConfig.credentialPath, home, platform)
@@ -1617,9 +1703,11 @@ export async function probeSingleQuotaProvider(
   const explicitSecret = configuredKey || fromCredPath?.secret || ''
   const explicitSource = configuredKey ? 'configured_key' : (fromCredPath?.secret ? 'credential_file' : '')
 
+  const explicitRef = configuredKey ? 'configured' : (fromCredPath?.secret ? 'credential-path' : '')
   const wrap = (res, extra = {}) => finalizeProbeEnvelope(providerConfig, res, {
     credentialFile: fromCredPath?.file || extra.credentialFile || '',
     accountHint: extra.accountHint || (configuredKey && !res.accountHint ? maskSecret(configuredKey) : ''),
+    sourceRef: explicitSecret ? explicitRef : '',
     ...extra,
   })
 
@@ -1629,7 +1717,7 @@ export async function probeSingleQuotaProvider(
     return wrap(await probeCustomBalanceEndpoint(endpoint, explicitSecret, { ...netOpts, source: explicitSource || 'direct' }))
   }
 
-  switch (provider) {
+  switch (kimiRow !== undefined ? 'kimi' : provider) {
     case 'deepseek': {
       if (explicitSecret) {
         const res = await probeDeepSeekDirect(explicitSecret, endpoint, { ...netOpts, source: explicitSource, sourceLabel: configuredKey ? '配置密钥直连' : '凭据文件直连' })
@@ -1638,18 +1726,22 @@ export async function probeSingleQuotaProvider(
       const found = discoverDeepSeekLocalSecret(over)
       if (!found) return wrap(await probeDeepSeekDirect('', endpoint, netOpts))
       const res = await probeDeepSeekDirect(found.secret, endpoint, { ...netOpts, source: found.source, sourceLabel: found.sourceLabel })
-      return wrap(res, { envVar: found.envVar || '' })
+      return wrap(res, { envVar: found.envVar || '', sourceRef: found.ref })
     }
 
     case 'kimi': {
       if (explicitSecret) {
-        const res = await probeKimiDirect(explicitSecret, endpoint, { ...netOpts, source: explicitSource, sourceLabel: configuredKey ? '配置密钥直连' : '凭据文件直连' })
-        return wrap(res)
+        // A row naming a Hermes Kimi provider fixes the default region; the generic row only knows sk-kimi- keys
+        // (Kimi Code) or a credentials/kimi-code.json login.
+        const rowRegion = kimiRow === 'kimi-coding-cn' ? 'cn' : (kimiRow === 'kimi-coding' ? 'global' : 'unknown')
+        const region = !configuredKey && basename(credPath) === 'kimi-code.json' ? 'code' : kimiKeyRegion(explicitSecret, rowRegion)
+        const res = await probeKimiDirect(explicitSecret, endpoint, { ...netOpts, region, source: explicitSource, sourceLabel: configuredKey ? '配置密钥直连' : '凭据文件直连' })
+        return wrap(res, { kimiRegion: region })
       }
-      const found = discoverKimiLocalSecret(over)
+      const found = discoverKimiLocalSecret(over, kimiRow)
       if (!found) return wrap(await probeKimiDirect('', endpoint, netOpts))
-      const res = await probeKimiDirect(found.secret, endpoint, { ...netOpts, source: found.source, sourceLabel: found.sourceLabel })
-      return wrap(res, { credentialFile: found.file || '', envVar: found.envVar || '' })
+      const res = await probeKimiDirect(found.secret, endpoint, { ...netOpts, region: found.region, source: found.source, sourceLabel: found.sourceLabel })
+      return wrap(res, { credentialFile: found.file || '', envVar: found.envVar || '', sourceRef: found.ref, kimiRegion: found.region })
     }
 
     case 'openrouter': {
@@ -1660,7 +1752,7 @@ export async function probeSingleQuotaProvider(
       const found = discoverOpenRouterLocalSecret(over)
       if (!found) return wrap(await probeOpenRouterDirect('', endpoint, netOpts))
       const res = await probeOpenRouterDirect(found.secret, endpoint, { ...netOpts, source: found.source, sourceLabel: found.sourceLabel })
-      return wrap(res, { envVar: found.envVar || '' })
+      return wrap(res, { envVar: found.envVar || '', sourceRef: found.ref })
     }
 
     case 'grok': {
@@ -1684,7 +1776,7 @@ export async function probeSingleQuotaProvider(
           accountHint: maskAccountHint(auth.email),
           error: '本机 Grok 登录态已过期，请重新运行 grok 登录',
           checkedAt: Date.now(),
-        }, { credentialFile: auth.file || '' })
+        }, { credentialFile: auth.file || '', sourceRef: auth.ref })
       }
       const res = await probeGrokWithToken(auth.secret, endpoint, {
         ...netOpts,
@@ -1692,7 +1784,7 @@ export async function probeSingleQuotaProvider(
         source: auth.source,
         sourceLabel: auth.sourceLabel,
       })
-      return wrap(res, { credentialFile: auth.file || '', envVar: auth.envVar || '' })
+      return wrap(res, { credentialFile: auth.file || '', envVar: auth.envVar || '', sourceRef: auth.ref })
     }
 
     case 'antigravity': {
@@ -1703,7 +1795,7 @@ export async function probeSingleQuotaProvider(
       const gem = discoverGeminiLocalOAuth(over)
       if (gem?.token) {
         const res = await probeAntigravityDirect(gem.token, endpoint, { ...netOpts, source: gem.source, sourceLabel: gem.sourceLabel })
-        return wrap(res, { credentialFile: gem.file || '' })
+        return wrap(res, { credentialFile: gem.file || '', sourceRef: gem.ref })
       }
       if (gem?.expired) {
         return wrap({
@@ -1713,7 +1805,7 @@ export async function probeSingleQuotaProvider(
           sourceLabel: '本机 Google OAuth 凭据',
           error: '本机 Google OAuth 凭据已过期，请重新登录 Gemini CLI 或点击编辑填入有效 Token',
           checkedAt: Date.now(),
-        }, { credentialFile: gem.file || '' })
+        }, { credentialFile: gem.file || '', sourceRef: gem.ref })
       }
       return wrap(await probeAntigravityDirect('', endpoint, netOpts))
     }
@@ -1734,7 +1826,7 @@ export async function probeSingleQuotaProvider(
           accountHint: maskAccountHint(auth.email),
           plan: auth.plan,
           checkedAt: Date.now(),
-        }, { credentialFile: auth.file || '' })
+        }, { credentialFile: auth.file || '', sourceRef: auth.ref })
       }
       if (auth.apiKeyOnly) {
         return wrap({
@@ -1746,10 +1838,10 @@ export async function probeSingleQuotaProvider(
           plan: auth.plan,
           note: '本机 Codex auth.json 仅含 API Key；订阅配额窗口需执行 codex login',
           checkedAt: Date.now(),
-        }, { credentialFile: auth.file || '' })
+        }, { credentialFile: auth.file || '', sourceRef: auth.ref })
       }
       const res = await probeCodexDirect(auth.accessToken, auth.accountId, endpoint, { ...netOpts, source: auth.source, sourceLabel: auth.sourceLabel })
-      return wrap(res, { credentialFile: auth.file || '', accountHint: maskAccountHint(auth.email) })
+      return wrap(res, { credentialFile: auth.file || '', accountHint: maskAccountHint(auth.email), sourceRef: auth.ref })
     }
 
     case 'claude': {
@@ -1779,17 +1871,17 @@ export async function probeSingleQuotaProvider(
           plan: auth.plan || '',
           note: '已检测到 Claude 凭据；订阅配额窗口需本机执行 claude login（OAuth 登录态）',
           checkedAt: Date.now(),
-        }, { credentialFile: auth.file || '', envVar: auth.envVar || '' })
+        }, { credentialFile: auth.file || '', envVar: auth.envVar || '', sourceRef: auth.ref })
       }
       const res = await probeClaudeDirect(auth.token, endpoint, { ...netOpts, plan: auth.plan, source: auth.source, sourceLabel: auth.sourceLabel })
-      return wrap(res, { credentialFile: auth.file || '', envVar: auth.envVar || '', accountHint: maskAccountHint(auth.email || '') })
+      return wrap(res, { credentialFile: auth.file || '', envVar: auth.envVar || '', accountHint: maskAccountHint(auth.email || ''), sourceRef: auth.ref })
     }
 
     case 'gemini': {
       const gem = discoverGeminiLocalOAuth(over)
       if (gem?.token) {
         const res = await probeAntigravityDirect(gem.token, endpoint, { ...netOpts, source: gem.source, sourceLabel: gem.sourceLabel })
-        if (res.status === 'ok') return wrap(res, { credentialFile: gem.file || '' })
+        if (res.status === 'ok') return wrap(res, { credentialFile: gem.file || '', sourceRef: gem.ref })
       }
       // Fallback to safe credential check for Gemini CLI
       break
@@ -1833,6 +1925,13 @@ export async function probeSingleQuotaProvider(
 
   const configured = Boolean(detectedFile || envMatch || configuredKey)
   const source = detectedFile ? 'credential_file' : (configuredKey ? 'configured_key' : (envMatch ? 'env_var' : 'none'))
+  // #133 Hermes files come only from the selected profile. 'ready' here means configuration clues were found:
+  // it carries no balance and says nothing about the route Hermes actually uses or whether it can serve.
+  const selected = provider === 'hermes' ? selectedHermesProfile(over) : undefined
+  const fileRef = detectedFile === credPath ? 'credential-path' : (selected ? `hermes:${selected.name}` : `native:${provider}`)
+  let note = ''
+  if (provider === 'hermes' && !selected) note = '所选 Hermes profile 无效或不存在，未读取其凭据'
+  else if (detectedFile && fileRef.startsWith('hermes:')) note = '仅检测到所选 Hermes profile 的配置线索，未读取余额，也不代表实际推理路由或可用性'
   return finalizeProbeEnvelope(providerConfig, {
     configured,
     status: configured ? 'ready' : 'unconfigured',
@@ -1842,8 +1941,10 @@ export async function probeSingleQuotaProvider(
     envVar: envMatch,
     accountHint: metadata?.accountHint || (configuredKey ? maskSecret(configuredKey) : ''),
     plan: metadata?.plan || '',
+    note,
     exhausted: false,
     checkedAt,
+    sourceRef: detectedFile ? fileRef : (configuredKey ? 'configured' : (envMatch ? `env:${envMatch}` : '')),
   })
 }
 
@@ -1862,14 +1963,16 @@ export async function refreshQuotaMonitors(core) {
   // Only an individual check can initiate the first probe of a new monitor.
   const eligible = (rows.length ? rows : DEFAULT_QUOTA_PROVIDERS).filter(row => !isManualMonitor(row) || row.lastCheckedAt)
   const results = await Promise.allSettled(eligible.map(async ({ id }) => core.dispatchRpc('refresh-quota-provider', { id })))
+  // A faster monitor may have been refreshed again or removed while another was pending.
+  const { providers } = await core.dispatchRpc('list-quota-providers')
+  const current = new Map(providers.map(p => [p.id, p.status]))
   const probes = []
   const errors = []
   results.forEach((result, index) => {
-    if (result.status === 'fulfilled') probes.push(result.value.probe)
-    // Never echo exception text from a provider or manufacture a probe for a failed RPC.
-    else errors.push({ id: eligible[index].id })
+    const { id } = eligible[index]
+    if (result.status === 'rejected') errors.push({ id })
+    else if (result.value.probe && current.get(id)?.checkedAt) probes.push(current.get(id))
   })
-  const { providers } = await core.dispatchRpc('list-quota-providers')
   return { providers, probes, errors }
 }
 
