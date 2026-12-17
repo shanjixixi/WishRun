@@ -9837,6 +9837,27 @@ export function createOrchestrator({
     return updated
   }
 
+  // Bind a topic to a project, or unbind it with projectId ''. Both IDs are checked before anything is written; an
+  // unchanged binding is a no-op (no write, no event), a real change is pushed as core.topic.updated so open clients
+  // refresh the topic's project right away.
+  function setTopicProject({ topicId, projectId } = {}) {
+    const id = String(topicId ?? '').trim()
+    if (!id) throw Object.assign(new Error('topicId 不能为空'), { status: 400 })
+    if (projectId === undefined || projectId === null) {
+      throw Object.assign(new Error('projectId 必须显式传入（传空串表示解除项目归属）'), { status: 400 })
+    }
+    const current = db.getTopic(id)
+    if (!current) throw Object.assign(new Error(`Topic not found: ${id}`), { status: 404 })
+    const nextProjectId = String(projectId).trim()
+    const project = nextProjectId ? db.getProject(nextProjectId) : null
+    if (nextProjectId && !project) throw Object.assign(new Error(`Project not found: ${nextProjectId}`), { status: 404 })
+    const previousProjectId = String(current.projectId || '')
+    const changed = previousProjectId !== nextProjectId
+    const topic = changed ? db.updateTopic(id, { projectId: nextProjectId }) : current
+    if (changed) emit('core.topic.updated', { topicId: id, projectId: nextProjectId, previousProjectId })
+    return { topic, project, changed, previousProjectId }
+  }
+
   const orchestrator = {
     mcpServerName: MCP_SERVER_NAME,
     dataDir: resolve(dataDir),
@@ -9873,6 +9894,7 @@ export function createOrchestrator({
     confirmMaintenanceStopped,
     probeHarness,
     deleteTopicSafely,
+    setTopicProject,
     deleteProjectSafely,
     completeTodo,
     closeTodo,

@@ -79,6 +79,26 @@ function fail(message, data = undefined) {
   }
 }
 
+// set_topic_project: what the chief needs about the target project right after switching (read-only, no memories).
+function topicProjectSummary(db, project) {
+  const agentName = id => (id && db.getAgent(id)?.name) || ''
+  return {
+    id: project.id,
+    name: project.name,
+    displayName: project.displayName || project.name,
+    mode: project.mode,
+    defaultBranch: project.defaultBranch || '',
+    ownerAgentId: project.ownerAgentId || '',
+    ownerAgentName: agentName(project.ownerAgentId),
+    reviewerAgentId: project.reviewerAgentId || '',
+    reviewerAgentName: agentName(project.reviewerAgentId),
+    testCommand: project.testCommand || '',
+    autoDispatch: Boolean(project.autoDispatch),
+    autoMergeAfterReview: Boolean(project.autoMergeAfterReview),
+    requireHumanForDeploy: project.requireHumanForDeploy !== false,
+  }
+}
+
 export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   const tools = targetMap instanceof Map ? targetMap : new Map()
 
@@ -726,22 +746,32 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 22. set_topic_project
   register({
     name: 'set_topic_project',
-    description: '绑定或切换话题所属项目归属。',
+    description: '绑定或切换话题所属项目（project_id 传空串 = 解除归属）。话题与目标项目须存在；归属未变化时不写库、不推送；变化后实时推送 core.topic.updated。返回 changed、previousProjectId 与目标项目摘要 project（名称、模式、默认分支、专属主程 / 审查官、测试命令与自动化开关），解除归属时 project 为 null。',
     inputSchema: {
       type: 'object',
       required: ['topic_id', 'project_id'],
       properties: {
         topic_id: { type: 'string' },
-        project_id: { type: 'string' },
+        project_id: { type: 'string', description: '目标项目 ID；传空串表示解除项目归属' },
         reason: { type: 'string' },
       },
     },
     execute: async args => {
-      if (args.project_id && !orchestrator.db.getProject(args.project_id)) {
-        return fail(`Project not found: ${args.project_id}`)
+      if (!String(args.topic_id ?? '').trim()) return fail('set_topic_project 需要 topic_id')
+      if (args.project_id === undefined || args.project_id === null) {
+        return fail('set_topic_project 需要 project_id（传空串表示解除项目归属）')
       }
-      const topic = orchestrator.db.updateTopic(args.topic_id, { projectId: args.project_id || '' })
-      return ok({ topic, reason: args.reason || '' })
+      const { topic, project, changed, previousProjectId } = orchestrator.setTopicProject({
+        topicId: args.topic_id,
+        projectId: args.project_id,
+      })
+      return ok({
+        topic,
+        reason: args.reason || '',
+        changed,
+        previousProjectId,
+        project: project ? topicProjectSummary(orchestrator.db, project) : null,
+      })
     },
   })
 
