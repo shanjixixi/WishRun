@@ -61,6 +61,7 @@ import {
   quotaGateStatus,
   matchQuotaProvidersForAgent,
   quotaExhaustionFromProviders,
+  mergeTriedConfigIds,
   selectNextFallbackConfig,
 } from './failover.mjs'
 import { runDeterministicTestGate } from './gate-runner.mjs'
@@ -1550,7 +1551,7 @@ export function createOrchestrator({
 
   // The selection is for the next send. An accepted turn keeps its recipient through queueing,
   // failover, reconnect and stop, even when the user changes the selector mid-turn.
-  function launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId }) {
+  function launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId, triedConfigIds = [] }) {
     const rt = ensureRuntimeAvailable()
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
@@ -1596,6 +1597,7 @@ export function createOrchestrator({
     const executor = { role: 'executor', agentId: agent.id, agentName: meta.agentName, baseDir: cwd }
     activeTopicRuns.set(topic.id, {
       sessionId, runId, messageId, agentId: agent.id, configId: config.id, executor, text: turnBody, dispatchId: nextDispatchId(),
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, config.id),
     })
     topicStallWatch.set(topic.id, { sessionId, startedAt: clock(), lastActivityAt: clock(), suspicious: false, warnedAt: 0 })
     emit('core.topic.run.started', { topicId: topic.id, sessionId, runId, configId: config.id, ...executor })
@@ -1604,8 +1606,9 @@ export function createOrchestrator({
 
   // ---- Topic serial conversation & queue ----
   // Synchronous through rt.run and activeTopicRuns registration. Queue removal follows acceptance.
-  function launchTopicTurn(topic, text, { overrideConfigId = '', freshSession = false, meta = {}, logged = true, messageId = '' } = {}) {
-    if (meta.role === 'executor') return launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId })
+  // triedConfigIds: configs already tried in the current failover round (see mergeTriedConfigIds).
+  function launchTopicTurn(topic, text, { overrideConfigId = '', freshSession = false, meta = {}, logged = true, messageId = '', triedConfigIds = [] } = {}) {
+    if (meta.role === 'executor') return launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId, triedConfigIds })
     const rt = ensureRuntimeAvailable()
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
@@ -1806,6 +1809,7 @@ export function createOrchestrator({
       },
       agentId: chief?.id || '',
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       dispatchId,
       text: turnBody,
       wakeId: carriedWakeIds[0] || '', // #64: primary ledgered wake carried by this turn ('' = none)
@@ -2306,6 +2310,7 @@ export function createOrchestrator({
     retryOf = null,
     fromQueue = false,
     restart = false,
+    triedConfigIds = [], // configs already tried in the current failover round
     allowAgentOverride = false,
     overrideReason = '',
     // #75: true for kernel-initiated starts (queue drain, failover retry, schedules). Together with caller !== 'user'
@@ -2650,6 +2655,7 @@ export function createOrchestrator({
       sessionId,
       agentId: builder.id,
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       withPlan: Boolean(withPlan),
       // Save only the inputs. Repeated restarts must not accumulate restart notices or nested headings.
       instructions: prepared.startNotes.join('\n\n'),
@@ -3391,7 +3397,10 @@ export function createOrchestrator({
     }
   }
 
-  async function runIndependentReview({ todoId, reviewerAgentId = '', caller = 'user' }) {
+  // configId / explicitConfig / triedConfigIds are set by the failover paths: they start the fallback config that
+  // selectNextFallbackConfig chose (otherwise pickStartConfig goes back to the config that has just failed when
+  // modelCooldownMinutes=0) and carry the configs already tried in this round.
+  async function runIndependentReview({ todoId, reviewerAgentId = '', caller = 'user', configId = '', explicitConfig = false, triedConfigIds = [] }) {
     if (shuttingDown) return { cancelled: true }
     const todo = db.getTodo(todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
@@ -3470,7 +3479,12 @@ export function createOrchestrator({
       : transitionPhase(baseReviewTodo.phase, 'START_REVIEW')
 
     const cooldowns = db.listCooldownsForAgent(reviewer.id)
-    const pick = pickStartConfig({ agent: reviewer, cooldowns })
+    const pick = pickStartConfig({
+      agent: reviewer,
+      preferredConfigId: configId,
+      explicit: Boolean(explicitConfig && configId),
+      cooldowns,
+    })
     const engine = resolveRuntimeEngine(pick.config.harness)
     const session = rt.createSession({
       title: `Review #${todo.number}: ${todo.title}`,
@@ -3517,6 +3531,7 @@ export function createOrchestrator({
       sessionId: session.id,
       agentId: reviewer.id,
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       targetHeadSha: headSha,
       dispatchId: preparation.dispatchId,
     })
@@ -5363,10 +5378,12 @@ export function createOrchestrator({
         if (cls.switchable && chief?.autoFallback) {
           db.recordConfigCooldown({ agentId: chief.id, configId: active.configId, category: chiefQuotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
           if (chiefQuotaKind === 'quota') syncQuotaPause(chief)
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: chief,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(chief.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
             db.appendTopicMessage(topicId, {
@@ -5379,6 +5396,7 @@ export function createOrchestrator({
               launchTopicTurn(topic, active.text, {
                 messageId: active.messageId,
                 overrideConfigId: fallback.config.id,
+                triedConfigIds: tried,
                 freshSession: true,
                 meta: active.executor || (retryWakeIds.length ? { wakeId: retryWakeIds[0], wakeIds: retryWakeIds } : {}),
               })
@@ -5777,10 +5795,12 @@ export function createOrchestrator({
         }
         if (!abnormalStop && cls.switchable && builder?.autoFallback && !quotaGuard.reached) {
           db.recordConfigCooldown({ agentId: builder.id, configId: active.configId, category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: builder,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(builder.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
             db.appendTodoTimeline(todoId, `构建故障（${cls.label}），自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重跑`)
@@ -5789,6 +5809,7 @@ export function createOrchestrator({
               agentId: builder.id,
               configId: fallback.config.id,
               explicitConfig: true,
+              triedConfigIds: tried,
               withPlan: active.withPlan,
               retryOf: active,
               fresh: true,
@@ -6127,13 +6148,22 @@ export function createOrchestrator({
         }
         if (!abnormalStop && cls.switchable && reviewer?.autoFallback && !quotaGuard.reached) {
           db.recordConfigCooldown({ agentId: reviewer.id, configId: active.configId, category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: reviewer,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(reviewer.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
-            await runIndependentReview({ todoId, reviewerAgentId: reviewer.id })
+            db.appendTodoTimeline(todoId, `审查故障（${cls.label}），自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重审`)
+            await runIndependentReview({
+              todoId,
+              reviewerAgentId: reviewer.id,
+              configId: fallback.config.id,
+              explicitConfig: true,
+              triedConfigIds: tried,
+            })
             return
           }
         }
@@ -6468,16 +6498,24 @@ export function createOrchestrator({
           if (entry.phase === 'reviewing') {
             activeReviews.delete(todoId)
             if (activeAgent?.autoFallback) {
+              const tried = mergeTriedConfigIds(activeRun.triedConfigIds, activeRun.configId)
               const fallback = selectNextFallbackConfig({
                 agent: activeAgent,
                 failedConfigId: activeRun.configId || '',
                 cooldowns: db.listCooldownsForAgent(activeAgent.id),
+                excludeConfigIds: tried,
               })
               if (fallback) {
                 db.appendTodoTimeline(todoId, `${diagMsg}，已冷却原线路并自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重审`)
                 healed.push(todoId)
                 try {
-                  await runIndependentReview({ todoId, reviewerAgentId: activeAgent.id })
+                  await runIndependentReview({
+                    todoId,
+                    reviewerAgentId: activeAgent.id,
+                    configId: fallback.config.id,
+                    explicitConfig: true,
+                    triedConfigIds: tried,
+                  })
                   continue
                 } catch {}
               }
@@ -6498,10 +6536,12 @@ export function createOrchestrator({
           }
           activeBuilds.delete(todoId)
           if (activeAgent?.autoFallback) {
+            const tried = mergeTriedConfigIds(activeRun.triedConfigIds, activeRun.configId)
             const fallback = selectNextFallbackConfig({
               agent: activeAgent,
               failedConfigId: activeRun.configId || '',
               cooldowns: db.listCooldownsForAgent(activeAgent.id),
+              excludeConfigIds: tried,
             })
             if (fallback) {
               db.appendTodoTimeline(todoId, `${diagMsg}，已冷却原线路并自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重跑`)
@@ -6512,6 +6552,7 @@ export function createOrchestrator({
                   agentId: activeAgent.id,
                   configId: fallback.config.id,
                   explicitConfig: true,
+                  triedConfigIds: tried,
                   withPlan: Boolean(activeRun.withPlan),
                   retryOf: activeRun,
                   fresh: true,
@@ -6695,10 +6736,12 @@ export function createOrchestrator({
           topicStallWatch.delete(topicId)
           const curTopic = db.getTopic(topicId)
           if (chief?.autoFallback && curTopic) {
+            const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
             const fallback = selectNextFallbackConfig({
               agent: chief,
               failedConfigId: active.configId,
               cooldowns: db.listCooldownsForAgent(chief.id),
+              excludeConfigIds: tried,
             })
             if (fallback) {
               db.appendTopicMessage(topicId, {
@@ -6711,6 +6754,7 @@ export function createOrchestrator({
                 launchTopicTurn(curTopic, active.text, {
                   messageId: active.messageId,
                   overrideConfigId: fallback.config.id,
+                  triedConfigIds: tried,
                   freshSession: true,
                   meta: active.executor || (retryWakeIds.length ? { wakeId: retryWakeIds[0], wakeIds: retryWakeIds } : {}),
                 })
