@@ -578,6 +578,8 @@ export const en = {
   'card.developerReviewer': "Developer / reviewer",
   'card.diff': "Diff (",
   'card.diffTruncatedToFitLimit': "Diff truncated to fit limit",
+  'card.diffWrapHint': "Wrap long lines; turn off to scroll sideways",
+  'card.diffWrapLines': "Wrap lines",
   'card.effortNotApplied': "effort {effort} was not applied",
   'card.errorCopied': "Error copied",
   'card.errorWithRemedy': "{lastError}\nSuggested action · {lastErrorRemedy}",
@@ -959,6 +961,8 @@ export const en = {
   'diagnostics.warningsOrFailures': "Warnings or failures",
   'diagnostics.withinLimit': "Within limit",
   'diagnostics.workbenchVersion': "Workbench version",
+
+  'diffView.gitHeader': "Git header ({count} lines)",
 
   'directory.chooseLocalFolder': "Choose local folder",
   'directory.go': "Go",

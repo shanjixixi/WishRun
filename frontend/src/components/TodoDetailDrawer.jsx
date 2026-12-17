@@ -23,6 +23,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  WrapText,
   X,
 } from 'lucide-react'
 import {
@@ -48,11 +49,12 @@ import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
 import RunLogPanel from './RunLogPanel.jsx'
 import { stopReasonKey } from '../lib/stop-reasons.js'
 import { usePresence } from '../lib/motion.js'
+import DiffLines from './DiffLines.jsx'
+import { readDiffWrap, writeDiffWrap } from '../lib/diff-view.js'
 
-function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, notify }) {
+function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap = true, notify }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
   const [copied, setCopied] = useState(false)
-  const lines = String(file.hunk || '').split('\n')
   useEffect(() => {
     if (expandSignal && typeof expandSignal.open === 'boolean') {
       setExpanded(expandSignal.open)
@@ -95,15 +97,7 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, notif
         ) : !file.hunk ? (
           <div className="ic-hint" style={{ padding: '10px 12px' }}>{file.truncated ? translate('card.diffTruncatedToFitLimit') : translate('card.noLineChanges')}</div>
         ) : (
-          <pre className="ic-diff-pre">
-            {lines.map((line, i) => {
-              let cls = 'ic-diff-line'
-              if (line.startsWith('@@')) cls += ' hunk'
-              else if (line.startsWith('+') && !line.startsWith('+++')) cls += ' add'
-              else if (line.startsWith('-') && !line.startsWith('---')) cls += ' del'
-              return <span key={i} className={cls}>{line || ' '}</span>
-            })}
-          </pre>
+          <DiffLines hunk={file.hunk} wrap={wrap} />
         )
       )}
     </div>
@@ -132,6 +126,7 @@ export default function TodoDetailDrawer({
   const [reply, setReply] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
+  const [diffWrap, setDiffWrap] = useState(() => readDiffWrap())
 
   const detailSeqRef = useRef(0)
   const isOpen = Boolean(todoId)
@@ -1130,6 +1125,19 @@ export default function TodoDetailDrawer({
                         : (todo.diffStat?.additions !== undefined ? translate('card.lineDiff', { additions: todo.diffStat.additions, deletions: todo.diffStat.deletions || 0 }) : '')}
                     </div>
                     <div className="ic-row" style={{ gap: '6px' }}>
+                      {todo.diffs?.length > 0 && (
+                        <button
+                          type="button"
+                          className={`ic-btn sm ghost ic-diff-wrap-toggle${diffWrap ? ' is-on' : ''}`}
+                          aria-pressed={diffWrap}
+                          title={translate('card.diffWrapHint')}
+                          onClick={() => setDiffWrap(prev => writeDiffWrap(!prev))}
+                          data-testid="btn-diff-wrap"
+                        >
+                          <WrapText size={13} />
+                          {translate('card.diffWrapLines')}
+                        </button>
+                      )}
                       {todo.diffs?.length > 1 && (
                         <button
                           type="button"
@@ -1178,6 +1186,7 @@ export default function TodoDetailDrawer({
                         file={file}
                         defaultExpanded={todo.diffs.length <= 4 || idx < 4}
                         expandSignal={diffExpandSignal}
+                        wrap={diffWrap}
                         notify={notify}
                       />
                     ))

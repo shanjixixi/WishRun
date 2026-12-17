@@ -578,6 +578,8 @@ export const zh = {
   'card.developerReviewer': "执行主程 / 审查官",
   'card.diff': "差异 (",
   'card.diffTruncatedToFitLimit': "Diff 内容已按预算截断",
+  'card.diffWrapHint': "长行自动换行；关闭后改为横向滚动",
+  'card.diffWrapLines': "自动换行",
   'card.effortNotApplied': "effort {effort} 未生效",
   'card.errorCopied': "已复制错误信息",
   'card.errorWithRemedy': "{lastError}\n处置建议：{lastErrorRemedy}",
@@ -959,6 +961,8 @@ export const zh = {
   'diagnostics.warningsOrFailures': "存在告警或失败项",
   'diagnostics.withinLimit': "未超限",
   'diagnostics.workbenchVersion': "工作台版本",
+
+  'diffView.gitHeader': "Git 头信息（{count} 行）",
 
   'directory.chooseLocalFolder': "选择本地目录",
   'directory.go': "前往",
