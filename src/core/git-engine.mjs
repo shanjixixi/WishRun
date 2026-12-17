@@ -800,9 +800,82 @@ export async function listProjectBranches(repoPath) {
   })
 }
 
+// The repository browser is a read-only view of HEAD (file contents come from `git show HEAD:<path>`), so the tree lists
+// exactly what HEAD tracks. Untracked caches (.pytest_cache, .ruff_cache, build output …) no longer eat the entry
+// budget. A folder that is not itself a repository root (no git, nested inside another repo) or a repo without a
+// commit yet falls back to the filesystem walk, minus common cache directories.
+const TREE_FALLBACK_SKIP = new Set([
+  '.git', 'node_modules', '.pytest_cache', '.ruff_cache', '.mypy_cache', '__pycache__', '.venv', '.tox', '.cache', '.DS_Store',
+])
+
+function listHeadTreeEntries(root, base) {
+  const env = buildAugmentedEnv()
+  const run = args => execFileSync('git', args, {
+    cwd: root,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  let top = ''
+  try { top = realpathSync(run(['rev-parse', '--show-toplevel']).trim()) } catch { return null }
+  if (top !== root) return null
+  let out = ''
+  try { out = run(['--literal-pathspecs', 'ls-tree', '-r', '-t', '-l', '-z', '--full-tree', 'HEAD', ...(base ? ['--', base] : [])]) } catch { return null }
+  const rows = []
+  for (const rec of out.split('\0')) {
+    if (!rec) continue
+    const tab = rec.indexOf('\t')
+    if (tab < 0) continue
+    const [mode, type, , size] = rec.slice(0, tab).trim().split(/\s+/)
+    const path = rec.slice(tab + 1)
+    if (base && !path.startsWith(`${base}/`)) continue
+    if (mode === '120000') continue // tracked symlinks stay hidden, like the filesystem walk
+    rows.push({ path, type: type === 'blob' ? 'file' : 'dir', size: Number(size) || 0 })
+  }
+  return rows
+}
+
+function buildHeadTree(rows, base, depth, maxEntries) {
+  const children = new Map()
+  for (const row of rows) {
+    const rel = base ? row.path.slice(base.length + 1) : row.path
+    const parts = rel.split('/')
+    if (parts.length > depth || parts.includes('.git') || parts.includes('node_modules')) continue
+    const parent = parts.slice(0, -1).join('/')
+    if (!children.has(parent)) children.set(parent, [])
+    children.get(parent).push({ name: parts.at(-1), rel, ...row })
+  }
+  let count = 0
+  const walk = (parent, currentDepth) => {
+    const list = (children.get(parent) || []).slice()
+      .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : (a.type === 'dir' ? -1 : 1)))
+    const out = []
+    for (const ent of list) {
+      if (count >= maxEntries) break
+      count += 1
+      if (ent.type === 'dir') {
+        out.push({ name: ent.name, path: ent.path, type: 'dir', children: currentDepth < depth ? walk(ent.rel, currentDepth + 1) : [] })
+      } else {
+        out.push({ name: ent.name, path: ent.path, type: 'file', size: ent.size })
+      }
+    }
+    return out
+  }
+  return walk('', 1)
+}
+
 export function listProjectTree(repoPath, relPath = '', { depth = 2, maxEntries = 300 } = {}) {
   const { root, target } = assertInsideRepo(repoPath, relPath)
   if (!existsSync(target)) throw new Error(`路径不存在: ${relPath}`)
+  const base = relative(root, target).split(sep).join('/')
+  const headRows = listHeadTreeEntries(root, base)
+  if (headRows) {
+    const maxDepth = Math.max(1, Number(depth) || 2)
+    const budget = Math.max(1, Number(maxEntries) || 300)
+    return { root, path: base, source: 'head', entries: buildHeadTree(headRows, base, maxDepth, budget) }
+  }
   let count = 0
 
   function walk(dir, currentDepth) {
@@ -812,7 +885,7 @@ export function listProjectTree(repoPath, relPath = '', { depth = 2, maxEntries 
     const out = []
     for (const ent of entries) {
       if (count >= maxEntries) break
-      if (ent.name === '.git' || ent.name === 'node_modules') continue
+      if (TREE_FALLBACK_SKIP.has(ent.name)) continue
       if (ent.isSymbolicLink()) continue
       const full = join(dir, ent.name)
       let realFull = ''
@@ -840,7 +913,7 @@ export function listProjectTree(repoPath, relPath = '', { depth = 2, maxEntries 
     return out
   }
 
-  return { root, path: relative(root, target).split(sep).join('/'), entries: walk(target, 1) }
+  return { root, path: base, source: 'filesystem', entries: walk(target, 1) }
 }
 
 export function readProjectFile(repoPath, relPath, { maxBytes = 128_000 } = {}) {
