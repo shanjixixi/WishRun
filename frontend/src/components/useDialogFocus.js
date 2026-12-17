@@ -1,0 +1,87 @@
+// One focus hook shared by the form modals and the approval inbox popover.
+//   useDialogFocus(ref, { open, onEscape, trap, restoreFocus, bodySelector })
+//   - on open, focus moves into the dialog: an element that already holds focus inside it (React autoFocus) is kept,
+//     otherwise [data-autofocus] / the first body field / the first tabbable / the container itself;
+//   - trap=true keeps Tab / Shift+Tab cycling inside the dialog (only the topmost hooked dialog reacts);
+//   - onEscape (optional) is called for Esc on the topmost dialog; IME composition and handled events are ignored.
+//     Dialogs that already own their Esc handling simply leave it out;
+//   - on close, focus returns to whatever had it before the dialog opened (the trigger), when it would otherwise be
+//     lost. Everything is keyed to `open`, not to the presence state: while a dialog plays its exit animation it is
+//     `inert`, holds no listeners and is never focused again; a reopen mid-exit starts over cleanly.
+// Listeners sit on document in the bubble phase, so the capture-phase Esc of ConfirmDialog / DirectoryPickerModal
+// (stopImmediatePropagation) still wins when one of those is stacked on top.
+import { useEffect, useRef } from 'react'
+import { focusableWithin, initialFocusTarget, isTopDialog, pushDialog, shouldRestoreFocus, wrapFocusTarget } from '../lib/dialog-focus.js'
+
+export default function useDialogFocus(ref, {
+  open,
+  onEscape = null,
+  trap = true,
+  restoreFocus = true,
+  bodySelector = '.ic-modal-body',
+} = {}) {
+  const escRef = useRef(onEscape)
+  escRef.current = onEscape
+
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return undefined
+    const token = {}
+    const popStack = pushDialog(token)
+    const trigger = document.activeElement
+    let pointerOutside = false
+    const focusIn = () => {
+      const root = ref.current
+      if (!root || !root.isConnected || root.closest('[inert]')) return
+      if (root.contains(document.activeElement) && document.activeElement !== root) return
+      const target = initialFocusTarget(root, bodySelector) || root
+      if (target === root && !root.hasAttribute('tabindex')) root.setAttribute('tabindex', '-1')
+      target.focus?.({ preventScroll: true })
+    }
+    // After paint: lets React autoFocus and conditional first fields mount before choosing.
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(focusIn) : setTimeout(focusIn, 0)
+
+    const onKeyDown = e => {
+      if (!isTopDialog(token)) return
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape') {
+        if (!escRef.current || e.defaultPrevented) return
+        e.preventDefault()
+        e.stopPropagation()
+        escRef.current(e)
+        return
+      }
+      if (e.key !== 'Tab' || !trap) return
+      const root = ref.current
+      if (!root) return
+      const active = document.activeElement
+      // A confirm stacked on top that does not use this hook owns its own Tab order.
+      const other = active?.closest?.('[aria-modal="true"],[role="alertdialog"]')
+      if (other && other !== root && !root.contains(other)) return
+      const target = wrapFocusTarget(focusableWithin(root), root.contains(active) ? active : null, e.shiftKey)
+      if (target === 'container') {
+        e.preventDefault()
+        if (!root.hasAttribute('tabindex')) root.setAttribute('tabindex', '-1')
+        root.focus()
+      } else if (target) {
+        e.preventDefault()
+        target.focus()
+      }
+    }
+    const onPointerDown = e => {
+      const root = ref.current
+      if (root && !root.contains(e.target)) pointerOutside = true
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      clearTimeout(raf)
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      popStack()
+      if (restoreFocus && shouldRestoreFocus({ trigger, active: document.activeElement, root: ref.current, body: document.body, modal: trap, pointerOutside })) {
+        trigger.focus({ preventScroll: true })
+      }
+    }
+  }, [open, trap, restoreFocus, bodySelector, ref])
+}

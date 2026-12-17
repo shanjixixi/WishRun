@@ -1954,6 +1954,7 @@ export const zh = {
   'newCard.taskTitle': "任务标题",
   'newCard.taskType': "任务类型",
   'newCard.unsavedCardClickOutsideAgainOr': "任务卡有未保存内容：再次点击背景或点「取消」放弃编辑",
+  'newCard.unsavedCardPressEscAgain': "任务卡有未保存内容：再按一次 Esc 或点「取消」放弃编辑",
   'newCard.writingDocumentationTextValidationNoWorktree': "内容 / 文档撰写任务（无 Worktree，文本交付校验）",
 
   'notifications.actionNeeded': "待你处理",

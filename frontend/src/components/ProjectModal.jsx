@@ -5,6 +5,7 @@ import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, RefreshCw, X }
 import { OrbitPlusIcon } from './Icons.jsx'
 import { PROJECT_ACCENTS, resetProjectAvatar, rpc, uploadProjectAvatar } from '../lib/api.js'
 import { usePresence } from '../lib/motion.js'
+import useDialogFocus from './useDialogFocus.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 
@@ -79,6 +80,10 @@ export default function ProjectModal({
   const isDirty = (!isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo || pendingAvatarFile))
     || (isEdit && Boolean(pendingAvatarFile || pendingAvatarReset))
   const dismissRef = useRef(null)
+  // Focus in on open, Tab trap, focus back to the trigger on close. Esc keeps its own handler below; the nested
+  // directory picker registers on the same stack, so Tab there stays in the picker.
+  const dialogRef = useRef(null)
+  useDialogFocus(dialogRef, { open })
   dismissRef.current = () => {
     if (saving) return
     if (!isDirty) {
@@ -435,6 +440,7 @@ export default function ProjectModal({
         onClick={handleBackdropClose}
       >
         <div
+          ref={dialogRef}
           className={`ic-modal${closing ? ' is-closing' : ''}`}
           role="dialog"
           aria-modal="true"

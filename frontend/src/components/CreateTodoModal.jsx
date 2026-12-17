@@ -5,6 +5,7 @@ import { OrbitPlusIcon } from './Icons.jsx'
 import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { usePresence } from '../lib/motion.js'
+import useDialogFocus from './useDialogFocus.js'
 
 export default function CreateTodoModal({
   open,
@@ -29,6 +30,11 @@ export default function CreateTodoModal({
   const wasOpenRef = useRef(false)
   const backdropArmedAtRef = useRef(0)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
+  // Focus moves into the dialog on open, Tab stays inside, Esc closes (same unsaved-content guard as the backdrop)
+  // and focus returns to the trigger on close.
+  const dialogRef = useRef(null)
+  const escapeRef = useRef(null)
+  useDialogFocus(dialogRef, { open, onEscape: () => escapeRef.current?.() })
 
   // Reset form strictly on `open: false -> true` transition; SSE updates to projects/agents while open
   // must NEVER wipe user input.
@@ -67,6 +73,19 @@ export default function CreateTodoModal({
     }
     backdropArmedAtRef.current = now
     notify?.(translate('newCard.unsavedCardClickOutsideAgainOr'), 'info')
+  }
+  // Esc: a clean form closes at once; unsaved content needs a second Esc within 4 s.
+  escapeRef.current = () => {
+    if (saving) return
+    if (!isDirty) { onClose?.(); return }
+    const now = Date.now()
+    if (now - backdropArmedAtRef.current < 4000) {
+      backdropArmedAtRef.current = 0
+      onClose?.()
+      return
+    }
+    backdropArmedAtRef.current = now
+    notify?.(translate('newCard.unsavedCardPressEscAgain'), 'info')
   }
 
   const updateCriterion = (idx, value) => {
@@ -121,6 +140,7 @@ export default function CreateTodoModal({
       onClick={handleBackdropClose}
     >
       <div
+        ref={dialogRef}
         className={`ic-modal wide${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"

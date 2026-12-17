@@ -1954,6 +1954,7 @@ export const en = {
   'newCard.taskTitle': "Task title",
   'newCard.taskType': "Task type",
   'newCard.unsavedCardClickOutsideAgainOr': "Unsaved card. Click outside again or select Cancel to discard changes.",
+  'newCard.unsavedCardPressEscAgain': "Unsaved card. Press Esc again or select Cancel to discard changes.",
   'newCard.writingDocumentationTextValidationNoWorktree': "Writing / documentation (text validation, no worktree)",
 
   'notifications.actionNeeded': "Action needed",
