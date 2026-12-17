@@ -12,6 +12,7 @@ import {
   parseContextWindow,
 } from '../shared/context-window.mjs'
 import { DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
+import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
 import {
   MAX_BRIEF_TEXT_CHARS,
@@ -179,6 +180,84 @@ function ensureColumn(db, table, column, definition) {
     return true
   }
   return false
+}
+
+// Run fn inside a savepoint: works on its own and nested in a caller's transaction; a throw rolls back all of it.
+function withSavepoint(db, name, fn) {
+  db.exec(`SAVEPOINT ${name}`)
+  try {
+    const out = fn()
+    db.exec(`RELEASE ${name}`)
+    return out
+  } catch (err) {
+    try { db.exec(`ROLLBACK TO ${name}`); db.exec(`RELEASE ${name}`) } catch {}
+    throw err
+  }
+}
+
+// Topic numbers (T-01 …): permanent and never reused. A monotonic counter in kv_state hands them out; MAX(number)
+// backs it up if the counter row is ever lost, and a partial unique index rules out duplicates.
+export const TOPIC_NUMBER_COUNTER_KEY = 'topic_number_counter'
+
+function topicNumberCounter(db) {
+  const row = db.prepare('SELECT value_json FROM kv_state WHERE key = ?').get(TOPIC_NUMBER_COUNTER_KEY)
+  const n = Math.floor(Number(safeParseJson(row?.value_json, 0)))
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
+}
+
+function setTopicNumberCounter(db, n) {
+  db.prepare(`
+    INSERT INTO kv_state (key, value_json, updated_at) VALUES (?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run(TOPIC_NUMBER_COUNTER_KEY, JSON.stringify(n), nowMs())
+}
+
+function lastTopicNumber(db) {
+  const max = Number(db.prepare('SELECT COALESCE(MAX(number), 0) AS n FROM topics').get()?.n || 0)
+  return Math.max(topicNumberCounter(db), max)
+}
+
+/** The next topic number; advances the counter. Call inside the savepoint of the write that uses it. */
+function allocateTopicNumber(db) {
+  const n = lastTopicNumber(db) + 1
+  setTopicNumberCounter(db, n)
+  return n
+}
+
+/**
+ * Startup migration (idempotent): topics without a number (an older database, or a row written by another path) get
+ * one in created_at ASC, id ASC order — archived ones included — after any number already handed out. Only `number`
+ * is written: updated_at, messages and cards stay as they are, so list order does not change.
+ */
+function ensureTopicNumbers(db) {
+  const pending = db.prepare('SELECT id FROM topics WHERE number <= 0 ORDER BY created_at ASC, id ASC').all()
+  if (!pending.length) return 0
+  withSavepoint(db, 'topic_numbers', () => {
+    const assign = db.prepare('UPDATE topics SET number = ? WHERE id = ?')
+    let n = lastTopicNumber(db)
+    for (const row of pending) assign.run(++n, row.id)
+    setTopicNumberCounter(db, n)
+  })
+  return pending.length
+}
+
+const MAX_TOPIC_ERROR_CHARS = 500
+
+// The last unresolved run fault of a topic (topics.last_error_json): short fields only, never a transcript.
+function normalizeTopicLastError(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const str = (value, max) => clampText(String(value ?? '').trim(), max)
+  const error = str(raw.error, MAX_TOPIC_ERROR_CHARS)
+  const errorCode = str(raw.errorCode, 80)
+  if (!error && !errorCode) return null
+  return {
+    error,
+    errorCode,
+    runId: str(raw.runId, 120),
+    sessionId: str(raw.sessionId, 160),
+    messageId: str(raw.messageId, 120),
+    at: Math.max(0, Math.floor(Number(raw.at) || 0)),
+  }
 }
 
 function initSchema(db) {
@@ -638,6 +717,10 @@ function initSchema(db) {
   ensureColumn(db, 'topics', 'known_memory_json', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'topics', 'active_work_key', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'topics', 'queue_paused', 'INTEGER NOT NULL DEFAULT 0')
+  // Permanent topic numbers (T-01 …, see ensureTopicNumbers) and the last unresolved run fault of a topic.
+  ensureColumn(db, 'topics', 'number', 'INTEGER NOT NULL DEFAULT 0')
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_number ON topics(number) WHERE number > 0')
+  ensureColumn(db, 'topics', 'last_error_json', 'TEXT')
   ensureColumn(db, 'todos', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'")
   ensureColumn(db, 'todos', 'review_active_config_id', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'todos', 'review_model_state_json', 'TEXT')
@@ -699,6 +782,7 @@ function initSchema(db) {
   ensureColumn(db, 'todo_queue', 'dispatch_id', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'projects', 'avatar_file', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'projects', 'avatar_updated_at', 'INTEGER NOT NULL DEFAULT 0')
+  ensureTopicNumbers(db)
 }
 
 export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp' } = {}) {
@@ -974,6 +1058,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     knownDocuments: safeParseJson(row.known_documents_json, null),
     activeWorkKey: row.active_work_key || '',
     queuePaused: Boolean(row.queue_paused),
+    number: Number(row.number) > 0 ? Number(row.number) : 0,
+    lastError: normalizeTopicLastError(safeParseJson(row.last_error_json, null)),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
   })
@@ -2652,18 +2738,19 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ? settings.newTopicAutopilotDefault !== false
       : Boolean(input.autopilot)
     const t = nowMs()
-    db.prepare(`
+    // The number is taken in the same savepoint as the row: a failed insert hands no number out.
+    withSavepoint(db, 'create_topic', () => db.prepare(`
       INSERT INTO topics (
         id, title, is_user_named, project_id, chief_agent_id, executor_agent_id, session_id, active_config_id,
-        autopilot, brief_json, waiting_json, running, active_run_id, last_message_at, archived, created_at, updated_at
-      ) VALUES (?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?)
+        autopilot, brief_json, waiting_json, running, active_run_id, last_message_at, archived, created_at, updated_at, number
+      ) VALUES (?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id, title, isUserNamed ? 1 : 0, String(input.projectId || ''), String(input.chiefAgentId || settings.chiefAgentId || 'agent-chief'),
       String(input.sessionId || ''), String(input.activeConfigId || ''),
       autopilot ? 1 : 0, JSON.stringify(clampBrief(input.brief || {})),
       input.waiting ? JSON.stringify(clampQuestion(input.waiting)) : null,
-      0, '', 0, 0, t, t,
-    )
+      0, '', 0, 0, t, t, allocateTopicNumber(db),
+    ))
     return getTopic(id)
   }
 
@@ -4771,9 +4858,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const todos = pid
       ? db.prepare("SELECT * FROM todos WHERE project_id = ? AND (title LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapTodo)
       : db.prepare("SELECT * FROM todos WHERE title LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapTodo)
-    const topics = pid
-      ? db.prepare("SELECT * FROM topics WHERE project_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(pid, like, lim).map(mapTopic)
-      : db.prepare("SELECT * FROM topics WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, lim).map(mapTopic)
+    // A topic number (T-70 / #70 / 70 …) names one topic: that exact hit comes first, archived or in another
+    // project included, then the title matches as before.
+    const number = parseTopicNumberQuery(q)
+    const numbered = number ? db.prepare('SELECT * FROM topics WHERE number = ?').all(number) : []
+    const titled = pid
+      ? db.prepare("SELECT * FROM topics WHERE project_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(pid, like, lim)
+      : db.prepare("SELECT * FROM topics WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, lim)
+    const topics = [...numbered, ...titled.filter(row => !numbered.some(hit => hit.id === row.id))].slice(0, lim).map(mapTopic)
     const memories = pid
       ? db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (scope = 'global' OR (scope = 'project' AND scope_id = ?)) AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapMemory)
       : db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapMemory)
@@ -4781,6 +4873,27 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ? db.prepare("SELECT * FROM documents WHERE project_id = ? AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapDocument)
       : db.prepare("SELECT * FROM documents WHERE title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapDocument)
     return { todos, topics, memories, documents }
+  }
+
+  function getTopicByNumber(number) {
+    const n = Math.floor(Number(number))
+    if (!Number.isSafeInteger(n) || n <= 0) return null
+    return mapTopic(db.prepare('SELECT * FROM topics WHERE number = ?').get(n))
+  }
+
+  // The last unresolved run fault of a topic. Set by the orchestrator when a turn fails, a queued turn cannot start or
+  // the stall watchdog aborts a turn; cleared by the next successful reply. updated_at is left alone (the system
+  // message that reports the fault already moved it).
+  function setTopicLastError(topicId, input = {}) {
+    const value = normalizeTopicLastError({ ...input, at: input.at || nowMs() })
+    if (!value) return null
+    db.prepare('UPDATE topics SET last_error_json = ? WHERE id = ?').run(JSON.stringify(value), String(topicId || ''))
+    return value
+  }
+
+  function clearTopicLastError(topicId) {
+    const res = db.prepare('UPDATE topics SET last_error_json = NULL WHERE id = ? AND last_error_json IS NOT NULL').run(String(topicId || ''))
+    return Number(res.changes || 0) > 0
   }
 
   // Attachments
@@ -5143,6 +5256,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     acknowledgeWorkJournal,
     listWorkJournal,
     searchWorkspace,
+    getTopicByNumber,
+    setTopicLastError,
+    clearTopicLastError,
     close() { try { db.close() } catch {} },
   }
 }

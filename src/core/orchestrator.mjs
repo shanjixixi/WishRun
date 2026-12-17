@@ -154,6 +154,7 @@ import {
   safeFolderName,
 } from './project-setup.mjs'
 import { listGithubRepos } from './github-cli.mjs'
+import { topicLocatorFields } from '../shared/topic-code.mjs'
 import { isInsideStudioPlugins } from '../config.mjs'
 
 export { applyModelConfig }
@@ -167,6 +168,14 @@ export const STALL_HEARTBEAT_EVENTS = Object.freeze([
 const STALL_HEARTBEAT_SET = new Set(STALL_HEARTBEAT_EVENTS)
 const STALL_UNKNOWN_HEAL_MS = 3 * 60 * 1000
 const STALL_TOOL_HEAL_FACTOR = 2
+// Topic fault events: their payloads carry the topic number (topicNumber / topicCode) and each one is also written to
+// the kernel log with it, so a failure in the log or a notification can be traced back to its topic.
+const TOPIC_FAULT_EVENTS = new Set([
+  'core.topic.run.failed',
+  'core.topic.stall.warn',
+  'core.topic.stall.healed',
+  'core.topic.compact.failed',
+])
 
 function isStallHeartbeat(type) {
   const bare = String(type || '').replace(/^(chat|group)\./, '')
@@ -1043,6 +1052,7 @@ export function createOrchestrator({
   }
 
   function emit(type, payload = {}) {
+    if (TOPIC_FAULT_EVENTS.has(type) && payload?.topicId) payload = withTopicLocator(type, payload)
     try {
       notifications.enqueue(type, payload)
     } catch {
@@ -1052,6 +1062,28 @@ export function createOrchestrator({
       emitEvent(type, { ...payload, timestamp: Date.now() })
     } catch (err) {
       log?.warn?.('[core] emitEvent failed', { type, error: String(err?.message || err) })
+    }
+  }
+
+  function withTopicLocator(type, payload) {
+    let out = payload
+    try {
+      out = { ...payload, ...topicLocatorFields(db.getTopic(payload.topicId)) }
+      log?.warn?.(`[core] ${type.slice('core.'.length)}`, {
+        topicId: out.topicId, topicNumber: out.topicNumber, topicCode: out.topicCode,
+        sessionId: out.sessionId || '', runId: out.runId || '', errorCode: out.errorCode || out.stopReason || '',
+        ...(out.silentMs !== undefined ? { silentMs: out.silentMs } : {}),
+      })
+    } catch {}
+    return out
+  }
+
+  // The topic's last unresolved fault (topics.last_error_json); a failed write never breaks the failure path itself.
+  function recordTopicFault(topicId, fault) {
+    try {
+      db.setTopicLastError(topicId, fault)
+    } catch (err) {
+      log?.warn?.('[core] record topic fault failed', { topicId, error: String(err?.message || err) })
     }
   }
 
@@ -1985,6 +2017,7 @@ export function createOrchestrator({
         role: 'system', content: `队列启动失败，待发消息已保留。请检查引擎后点击「继续发送」。${reason}`,
         meta: { kind: 'queue_launch_failed', ...(combinedMeta.role === 'executor' ? { role: 'executor', agentId: combinedMeta.agentId } : {}) },
       })
+      recordTopicFault(topicId, { error: reason, errorCode: 'queue_launch_failed', messageId: message?.id })
       emit('core.topic.message', { topicId, message })
       return null
     }
@@ -5321,6 +5354,8 @@ export function createOrchestrator({
           })
           const meta = active.executor || buildReplyLengthMeta(materializedReply, db.getSettings()?.chiefReplyMaxChars)
           const msg = db.appendTopicMessage(topicId, { role: 'assistant', content: materializedReply, runId, meta })
+          // A real reply resolves the topic's last fault; sending or queueing a message does not.
+          try { db.clearTopicLastError(topicId) } catch {}
           emit('core.topic.message', { topicId, message: msg })
         }
         if (!active.executor && active.runId) {
@@ -5390,12 +5425,14 @@ export function createOrchestrator({
           }
         }
         const remedySuffix = failure.remedy ? `\n建议处置：${failure.remedy}` : ''
-        db.appendTopicMessage(topicId, {
+        const failedMessage = db.appendTopicMessage(topicId, {
           role: 'system',
           content: `执行失败：${errText}${remedySuffix}`,
           meta: {
             ...active.executor,
             kind: 'run_failed',
+            runId: runId || '',
+            sessionId: sessionId || '',
             ...(refused ? { stopReason: 'refusal' } : {}),
             error: errText,
             errorCode: failure.code,
@@ -5404,6 +5441,7 @@ export function createOrchestrator({
           },
         })
         settleTopicTurn(topicId, active)
+        recordTopicFault(topicId, { error: errText, errorCode: failure.code, runId, sessionId, messageId: failedMessage?.id })
         emit('core.topic.run.failed', {
           topicId,
           sessionId,
@@ -6718,12 +6756,15 @@ export function createOrchestrator({
               } catch {}
             }
           }
-          db.appendTopicMessage(topicId, {
+          const healedMessage = db.appendTopicMessage(topicId, {
             role: 'system',
             content: `${diagMsg}，已中止当前请求并解锁队列。`,
             meta: { ...active.executor, kind: 'topic.stall.healed', silentMs: topicZeroElapsed },
           })
           settleTopicTurn(topicId, active)
+          recordTopicFault(topicId, {
+            error: diagMsg, errorCode: 'topic_stall_healed', runId: active.runId, sessionId: active.sessionId, messageId: healedMessage?.id,
+          })
           emit('core.topic.stall.healed', { topicId, sessionId: active.sessionId, silentMs: topicZeroElapsed })
           topicsHealed.push(topicId)
           await drainTopicQueue(topicId)
@@ -6747,12 +6788,16 @@ export function createOrchestrator({
           releaseTopicRun(topicId, 'pending')
           topicStallWatch.delete(topicId)
           const mins = Math.max(1, Math.round(silentMs / 60000))
-          db.appendTopicMessage(topicId, {
+          const healedMessage = db.appendTopicMessage(topicId, {
             role: 'system',
             content: `${active.executor?.agentName || '大总管'}会话已静默约 ${mins} 分钟，停滞看门狗已自动中止并解锁队列。`,
             meta: { ...active.executor, kind: 'topic.stall.healed', silentMs },
           })
           settleTopicTurn(topicId, active)
+          recordTopicFault(topicId, {
+            error: `会话静默约 ${mins} 分钟，停滞看门狗已中止`, errorCode: 'topic_stall_healed',
+            runId: active.runId, sessionId: active.sessionId, messageId: healedMessage?.id,
+          })
           emit('core.topic.stall.healed', { topicId, sessionId: active.sessionId, silentMs })
           topicsHealed.push(topicId)
           await drainTopicQueue(topicId)
@@ -8281,7 +8326,8 @@ export function createOrchestrator({
         }
       }
       const slim = t => ({
-        id: t.id, title: t.title, projectId: t.projectId, archived: t.archived, archivedAt: t.archivedAt, archivedBy: t.archivedBy,
+        id: t.id, number: t.number, lastError: t.lastError,
+        title: t.title, projectId: t.projectId, archived: t.archived, archivedAt: t.archivedAt, archivedBy: t.archivedBy,
         pinned: t.pinned, running: t.running, autopilot: t.autopilot, lastMessageAt: t.lastMessageAt, createdAt: t.createdAt,
         updatedAt: t.updatedAt, messages: [], messagesOmitted: 0, messagesWindow: 'none', queue: [],
       })
