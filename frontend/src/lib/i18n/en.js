@@ -2507,6 +2507,8 @@ export const en = {
   'schedule.timeoutResultUnknown': "Timeout, result unknown",
   'schedule.topicArchived': "Topic archived",
   'schedule.topicDeleted': "Topic deleted",
+  'schedule.cardTopicArchived': "The card's managing topic is archived; notifications after a run may not be delivered",
+  'schedule.cardTopicArchivedNamed': "The card's managing topic \"{name}\" is archived; notifications after a run may not be delivered",
 
   'schedulePresets.daily0900': "Daily 09:00",
   'schedulePresets.daily1800': "Daily 18:00",
@@ -2595,6 +2597,14 @@ export const en = {
   'schedules.wed': "Wed",
   'schedules.weekly': "Weekly",
   'schedules.yes': "Yes",
+  'schedules.pickTopicAgain': "The original target is archived or gone. Choose a topic again",
+  'schedules.pickCardAgain': "The original card is gone or not in the current list. Choose a card again",
+  'schedules.previousTargetGone': "The original target \"{name}\" is archived or gone. Choose again above; the old target will not be saved.",
+  'schedules.pickedTopicUnavailable': "The selected topic is archived or gone. Choose an unarchived topic",
+  'schedules.pickedCardUnavailable': "The selected card is gone or not in the current list. Choose again",
+  'schedules.saveAndReenable': "Save and re-enable",
+  'schedules.saveAndReenableHint': "This rule was switched off because its target went away. Tick to turn it back on when saving; leave unticked to save the changes and keep it off.",
+  'schedules.saveAndReenablePickFirst': "Choose a valid target above before saving and re-enabling.",
 
   'search.noMatchesEnd': "”",
 

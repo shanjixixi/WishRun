@@ -57,7 +57,7 @@ export function scheduleTargetView(s, { todos = [], topics = [] } = {}) {
     : state === 'missing'
       ? (isTopic ? translate('schedule.topicDeleted') : translate('schedule.cardDeleted'))
       : ''
-  return { kind, isTopic, name: name || (isTopic ? s?.topicId : s?.todoId) || '—', state, warning }
+  return { kind, isTopic, name: name || (isTopic ? s?.topicId : s?.todoId) || '—', state, warning, topicWarning: cardTopicWarning(s) }
 }
 
 const RESULT_LABELS = {
@@ -130,4 +130,80 @@ export function collectRecentRuns(schedules = [], limit = 20, ctx = {}) {
   }
   rows.sort((a, b) => (b.at - a.at) || String(b.id).localeCompare(String(a.id)))
   return rows.slice(0, Math.max(1, limit))
+}
+
+// ---- edit-form target selection (no fake selection of a stale target) ----
+
+// Card rule whose managing topic is archived (backend listSchedules targetTopicArchived / targetTopicName). Older
+// kernels do not send these fields → '' (no warning, no placeholder text).
+function cardTopicWarning(s) {
+  if (!s || s.target === 'topic' || s.targetTopicArchived !== true) return ''
+  const name = String(s.targetTopicName || '').trim()
+  return name ? translate('schedule.cardTopicArchivedNamed', { name }) : translate('schedule.cardTopicArchived')
+}
+
+const hasId = (list, id) => Boolean(id) && (list || []).some(x => x?.id === id)
+
+/**
+ * Edit form initial target ids. The <select> only lists live topics / current cards; a stored id that is not an option
+ * would make the browser show option 1 while React state keeps the dead id (saving then posts the archived id, and
+ * picking option 1 fires no onChange). So a dead target id becomes '' + `stale`, and the select renders a disabled
+ * placeholder <option value="">. A target the backend still reports alive (targetState 'ok') but that is outside the
+ * loaded page is kept and returned as an extra option instead.
+ */
+export function resolveScheduleEditSelection(sch, { topics = [], todos = [] } = {}) {
+  const isTopic = sch?.target === 'topic'
+  const out = {
+    target: isTopic ? 'topic' : 'card',
+    topicId: topics[0]?.id || '',
+    todoId: todos[0]?.id || '',
+    stale: { topic: false, card: false },
+    extra: { topic: null, card: null },
+    previousName: '',
+  }
+  const id = String((isTopic ? sch?.topicId : sch?.todoId) || '')
+  const list = isTopic ? topics : todos
+  const side = isTopic ? 'topic' : 'card'
+  const key = isTopic ? 'topicId' : 'todoId'
+  if (hasId(list, id)) {
+    out[key] = id
+  } else if (id && sch?.targetState === 'ok' && sch?.targetName) {
+    out[key] = id
+    out.extra[side] = { id, optionLabel: String(sch.targetName) }
+  } else {
+    out[key] = ''
+    out.stale[side] = true
+    out.previousName = String(sch?.targetName || id || '')
+  }
+  return out
+}
+
+/** Render view of one target <select>: the value React should bind and whether the disabled placeholder is shown. */
+export function scheduleSelectView(value, options = [], { stale = false, extra = null } = {}) {
+  const all = extra && !hasId(options, extra.id) ? [extra, ...options] : options
+  const valid = hasId(all, value)
+  return { value: valid ? value : '', valid, placeholder: all.length > 0 && (stale || !valid), options: all }
+}
+
+/** Ids after switching the target kind (or on submit): an id that is not a current option is blanked, never kept. */
+export function normalizeScheduleTargetIds({ topicId = '', todoId = '' } = {}, { topics = [], todos = [], extra = {} } = {}) {
+  const ok = (list, x, id) => hasId(list, id) || (Boolean(x) && x.id === id)
+  return {
+    topicId: ok(topics, extra?.topic, topicId) ? topicId : '',
+    todoId: ok(todos, extra?.card, todoId) ? todoId : '',
+  }
+}
+
+/** Submit guard: '' when the chosen target is a live option, else the reason ('empty' | 'invalid'). */
+export function scheduleTargetProblem({ target, topicId = '', todoId = '' } = {}, ctx = {}) {
+  const id = target === 'topic' ? topicId : todoId
+  if (!id) return 'empty'
+  const norm = normalizeScheduleTargetIds({ topicId, todoId }, ctx)
+  return (target === 'topic' ? norm.topicId : norm.todoId) ? '' : 'invalid'
+}
+
+/** "Save and re-enable" is offered only when editing a rule that was switched off because its target went away. */
+export function scheduleNeedsReenableOffer(sch, ctx = {}) {
+  if (!sch || sch.enabled) return false
+  return Boolean(sch.disabledReason) || scheduleTargetView(sch, ctx).state !== 'ok'
 }

@@ -51,8 +51,8 @@
 | COMPLETE_REFUSED | COMPLETE_REFUSED | internal | complete_todo / 标记完成拒绝把未合入主分支的代码卡（代码类 kind，或登记了 worktree/分支，且无 mergeCommitSha）标为 done；仅用户显式 force 可越过（HTTP 409） | 走 merge_build 合入（过门禁与审查），不要的改动用 cancel_build 或关闭卡片 | src/core/orchestrator.mjs:3746 |
 | QUEUE_ROW_CONFLICT | QUEUE_ROW_CONFLICT | internal | 构建队列行已作为新建启动（startBuild，含 fresh / withPlan）排队，拒绝把它改写为续跑行；一行只有一种语义，防止全新重跑被静默执行成续聊旧会话 | 内核内部护栏：续跑指令会作为启动附言随该次启动发送；如需改为续跑，先取消该卡的排队再重新发起 | src/core/db.mjs:3590 |
 | QUOTA_BLOCKED | QUOTA_BLOCKED | internal | 任务卡因额度类失败（provider_quota_exceeded / provider_rate_limited）达到单卡上限（默认 3 次，settings.quotaFailLimit）被标记 quota_blocked；队列出队、失败自动换模重跑、定时触发与总管 MCP 等自动路径拒绝再派发（HTTP 409） | 确认账号额度已恢复后由用户在卡片上手动重跑（会解除标记并清零计数），或在设置里调大上限 | src/core/orchestrator.mjs:2825 |
-| KERNEL_RESTART_INTERRUPTED | KERNEL_RESTART_INTERRUPTED | internal | 内核启动对账：上一进程退出时卡片仍处于 building/reviewing/merging，运行已随进程中断；卡片退回 failed 并写时间线，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6772 |
-| RUN_ORPHANED | RUN_ORPHANED | internal | 停滞看门狗发现库中卡片处于 building/reviewing/merging，但本进程没有对应运行且超过硬阈值无写入（孤儿）；卡片退回 failed，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6773 |
+| KERNEL_RESTART_INTERRUPTED | KERNEL_RESTART_INTERRUPTED | internal | 内核启动对账：上一进程退出时卡片仍处于 building/reviewing/merging，运行已随进程中断；卡片退回 failed 并写时间线，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6774 |
+| RUN_ORPHANED | RUN_ORPHANED | internal | 停滞看门狗发现库中卡片处于 building/reviewing/merging，但本进程没有对应运行且超过硬阈值无写入（孤儿）；卡片退回 failed，工作树与分支保留 | 在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge | src/core/orchestrator.mjs:6775 |
 | DOCUMENT_NOT_FOUND | DOCUMENT_NOT_FOUND | internal | 按 /api/documents/<id> 读取的文档不存在、已被删除或 ID 含非法字符（HTTP 404） | 在知识库文档页核对文档是否仍在；总管可用 save_document 重新保存后引用新的 reference | src/server.mjs:620 |
 | AUTH_REQUIRED | AUTH_REQUIRED | internal | 已开启登录（设置 auth_enabled=1），请求 /api/* 时没有有效的会话 cookie（缺失、签名不符、已过期或签名密钥已旋转）；仅 /api/login、/api/logout、/api/auth/state 公开（HTTP 401） | 在登录页用用户名和密码重新登录；忘记密码时运行 node main.mjs --set-password 重设 | src/server.mjs:407 |
 | AUTH_INVALID_CREDENTIALS | AUTH_INVALID_CREDENTIALS | internal | 登录或修改登录设置时用户名或密码不对；统一提示「用户名或密码错误」，不区分账号是否存在（HTTP 401） | 核对用户名与密码后重试；忘记密码时运行 node main.mjs --set-password 重设 | src/auth.mjs:355 |
@@ -61,12 +61,12 @@
 | GH_NOT_LOGGED_IN | GH_NOT_LOGGED_IN | internal | gh repo list 报未登录或凭据无效（提示 gh auth login / 401）；以 ok:false 返回，不含任何 token 字段 | 在终端运行 gh auth login 后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:88 |
 | GH_TIMEOUT | GH_TIMEOUT | internal | gh repo list 超过 15 秒未返回被结束；以 ok:false 返回 | 检查网络或代理后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:85 |
 | GH_FAILED | GH_FAILED | internal | gh repo list 以其他原因失败（非 JSON 输出、账号名非法、命令报错）；错误文本先脱敏 token 再返回 | 按返回的错误文本处理后在弹窗点刷新，或改用手动填写仓库名 | src/core/github-cli.mjs:90 |
-| COMPACT_UNSUPPORTED | COMPACT_UNSUPPORTED | internal | 总管话题「立即压缩」（compact-topic-session）：该话题所用引擎不支持主动压缩——内核 --no-engine、引擎未安装、stream-json 引擎没有常驻会话、清单声明 capabilities.compaction=false，或引擎回报 unsupported（HTTP 409） | 换用支持压缩的引擎（如 hermes-acp / claude-acp / codex-acp），或在面板点「新开话题」开一个全新会话 | src/core/orchestrator.mjs:9522 |
-| COMPACT_NO_SESSION | COMPACT_NO_SESSION | internal | 手动压缩时该话题还没有引擎会话（从未对话过），或引擎会话不在本进程中（内核重启后尚未恢复）（HTTP 409） | 先给总管发一条消息建立或唤醒会话，再点「立即压缩」 | src/core/orchestrator.mjs:9525 |
-| COMPACT_IN_PROGRESS | COMPACT_IN_PROGRESS | internal | 同一引擎会话已有一次手动压缩在进行，重入被拒（同一会话同时只允许一个压缩）（HTTP 409） | 等当前压缩结束（最长受 compactMs 限制）后再试 | src/core/orchestrator.mjs:9528 |
-| COMPACT_TOPIC_BUSY | COMPACT_TOPIC_BUSY | internal | 总管话题正在运行本轮对话时请求手动压缩被拒，避免压缩指令与进行中的回合在同一会话里交错（HTTP 409） | 等本轮回复结束或先点「停止」，再点「立即压缩」 | src/core/orchestrator.mjs:9531 |
-| COMPACT_TIMEOUT | COMPACT_TIMEOUT | internal | 手动压缩超过清单 timeouts.compactMs（默认 300 s）仍未完成，未更新上下文用量（HTTP 504）。Hermes 网关回合在本地放弃后可能仍在运行，已转为未确认停止（错误带 stopUnconfirmed: true），此时话题不再压缩或发送；其他引擎没有这类停止，可直接重试 | 提示未确认停止时，先在引擎侧核实，再在话题中点「确认已停止」；否则稍后重试，或调大 compactMs、改用「新开话题」 | src/core/orchestrator.mjs:9561 |
-| COMPACT_FAILED | COMPACT_FAILED | internal | 手动压缩时引擎返回错误（压缩斜杠命令的 session/prompt 失败），原因原样附在错误信息里（HTTP 502） | 按错误信息排查引擎侧（登录、模型、网络）后重试，或改用「新开话题」 | src/core/orchestrator.mjs:9567 |
+| COMPACT_UNSUPPORTED | COMPACT_UNSUPPORTED | internal | 总管话题「立即压缩」（compact-topic-session）：该话题所用引擎不支持主动压缩——内核 --no-engine、引擎未安装、stream-json 引擎没有常驻会话、清单声明 capabilities.compaction=false，或引擎回报 unsupported（HTTP 409） | 换用支持压缩的引擎（如 hermes-acp / claude-acp / codex-acp），或在面板点「新开话题」开一个全新会话 | src/core/orchestrator.mjs:9524 |
+| COMPACT_NO_SESSION | COMPACT_NO_SESSION | internal | 手动压缩时该话题还没有引擎会话（从未对话过），或引擎会话不在本进程中（内核重启后尚未恢复）（HTTP 409） | 先给总管发一条消息建立或唤醒会话，再点「立即压缩」 | src/core/orchestrator.mjs:9527 |
+| COMPACT_IN_PROGRESS | COMPACT_IN_PROGRESS | internal | 同一引擎会话已有一次手动压缩在进行，重入被拒（同一会话同时只允许一个压缩）（HTTP 409） | 等当前压缩结束（最长受 compactMs 限制）后再试 | src/core/orchestrator.mjs:9530 |
+| COMPACT_TOPIC_BUSY | COMPACT_TOPIC_BUSY | internal | 总管话题正在运行本轮对话时请求手动压缩被拒，避免压缩指令与进行中的回合在同一会话里交错（HTTP 409） | 等本轮回复结束或先点「停止」，再点「立即压缩」 | src/core/orchestrator.mjs:9533 |
+| COMPACT_TIMEOUT | COMPACT_TIMEOUT | internal | 手动压缩超过清单 timeouts.compactMs（默认 300 s）仍未完成，未更新上下文用量（HTTP 504）。Hermes 网关回合在本地放弃后可能仍在运行，已转为未确认停止（错误带 stopUnconfirmed: true），此时话题不再压缩或发送；其他引擎没有这类停止，可直接重试 | 提示未确认停止时，先在引擎侧核实，再在话题中点「确认已停止」；否则稍后重试，或调大 compactMs、改用「新开话题」 | src/core/orchestrator.mjs:9563 |
+| COMPACT_FAILED | COMPACT_FAILED | internal | 手动压缩时引擎返回错误（压缩斜杠命令的 session/prompt 失败），原因原样附在错误信息里（HTTP 502） | 按错误信息排查引擎侧（登录、模型、网络）后重试，或改用「新开话题」 | src/core/orchestrator.mjs:9569 |
 | MEMORY_UNDO_CONFLICT | MEMORY_UNDO_CONFLICT | internal | 撤销记忆历史记录时目标记忆已在之后被修改或版本不匹配，拒绝静默覆盖较新内容（HTTP 409） | 刷新记忆列表核对最新内容，或基于当前版本手动编辑覆盖后重试 | src/core/db.mjs:2310 |
 | DEPENDENCY_CYCLE | DEPENDENCY_CYCLE | internal | 任务卡的 depends_on 声明包含自身引用或与现有依赖构成有向环路，拒绝保存（HTTP 400） | 检查并移除导致环路的前置 depends_on 任务卡 ID 后重新保存 | src/core/db.mjs:3167 |
 | DEPENDENCY_NOT_FOUND | DEPENDENCY_NOT_FOUND | internal | 任务卡的 depends_on 指向不存在的任务卡 ID，拒绝保存（HTTP 400） | 先调用 list_todos 确认前置任务卡仍存在，修正 depends_on 后重试 | src/core/db.mjs:3173 |

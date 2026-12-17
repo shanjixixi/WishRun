@@ -3844,9 +3844,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const rows = db.prepare(`
       SELECT s.*, tp.title AS j_topic_title, tp.archived AS j_topic_archived, td.title AS j_todo_title, td.number AS j_todo_number
+        , td.topic_id AS j_todo_topic_id, tdp.title AS j_todo_topic_title, tdp.archived AS j_todo_topic_archived
       FROM schedules s
       LEFT JOIN topics tp ON s.target = 'topic' AND tp.id = s.topic_id
       LEFT JOIN todos td ON s.target <> 'topic' AND td.id = s.todo_id
+      LEFT JOIN topics tdp ON s.target <> 'topic' AND tdp.id = td.topic_id -- card rule → its managing topic
       ${where} ORDER BY s.created_at DESC
     `).all(...params)
     const runsStmt = withRuns ? db.prepare('SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY at DESC, rowid DESC LIMIT 5') : null
@@ -3857,6 +3859,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       sch.targetState = isTopic
         ? (row.j_topic_title == null ? 'missing' : (Number(row.j_topic_archived) ? 'archived' : 'ok'))
         : (row.j_todo_title == null ? 'missing' : 'ok')
+      // Card rules: read-only view of the card's managing topic (tdp join above) so the UI
+      // can warn when that topic is archived. targetState keeps meaning "the card itself"; nothing is auto-disabled.
+      if (!isTopic) {
+        sch.targetTopicId = String(row.j_todo_topic_id || '')
+        sch.targetTopicName = row.j_todo_topic_title == null ? '' : String(row.j_todo_topic_title)
+        sch.targetTopicArchived = row.j_todo_topic_title != null && Boolean(Number(row.j_todo_topic_archived))
+      }
       if (runsStmt) sch.recentRuns = runsStmt.all(sch.id).map(mapScheduleRun)
       return sch
     })

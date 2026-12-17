@@ -286,18 +286,52 @@ export function normalizeRetryAfter(value) {
 }
 
 // Called by the orchestrator after normalizeScheduleInput: the target must exist (and a topic must be live).
-export function assertScheduleTarget(normalized, { getTodo, getTopic }) {
+// Third arg { existing, input } (the stored row and the raw save payload):
+//  - an archived topic target is only accepted when an existing rule stays / goes disabled and the payload does not
+//    name that topicId itself (e.g. the list toggle `{ id, enabled: false }`); creating, enabling, or an edit form that
+//    submits the archived topicId is refused, so "saved but can never be enabled" cannot happen silently;
+//  - retargeting an existing rule (other target kind or other topic / card) moves projectId to the new target's project;
+//  - `targetFix` clears a stale "target archived / deleted" auto-disable reason (and its `disabled: …` lastStatus) once
+//    the rule points at a live target again, even if it is saved still disabled.
+export function assertScheduleTarget(normalized, { getTodo, getTopic }, { existing = null, input = null } = {}) {
+  const retargeted = Boolean(existing) && (
+    existing.target !== normalized.target
+    || (normalized.target === 'topic' ? existing.topicId !== normalized.topicId : existing.todoId !== normalized.todoId))
   if (normalized.target === 'topic') {
     if (!normalized.topicId) throw new Error('话题级调度必须指定 topicId')
     const topic = getTopic(normalized.topicId)
     if (!topic) throw new Error(`Topic not found: ${normalized.topicId}`)
-    if (topic.archived && normalized.enabled) throw new Error('目标话题已归档，不能为它创建或启用定时推进')
-    return { topic, projectId: normalized.projectId || topic.projectId || '' }
+    if (topic.archived) {
+      if (!existing || normalized.enabled) throw new Error('目标话题已归档，不能为它创建或启用定时推进')
+      const named = Boolean(input) && input.topicId !== undefined && input.topicId !== null
+      if (named || retargeted) throw new Error('目标话题已归档，不能把定时保存到已归档话题：请改选一个未归档话题后再保存')
+    }
+    const projectId = retargeted ? (topic.projectId || '') : (normalized.projectId || topic.projectId || '')
+    return { topic, projectId, targetFix: topic.archived ? {} : staleTargetFix(existing) }
   }
   if (!normalized.todoId) throw new Error('todoId 不能为空')
   const todo = getTodo(normalized.todoId)
   if (!todo) throw new Error(`Todo not found: ${normalized.todoId}`)
-  return { todo, projectId: normalized.projectId || todo.projectId }
+  const projectId = retargeted ? (todo.projectId || '') : (normalized.projectId || todo.projectId)
+  return { todo, projectId, targetFix: staleTargetFix(existing) }
+}
+
+// The two auto-disable reasons the runner writes when a topic target goes away
+// (topicGoneReason below); only these are "target invalid" — quota / failure-limit reasons are left alone.
+export const SCHEDULE_TARGET_GONE_REASONS = Object.freeze([
+  '目标话题已归档，调度已自动停用',
+  '目标话题不存在（已删除），调度已自动停用',
+])
+
+export function isScheduleTargetGoneReason(reason) {
+  return SCHEDULE_TARGET_GONE_REASONS.includes(String(reason || '').trim())
+}
+
+function staleTargetFix(existing) {
+  if (!existing || !isScheduleTargetGoneReason(existing.disabledReason)) return {}
+  const status = String(existing.lastStatus || '')
+  const m = /^disabled\s*:\s*([\s\S]*)$/.exec(status)
+  return { disabledReason: '', ...(m && isScheduleTargetGoneReason(m[1]) ? { lastStatus: '' } : {}) }
 }
 
 export function scheduleBackoffMs(attempt = 0) {
@@ -409,7 +443,8 @@ export function createScheduleRunner({
   }
 
   function topicGoneReason(topic) {
-    return topic ? '目标话题已归档，调度已自动停用' : '目标话题不存在（已删除），调度已自动停用'
+    // Same strings as SCHEDULE_TARGET_GONE_REASONS (saveSchedule clears them on retarget).
+    return topic ? SCHEDULE_TARGET_GONE_REASONS[0] : SCHEDULE_TARGET_GONE_REASONS[1]
   }
 
   async function deferRetry(sch, now, detail) {

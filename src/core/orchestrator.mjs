@@ -6196,8 +6196,9 @@ export function createOrchestrator({
       throw new Error(`定时规则数量已达上限（${MAX_SCHEDULES}）`)
     }
     const normalized = normalizeScheduleInput(input, existing)
-    // #61: card target → the card must exist; topic target → the topic must exist and not be archived.
-    const { projectId, todo } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic })
+    // #61: card target → the card must exist; topic target → the topic must exist and not be archived. An archived topic
+    // is never (re)saved as the target, projectId follows a retarget, and a stale "target gone" auto-disable reason is cleared.
+    const { projectId, todo, targetFix } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic }, { existing, input })
     let scheduleOverrideNote = ''
     const cardProject = todo && normalized.agentId ? db.getProject(todo.projectId) : null
     if (cardProject?.systemKey === 'adhoc') {
@@ -6241,6 +6242,7 @@ export function createOrchestrator({
       projectId,
       nextRunAt,
       ...lifecycle,
+      ...targetFix,
     })
     if (scheduleOverrideNote && normalized.todoId) {
       db.appendTodoTimeline(normalized.todoId, `定时调度${scheduleOverrideNote}`)

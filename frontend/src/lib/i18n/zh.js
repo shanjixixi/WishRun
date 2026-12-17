@@ -2507,6 +2507,8 @@ export const zh = {
   'schedule.timeoutResultUnknown': "超时未知",
   'schedule.topicArchived': "话题已归档",
   'schedule.topicDeleted': "话题已删除",
+  'schedule.cardTopicArchived': "所属管理话题已归档，触发后通知可能无法送达",
+  'schedule.cardTopicArchivedNamed': "所属管理话题「{name}」已归档，触发后通知可能无法送达",
 
   'schedulePresets.daily0900': "每天 09:00",
   'schedulePresets.daily1800': "每天 18:00",
@@ -2595,6 +2597,14 @@ export const zh = {
   'schedules.wed': "周三",
   'schedules.weekly': "每周",
   'schedules.yes': "是",
+  'schedules.pickTopicAgain': "原目标已归档或不存在，请重新选择话题",
+  'schedules.pickCardAgain': "原任务卡已不存在或不在当前列表，请重新选择任务卡",
+  'schedules.previousTargetGone': "原目标「{name}」已归档或不存在：请在上面重新选择，保存时不会再提交旧目标。",
+  'schedules.pickedTopicUnavailable': "所选话题已归档或不存在，请重新选择一个未归档话题",
+  'schedules.pickedCardUnavailable': "所选任务卡已不存在或不在当前列表，请重新选择",
+  'schedules.saveAndReenable': "保存并重新启用",
+  'schedules.saveAndReenableHint': "这条规则因目标失效已自动停用：勾选后保存即恢复启用；不勾选则只保存改动，规则保持停用。",
+  'schedules.saveAndReenablePickFirst': "先在上面选好一个有效目标，才能保存并重新启用。",
 
   'search.noMatchesEnd': "」匹配的命令或内容",
 

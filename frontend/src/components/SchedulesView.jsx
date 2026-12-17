@@ -10,12 +10,17 @@ import {
   RETRY_MODES,
   SCHEDULE_TARGET_OPTIONS,
   collectRecentRuns,
+  normalizeScheduleTargetIds,
+  resolveScheduleEditSelection,
   retryAfterFromForm,
   retryFormFromValue,
   retryPolicyLabel,
   runKindLabel,
   runResultLabel,
+  scheduleNeedsReenableOffer,
   scheduleResultView,
+  scheduleSelectView,
+  scheduleTargetProblem,
   scheduleTargetView,
 } from '../lib/schedule-view.js'
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
@@ -49,6 +54,10 @@ export default function SchedulesView({ state, notify }) {
   const [agentId, setAgentId] = useState('')
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
+  // Edit-session target facts: stale (original target archived / gone → placeholder),
+  // extra (live target outside the loaded page), previousName, reenableOffer; plus the "save and re-enable" tick.
+  const [targetEdit, setTargetEdit] = useState(null)
+  const [reenable, setReenable] = useState(false)
   const { confirm, dialog: confirmDialog } = useConfirm()
 
   const todos = state?.todos || []
@@ -95,15 +104,22 @@ export default function SchedulesView({ state, notify }) {
     setRunAtIso('')
     setAgentId('')
     setNote('')
+    setTargetEdit(null)
+    setReenable(false)
     setModalOpen(true)
   }
 
   const openEdit = sch => {
     const retry = retryFormFromValue(sch.retryAfter)
     setEditingId(sch.id)
-    setTarget(sch.target === 'topic' ? 'topic' : 'card')
-    setTopicId(sch.topicId || topics[0]?.id || '')
-    setTodoId(sch.todoId || todos[0]?.id || '')
+    // A stored target that is not a select option starts as '' + disabled placeholder
+    // (it used to be kept in state while the browser showed option 1: a fake selection that saved the dead id).
+    const sel = resolveScheduleEditSelection(sch, { topics, todos })
+    setTarget(sel.target)
+    setTopicId(sel.topicId)
+    setTodoId(sel.todoId)
+    setTargetEdit({ stale: sel.stale, extra: sel.extra, previousName: sel.previousName, reenableOffer: scheduleNeedsReenableOffer(sch, ctx) })
+    setReenable(false)
     setRetryMode(retry.mode)
     setRetryTime(retry.time)
     setFrequency(sch.frequency || 'daily')
@@ -137,6 +153,12 @@ export default function SchedulesView({ state, notify }) {
 
   const handleCreate = async e => {
     e.preventDefault()
+    // The chosen id must be a current option (live topic / listed card), not just non-empty.
+    const targetProblem = scheduleTargetProblem({ target, topicId, todoId }, { topics, todos, extra: targetEdit?.extra })
+    if (targetProblem === 'invalid') {
+      notify?.(target === 'topic' ? translate('schedules.pickedTopicUnavailable') : translate('schedules.pickedCardUnavailable'), 'error')
+      return
+    }
     if (target === 'card' && !todoId) {
       notify?.(translate('schedules.createAndSelectACardFirst'), 'error')
       return
@@ -155,7 +177,7 @@ export default function SchedulesView({ state, notify }) {
     setSaving(true)
     try {
       await rpc('save-schedule', {
-        ...(editingId ? { id: editingId } : { enabled: true }),
+        ...(editingId ? { id: editingId, ...(targetEdit?.reenableOffer && reenable ? { enabled: true } : {}) } : { enabled: true }),
         target,
         todoId: target === 'card' ? todoId : '',
         topicId: target === 'topic' ? topicId : '',
@@ -216,6 +238,18 @@ export default function SchedulesView({ state, notify }) {
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     }
+  }
+
+  // Target <select> views. A value that is not an option renders as the disabled
+  // placeholder (value '') instead of letting the browser fake-select option 1; switching target kind blanks a dead id.
+  const topicSel = scheduleSelectView(topicId, topics, { stale: Boolean(targetEdit?.stale?.topic), extra: targetEdit?.extra?.topic })
+  const cardSel = scheduleSelectView(todoId, todos, { stale: Boolean(targetEdit?.stale?.card), extra: targetEdit?.extra?.card })
+  const targetOk = target === 'topic' ? topicSel.valid : cardSel.valid
+  const switchTarget = next => {
+    setTarget(next)
+    const ids = normalizeScheduleTargetIds({ topicId, todoId }, { topics, todos, extra: targetEdit?.extra })
+    if (ids.topicId !== topicId) setTopicId(ids.topicId)
+    if (ids.todoId !== todoId) setTodoId(ids.todoId)
   }
 
   return (
@@ -285,6 +319,7 @@ export default function SchedulesView({ state, notify }) {
                           <span className={`ic-badge ic-sched-kind ${tv.isTopic ? 'is-topic' : ''}`}>{tv.kind}</span>
                           <span className="ic-sched-target-name" title={tv.name}>{tv.name}</span>
                         </div>
+                        {tv.topicWarning && <div className="ic-sched-warn" data-testid="schedule-card-topic-warning" title={tv.topicWarning}>{tv.topicWarning}</div>}
                         {(tv.warning || rv.disabledReason) && (
                           <div className="ic-sched-warn" data-testid="schedule-target-warning">{kernelText(rv.disabledReason) || translate('schedules.scheduleDisabledAutomatically', { warning: tv.warning })}</div>
                         )}
@@ -407,7 +442,7 @@ export default function SchedulesView({ state, notify }) {
                         type="button"
                         className={`ic-chip-btn ${target === o.id ? 'active' : ''}`}
                         aria-pressed={target === o.id}
-                        onClick={() => setTarget(o.id)}
+                        onClick={() => switchTarget(o.id)}
                         data-testid={`schedule-target-${o.id}`}
                       >
                         {target === o.id && <Check size={12} strokeWidth={2} aria-hidden="true" />}
@@ -425,22 +460,28 @@ export default function SchedulesView({ state, notify }) {
                 {target === 'card' ? (
                   <div className="ic-field">
                     <label className="ic-label">{translate('schedules.linkedCard')}</label>
-                    <select className="ic-select" value={todoId} onChange={e => setTodoId(e.target.value)} required data-testid="schedule-todo-select">
-                      {todos.length === 0 && <option value="">{translate('schedules.createACardFirst')}</option>}
-                      {todos.map(t => (
-                        <option key={t.id} value={t.id}>#{t.number} {t.title}</option>
+                    {/* A stale card binds '' + a disabled placeholder, so picking any card fires onChange. */}
+                    <select className="ic-select" value={cardSel.value} onChange={e => setTodoId(e.target.value)} required data-testid="schedule-todo-select">
+                      {cardSel.placeholder && <option value="" disabled data-testid="schedule-todo-placeholder">{translate('schedules.pickCardAgain')}</option>}
+                      {todos.length === 0 && !cardSel.placeholder && <option value="">{translate('schedules.createACardFirst')}</option>}
+                      {cardSel.options.map(t => (
+                        <option key={t.id} value={t.id}>{t.optionLabel || `#${t.number} ${t.title}`}</option>
                       ))}
                     </select>
+                    {targetEdit?.stale?.card && <div className="ic-sched-warn" data-testid="schedule-stale-target-hint">{translate('schedules.previousTargetGone', { name: targetEdit.previousName || '—' })}</div>}
                   </div>
                 ) : (
                   <div className="ic-field">
                     <label className="ic-label">{translate('schedules.topicToWake')}</label>
-                    <select className="ic-select" value={topicId} onChange={e => setTopicId(e.target.value)} required data-testid="schedule-topic-select">
-                      {topics.length === 0 && <option value="">{translate('schedules.noUnarchivedTopics')}</option>}
-                      {topics.map(t => (
-                        <option key={t.id} value={t.id}>{t.title}{t.autopilot ? translate('schedules.auto') : ''}</option>
+                    {/* An archived / deleted topic binds '' + a disabled placeholder, so picking any topic fires onChange. */}
+                    <select className="ic-select" value={topicSel.value} onChange={e => setTopicId(e.target.value)} required data-testid="schedule-topic-select">
+                      {topicSel.placeholder && <option value="" disabled data-testid="schedule-topic-placeholder">{translate('schedules.pickTopicAgain')}</option>}
+                      {topics.length === 0 && !topicSel.placeholder && <option value="">{translate('schedules.noUnarchivedTopics')}</option>}
+                      {topicSel.options.map(t => (
+                        <option key={t.id} value={t.id}>{t.optionLabel || t.title}{t.autopilot ? translate('schedules.auto') : ''}</option>
                       ))}
                     </select>
+                    {targetEdit?.stale?.topic && <div className="ic-sched-warn" data-testid="schedule-stale-target-hint">{translate('schedules.previousTargetGone', { name: targetEdit.previousName || '—' })}</div>}
                   </div>
                 )}
 
@@ -546,6 +587,16 @@ export default function SchedulesView({ state, notify }) {
                   <label className="ic-label">{target === 'topic' ? translate('schedules.instructionsIncludedInWakeMessage') : translate('schedules.note')}</label>
                   <input className="ic-input" value={note} onChange={e => setNote(e.target.value)} placeholder={target === 'topic' ? translate('schedules.eGQuotaRecoveredResumeLast') : translate('schedules.eGRunRegressionTestsBefore')} {...imeGuardProps()} />
                 </div>
+                {editingId && targetEdit?.reenableOffer && (
+                  <div className="ic-field" data-testid="schedule-reenable-field">
+                    {/* One-step recovery for a rule auto-disabled because its target went away */}
+                    <label className="ic-switch">
+                      <input type="checkbox" checked={reenable && targetOk} disabled={!targetOk} onChange={e => setReenable(e.target.checked)} data-testid="schedule-reenable" />
+                      {translate('schedules.saveAndReenable')}
+                    </label>
+                    <div className="ic-hint">{targetOk ? translate('schedules.saveAndReenableHint') : translate('schedules.saveAndReenablePickFirst')}</div>
+                  </div>
+                )}
               </div>
               <div className="ic-modal-foot">
                 <button type="button" className="ic-btn" onClick={() => setModalOpen(false)}>{translate('common.cancel')}</button>
