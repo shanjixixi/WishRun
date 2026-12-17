@@ -31,6 +31,8 @@ import { classifyHarnessAvailability, flattenAcpConfigOptions } from '../status.
 import { acpBaseModels, dshAccountDefault, splitAcpVariant } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
 import { releaseSession } from './session-cleanup.mjs'
+// hermes-acp: drop the gateway's duplicated "💭 reasoning block + same reply" tail frame.
+import { filterHermesReasoningTail, isHermesAcpManifest, newReasoningTailState } from './hermes-reasoning-tail.mjs'
 
 export const PERMISSION_POLICIES = Object.freeze(['allow', 'reject'])
 export const MCP_TRANSPORTS = Object.freeze(['http', 'stdio'])
@@ -633,7 +635,11 @@ function createSingleAcpAdapter({
           log.warn?.(`[acp] ${m.id} sent a session/update kind outside ACP v1: ${String(kind).slice(0, 80)} (dropped)`)
         }
         if (!m.capabilities.usage && kind === 'usage_update') return
-        for (const event of mapSessionUpdate(update)) emitFor(acpSessionId, event)
+        // hermes-acp only: the tail frame repeating the streamed reply behind a "💭 reasoning" block is dropped
+        // (or cut to its unstreamed suffix); agent_thought_chunk is untouched.
+        const mapped = sess && sess.reasoningTail ? filterHermesReasoningTail(sess.reasoningTail, update) : update
+        if (!mapped) return
+        for (const event of mapSessionUpdate(mapped)) emitFor(acpSessionId, event)
       },
       async onRequest(method, params) {
         if (gen === generation) activity++
@@ -1997,6 +2003,8 @@ function createSingleAcpAdapter({
             : '/compact')
       const extra = String(instruction || '').trim()
       const body = extra ? `${cmd} ${extra}` : cmd
+      // The compaction turn starts its own reasoning-tail segment (hermes-acp only).
+      entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
       let result
       try {
         result = await requestPrompt(entry, body, { timeoutMs: m.timeouts.compactMs })
@@ -2025,6 +2033,8 @@ function createSingleAcpAdapter({
       const reqOpts = isCompact ? { timeoutMs: m.timeouts.compactMs } : undefined
       const turnTail = newTurnTail()
       entry.turnTail = turnTail
+      // New turn → new reasoning-tail segment (hermes-acp only).
+      entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
       let result
       try {
         result = await requestPrompt(entry, body, reqOpts)
