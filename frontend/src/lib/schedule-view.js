@@ -1,4 +1,5 @@
 import { t as translate } from './i18n/index.js'
+import { topicCode } from './topic-locator.js'
 // #61 Pure view helpers for the schedules page (target names, retry policy, last result, audit trail).
 // No React here so `node --test` can exercise them directly.
 
@@ -51,6 +52,9 @@ export function scheduleTargetView(s, { todos = [], topics = [] } = {}) {
       name = td ? `#${td.number} ${td.title}` : ''
     }
   }
+  // A topic target is named 「T-70 title」 when the topic is loaded and has a number; otherwise as before.
+  const code = isTopic ? topicCode(topics.find(t => t.id === s?.topicId)) : ''
+  if (code && name && !name.startsWith(`${code} `)) name = `${code} ${name}`
   const state = s?.targetState || (name ? 'ok' : 'missing')
   const warning = state === 'archived'
     ? translate('schedule.topicArchived')

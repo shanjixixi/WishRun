@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderPlus,
   Folders,
+  Link2,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -19,7 +20,9 @@ import {
 } from 'lucide-react'
 import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitScheduleIcon, OrbitTopicIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { copyText } from '../lib/api.js'
 import { railFlyoutPosition } from '../lib/sidebar.js'
+import { getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import {
@@ -75,6 +78,7 @@ export default function Sidebar({
   topicPage = null,
   todoCounts = null,
   onLoadMoreTopics,
+  onNotify,
 }) {
   const isRail = Boolean(rail) && !isMobile
   const updateLabel = update?.updateAvailable === true && translate('updates.badge', { version: update.latestVersion })
@@ -129,6 +133,15 @@ export default function Sidebar({
   const activeProjectObj = projects.find(p => p.id === activeProjectId) || null
   const activeProjectLabel = activeProjectObj ? (activeProjectObj.displayName || activeProjectObj.name) : ''
   const projectScopeCount = Math.max(projectTopicCount(pageTopics, activeProjectId), Number(topicPage?.byProject?.[activeProjectId] || 0))
+  // Topic numbers (T-xx) and the red fault mark; both stay out of the way on kernels that send neither.
+  const errorMarkTitle = tp => {
+    const detail = topicErrorDetail(getTopicErrorState(tp))
+    return detail ? translate('topicLocator.sidebarErrorMark', { detail }) : translate('topicLocator.sidebarErrorMarkPlain')
+  }
+  const copyTopicShare = async tp => {
+    const ok = await copyText(topicShareText(tp, window.location.origin))
+    onNotify?.(ok ? translate('topicLocator.sidebarCopied', { label: topicCode(tp) || tp.id }) : translate('topicLocator.sidebarCopyFailed'), ok ? 'success' : 'error')
+  }
 
   useEffect(() => {
     if (!mobileOpen || !isMobile) setProjectsOpen(false)
@@ -212,7 +225,7 @@ export default function Sidebar({
     const x = fromKeyboard ? r.left + 24 : e.clientX
     const y = fromKeyboard ? r.bottom : e.clientY
     const width = 200
-    const height = 204 // 5 items (#59 added 归档 / 恢复)
+    const height = 248 // 6 items (#59 added 归档 / 恢复, then the copy-locator item)
     const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
     const top = y + height + 8 > window.innerHeight ? Math.max(8, y - height) : y
     setCtxMenu({ topicId: tp.id, left, top, width })
@@ -421,6 +434,7 @@ export default function Sidebar({
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon"><Archive size={12} strokeWidth={1.6} aria-hidden="true" /></span>
+            {topicCode(tp) && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{topicCode(tp)}</span>}
             <span className="ic-nav-item-label">{tp.title}</span>
           </span>
           <span className="ic-topic-tail">
@@ -457,6 +471,10 @@ export default function Sidebar({
     const assigned = own.kind === 'project'
     const runTitle = running ? (stats.active > 0 ? translate('sidebar.activeCards', { active: stats.active }) : translate('sidebar.leadSessionRunning')) : ''
     const treeTier = running ? 'running' : waiting ? 'waiting' : tp.pinned ? 'pinned' : unassignedTail ? 'unassigned' : 'normal'
+    const code = topicCode(tp)
+    // A running row keeps its pulse dot; an idle row with a fault on record shows the red mark in the same slot.
+    const errMark = showsTopicErrorMark(tp, { running })
+    const errTitle = errMark ? errorMarkTitle(tp) : ''
     const pinButton = (
       // #77 Pin toggle: a real button. Pinned = filled pin in heading ink, always visible (it explains why the
       // topic sits at the top); unpinned = outline pin inside the hover-only action group.
@@ -481,8 +499,10 @@ export default function Sidebar({
         role="button"
         tabIndex={0}
         className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${waiting ? 'is-waiting' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
-        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}`}
+        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${code ? `${code} ` : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}`}
         data-testid={`topic-row-${tp.id}`}
+        data-topic-number={code ? Number(tp.number) : undefined}
+        data-topic-error={errMark ? 'true' : undefined}
         data-topic-owner={own.kind}
         data-topic-running={running ? 'true' : 'false'}
         data-topic-pinned={tp.pinned ? 'true' : 'false'}
@@ -515,7 +535,9 @@ export default function Sidebar({
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon" title={runTitle || undefined}>
               {running && <span className="ic-pulse-dot" aria-hidden="true" data-testid={`topic-running-${tp.id}`} />}
+              {errMark && <span className="ic-topic-err-mark" role="img" aria-label={errTitle} title={errTitle} data-testid={`topic-error-${tp.id}`} />}
             </span>
+            {code && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{code}</span>}
             <span className="ic-nav-item-label">{tp.title}</span>
           </span>
           <span className="ic-topic-tail">
@@ -944,16 +966,23 @@ export default function Sidebar({
               ) : topicRows.map(({ topic: tp }) => {
                 const running = isTopicRunning(tp, statsByTopic.get(tp.id))
                 const own = topicOwnership(tp, projects)
+                const code = topicCode(tp)
+                const errMark = showsTopicErrorMark(tp, { running })
+                const errTitle = errMark ? errorMarkTitle(tp) : ''
                 return (
                   <button
                     key={tp.id}
                     type="button"
                     className={`ic-nav-item ${activeTopicId === tp.id && view === 'workbench' ? 'active' : ''}`}
-                    title={`${tp.title} · ${own.kind === 'project' ? own.label : translate('sidebar.unassigned')}`}
+                    title={`${code ? `${code} ` : ''}${tp.title} · ${own.kind === 'project' ? own.label : translate('sidebar.unassigned')}`}
+                    data-testid={`rail-topic-${tp.id}`}
                     onClick={closeAfter(() => onSelectTopic(tp))}
                   >
                     <span className="ic-nav-item-left">
-                      {running ? <span className="ic-pulse-dot" /> : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
+                      {running ? <span className="ic-pulse-dot" /> : errMark
+                        ? <span className="ic-topic-err-dot" role="img" aria-label={errTitle} title={errTitle} data-testid={`rail-topic-error-${tp.id}`} />
+                        : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
+                      {code && <span className="ic-topic-code">{code}</span>}
                       <span className="ic-nav-item-label">{tp.title}</span>
                     </span>
                     {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
@@ -995,6 +1024,22 @@ export default function Sidebar({
               <OrbitPinIcon size={13} filled={Boolean(shownCtx.topic.pinned)} />
               <span className="ic-nav-item-label">{shownCtx.topic.pinned ? translate('sidebar.unpin') : translate('sidebar.pinTopic')}</span>
             </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ic-nav-item"
+            data-testid="topic-ctx-copy-locator"
+            onClick={() => {
+              setCtxMenu(null)
+              copyTopicShare(shownCtx.topic)
+            }}
+          >
+            <span className="ic-nav-item-left">
+              <Link2 size={13} />
+              <span className="ic-nav-item-label">{translate('topicLocator.sidebarCopyShare')}</span>
+            </span>
+            {topicCode(shownCtx.topic) && <span className="ic-topic-ctx-hint ic-topic-code">{topicCode(shownCtx.topic)}</span>}
           </button>
           <button
             type="button"

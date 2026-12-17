@@ -54,6 +54,7 @@ function sseStatusLabel(status) {
 }
 import { matchesSidebarToggleKey } from './lib/workbench-layout.js'
 import { matchesShortcutsKey } from './lib/shortcuts.js'
+import { withTopicParam } from './lib/topic-locator.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
 import { runThemeTransition } from './lib/theme-transition.js'
@@ -352,7 +353,9 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const notify = useCallback((message, tone = 'info', event) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const questionId = event?.gate === 'question' ? event.todoId : ''
-    setToasts(prev => [...prev.slice(-4), { id, message, tone, questionId }])
+    // A topic-failure toast carries its event so 「Open」 can jump straight to the topic.
+    const openEvent = event?.kind === 'topic-error' && event.topicId ? event : null
+    setToasts(prev => [...prev.slice(-4), { id, message, tone, questionId, openEvent }])
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id))
     }, 4200)
@@ -648,6 +651,25 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       notify(String(err?.message || err), 'error')
     }
   }, [applySnapshot, refreshState, notify])
+
+  // Address bar follows the active topic (?topic=<id>) through replaceState: no history entry, every other parameter
+  // (?todo= …) and the hash kept, and the view is never touched. A reload lands on the same topic through the
+  // ?topic= initial value of activeTopicId. Opened without ?topic=, the topic the kernel picked by default leaves the
+  // address as given; syncing starts once the user switches to another topic.
+  const urlTopicId = activeTopic?.id || ''
+  const urlDefaultTopicRef = useRef(null)
+  useEffect(() => {
+    if (!urlTopicId) return
+    const hasParam = new URLSearchParams(window.location.search).has('topic')
+    if (!hasParam) {
+      if (urlDefaultTopicRef.current === null) urlDefaultTopicRef.current = urlTopicId
+      if (urlTopicId === urlDefaultTopicRef.current) return
+    }
+    const next = withTopicParam(window.location.href, urlTopicId)
+    const cur = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (!next || next === cur) return
+    try { window.history.replaceState(window.history.state, '', next) } catch {}
+  }, [urlTopicId])
 
   // #80 Card → topic jump: select the topic without touching the active project (the board stays put).
   const handleJumpToTopic = useCallback(topicId => {
@@ -1021,6 +1043,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           onAssignTopic={handleAssignTopic}
           onPinTopic={handlePinTopic}
           onArchiveTopic={handleArchiveTopic}
+          onNotify={notify}
           showArchived={showArchivedTopics}
           onToggleShowArchived={() => setShowArchivedTopics(!showArchivedTopics)}
           topicPage={state?.page?.topics || null}
@@ -1306,6 +1329,19 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           {toasts.map(t => (
             <div key={t.id} className={`ic-toast ${t.tone}`}>
               <span>{t.message}</span>
+              {t.openEvent && (
+                <button
+                  type="button"
+                  className="ic-btn sm ghost ic-toast-open"
+                  data-testid="toast-open-topic"
+                  onClick={() => {
+                    setToasts(prev => prev.filter(x => x.id !== t.id))
+                    openNotificationTarget(t.openEvent)
+                  }}
+                >
+                  {translate('topicLocator.appToastOpen')}
+                </button>
+              )}
               <button
                 type="button"
                 className="ic-btn icon sm ghost"

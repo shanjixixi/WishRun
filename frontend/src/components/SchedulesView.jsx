@@ -21,6 +21,7 @@ import {
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import { usePresence } from '../lib/motion.js'
+import { topicDisplayTitle } from '../lib/topic-locator.js'
 
 const FREQ_LABELS = {
   get hourly() { return translate('schedules.hourly') },
@@ -438,7 +439,7 @@ export default function SchedulesView({ state, notify }) {
                     <select className="ic-select" value={topicId} onChange={e => setTopicId(e.target.value)} required data-testid="schedule-topic-select">
                       {topics.length === 0 && <option value="">{translate('schedules.noUnarchivedTopics')}</option>}
                       {topics.map(t => (
-                        <option key={t.id} value={t.id}>{t.title}{t.autopilot ? translate('schedules.auto') : ''}</option>
+                        <option key={t.id} value={t.id}>{topicDisplayTitle(t)}{t.autopilot ? translate('schedules.auto') : ''}</option>
                       ))}
                     </select>
                   </div>

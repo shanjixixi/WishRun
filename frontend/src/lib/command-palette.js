@@ -4,6 +4,7 @@ import { formatEffortLabel, formatHarnessLabel } from './agent-avatar.js'
 import { isHarnessInstalled } from './harness-matrix.js'
 import { PALETTES, normalizePalette } from './theme.js'
 import { formatModelDisplayName } from './workbench-ui.js'
+import { topicCode, topicLocatorRank, topicSearchKeywords } from './topic-locator.js'
 
 /**
  * Build interactive command items alongside remote workspace search results.
@@ -86,8 +87,11 @@ export function buildPaletteCommands({
       kind: 'select-topic',
       topicId: tp.id,
       label: tp.title || translate('app.untitledTopic'),
-      subtitle: isCur ? translate('commands.currentTopic') : '',
-      keywords: translate('commands.topicChat', { title: tp.title || '' }),
+      // The number shows in the subtitle; keywords add t-70 / t70 / #70 / 70 and the topic id, so a topic can be
+      // reached by number or by id (only the id when the kernel sends no number).
+      subtitle: [topicCode(tp), isCur ? translate('commands.currentTopic') : ''].filter(Boolean).join(' · '),
+      keywords: `${translate('commands.topicChat', { title: tp.title || '' })} ${topicSearchKeywords(tp)}`,
+      topic: tp,
       searchOnly: idx >= 4,
     })
   })
@@ -187,7 +191,10 @@ export function filterPaletteCommands(actions = [], query = '', { limit = 24 } =
     const hay = `${a.label || ''} ${a.subtitle || ''} ${a.group || ''} ${a.keywords || ''}`.toLowerCase()
     return tokens.every(w => hay.includes(w))
   })
-  return hits.slice(0, limit)
+  // An exact number / topic-id hit goes first, so 「70」 is not pushed out by T-170 or a title that contains 70.
+  const rank = a => (a.kind === 'select-topic' && a.topic ? topicLocatorRank(a.topic, q) : 0)
+  const ranked = hits.map((a, i) => ({ a, i, r: rank(a) })).sort((x, y) => (y.r - x.r) || (x.i - y.i)).map(x => x.a)
+  return ranked.slice(0, limit)
 }
 
 export function groupPaletteCommands(actions = []) {

@@ -1,5 +1,6 @@
 import { decisionTitle, kernelText } from './i18n/kernel.js'
 import { t as translate } from './i18n/index.js'
+import { getTopicErrorState, summarizeTopicError, topicCode, topicErrorDetail } from './topic-locator.js'
 // #67 Notification engine: Web Audio chime (zero audio files) + browser desktop notification + snapshot diff
 // of the events the user cares about (card done / failed / gate handed to a human / chief reply finished /
 // topic waiting on you). Plain ES module without JSX so `node --test` imports it directly.
@@ -350,6 +351,26 @@ export function collectCompletionEvents(prevState, nextState) {
         ? translate('notifications.executorReplied', { agent: reply.meta.agentName, name })
         : translate('notifications.leadReplied', { name })
       events.push({ id: `chief-done:${tp.id}:${reply.id}`, kind: 'chief-done', tone: 'success', title, body: plain(reply.content, 100) || translate('notifications.openToReadTheLatestReply'), topicId: tp.id })
+    }
+    // A new topic fault (a new or changed lastError, or a newly trailing failed system message on kernels without
+    // lastError): an error toast / desktop notification named 「T-xx title」 that opens the topic. One per fault (key).
+    // A slim old row (messagesWindow 'none': the 「show archived」 page and out-of-page references) has no messages, so
+    // without lastError its fault state is unknown: skip the comparison, or a fault already on record would read as new
+    // once the row turns into a page row (an archived failed topic is restored, a referenced topic enters the page).
+    const oldUnknown = old.messagesWindow === 'none' && !old.lastError
+    const err = getTopicErrorState(tp)
+    const oldErr = getTopicErrorState(old)
+    if (err && !oldUnknown && err.key !== oldErr?.key) {
+      const code = topicCode(tp)
+      events.push({
+        id: `topic-error:${tp.id}:${err.key}`,
+        kind: 'topic-error',
+        tone: 'error',
+        title: translate('topicLocator.notifyTopicFailed', { label: code ? `${code} ${name}` : name }),
+        // Error codes carry underscores, so the detail skips plain() (which would treat them as markdown).
+        body: summarizeTopicError(topicErrorDetail(err), 120) || translate('topicLocator.notifyOpenToInspect'),
+        topicId: tp.id,
+      })
     }
   }
 

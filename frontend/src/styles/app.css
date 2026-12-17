@@ -16482,6 +16482,133 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Topic numbers (T-xx) and the failed-topic locator
+ * Number chips in sidebar rows, the rail flyout, the command palette and the chat header (never the global top
+ * bar); the red fault mark in a topic row's status slot; the copy-diagnostics button of an error bubble; the
+ * 「Open」 action of a topic-failure toast. Semantic tokens only, every font-size at least 12px. Placed before the
+ * mobile touch targets block, which stays the last rule of this file.
+ * ========================================================================== */
+.ic-topic-code {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* An idle row hides its status slot; a row with a fault on record shows it again for the red mark. Running rows
+ * keep the pulse dot (the mark is not rendered for them). */
+.ic-topic-row[data-topic-error="true"]:not(.is-running):not(.is-archived) .ic-sb-icon {
+  display: inline-flex;
+  width: 10px;
+}
+
+.ic-topic-err-mark,
+.ic-topic-err-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--ic-danger);
+  box-shadow: 0 0 0 2px var(--ic-danger-soft);
+  cursor: help;
+}
+
+/* Rail flyout: the dot takes the slot of the 14px topic icon it replaces. */
+.ic-rail-pop .ic-topic-err-dot {
+  margin-inline: 3px;
+}
+
+/* Chat header number chip: a click copies 「T-70 (topic-id)」, the tooltip shows the full id. */
+.ic-chat-header .ic-topic-code-badge {
+  position: relative;
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ic-chat-header .ic-topic-code-badge:hover {
+  background: var(--surface-control-hover);
+  color: var(--text-heading);
+}
+
+.ic-chat-header .ic-topic-code-badge:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Error bubble meta row: on a narrow bubble the copy-diagnostics button wraps to its own line instead of squeezing
+ * the sender, the error code chip or the time. */
+.ic-msg-meta:has(> .ic-copy-diagnostic) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.ic-msg-meta:has(> .ic-copy-diagnostic) > * {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ic-msg-meta .ic-copy-diagnostic {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.ic-msg-meta .ic-copy-diagnostic:hover {
+  color: var(--ic-danger);
+}
+
+/* Topic-failure toast: 「Open」 sits next to the dismiss button. */
+.ic-toast > .ic-toast-open {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--fs-xs);
+}
+
+@media (max-width: 860px) {
+  .ic-topic-row[data-topic-error="true"]:not(.is-running):not(.is-archived) .ic-sb-icon {
+    width: 8px;
+  }
+
+  /* Phone rows drop an idle status slot next to a pending badge; a row with a fault keeps it for the mark. */
+  .ic-topic-row[data-topic-error="true"]:not(.is-running):has(.ic-topic-tail > .ic-badge.warn) .ic-sb-icon {
+    display: inline-flex;
+  }
+
+  /* Drawn size stays 22px; a transparent 40px hit area keeps the touch floor. */
+  .ic-chat-header .ic-topic-code-badge::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 40px;
+    height: 40px;
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls
