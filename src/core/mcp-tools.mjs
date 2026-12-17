@@ -1376,52 +1376,70 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   })
 
   // 36. create_schedule
+  // target defaults to 'card', so calls that only pass todo_id behave exactly as before. Topic existence / archived
+  // checks and the project-owner agent guard stay in orchestrator.saveSchedule.
   register({
     name: 'create_schedule',
-    description: '为指定任务卡创建定时调度规则（hourly/daily/weekly/once，支持 IANA 时区）。',
+    description: '创建定时调度规则（hourly/daily/weekly/once，支持 IANA 时区）。target=card（默认）到点启动 todo_id 任务卡的构建；target=topic 到点给 topic_id 话题发定时推进消息（话题须存在且未归档）。',
     inputSchema: {
       type: 'object',
-      required: ['todo_id', 'frequency'],
+      required: ['frequency'],
       properties: {
-        todo_id: { type: 'string' },
+        target: { type: 'string', enum: ['card', 'topic'], description: '调度目标，默认 card；card 时必须传 todo_id，topic 时必须传 topic_id' },
+        todo_id: { type: 'string', description: 'target=card（默认）时必填' },
+        topic_id: { type: 'string', description: 'target=topic 时必填（未归档话题）' },
         frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
         hour: { type: 'number' },
         minute: { type: 'number' },
         weekday: { type: 'number' },
         run_at: { type: 'string' },
         timezone: { type: 'string' },
-        agent_id: { type: 'string', description: '可选，留空自动使用任务卡/项目专属主程；遵守项目专属归属约束' },
+        agent_id: { type: 'string', description: '可选（仅 card），留空自动使用任务卡/项目专属主程；遵守项目专属归属约束' },
         allow_agent_override: { type: 'boolean' },
         override_reason: { type: 'string' },
+        retry_after: { type: 'string', description: "额度/限流失败后的重试策略：''（不重试，默认）、'quota-recovered'（额度恢复后）或 'HH:mm'" },
         note: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      schedule: orchestrator.saveSchedule({
-        todoId: args.todo_id,
-        frequency: args.frequency,
-        hour: args.hour,
-        minute: args.minute,
-        weekday: args.weekday,
-        runAtIso: args.run_at || '',
-        timezone: args.timezone,
-        agentId: args.agent_id || '',
-        allowAgentOverride: Boolean(args.allow_agent_override),
-        overrideReason: String(args.override_reason || ''),
-        note: args.note || '',
-      }, { caller: 'chief' }),
-    }),
+    execute: async args => {
+      const target = scheduleTargetArg(args.target) || 'card'
+      if (target === 'topic' && !String(args.topic_id || '').trim()) throw new Error('create_schedule：target=topic 时必须传 topic_id')
+      if (target === 'card' && !String(args.todo_id || '').trim()) throw new Error('create_schedule：target=card（默认）时必须传 todo_id')
+      return ok({
+        schedule: orchestrator.saveSchedule({
+          target,
+          todoId: target === 'card' ? args.todo_id : '',
+          topicId: target === 'topic' ? args.topic_id : '',
+          frequency: args.frequency,
+          hour: args.hour,
+          minute: args.minute,
+          weekday: args.weekday,
+          runAtIso: args.run_at || '',
+          timezone: args.timezone,
+          agentId: target === 'card' ? (args.agent_id || '') : '',
+          allowAgentOverride: Boolean(args.allow_agent_override),
+          overrideReason: String(args.override_reason || ''),
+          ...(args.retry_after !== undefined && args.retry_after !== null ? { retryAfter: args.retry_after } : {}),
+          note: args.note || '',
+        }, { caller: 'chief' }),
+      })
+    },
   })
 
   // 37. update_schedule
+  // target / topic_id / todo_id / retry_after are forwarded only when passed, so an omitted field keeps its stored
+  // value. Re-binding to another topic or card goes through the same saveSchedule checks as create.
   register({
     name: 'update_schedule',
-    description: '更新或启停已存在的定时调度规则。',
+    description: '更新或启停已存在的定时调度规则；可传 target + topic_id / todo_id 把规则改绑到其他话题或任务卡（话题须未归档），只覆写显式传入的字段。',
     inputSchema: {
       type: 'object',
       required: ['schedule_id'],
       properties: {
         schedule_id: { type: 'string' },
+        target: { type: 'string', enum: ['card', 'topic'], description: '可选，改调度目标类型；改成 topic 要同时传 topic_id，改成 card 要同时传 todo_id' },
+        topic_id: { type: 'string', description: '可选，改绑到该话题（未归档）；规则目标须为 topic' },
+        todo_id: { type: 'string', description: '可选，改绑到该任务卡；规则目标须为 card' },
         frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
         hour: { type: 'number' },
         minute: { type: 'number' },
@@ -1431,26 +1449,48 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         agent_id: { type: 'string' },
         allow_agent_override: { type: 'boolean' },
         override_reason: { type: 'string' },
+        retry_after: { type: 'string', description: "''（不重试）、'quota-recovered' 或 'HH:mm'" },
         enabled: { type: 'boolean' },
         note: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      schedule: orchestrator.saveSchedule({
-        id: args.schedule_id,
-        frequency: args.frequency,
-        hour: args.hour,
-        minute: args.minute,
-        weekday: args.weekday,
-        runAtIso: args.run_at,
-        timezone: args.timezone,
-        agentId: args.agent_id,
-        allowAgentOverride: Boolean(args.allow_agent_override),
-        overrideReason: String(args.override_reason || ''),
-        enabled: args.enabled,
-        note: args.note,
-      }, { caller: 'chief' }),
-    }),
+    execute: async args => {
+      const existing = orchestrator.db.getSchedule(args.schedule_id)
+      if (!existing) throw new Error(`update_schedule：定时规则不存在：${String(args.schedule_id || '').slice(0, 80)}`)
+      const explicitTarget = scheduleTargetArg(args.target)
+      const target = explicitTarget || existing.target || 'card'
+      const hasTopicId = args.topic_id !== undefined && args.topic_id !== null
+      const hasTodoId = args.todo_id !== undefined && args.todo_id !== null
+      if (target === 'topic' && hasTodoId) throw new Error('update_schedule：话题定时（target=topic）不能传 todo_id；改绑任务卡请同时传 target=card')
+      if (target === 'card' && hasTopicId) throw new Error('update_schedule：任务卡定时（target=card）不能传 topic_id；改绑话题请同时传 target=topic')
+      if (target !== existing.target) {
+        if (target === 'topic' && !String(args.topic_id || '').trim()) throw new Error('update_schedule：把规则改成话题定时（target=topic）时必须同时传 topic_id')
+        if (target === 'card' && !String(args.todo_id || '').trim()) throw new Error('update_schedule：把规则改成任务卡定时（target=card）时必须同时传 todo_id')
+      }
+      const patch = {}
+      if (explicitTarget) patch.target = explicitTarget
+      if (hasTopicId) patch.topicId = args.topic_id
+      if (hasTodoId) patch.todoId = args.todo_id
+      if (args.retry_after !== undefined && args.retry_after !== null) patch.retryAfter = args.retry_after
+      return ok({
+        schedule: orchestrator.saveSchedule({
+          id: args.schedule_id,
+          ...patch,
+          frequency: args.frequency,
+          hour: args.hour,
+          minute: args.minute,
+          weekday: args.weekday,
+          runAtIso: args.run_at,
+          timezone: args.timezone,
+          // A topic rule carries no executor agent: switching a card rule to a topic clears it unless passed.
+          agentId: target === 'topic' && existing.target !== 'topic' && args.agent_id === undefined ? '' : args.agent_id,
+          allowAgentOverride: Boolean(args.allow_agent_override),
+          overrideReason: String(args.override_reason || ''),
+          enabled: args.enabled,
+          note: args.note,
+        }, { caller: 'chief' }),
+      })
+    },
   })
 
   // 38. delete_schedule
@@ -1731,4 +1771,12 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   })
 
   return tools
+}
+
+// create_schedule / update_schedule `target` argument: '' when omitted, otherwise only card | topic.
+function scheduleTargetArg(value) {
+  if (value === undefined || value === null || value === '') return ''
+  const v = String(value).trim()
+  if (v !== 'card' && v !== 'topic') throw new Error(`target 只能是 card（任务卡）或 topic（话题），收到：${v.slice(0, 40)}`)
+  return v
 }
