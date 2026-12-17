@@ -2,6 +2,7 @@ import { formatEffortLabel } from '../lib/agent-avatar.js'
 import { cardErrorText, gateSummary, kernelText, reviewQuestion } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import PaneResizeHandle, { useDrawerWidth } from './PaneResizeHandle.jsx'
 import {
   Activity,
   AlertTriangle,
@@ -132,6 +133,9 @@ export default function TodoDetailDrawer({
   const [reply, setReply] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
+  // Dragged drawer width (desktop only). Kept outside the presence state: the exit animation and the next open
+  // use the same width.
+  const drawerSize = useDrawerWidth()
 
   const detailSeqRef = useRef(0)
   const isOpen = Boolean(todoId)
@@ -333,7 +337,9 @@ export default function TodoDetailDrawer({
       onClick={onClose}
     >
       <aside
-        className={`ic-drawer${closing ? ' is-closing' : ''}`}
+        ref={drawerSize.ref}
+        className={`ic-drawer${drawerSize.className}${closing ? ' is-closing' : ''}`}
+        style={drawerSize.style}
         role="dialog"
         aria-modal="true"
         aria-label={translate('card.cardDetails')}
@@ -341,6 +347,16 @@ export default function TodoDetailDrawer({
         onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
+        {/* Left-edge handle on the drawer frame itself, never inside the animated tab body. */}
+        {drawerSize.enabled && (
+          <PaneResizeHandle
+            className="ic-drawer-resize"
+            testId="drawer-resize-handle"
+            label={translate('paneResize.cardDrawerLabel')}
+            title={translate('paneResize.cardDrawerTitle')}
+            {...drawerSize.handleProps}
+          />
+        )}
         <div className="ic-modal-head">
           <div className="ic-drawer-head-main">
             <div className="ic-row" style={{ marginBottom: '4px' }}>

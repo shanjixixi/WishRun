@@ -1984,6 +1984,13 @@ export const zh = {
   'notifications.unsupportedBrowser': "浏览器不支持",
   'notifications.webAudioUnavailable': "浏览器不支持 Web Audio",
 
+  'paneResize.cardDrawerLabel': "调整任务卡详情宽度",
+  'paneResize.cardDrawerTitle': "拖动调整详情抽屉宽度（双击恢复默认）",
+  'paneResize.composerLabel': "调整输入框高度",
+  'paneResize.composerTitle': "拖动调整输入框高度（双击恢复随内容自动增高）",
+  'paneResize.sidebarLabel': "调整侧栏宽度",
+  'paneResize.sidebarTitle': "拖动调整侧栏宽度（双击恢复默认）",
+
   'phase.building': "构建中",
   'phase.closed': "已关闭",
   'phase.completed': "已完成",

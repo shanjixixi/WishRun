@@ -46,6 +46,15 @@ import {
 } from './lib/state-view.js'
 import { boardProjectIdFor, readBoardScope, writeBoardScope } from './lib/board-view.js'
 import { readSidebarRail, writeSidebarRail } from './lib/sidebar.js'
+import {
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MIN,
+  clampSidebarWidth,
+  readSidebarWidth,
+  sidebarWidthBounds,
+  sidebarWidthCss,
+  writeSidebarWidth,
+} from './lib/pane-resize.js'
 
 // #57 Human-readable live-stream state for the top-bar dot (status values come from openWorkbenchStream).
 const SSE_STATUS_LABELS = { connected: 'stream.connected', reconnecting: 'stream.reconnecting', disconnected: 'stream.disconnected' }
@@ -97,6 +106,7 @@ import SchedulesView from './components/SchedulesView.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
 import ShortcutsDialog from './components/ShortcutsDialog.jsx'
+import PaneResizeHandle from './components/PaneResizeHandle.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
 import WorkbenchView from './components/WorkbenchView.jsx'
@@ -241,6 +251,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarRail, setSidebarRail] = useState(() => readSidebarRail())
   const isMobile = useIsMobile()
+  // Dragged sidebar width: the expanded desktop sidebar only (not the 68px rail, not the phone drawer). It lives
+  // here, outside the keyed view panel, so switching views never resets it; the browser re-clamps it to the window
+  // (sidebarWidthCss) and a drag writes --sidebar-w straight onto .ic-body without a render per move.
+  const bodyRef = useRef(null)
+  const [sidebarWidthPref, setSidebarWidthPref] = useState(() => readSidebarWidth())
+  const [sidebarResizing, setSidebarResizing] = useState(false)
+  const sidebarResizable = !isMobile && !sidebarRail
+  const sidebarWidth = sidebarResizable && sidebarWidthPref != null ? clampSidebarWidth(sidebarWidthPref) : null
   const [manualGuideOpen, setManualGuideOpen] = useState(false)
   // #146 Phone top bar: language / theme / sign-out live in one tray behind 「更多」 so the bar stays one row.
   const [topbarToolsOpen, setTopbarToolsOpen] = useState(false)
@@ -1003,7 +1021,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       </header>
 
       {/* Main Workspace Body */}
-      <div className="ic-body">
+      <div
+        ref={bodyRef}
+        className={`ic-body${sidebarWidth != null || sidebarResizing ? ' has-sidebar-width' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
+        style={sidebarWidth != null ? { '--sidebar-w': sidebarWidthCss(sidebarWidth) } : undefined}
+      >
         {sidebarOpen && (
           <div className="ic-mobile-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
         )}
@@ -1058,6 +1080,31 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             setCmdOpen(true)
           }}
         />
+        {sidebarResizable && (
+          <PaneResizeHandle
+            className="ic-sidebar-resize"
+            testId="sidebar-resize-handle"
+            label={translate('paneResize.sidebarLabel')}
+            title={translate('paneResize.sidebarTitle')}
+            valueNow={clampSidebarWidth(sidebarWidth ?? SIDEBAR_WIDTH_DEFAULT, window.innerWidth)}
+            valueMin={SIDEBAR_WIDTH_MIN}
+            valueMax={sidebarWidthBounds(window.innerWidth).max}
+            getStart={() => bodyRef.current?.querySelector('.ic-sidebar')?.getBoundingClientRect().width || SIDEBAR_WIDTH_DEFAULT}
+            clamp={w => clampSidebarWidth(w, window.innerWidth)}
+            onPreview={w => bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(w))}
+            onCommit={w => setSidebarWidthPref(writeSidebarWidth(w))}
+            onCancel={() => {
+              // A press without movement: put back exactly what the last render applied.
+              if (sidebarWidth == null) bodyRef.current?.style.removeProperty('--sidebar-w')
+              else bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(sidebarWidth))
+            }}
+            onReset={() => {
+              bodyRef.current?.style.removeProperty('--sidebar-w')
+              setSidebarWidthPref(writeSidebarWidth(null))
+            }}
+            onDragChange={setSidebarResizing}
+          />
+        )}
 
         {/* Main Content Canvas */}
         <main className="ic-main">

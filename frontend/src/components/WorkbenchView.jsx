@@ -42,6 +42,15 @@ import { harnessState } from '../lib/harness-matrix.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import KanbanBoard, { BoardFilterButton, BoardFilterChips, ProgressRing } from './KanbanBoard.jsx'
 import BoardSummaryTab from './BoardSummary/index.jsx'
+import PaneResizeHandle from './PaneResizeHandle.jsx'
+import {
+  clampComposerHeight,
+  composerHeightBounds,
+  measureComposerAvailableHeight,
+  readComposerHeight,
+  resolveComposerHeight,
+  writeComposerHeight,
+} from '../lib/pane-resize.js'
 import {
   MAX_ATTACHMENT_BYTES,
   PHASE_META,
@@ -337,6 +346,18 @@ export default function WorkbenchView({
   const [compactState, setCompactState] = useState({ busy: false, startedAt: 0, result: null, error: null })
   const [compactTick, setCompactTick] = useState(0)
   const [composerExpanded, setComposerExpanded] = useState(false)
+  // Dragged composer height (desktop only; the expanded editor still wins while it is open). The message list keeps
+  // its floor at render time too: the stored height is re-clamped against the measured chat budget on every render.
+  const [composerHeightPref, setComposerHeightPref] = useState(() => readComposerHeight())
+  const [composerAvailableHeight, setComposerAvailableHeight] = useState(null)
+  const [composerDragging, setComposerDragging] = useState(false)
+  const composerHeight = !isPhone && !composerExpanded
+    ? resolveComposerHeight(composerHeightPref, window.innerHeight, { availableHeight: composerAvailableHeight })
+    : null
+  const messagesWrapRef = useRef(null)
+  const composerFormRef = useRef(null)
+  const composerBoxRef = useRef(null)
+  const composerDragInlineRef = useRef(null)
   const [phoneOptions, setPhoneOptions] = useState(false)
   const pointerInsideComposerRef = useRef(false)
   const optionsOpen = isPhone && (phoneOptions || composerExpanded)
@@ -545,6 +566,43 @@ export default function WorkbenchView({
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
 
+  // Height the message list and the textarea share. It does not depend on the textarea height, so there is no
+  // feedback loop; re-measured whenever the pane, the list or any block around them (header, brief, decision card,
+  // queue, trays) changes size, which covers window resize, layout switches and blocks appearing or leaving.
+  const measureComposerBudget = useCallback(() => measureComposerAvailableHeight({
+    pane: chatPaneRef.current,
+    messagesWrap: messagesWrapRef.current,
+    messages: messagesRef.current,
+    composer: composerFormRef.current,
+    textarea: textareaRef.current,
+  }), [])
+  useLayoutEffect(() => {
+    const pane = chatPaneRef.current
+    if (isPhone || !pane || typeof ResizeObserver === 'undefined') {
+      setComposerAvailableHeight(null)
+      return undefined
+    }
+    const sync = () => {
+      const next = measureComposerBudget()
+      setComposerAvailableHeight(prev => (prev === next ? prev : next))
+    }
+    const ro = new ResizeObserver(sync)
+    const observeAll = () => {
+      ro.disconnect()
+      ro.observe(pane)
+      for (const child of pane.children) ro.observe(child)
+      if (messagesRef.current) ro.observe(messagesRef.current)
+      sync()
+    }
+    observeAll()
+    const mo = new MutationObserver(observeAll)
+    mo.observe(pane, { childList: true })
+    return () => {
+      ro.disconnect()
+      mo.disconnect()
+    }
+  }, [isPhone, layoutMode, activeTopic?.id, measureComposerBudget])
+
   const commitChatWidth = useCallback(next => {
     setChatWidth(writeSplitChatWidth(next))
   }, [])
@@ -693,9 +751,10 @@ export default function WorkbenchView({
       ta.scrollTop = 0
       return
     }
-    if (!input || composerExpanded) return
+    // A dragged height wins over auto-grow: CSS sizes the textarea from --ic-composer-h.
+    if (!input || composerExpanded || composerHeight) return
     ta.style.height = `${Math.min(140, ta.scrollHeight)}px`
-  }, [input, composerExpanded, activeTopic?.id, layoutMode, phonePanel, previewDraft, optionsOpen])
+  }, [input, composerExpanded, composerHeight, activeTopic?.id, layoutMode, phonePanel, previewDraft, optionsOpen])
 
   // iOS can pan and shrink the visual viewport without resizing the layout viewport.
   useLayoutEffect(() => {
@@ -2166,7 +2225,7 @@ export default function WorkbenchView({
           )}
 
           {/* Messages */}
-          <div className="ic-chat-messages-wrap">
+          <div className="ic-chat-messages-wrap" ref={messagesWrapRef}>
           <div
             className="ic-chief-aurora"
             data-state={activeTopic?.waiting && !activeTopic.waiting.answeredAt ? 'waiting' : (showLiveBlock ? 'running' : 'idle')}
@@ -2503,7 +2562,64 @@ export default function WorkbenchView({
           )}
 
           {/* Composer */}
-          <form className="ic-composer" onSubmit={handleSend}>
+          <form className="ic-composer" ref={composerFormRef} onSubmit={handleSend}>
+            {!isPhone && activeTopic && (
+              <PaneResizeHandle
+                orientation="horizontal"
+                className="ic-composer-resize"
+                testId="composer-resize-handle"
+                label={translate('paneResize.composerLabel')}
+                title={translate('paneResize.composerTitle')}
+                valueNow={composerHeight || undefined}
+                valueMin={composerHeightBounds().min}
+                valueMax={composerHeightBounds({ viewportHeight: window.innerHeight, availableHeight: composerAvailableHeight }).max}
+                sign={-1}
+                getStart={() => textareaRef.current?.getBoundingClientRect().height || 44}
+                clamp={h => clampComposerHeight(h, {
+                  viewportHeight: window.innerHeight,
+                  availableHeight: measureComposerBudget() ?? composerAvailableHeight,
+                })}
+                onPreview={h => {
+                  const box = composerBoxRef.current
+                  if (!box) return
+                  // Auto-grow leaves an inline height on a typed draft that would beat the CSS variable and freeze
+                  // the drag: park it for the gesture and put it back if the press turns out to be a plain click.
+                  const ta = textareaRef.current
+                  if (composerDragInlineRef.current === null) {
+                    composerDragInlineRef.current = {
+                      height: ta?.style.height || '',
+                      manual: box.classList.contains('has-manual-height'),
+                      value: box.style.getPropertyValue('--ic-composer-h'),
+                    }
+                  }
+                  if (ta) ta.style.height = ''
+                  box.classList.add('has-manual-height')
+                  box.style.setProperty('--ic-composer-h', `${h}px`)
+                }}
+                onCommit={h => {
+                  composerDragInlineRef.current = null
+                  if (composerExpanded) setComposerExpanded(false)
+                  setComposerHeightPref(writeComposerHeight(h))
+                }}
+                onCancel={() => {
+                  const saved = composerDragInlineRef.current
+                  composerDragInlineRef.current = null
+                  const box = composerBoxRef.current
+                  if (!saved || !box) return
+                  if (!saved.manual) box.classList.remove('has-manual-height')
+                  if (saved.value) box.style.setProperty('--ic-composer-h', saved.value)
+                  else box.style.removeProperty('--ic-composer-h')
+                  if (textareaRef.current) textareaRef.current.style.height = saved.height
+                }}
+                onReset={() => {
+                  composerDragInlineRef.current = null
+                  composerBoxRef.current?.classList.remove('has-manual-height')
+                  composerBoxRef.current?.style.removeProperty('--ic-composer-h')
+                  setComposerHeightPref(writeComposerHeight(null))
+                }}
+                onDragChange={setComposerDragging}
+              />
+            )}
             {(filteredAgents.length > 0 || filteredCommands.length > 0) && (
               <div className="ic-composer-hints">
                 {filteredAgents.map(a => (
@@ -2620,7 +2736,9 @@ export default function WorkbenchView({
             )}
 
             <div
-              className={`ic-composer-box ${!activeTopic ? 'is-disabled' : ''} ${composerExpanded ? 'is-expanded' : ''}${optionsOpen ? ' has-options' : ''}`}
+              ref={composerBoxRef}
+              className={`ic-composer-box ${!activeTopic ? 'is-disabled' : ''} ${composerExpanded ? 'is-expanded' : ''}${optionsOpen ? ' has-options' : ''}${composerHeight || composerDragging ? ' has-manual-height' : ''}${composerDragging ? ' is-resizing' : ''}`}
+              style={composerHeight ? { '--ic-composer-h': `${composerHeight}px` } : undefined}
               data-expanded={composerExpanded ? 'true' : 'false'}
               data-testid="chat-composer-box"
             >

@@ -1984,6 +1984,13 @@ export const en = {
   'notifications.unsupportedBrowser': "Unsupported browser",
   'notifications.webAudioUnavailable': "Web Audio unavailable",
 
+  'paneResize.cardDrawerLabel': "Resize card details",
+  'paneResize.cardDrawerTitle': "Drag to resize the card details drawer. Double-click to reset.",
+  'paneResize.composerLabel': "Resize message box",
+  'paneResize.composerTitle': "Drag to resize the message box. Double-click to return to auto height.",
+  'paneResize.sidebarLabel': "Resize sidebar",
+  'paneResize.sidebarTitle': "Drag to resize the sidebar. Double-click to reset.",
+
   'phase.building': "Building",
   'phase.closed': "Closed",
   'phase.completed': "Done",
