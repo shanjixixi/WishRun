@@ -167,6 +167,8 @@ export const STALL_HEARTBEAT_EVENTS = Object.freeze([
 const STALL_HEARTBEAT_SET = new Set(STALL_HEARTBEAT_EVENTS)
 const STALL_UNKNOWN_HEAL_MS = 3 * 60 * 1000
 const STALL_TOOL_HEAL_FACTOR = 2
+// Opt-in automatic compaction of a Chief topic: one attempt per engine session per window, whatever the outcome.
+const AUTO_COMPACT_COOLDOWN_MS = 10 * 60 * 1000
 
 function isStallHeartbeat(type) {
   const bare = String(type || '').replace(/^(chat|group)\./, '')
@@ -229,6 +231,11 @@ export function createOrchestrator({
   // quota/credential reads and Hermes error hints. Absent = process.env / os.homedir().
   discoveryEnv = undefined,
   discoveryHome = undefined,
+  // Kernel-side automatic compaction of a Chief topic at contextWarnPercent (see autoCompactTopic). Off by default:
+  // with it off nothing compacts automatically and messages are handled exactly as before. main.mjs turns it on with
+  // INFINITE_CODE_AUTO_COMPACT=1.
+  autoCompact = false,
+  autoCompactCooldownMs = AUTO_COMPACT_COOLDOWN_MS,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
   const db = openCoreDb({ dataDir, workspaceDir, defaultHarness })
@@ -1932,7 +1939,7 @@ export function createOrchestrator({
   async function drainTopicQueue(topicId) {
     if (shuttingDown || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId)) return null
     const topic = db.getTopic(topicId)
-    if (!topic || topic.running || topic.queuePaused || topic.archived) return null
+    if (!topic || topic.running || topic.queuePaused || topic.archived || topicCompacting(topic)) return null
     // #130: queued messages wait for an unconfirmed stop instead of going out on a fresh session.
     if (topicStopPending(topic)) return null
     // Peek first. An unavailable engine must leave the exact same rows, IDs and order for manual retry.
@@ -2032,6 +2039,7 @@ export function createOrchestrator({
 
     // #130: with an unconfirmed stop on any of the topic's sessions a message queues until confirmStopped.
     const mustQueue = activeTopicRuns.has(topic.id) || topic.running || topic.queuePaused || stoppingTopics.has(topic.id)
+      || topicCompacting(topic)
       || topicStopPending(topic)
     if (mustQueue && !mergedMeta.automatedWake && text.length > MAX_TOPIC_MESSAGE_CHARS) {
       throw Object.assign(new Error(`排队消息超过 ${MAX_TOPIC_MESSAGE_CHARS} 字符，请分段发送或添加文档附件`), { status: 400 })
@@ -5329,7 +5337,9 @@ export function createOrchestrator({
         }
         settleTopicTurn(topicId, active)
         emit('core.topic.run.completed', { topicId, sessionId, runId })
-        await drainTopicQueue(topicId)
+        const next = await drainTopicQueue(topicId)
+        // Not awaited: the compaction runs in the background; messages arriving meanwhile queue (topicCompacting).
+        if (!next && !active.executor) autoCompactTopic(topicId)
         return
       }
 
@@ -7208,7 +7218,7 @@ export function createOrchestrator({
   // confirms, so an automatic wake there would only use up its attempts.
   function chiefIdle(topic) {
     return Boolean(topic && !activeTopicRuns.has(topic.id) && !stoppingTopics.has(topic.id) && !topic.running && !topic.queuePaused
-      && !topicStopPending(topic))
+      && !topicStopPending(topic) && !topicCompacting(topic))
   }
 
   function hasOpenWake(todoId) {
@@ -9442,7 +9452,8 @@ export function createOrchestrator({
   }
 
   // ── #56: manual context compaction of a Chief topic's engine session ─────────────────────────────────────────
-  // Never automatic: the only caller is the `compact-topic-session` RPC behind the user's「立即压缩」button.
+  // Callers: the `compact-topic-session` RPC behind the user's「立即压缩」button, and autoCompactTopic below, which only
+  // runs when the kernel was started with autoCompact (opt-in; off by default).
   // The engine work is adapter.compact() (ACP has no compact RPC: it sends the advertised /compact or /compress
   // slash command, bounded by the manifest's timeouts.compactMs). Figures before/after come from the topic's
   // modelState (fed by usage_update); "after" is only what the engine itself reported during the compaction turn.
@@ -9495,7 +9506,24 @@ export function createOrchestrator({
     return { agent, harness: harnessId, engine, adapter, protocol, compaction, compactMs, supported: !reason, reason }
   }
 
-  async function compactTopicSession(input = {}) {
+  // With autoCompact on, a topic's messages and wakes queue while its session compacts (drainTopicQueue, mustQueue,
+  // chiefIdle) and are delivered once the compaction is over, whatever its outcome, so nothing interleaves with it.
+  function topicCompacting(topic) {
+    return Boolean(autoCompact && topic?.sessionId && compactingSessions.has(String(topic.sessionId)))
+  }
+
+  async function compactTopicSession(input = {}, options = {}) {
+    try {
+      return await runTopicCompaction(input, options)
+    } finally {
+      const topicId = String(input?.topicId || '').trim()
+      if (autoCompact && topicId && !input?.dryRun && !shuttingDown) {
+        drainTopicQueue(topicId).catch(err => log?.warn?.('[core] topic queue drain after compaction failed', { topicId, error: String(err?.message || err) }))
+      }
+    }
+  }
+
+  async function runTopicCompaction(input = {}, { auto = false } = {}) {
     const topicId = String(input?.topicId || '').trim()
     if (!topicId) throw makeRpcError('compact-topic-session: topicId is required', ERROR_CODES.RPC_BAD_INPUT, 400)
     const topic = db.getTopic(topicId)
@@ -9611,8 +9639,8 @@ export function createOrchestrator({
     const fmtPct = f => (f.percent === null || f.percent === undefined ? '未知' : `${f.percent}%`)
     db.appendTopicMessage(topicId, {
       role: 'system',
-      content: `上下文已手动压缩（${result?.command || 'compact'}，耗时 ${(durationMs / 1000).toFixed(1)}s）：占用 ${fmtPct(before)} → ${reported ? fmtPct(after) : '引擎未回报（下一轮对话后更新）'}`,
-      meta: { kind: 'context.compacted', durationMs, before, after },
+      content: `上下文已${auto ? '自动' : '手动'}压缩（${result?.command || 'compact'}，耗时 ${(durationMs / 1000).toFixed(1)}s）：占用 ${fmtPct(before)} → ${reported ? fmtPct(after) : '引擎未回报（下一轮对话后更新）'}`,
+      meta: { kind: 'context.compacted', durationMs, before, after, ...(auto ? { auto: true } : {}) },
     })
     emit('core.topic.compact.completed', { topicId, sessionId, durationMs, before, after })
     return {
@@ -9625,6 +9653,60 @@ export function createOrchestrator({
       before,
       after,
       state: getStateSnapshot(),
+    }
+  }
+
+  // ── Opt-in automatic compaction of a Chief topic (autoCompact) ─────────────────────────────────────────────────
+  // A fallback behind the engine's own compression. When a Chief turn completes with an empty queue and the topic's
+  // context occupancy is >= settings.contextWarnPercent, compactTopicSession runs in the background. One attempt per
+  // engine session per autoCompactCooldownMs (default 10 min), whatever the outcome, so a compaction that fails or
+  // leaves the figure above the threshold cannot loop. Below the threshold nothing is emitted or logged.
+  const autoCompactAttempts = new Map() // engine sessionId -> clock() of the last automatic attempt
+
+  function autoCompactTopic(topicId) {
+    if (!autoCompact || shuttingDown) return null
+    try {
+      const topic = db.getTopic(topicId)
+      const sessionId = String(topic?.sessionId || '')
+      if (!topic || topic.archived || !sessionId) return null
+      // status 'warn' is evaluateContextThreshold's exact integer comparison (used * 100 >= window * threshold).
+      const figures = topicContextFigures(topic.modelState)
+      if (figures.status !== 'warn') return null
+      const base = { topicId, sessionId, percent: figures.percent, thresholdPercent: figures.thresholdPercent }
+      const skip = (reason, extra = {}) => {
+        emit('core.topic.auto_compact.skipped', { ...base, reason, ...extra })
+        log?.info?.(`[core] topic auto-compact skipped (${reason})`, { ...base, ...extra })
+        return { skipped: reason }
+      }
+      if (topic.running || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId) || runtime?.isRunning?.(sessionId)) return skip('busy')
+      if (topicStopPending(topic)) return skip('stop-pending')
+      if (db.listTopicQueue(topicId).length) return skip('queued')
+      if (compactingSessions.has(sessionId)) return skip('compacting')
+      const now = clock()
+      const last = autoCompactAttempts.get(sessionId)
+      if (last !== undefined && now - last < autoCompactCooldownMs) return skip('cooldown', { retryInMs: autoCompactCooldownMs - (now - last) })
+      autoCompactAttempts.set(sessionId, now)
+      for (const [sid, at] of autoCompactAttempts) if (now - at >= autoCompactCooldownMs) autoCompactAttempts.delete(sid)
+      const target = topicCompactionTarget(topic)
+      if (!target.supported) return skip('unsupported', { detail: target.reason })
+      emit('core.topic.auto_compact.triggered', { ...base, engine: target.engine, cooldownMs: autoCompactCooldownMs })
+      log?.info?.('[core] topic auto-compact triggered', { ...base, engine: target.engine })
+      const promise = compactTopicSession({ topicId }, { auto: true }).then(
+        res => {
+          emit('core.topic.auto_compact.completed', { ...base, durationMs: res?.durationMs, after: res?.after?.percent ?? null })
+          return res
+        },
+        err => {
+          const error = String(err?.message || err).slice(0, 300)
+          emit('core.topic.auto_compact.failed', { ...base, code: err?.code || '', error, retryInMs: autoCompactCooldownMs })
+          log?.warn?.('[core] topic auto-compact failed', { ...base, code: err?.code || '', error })
+          return null
+        },
+      )
+      return { triggered: true, promise }
+    } catch (err) {
+      log?.warn?.('[core] topic auto-compact check failed', { topicId, error: String(err?.message || err) })
+      return null
     }
   }
 

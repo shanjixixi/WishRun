@@ -354,6 +354,8 @@ core = createCoreEngine({
   // owns these runs). The queue drains only when builds can really start and outlive this process.
   drainOnStartup: !isRpcMode && !noEngine,
   harnessAutoProbe: !isRpcMode && !noEngine,
+  // Opt-in: compact a Chief topic in the background once a turn leaves it at or above contextWarnPercent.
+  autoCompact: process.env.INFINITE_CODE_AUTO_COMPACT === '1',
 })
 
 log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} dataDir=${dataDir} workspace=${workspace} node=${process.versions.node}`)
