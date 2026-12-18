@@ -73,6 +73,9 @@ import { formatBytes, loadMapsSummary, logFileRows, storageRows } from '../lib/s
 import HarnessMatrix from './HarnessMatrix.jsx'
 import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
 import {
+  harnessAdapterLabel,
+  harnessFollowNotes,
+  harnessRunningTitle,
   harnessState,
   isHarnessSelectable,
   harnessVersionLabel,
@@ -804,7 +807,8 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
         {installed.map(h => {
           const st = harnessState(h)
           const meta = statusMeta(st)
-          const version = harnessVersionLabel(h)
+          const version = [harnessVersionLabel(h), harnessAdapterLabel(h)].filter(Boolean).join(' · ')
+          const followNotes = harnessFollowNotes(h)
           const modelCount = Number(h.status?.modelCount || 0)
           const busy = probingId === h.id || Boolean(h.status?.probing)
           const next = nextStepCommand(h)
@@ -814,10 +818,16 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
               <div className="ic-engine-main">
                 <div className="ic-engine-title">
                   <span>{formatHarnessLabel(h.id, harnesses)}</span>
-                  {version && <span className="ic-engine-ver ic-mono">{version}</span>}
+                  {version && <span className="ic-engine-ver ic-mono" title={harnessRunningTitle(h) || undefined}>{version}</span>}
                   <span className={`ic-badge ${meta.tone}`}>{busy ? translate('settings.scanning') : meta.label}</span>
                   {modelCount > 0 && <span className="ic-engine-models">{modelCount} {translate('settings.models')}</span>}
                 </div>
+                {followNotes.map(n => (
+                  <div key={n.key} className="ic-engine-sub ic-hint" data-testid={`engine-follow-${h.id}-${n.key}`} title={n.title}>
+                    <span className={`ic-badge ${n.tone}`}>{n.badge}</span>
+                    <span>{n.text}</span>
+                  </div>
+                ))}
                 {next && (
                   <div className="ic-engine-sub">
                     <code className="ic-mono">{next.text}</code>

@@ -7,6 +7,40 @@
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-18
+
+### Added
+
+- **#210 话题永久编号 `T-xx` 前端展示、故障定位与排障复制（公开仓 PR #27）**　在侧栏、收起轨道浮层、手机抽屉、聊天头、`⌘K` 命令面板、审批与定时目标展示 `#201` 落库的话题永久编号 `T-xx`（兼容旧内核无该字段时优雅降级）；新增话题故障红点与新故障弹窗「查看」直达、故障气泡「复制排障信息」、右键「复制编号与链接」、`?topic=` 地址同步及按编号或 ID 精准搜索（含已归档话题直达）。
+- **#211 新建话题默认独立、聊天头归属胶囊、看板跟随与总管三态分诊（公开仓 PR #28）**　所有新建话题入口改为默认创建独立话题（`projectId: ''`），聊天头新增归属胶囊（支持已归属、未归属自动判断、原项目缺失与隐藏四态展示及就地改绑），当前活跃话题在会话内绑定或切换归属项目时看板自动跟随切换；`src/core/prompts.mjs` 为未归属且存在项目的话题注入总管三态分诊指引（明确指向单一项目时自动归属、跨项目或日常沟通保持独立、拿不准时先确认）。
+- **#212 桌面端侧栏、输入框与任务卡抽屉可调尺寸（公开仓 PR #29）**　新增通用分隔条 `PaneResizeHandle` 与 `pane-resize.js`，桌面端支持指针拖拽与键盘调节（方向键 16px、`Shift` 64px、`Home`/双击复位、`Esc` 复位或关闭抽屉）侧栏宽度（196–420px，保障主区最小 640px）、总管输入框高度（44px–`min(460px, 55vh)`，保障消息区最小 160px）与任务卡详情抽屉宽度（420px–`min(1280px, 100vw - 64px)`），自动按视口重夹并持久化至本浏览器，移动端自动禁用。
+- **#213 侧栏未读回复圆点与「待看」筛选（公开仓 PR #30）**　新增本浏览器话题已读游标模块 `topic-unread.js`（首次快照自动定基线、单调递增、跨标签页合并与 500 条裁剪收敛）；侧栏与收起轨道浮层为未读新回复展示静态圆点与标题加粗（严格遵循运行中 > `#210` 故障红点 > 未读圆点槽位优先级，避免双点挤压），在非工作台视图或后台标签页收到回复时保留未读直至回到可见工作台；侧栏筛选栏新增「待看」分段与未归档全局计数角标。
+- **#229 ACP 引擎实时跟随本机最新版（含界面更新机制调研与复刻评估）**　新增安装身份（`install-identity.mjs`）、统一启动解析（`launch-resolver.mjs`）与 ACP 跟随层（`acp/follow.mjs`），全部 11 个 ACP 引擎实时跟随本机当前 CLI 安装（`dsh`/`opencode`/`qwen`/`cline`/`auggie` 优先启用本机命令，`claude-acp`/`codex-acp` 通过伴随环境变量交接本机 `claude`/`codex`，本机未装时回退清单固定包；4 个 `stream-json` 引擎随安装变化重读缓存版本）；每次 ACP 调用前检查叠加 20 秒后台轮询，本机更新 CLI 后无需重启内核即可切至新安装，旧进程不再承接新调用并在在飞回合与 `#130` 未确认停止收尾后自动回收；新版预检、登录或协议不符时原样报错且绝不静默回退旧版，命令短暂缺失提供 60 秒宽限；设置页引擎列表、能力矩阵、`get-state`、`--doctor` 与内核日志同步呈现生效版本与切换事件，提供回退开关 `INFINITE_CODE_FOLLOW_LOCAL=0`；同期完成 `hermes-web-ui` 自动更新机制只读调研与三档界面更新复刻评估，并沉淀仓库技能 `verify-engine-follow`。
+- **#219 延迟重启辅助脚本与 LaunchAgent 防截断运维口径**　新增 `scripts/kernel-restart-delayed.mjs`（默认延迟 45 秒、硬下限 30 秒、`detached` + `stdio: ignore` + `unref` 非阻塞返回，仅透传最小系统环境变量，支持跨平台 `--dry-run` 校验）并在 `docs/local-launchd-ops.md` 补充防截断在飞流式回复的常驻内核重启操作口径。
+
+### Changed
+
+- **#209 无头 Chromium 真渲染测试启用 `--mute-audio`（公开仓 PR #31）**　为 `test/helpers/real-render.mjs` 启动的无头 Chromium 统一追加 `--mute-audio` 并补充探针与回归断言，避免测试期间播放提示音干扰宿主机。
+- **#221 统一全部自研浏览器启动路径 `--mute-audio` 并新增静态守卫**　盘点并统一为仓内其余 60 个自研浏览器启动脚本（含 `scripts/a3-screenshot.py` 及历史探针脚本）追加 `--mute-audio`，新增词法级静态回归测试 `test/browser-launch-mute-audio.test.mjs` 防止后续遗漏。
+- **#217 统一 SQLite `dbstat` 探测 helper 与常驻无 `dbstat` 模拟测试**　抽取公共辅助模块 `test/helpers/dbstat.mjs` 统一探测当前 Node SQLite 是否内置 `dbstat` 虚表，并新增常驻无 `dbstat` 降级模拟测试与静态守卫 `test/dbstat-fallback.test.mjs`，防止跨版本 CI 回归。
+
+### Fixed
+
+- **#215 修复 `k187` 容量统计测试在无 `dbstat` SQLite 上崩溃**　使 `test/k187-run-log-table.test.mjs` 独立探测 `dbstat` 可用性，修复公开仓 Node 22.13 CI 因 SQLite 未编入 `dbstat` 导致的测试失败。
+- **#218 修复真渲染测试 detached 浏览器进程与临时根目录回收缺口**　修复 `test/helpers/real-render.mjs` 在 `SIGTERM`/`SIGINT`/`SIGHUP` 与意外退出时未回收 detached Chromium / 子内核进程组的问题（800ms 优雅退场后 1100ms 升级 `SIGKILL`，零监听器泄漏），并对 `tempRoots` 统一做 `canonicalPath` 规范化消除软链别名漏登记。
+- **#220 加固 `k181` 与首发送真渲染测试 500ms 墙钟断言**　将 `test/k181-theme-transition.test.mjs` 与 `test/chief-session-ui.test.mjs` 的紧墙钟断言改为页面内观测，消除 Node 22.13 CI 负载抖动下的偶发超时失败。
+- **#232 修复大总管聊天用户短消息气泡右侧空白**　为 `.ic-msg.user > .ic-msg-bubble` 补齐 `align-self: flex-end; max-width: 100%; min-width: 0;`，消除被元信息行撑宽导致的短消息气泡右侧多余空白，并补充真渲染几何量化回归测试。
+
+### 致谢
+
+感谢 @shanjixixi 在公开仓库贡献的以下 PR（#27–#31）。上述 PR 均已按 WishRun 维护主线完成适配、测试与吸收，并随 v0.2.9 发布：
+
+- [PR #27](https://github.com/wuyangfan234/WishRun/pull/27) `feat(topics): show topic numbers and locate failed topics in the UI` → 本地卡 **#210**（已合入主线）
+- [PR #28](https://github.com/wuyangfan234/WishRun/pull/28) `feat(topics): independent new topics, ownership pill and lead triage` → 本地卡 **#211**（已合入主线）
+- [PR #29](https://github.com/wuyangfan234/WishRun/pull/29) `feat(ui): resizable sidebar, composer and card drawer on desktop` → 本地卡 **#212**（已合入主线）
+- [PR #30](https://github.com/wuyangfan234/WishRun/pull/30) `feat(ui): unread-reply dot and a "needs a look" filter in the sidebar` → 本地卡 **#213**（已合入主线）
+- [PR #31](https://github.com/wuyangfan234/WishRun/pull/31) `test(real-render): launch headless Chromium with --mute-audio` → 本地卡 **#209**（已合入主线）
+
 ## [0.2.8] - 2026-12-18
 
 ### Added
@@ -393,7 +427,8 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/wuyangfan234/WishRun/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/wuyangfan234/WishRun/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.7
 [0.2.6]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.6

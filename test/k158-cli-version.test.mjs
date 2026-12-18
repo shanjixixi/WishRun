@@ -8,7 +8,7 @@ import { createCoreEngine } from '../src/core/index.mjs'
 import { createHarnessRegistry } from '../src/harness/registry.mjs'
 import { harnessStatus } from '../src/harness/status.mjs'
 import {
-  CLI_VERSION_RETRY_MS, clearCliVersionCache, cliInstallVersion, cliVersionTarget, parseCliVersion, refreshCliVersions, requestCliVersion,
+  CLI_VERSION_RETRY_MS, clearCliVersionCache, cliCompanionVersionTarget, cliInstallVersion, cliVersionTarget, parseCliVersion, refreshCliVersions, requestCliVersion,
 } from '../src/harness/cli-version.mjs'
 import { harnessVersionLabel } from '../frontend/src/lib/harness-matrix.js'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
@@ -161,12 +161,39 @@ test('#158 npx/uvx pins keep the manifest version; dsh run natively shows the na
     mkdirSync(bin)
     fakeCli(join(bin, 'npx'), 'echo 10.9.0')
     const claudeBin = fakeCli(join(dir, 'claude'), 'echo 2.1.0')
+    // Before #229 (and with INFINITE_CODE_FOLLOW_LOCAL=0) the wrapper runs the Claude Code bundled with its pin.
+    const legacy = statusOf(claude, { INFINITE_CODE_CLAUDE_BIN: claudeBin, INFINITE_CODE_FOLLOW_LOCAL: '0' }, bin)
+    assert.equal(legacy.via, 'npx')
+    assert.equal(legacy.installed, true)
+    assert.equal('installedVersion' in legacy, false, 'the native claude CLI is not what the bare npx pin runs')
+    assert.equal(legacy.follow.enabled, false)
+    assert.equal(cliVersionTarget(claude, legacy), null)
+    assert.equal(cliCompanionVersionTarget(claude, legacy), null)
+    assert.equal(harnessVersionLabel(row(claude, legacy)), `清单版本 v${claude.version}`)
+    // #229 The pinned wrapper is told to run the claude installed on this host: that CLI's version is the installed
+    // one (read in the background like any other), the wrapper's pin is the adapter version.
     const pinned = statusOf(claude, { INFINITE_CODE_CLAUDE_BIN: claudeBin }, bin)
     assert.equal(pinned.via, 'npx')
     assert.equal(pinned.installed, true)
-    assert.equal('installedVersion' in pinned, false, 'the native claude CLI is not what the npx pin runs')
+    assert.equal(pinned.installedVersion, '')
+    assert.equal(pinned.adapterVersion, claude.version)
+    assert.deepEqual(pinned.follow, { enabled: true, source: 'pin', pinnedVersion: claude.version,
+      companion: { env: 'CLAUDE_CODE_EXECUTABLE', path: claudeBin, explicit: false, version: '' } })
     assert.equal(cliVersionTarget(claude, pinned), null)
-    assert.equal(harnessVersionLabel(row(claude, pinned)), `清单版本 v${claude.version}`)
+    const companion = cliCompanionVersionTarget(claude, pinned)
+    assert.deepEqual(companion, { id: 'claude-acp#companion', path: claudeBin, args: ['--version'] })
+    assert.equal(harnessVersionLabel(row(claude, pinned)), `清单版本 v${claude.version}`, 'until the local CLI answered')
+    assert.equal(await requestCliVersion(companion.id, companion.path), true)
+    const read = statusOf(claude, { INFINITE_CODE_CLAUDE_BIN: claudeBin }, bin)
+    assert.equal(read.installedVersion, '2.1.0')
+    assert.equal(read.follow.companion.version, '2.1.0')
+    assert.equal(harnessVersionLabel(row(claude, read)), 'v2.1.0')
+    // A manual refresh of the harness re-reads its companion too; an explicit variable is the user's own choice.
+    refreshCliVersions('claude-acp')
+    assert.ok(requestCliVersion(companion.id, companion.path), 'refresh starts a new read of the companion')
+    const other = fakeCli(join(dir, 'claude-other'), 'echo 2.2.0')
+    const explicit = statusOf(claude, { INFINITE_CODE_CLAUDE_BIN: claudeBin, CLAUDE_CODE_EXECUTABLE: other }, bin)
+    assert.deepEqual(explicit.follow.companion, { env: 'CLAUDE_CODE_EXECUTABLE', path: other, explicit: true, version: '' })
 
     const dshBin = fakeCli(join(dir, 'dsh'), 'echo 0.3.0-rc.2')
     const native = statusOf(dsh, { INFINITE_CODE_DSH_BIN: dshBin }, bin)
@@ -234,7 +261,7 @@ async function withKernel({ harnessAutoProbe }, fn) {
   }
 }
 
-test('#158 get-state: launch-only rows get the installed version in the background; pins and Hermes are never run', { skip: !posix }, async () => {
+test('#158 get-state: launch-only rows get the installed version in the background, a wrapper its local CLI (#229); Hermes is never run', { skip: !posix }, async () => {
   await withKernel({ harnessAutoProbe: true }, async ({ core, rows, bins, events, releaseCatalog }) => {
     const first = await rows()
     assert.equal(harnessVersionLabel(first['kimi-acp']), '清单版本 v2.6.3', 'unknown until the read answers')
@@ -243,14 +270,17 @@ test('#158 get-state: launch-only rows get the installed version in the backgrou
     // The answer re-sends the matrix (no polling needed for the page to show it).
     const sent = (id, version) => events.some(e => e.type === 'core.harnesses.updated' && e.payload.harnessId === id
       && e.payload.harnesses.find(h => h.id === id)?.status.installedVersion === version)
-    await until(() => sent('kimi-acp', '2.10.1') && sent('cursor-cli', '2026.12.17-abcdef1'))
+    // #229 The pinned claude wrapper is handed the local claude: that CLI is what runs, so its version is read too.
+    await until(() => sent('kimi-acp', '2.10.1') && sent('cursor-cli', '2026.12.17-abcdef1') && sent('claude-acp', '2.1.0'))
     for (let i = 0; i < 3; i++) {
       const now = await rows()
       assert.equal(harnessVersionLabel(now['kimi-acp']), 'v2.10.1')
       assert.equal(harnessVersionLabel(now['cursor-cli']), 'v2026.12.17-abcdef1')
+      assert.equal(harnessVersionLabel(now['claude-acp']), 'v2.1.0')
+      assert.equal(now['claude-acp'].status.adapterVersion, claude.version, 'the wrapper itself stays on its pin')
       assert.equal(now['kimi-acp'].version, '2.6.3', 'the manifest record stays as it is')
     }
-    assert.deepEqual([runs(bins.kimi), runs(bins.cursor)], [1, 1], 'listing never respawns a known binary')
+    assert.deepEqual([runs(bins.kimi), runs(bins.cursor), runs(bins.claude)], [1, 1, 1], 'listing never respawns a known binary')
 
     releaseCatalog() // refresh-harnesses awaits a catalog probe
     const refreshed = await core.dispatchRpc('refresh-harnesses', { id: 'kimi-acp' })
@@ -258,7 +288,7 @@ test('#158 get-state: launch-only rows get the installed version in the backgrou
     await until(() => runs(bins.kimi) === 2)
     assert.equal(runs(bins.cursor), 1, 'a targeted refresh re-reads only its harness')
     assert.equal((await rows())['kimi-acp'].status.installedVersion, '2.10.1')
-    assert.deepEqual([runs(bins.claude), runs(bins.hermes)], [0, 0], 'npx pin and Hermes: no --version run')
+    assert.deepEqual([runs(bins.claude), runs(bins.hermes)], [1, 0], 'the wrapper CLI was read once; Hermes: no --version run')
   })
 })
 
@@ -270,11 +300,11 @@ test('#158 get-state without the probe gate (--no-engine / --rpc / tests): nothi
     assert.equal(harnessVersionLabel(again['kimi-acp']), '清单版本 v2.6.3')
     assert.equal(harnessVersionLabel(again['hermes-acp']), 'v1.0.4', '#129 stamp read needs no gate')
     // Had the rows started a read, its slot would be taken now (a read is started synchronously): no timing involved.
-    for (const id of ['kimi-acp', 'cursor-cli']) {
-      const read = requestCliVersion(id, bins[id === 'kimi-acp' ? 'kimi' : 'cursor'])
+    for (const [id, bin] of [['kimi-acp', bins.kimi], ['cursor-cli', bins.cursor], ['claude-acp#companion', bins.claude]]) {
+      const read = requestCliVersion(id, bin)
       assert.notEqual(read, null, `${id}: the kernel started no read`)
       await read
     }
-    assert.deepEqual([runs(bins.kimi), runs(bins.cursor), runs(bins.claude), runs(bins.hermes)], [1, 1, 0, 0], 'only the reads above ran')
+    assert.deepEqual([runs(bins.kimi), runs(bins.cursor), runs(bins.claude), runs(bins.hermes)], [1, 1, 1, 0], 'only the reads above ran')
   })
 })

@@ -25,4 +25,5 @@ if (o.mode === 'clean') {
   rmSync(render, { recursive: true, force: true })
   process.exit(0)
 }
+if (o.mode === 'exit') process.exit(1)
 setInterval(() => {}, 1000)

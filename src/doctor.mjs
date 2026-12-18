@@ -14,6 +14,7 @@ import {
 import { windowsLaunchCommand } from './harness/detect-specs.mjs'
 import { findExecutable } from './harness/cli-process.mjs'
 import { resolveAcpManifest } from './harness/acp/adapter.mjs'
+import { resolveHarnessLaunch } from './harness/launch-resolver.mjs'
 import { HARNESSES_DIR, createHarnessRegistry, engineOf, protocolOf } from './harness/registry.mjs'
 import { VERSION } from './shared/version.mjs'
 import { BRAND_NAME } from './shared/brand.mjs'
@@ -340,11 +341,16 @@ function checkHarnesses({ harnessesDir, selectedHarness, env, platform, which })
   const cliRows = manifests.map(m => {
     let command = null
     let resolveError = null
+    // #229 What the adapter launches on this host (harness/launch-resolver.mjs): a local CLI in place of the npx/uvx
+    // pin of a manifest that names it, and the local CLI handed to an ACP wrapper (companion).
+    let followed = null
+    try { followed = resolveHarnessLaunch(m, { env, platform }) } catch {}
     if (m.id === 'hermes-acp') {
       command = hermesCommand
     } else {
       try {
         command = protocolOf(m) === 'stream-json' ? m.launch.command : resolveAcpManifest(m).command
+        if (!m.launch && followed?.source === 'local' && followed.found) command = followed.command
       } catch (err) {
         resolveError = String(err?.message || err)
       }
@@ -360,6 +366,10 @@ function checkHarnesses({ harnessesDir, selectedHarness, env, platform, which })
       resolvedPath,
       isDefault: defaultManifest?.id === m.id,
       protocol: protocolOf(m),
+      follow: followed ? {
+        enabled: followed.follow, source: followed.source,
+        companion: followed.companion ? { env: followed.companion.env, path: followed.companion.path, explicit: followed.companion.explicit } : null,
+      } : null,
       resolveError,
       hint: resolveError ? `manifest 启动方式不可解析：${resolveError}` : hintForHarness(m, command, available, platform),
     }

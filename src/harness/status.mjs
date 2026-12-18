@@ -10,7 +10,8 @@
 // The recorded reason is the agent's own message (trimmed), so the UI can show why.
 export { clearHarnessVersionCache } from './hermes-version.mjs'
 import { hermesInstallVersion } from './hermes-version.mjs'
-import { cliInstallVersion } from './cli-version.mjs'
+import { cliInstallVersion, companionVersionId } from './cli-version.mjs'
+import { resolveHarnessLaunch } from './launch-resolver.mjs'
 import { isAbsolute } from 'node:path'
 import { findExecutable } from './cli-process.mjs'
 import { detectSpecFor, resolveNativeBinary } from './detect-specs.mjs'
@@ -114,6 +115,37 @@ export function classifyHarnessAvailability(err) {
 }
 
 /**
+ * #229 status.follow: which local installation the harness follows, and what its adapter does about it right now.
+ *   source 'local' = a CLI installed on this host is launched; 'pin' = the npx/uvx pin (pinnedVersion) is.
+ *   companion      = the local CLI handed to an ACP wrapper through `env` (explicit: the user set that variable).
+ *   From the adapter (absent with --no-engine): runningVersion/pid of the live process, preflight of a new
+ *   installation ({ state: pending|ok|failed, error }), switches and lastSwitch ({ at, reason, from, to }),
+ *   missingSince (a local command vanished and is waited for), draining (replaced installations that still finish a
+ *   turn or hold an unconfirmed stop).
+ */
+function followSummary(followed, companionVersion, adapter) {
+  let live = null
+  try { live = typeof adapter?.followStatus === 'function' ? adapter.followStatus() : null } catch {}
+  return {
+    enabled: followed.follow,
+    source: followed.source,
+    ...(followed.pinnedVersion ? { pinnedVersion: followed.pinnedVersion } : {}),
+    ...(followed.companion ? { companion: {
+      env: followed.companion.env, path: followed.companion.path, explicit: followed.companion.explicit, version: companionVersion,
+    } } : {}),
+    ...(live ? {
+      runningVersion: live.runningVersion || '',
+      pid: live.pid || null,
+      preflight: live.preflight || null,
+      switches: live.switches || 0,
+      lastSwitch: live.lastSwitch || null,
+      missingSince: live.missingSince || 0,
+      draining: Array.isArray(live.draining) ? live.draining : [],
+    } : {}),
+  }
+}
+
+/**
  * Status of one registered harness, as get-state.harnesses reports it.
  * @param {{ manifest: object, adapter?: object|null, noEngine?: boolean, PATH?: string, now?: () => number }} o
  */
@@ -132,30 +164,45 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
   const native = (l.via === 'launch' || spec)
     ? resolveNativeBinary(manifest, { env, PATH, home, includeExtraDirs: !hasExplicitPath, fallbackCommand: l.command })
     : launcherCheck
-  if (spec?.nativeReplacesNpx && native?.found && l.via === 'npx') {
+  // #229 What the adapter launches (./launch-resolver.mjs): a CLI installed on this host replaces the npx/uvx pin of a
+  // manifest that names it (follow.commands; before #229 only dsh, by its detect spec).
+  const followed = resolveHarnessLaunch(manifest, { env, PATH, home, includeExtraDirs: !hasExplicitPath })
+  const localInPlace = l.via !== 'launch' && followed.source === 'local' && followed.found
+  if (localInPlace) {
     base.via = 'launch'
-    base.command = [native.command, ...(manifest.distribution.npx.args || [])].join(' ')
+    base.command = [followed.name, ...followed.args].join(' ')
   } else if (launcherCheck && !launcherCheck.found) {
     return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'not-installed', reason: `命令 ${l.command || '(空)'} 不在 PATH 上`, stage: 'static', checkedAt: 0 }
   }
   const h = typeof adapter?.health === 'function' ? adapter.health() : null
   // A pinned distribution may work through npx without a global CLI. Never download it
   // during discovery. Only a real attempt can outweigh a negative native PATH lookup.
-  const canProbePackage = !noEngine && Boolean(adapter && launcherCheck?.found && l.via === 'npx')
-  const measuredPackage = canProbePackage && !native?.found && ['available', 'needs-auth', 'error'].includes(h?.state)
-  if (canProbePackage && !native?.found) base.canProbePackage = true
-  if (!native?.found && !measuredPackage) {
+  const canProbePackage = !noEngine && Boolean(adapter && launcherCheck?.found && l.via === 'npx' && !localInPlace)
+  const installedLocal = native?.found || localInPlace
+  const measuredPackage = canProbePackage && !installedLocal && ['available', 'needs-auth', 'error'].includes(h?.state)
+  if (canProbePackage && !installedLocal) base.canProbePackage = true
+  if (!installedLocal && !measuredPackage) {
     return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'not-installed', reason: `未检测到本机命令 ${native?.command || l.command || '(空)'}`, stage: 'static', checkedAt: 0 }
   }
   const adapterModels = Array.isArray(adapter?.models) ? adapter.models.length : 0
   const discoveredModels = Array.isArray(discovery?.models) ? discovery.models.length : 0
+  const binaryPath = (localInPlace && followed.binaryPath) || native?.path || launcherCheck?.path || ''
+  const companion = followed.companion
+  // The version of what is launched from this host: its recorded `--version`, or the version its npm package states
+  // (known without running anything). '' until one of them is.
+  const launchedVersion = base.via === 'launch' && binaryPath
+    ? cliInstallVersion(manifest.id, binaryPath) || (followed.binaryPath === binaryPath ? followed.version : '') : ''
+  const companionVersion = companion ? cliInstallVersion(companionVersionId(manifest.id), companion.path) || companion.version || '' : ''
   const extra = {
     installed: true,
-    binaryPath: native?.path || launcherCheck?.path || '',
-    // #129 Hermes: its install stamp. #158 Any other CLI launched from this host (also dsh replacing its npx pin):
-    // the recorded `--version` of that binary, '' until read. An npx/uvx pin runs the manifest version: none.
+    binaryPath,
+    // #129 Hermes: its install stamp. #158 Any other CLI launched from this host (#229: also one replacing its
+    // npx/uvx pin). #229 An ACP wrapper with a companion CLI: the version of that CLI (the agent that runs), with
+    // the wrapper's own version in adapterVersion. A bare npx/uvx pin runs the manifest version: none.
     ...(manifest?.id === 'hermes-acp' ? { installedVersion: hermesInstallVersion(native.path) }
-      : base.via === 'launch' && native?.path ? { installedVersion: cliInstallVersion(manifest.id, native.path) } : {}),
+      : companion ? { installedVersion: companionVersion, adapterVersion: launchedVersion || followed.version || '' }
+        : base.via === 'launch' && binaryPath ? { installedVersion: launchedVersion } : {}),
+    follow: followSummary(followed, companionVersion, adapter),
     modelCount: ((adapterCatalogSuperseded || adapter?.catalogStale) && discoveredModels > 0) ? discoveredModels : Math.max(adapterModels, discoveredModels),
     probing: Boolean(probing),
   }

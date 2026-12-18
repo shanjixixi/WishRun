@@ -24,6 +24,7 @@ import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { compileRedactPatterns, redactText } from '../../shared/redact.mjs'
 import { META_KEY, STREAM_JSON_CHECKPOINT, validateHarnessManifest } from '../manifest.mjs'
 import { windowsLaunchCommand } from '../detect-specs.mjs'
+import { resolveHarnessLaunch } from '../launch-resolver.mjs'
 import { classifyHarnessAvailability } from '../status.mjs'
 import { createDialect } from './dialects.mjs'
 import { createJsonLineReader, DEFAULT_MAX_LINE_BYTES } from './lines.mjs'
@@ -218,11 +219,29 @@ export function createStreamJsonAdapter({
     })
   }
 
+  // #229 The CLI is started anew for every turn, so a turn always runs the installed version. The one thing kept
+  // between turns is the answer of this version probe: it is dropped when the installation it came from was replaced
+  // (../launch-resolver.mjs identity; '' = not identifiable or missing mid-upgrade, which changes nothing).
+  const launchIdentity = () => {
+    try { return resolveHarnessLaunch(manifest, { env: { ...process.env, ...m.env, ...env } }).identity } catch { return '' }
+  }
+  let agentInfoInstall = ''
+  function checkInstall() {
+    if (!agentInfo) return false
+    const id = launchIdentity()
+    if (!id || id === agentInfoInstall) return false
+    log.info?.(`[stream-json] ${m.id}: local install changed; its version is read again`, { was: String(agentInfo.version || '') })
+    agentInfo = null
+    return true
+  }
+
   function start() {
+    checkInstall()
     if (agentInfo) return Promise.resolve(agentInfo)
     if (!starting) {
+      const id = launchIdentity()
       starting = versionProbe()
-        .then(info => { agentInfo = info; return info })
+        .then(info => { agentInfo = info; agentInfoInstall = id; return info })
         .catch(err => { failHealth(err, 'initialize'); throw err })
         .finally(() => { starting = null })
     }
@@ -508,6 +527,8 @@ export function createStreamJsonAdapter({
     health: () => ({ ...health }),
     onUpdate(fn) { listeners.add(fn); return () => listeners.delete(fn) },
     start,
+    /** #229 True when the installed CLI was replaced since its version was read (the next start() reads it again). */
+    checkInstall,
     async detect() {
       try { const info = await start(); return { installed: true, version: String(info.version || '') } } catch (err) {
         log.warn?.('[stream-json] detect failed', { harness: m.id, error: String(err?.message || err) })

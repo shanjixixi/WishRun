@@ -48,6 +48,11 @@
         "checkpoint": false,
         "compaction": false
       },
+      "follow": {
+        "commands": [
+          "dsh"
+        ]
+      },
       "redact": [
         "\\bsk-[A-Za-z0-9]{20,}\\b"
       ],

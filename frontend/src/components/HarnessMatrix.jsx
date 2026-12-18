@@ -4,7 +4,7 @@ import React, { useState } from 'react'
 import { ChevronDown, ChevronRight, Copy, RefreshCw } from 'lucide-react'
 import { copyTextSafe, rpc } from '../lib/api.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
-import { MATRIX_COLUMNS, capabilityLabel, groupHarnesses, harnessVersionLabel, nextStepCommand, protocolLabel } from '../lib/harness-matrix.js'
+import { MATRIX_COLUMNS, capabilityLabel, groupHarnesses, harnessAdapterLabel, harnessFollowDisabled, harnessFollowNotes, harnessRunningTitle, harnessVersionLabel, nextStepCommand, protocolLabel } from '../lib/harness-matrix.js'
 
 // #58/#65: registered harnesses grouped by measured status, with protocol capabilities and copyable next-step
 // commands. Uninstalled engines stay dimmed and collapsed by default; "检测" runs probe-harness for one engine.
@@ -65,6 +65,9 @@ export default function HarnessMatrix({ harnesses = [], onStateUpdated, notify }
           <span>{refreshingAll ? translate('knowledge.scanning') : translate('harnessMatrix.rescan')}</span>
         </button>
       </div>
+      {harnessFollowDisabled(harnesses) && (
+        <div className="ic-hint" data-testid="harness-follow-off">{translate('harnessMatrix.followOff')}</div>
+      )}
       {groups.map(g => {
         const isMissing = g.state === 'not-installed'
         const collapsed = isMissing && !showMissing
@@ -109,14 +112,15 @@ export default function HarnessMatrix({ harnesses = [], onStateUpdated, notify }
                       const next = nextStepCommand(h)
                       const reason = kernelText(String(h.status?.reason || ''))
                       const proto = protocolLabel(h)
-                      const version = harnessVersionLabel(h)
+                      const version = [harnessVersionLabel(h), harnessAdapterLabel(h)].filter(Boolean).join(' · ')
+                      const followNotes = harnessFollowNotes(h)
                       const modelCount = Number(h.status?.modelCount || 0)
                       const isRowProbing = probing === h.id || Boolean(h.status?.probing)
                       return (
                         <tr key={h.id} className={isMissing ? 'is-missing' : ''} data-testid={`harness-row-${h.id}`} data-state={g.state}>
                           <td>
                             <div className="ic-harness-name">{formatHarnessLabel(h.id, harnesses)}</div>
-                            <div className="ic-hint ic-mono">
+                            <div className="ic-hint ic-mono" data-testid={`harness-version-${h.id}`} title={harnessRunningTitle(h) || undefined}>
                               {version}
                               {modelCount > 0 ? translate('harnessMatrix.models', { first: version ? ' · ' : '', modelCount }) : ''}
                             </div>
@@ -128,6 +132,11 @@ export default function HarnessMatrix({ harnesses = [], onStateUpdated, notify }
                           })}
                           <td className="ic-harness-note">
                             {reason && <div className="ic-hint" title={reason}>{reason}</div>}
+                            {followNotes.map(n => (
+                              <div key={n.key} className="ic-hint" data-testid={`harness-follow-${h.id}-${n.key}`} title={n.title}>
+                                <span className={`ic-badge ${n.tone}`}>{n.badge}</span> {n.text}
+                              </div>
+                            ))}
                             {next && (
                               <div className="ic-harness-cmd">
                                 <span className="ic-harness-cmd-kind">{next.kind}</span>

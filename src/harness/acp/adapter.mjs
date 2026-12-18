@@ -22,7 +22,7 @@ import { parseContextWindow, resolveModelContextWindow } from '../../shared/cont
 import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
-import { hermesBinaryId, hermesInstallVersion } from '../hermes-version.mjs'
+import { hermesBinaryId } from '../hermes-version.mjs'
 import {
   authFingerprintFor, detectSpecFor, hermesProfileId, hermesProfileLaunchArgs,
   resolveHermesAgentProfile, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand,
@@ -35,6 +35,7 @@ import {
 } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
 import { releaseSession } from './session-cleanup.mjs'
+import { createFollowingAcpAdapter } from './follow.mjs'
 // hermes-acp: drop the gateway's duplicated "💭 reasoning block + same reply" tail frame.
 import { filterHermesReasoningTail, isHermesAcpManifest, newReasoningTailState } from './hermes-reasoning-tail.mjs'
 
@@ -559,7 +560,7 @@ function createSingleAcpAdapter({
     muted.clear()
     internalCaptures.clear()
     earlyState.clear()
-    log.warn?.(`[acp] ${m.id} process exited; ${n} session(s) detached, next call respawns`, { error: String(err?.message || err) })
+    ;(retiring ? log.info : log.warn)?.call(log, `[acp] ${m.id} process exited; ${n} session(s) detached, ${retiring ? 'its install was replaced: nothing respawns here' : 'next call respawns'}`, { error: String(err?.message || err) })
   }
 
   async function answerPermission(params, gen) {
@@ -728,7 +729,6 @@ function createSingleAcpAdapter({
       const nextBinary = hermesBinaryId(command)
       if (nextId !== profileId || nextBinary !== binaryId) { lastModels = []; lastCatalog = null }
       binaryId = nextBinary
-      retiring = false
       profileId = nextId
     }
     if (m.engine === 'dsh') hasDshApiKey = Boolean(baseEnv.DEEPSEEK_API_KEY ?? (m.envAllowlist ? '' : process.env.DEEPSEEK_API_KEY))
@@ -758,6 +758,11 @@ function createSingleAcpAdapter({
         ? { timeoutMs: m.timeouts.initializeMs, capabilities: { elicitation: { form: {} } } }
         : { timeoutMs: m.timeouts.initializeMs })
       if (disposed || gen !== generation || client !== c) throw new Error(`${m.id}: ACP client closed during initialize`)
+      // #229: an installed version that negotiates another protocol version is incompatible; say so instead of
+      // failing later on a frame this kernel cannot read.
+      if (Number.isInteger(result.protocolVersion) && result.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        throw new Error(`${m.id}: 引擎握手返回 ACP 协议版本 ${result.protocolVersion}，内核只支持版本 ${ACP_PROTOCOL_VERSION}（本机引擎版本与内核不兼容）`)
+      }
       // dsh's ACP plugin reports its own version (0.0.1), independently of the CLI package.
       // Ask the same native executable. Keep the handshake version if the CLI has no --version.
       let info = result.agentInfo || { name: m.id, version: 'unknown' }
@@ -803,6 +808,11 @@ function createSingleAcpAdapter({
     if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
     if (restarting) await restarting
     if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
+    // #229: the installation this instance was created for has been replaced. It never launches again; the
+    // follower sends the call to the instance of the current installation (err.superseded).
+    if (retiring && (!client || client.running === false)) {
+      throw Object.assign(new Error(`${m.id}: 本机引擎已更新，旧版本实例不再启动进程`), { superseded: true })
+    }
     // Process launch precedes the initialize reply. All callers need the negotiated MCP capabilities.
     if (starting) return starting
     if (client && client.running !== false) return agentInfo
@@ -1322,7 +1332,10 @@ function createSingleAcpAdapter({
       activity++
       byAcpId.set(acpSessionId, kernelId)
       if (prev) {
-        emitFor(acpSessionId, { type: 'status', phase: 'working', message: acpSessionId === prev.acpSessionId ? 'harness restarted; session restored' : 'harness restarted; previous session could not be restored, started a new one' })
+        // #229: a session handed over from the instance of an earlier installation says which versions.
+        const movedTo = typeof prev.handoverTo === 'function' ? String(prev.handoverTo() || '') : ''
+        const why = prev.handover ? `本机引擎已更新（${prev.handover}${movedTo ? ` → ${movedTo}` : ''}）` : 'harness restarted'
+        emitFor(acpSessionId, { type: 'status', phase: 'working', message: acpSessionId === prev.acpSessionId ? `${why}; session restored` : `${why}; previous session could not be restored, started a new one` })
       }
       for (const message of notes) emitFor(acpSessionId, { type: 'status', phase: 'working', message })
       return {
@@ -1398,7 +1411,6 @@ function createSingleAcpAdapter({
     }
     stops.delete(stop)
     stopChanged(stop)
-    retireIfIdle()
     maybeFlushDeferredRestart()
     stop.settled.resolve(outcome)
     stop.confirmed.resolve(outcome)
@@ -2435,37 +2447,18 @@ function createSingleAcpAdapter({
     }
   }
 
-  // #137 Hermes upgrade policy. A process keeps the installation it was launched from. Once a different one is
-  // observed the adapter is retiring: it stops advertising the old handshake, models, health and catalog, yet keeps
-  // serving every session it still holds, including sessions opened meanwhile. The process is replaced only after
-  // the last held session is released and no public call, start, stop or wire request is in flight. The next call
-  // then launches the new installation. Detached sessions hold nothing; they resume on whichever process is next.
-  // Whole public operations are counted, including the gaps between their awaited wire calls.
-  let launchEnv, binaryId = '', retiring = false, operations = 0
+  // #229 (replaces the #137 in-adapter recycle). An instance of this adapter belongs to the installation it was
+  // created for. When the host resolves to another one, the follower (./follow.mjs) creates the next instance and
+  // marks this one superseded: it stops advertising its handshake, models, health and catalog, takes no new work,
+  // gives up every session that has nothing on the wire (releaseIdleSessions; the next instance resumes them as after
+  // a process restart, G13), keeps only the turns already in flight and the stops owed for them, and its process is
+  // stopped as soon as those are settled (retireProcess). #130 is untouched: a stop is released only by the original
+  // reply or the user's acknowledgement, on the instance that owns it.
+  let launchEnv, binaryId = '', retiring = false
   function hermesCommand() {
     const child = m.envAllowlist ? launchEnv : { ...process.env, ...launchEnv }
     if (m.command !== 'hermes') return windowsLaunchCommand(manifest, m.command, child)
     return resolveNativeBinary(manifest, { env: child }).path || m.command
-  }
-
-  function checkHermesInstall() {
-    if (!launchEnv || disposed || draining || retiring) return
-    const current = hermesBinaryId(hermesCommand())
-    if (!current || current === binaryId) return
-    retiring = true
-    lastCatalog = null
-    retireIfIdle()
-  }
-
-  function retireIfIdle() {
-    // A stop held from an exited process does not use the current one (holdGatewayStop).
-    if (!retiring || sessions.size || operations || starting || disposed || draining || [...stops].some(s => !s.exited) || clientBusy()) return
-    retiring = false
-    launchEnv = null
-    lastModels = []
-    setHealth('unknown', '', '')
-    // No held sessions remain. onClientExit clears agentInfo before transport disposal.
-    void restartClient('Hermes installation changed')
   }
 
   const adapter = {
@@ -2499,8 +2492,6 @@ function createSingleAcpAdapter({
     start,
 
     async detect() {
-      // Held sessions still use their transport. Never advertise its old handshake.
-      if (retiring) return { installed: true, version: hermesInstallVersion(hermesCommand()) }
       if (agentInfo && client && client.running !== false) return { installed: true, version: String(agentInfo.version || '') }
       try {
         await start()
@@ -2752,17 +2743,70 @@ function createSingleAcpAdapter({
     adapter.syncCatalog = syncCatalog
     adapter.setCatalogReprobe = fn => { catalogReprobe = typeof fn === 'function' ? fn : null }
   }
-  if (gateway) {
-    adapter.checkHermesInstall = checkHermesInstall
-    for (const name of ['start', 'detect', 'createSession', 'setModel', 'compact', 'prompt', 'discardSession']) {
-      const call = adapter[name]
-      adapter[name] = async (...args) => {
-        checkHermesInstall()
-        operations++
-        try { return await call(...args) } finally { operations--; retireIfIdle() }
+  // #229 handover primitives, used only by the follower (./follow.mjs).
+  Object.assign(adapter, {
+    /** This instance's installation was replaced: advertise nothing of it any more. */
+    supersede() {
+      retiring = true
+      lastCatalog = null
+      lastAcpCatalog = null
+    },
+    isSuperseded() { return retiring },
+    /**
+     * Give up every session with nothing on the wire and no stop owed: `[kernelId, record]` pairs the next instance
+     * adopts. `busy(kernelId)` lets the caller keep a session whose public call is still running. Nothing is sent to
+     * the agent: its process is about to be stopped, and the session is resumed elsewhere by its ACP id.
+     */
+    releaseIdleSessions(busy = () => false) {
+      const out = []
+      const kept = sid => sessionStops(sid).length > 0 || busy(sid)
+      for (const [sid, entry] of sessions) {
+        if ((entry.prompting || 0) > 0 || kept(sid)) continue
+        sessions.delete(sid)
+        if (byAcpId.get(entry.acpSessionId) === sid) byAcpId.delete(entry.acpSessionId)
+        muted.delete(entry.acpSessionId)
+        internalCaptures.delete(entry.acpSessionId)
+        earlyState.delete(entry.acpSessionId)
+        out.push([sid, {
+          acpSessionId: entry.acpSessionId, cwd: entry.cwd, mcpServers: entry.mcpServers,
+          sessionRole: entry.sessionRole || 'chief', prompting: false,
+          ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+        }])
       }
-    }
-  }
+      for (const [sid, record] of detached) {
+        if (kept(sid)) continue
+        detached.delete(sid)
+        out.push([sid, { ...record }])
+      }
+      return out
+    },
+    /** Take over a session another instance gave up; it is restored on its next call (reattach). */
+    adoptSession(sessionId, record) {
+      const sid = String(sessionId)
+      if (disposed || !record?.acpSessionId || sessions.has(sid) || detached.has(sid)) return false
+      detached.set(sid, { ...record })
+      return true
+    },
+    /** Nothing of this instance is on the wire: no start, open, request or turn, and no stop its process could still answer. */
+    quiescent() {
+      return !starting && !restarting && !opening && !pendingRpcs.size && !prompts.size && !activeSetModel
+        && ![...stops].some(stop => !stop.exited)
+    },
+    /** No session, detached session or stop is left here: the instance can be dropped. */
+    holdsNothing() {
+      return !sessions.size && !detached.size && !stops.size
+    },
+    sessionCount() { return sessions.size + detached.size },
+    stopCount() { return stops.size },
+    /** Stop the process of a superseded instance. Stops it still holds stay on record (#130). */
+    async retireProcess(reason) {
+      if (!client || disposed) return false
+      const task = restartClient(reason).finally(() => { if (restarting === task) restarting = null })
+      restarting = task
+      await task
+      return true
+    },
+  })
   return adapter
 }
 
@@ -2781,12 +2825,13 @@ function hermesProfileError(msg) {
 //   • Each profile child keeps its own process, sessions, catalog reports (#127 profileId guard) and #137
 //     upgrade-recycling lifecycle; checkHermesInstall() fans out without interrupting active sessions in other profiles.
 function createHermesProfileRouter(opts) {
-  const defaultAdapter = createSingleAcpAdapter(opts)
+  const defaultAdapter = followingAdapter(opts)
   const baseManifest = opts.manifest
   const baseResolved = defaultAdapter.manifest
   const updateListeners = new Set()
   const stopListeners = new Set()
   const catalogListeners = new Set()
+  const followListeners = new Set()
   const profileAdapters = new Map() // `${name}:${home}` -> { key, name, home, adapter }
   const sessionOwners = new Map() // kernelSessionId -> { key, name, home, adapter }
   const discardedSessions = new Set() // kernelSessionId discarded while stop still pending (or restored stop)
@@ -2818,6 +2863,11 @@ function createHermesProfileRouter(opts) {
     child.onHermesCatalog?.(report => {
       for (const fn of catalogListeners) {
         try { fn(report) } catch { opts.log?.warn?.('[acp] catalog listener failed') }
+      }
+    })
+    child.onFollow?.(() => {
+      for (const fn of followListeners) {
+        try { fn(defaultAdapter.followStatus()) } catch { opts.log?.warn?.('[acp] follow listener failed') }
       }
     })
   }
@@ -2858,7 +2908,7 @@ function createHermesProfileRouter(opts) {
         isolation: { enabled: true, profile: resolved.name, hermesHome: resolved.home },
       }
     }
-    const child = createSingleAcpAdapter({
+    const child = followingAdapter({
       ...opts,
       manifest: childManifest,
       env: { ...(opts.env || {}), HERMES_HOME: resolved.home },
@@ -3002,8 +3052,17 @@ function createHermesProfileRouter(opts) {
     async cancelActivePrompts() {
       await Promise.allSettled(allAdapters().map(a => a.cancelActivePrompts()))
     },
-    checkHermesInstall() {
-      for (const child of allAdapters()) child.checkHermesInstall?.()
+    // #229: every profile's adapter follows the same Hermes installation; each hands its own sessions over.
+    checkInstall() {
+      let changed = false
+      for (const child of allAdapters()) if (child.checkInstall?.()) changed = true
+      return changed
+    },
+    checkHermesInstall() { return this.checkInstall() },
+    followStatus: () => defaultAdapter.followStatus(),
+    onFollow(fn) {
+      followListeners.add(fn)
+      return () => followListeners.delete(fn)
     },
     async dispose() {
       disposed = true
@@ -3016,10 +3075,13 @@ function createHermesProfileRouter(opts) {
   }
 }
 
+// #229: every ACP adapter follows the installation on this host (./follow.mjs) around the single-process adapter.
+const followingAdapter = opts => createFollowingAcpAdapter({ ...opts, createInstance: createSingleAcpAdapter, resolveManifest: resolveAcpManifest })
+
 export function createAcpAdapter(opts = {}) {
   const m = resolveAcpManifest(opts?.manifest)
   const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
-  if (!gateway) return createSingleAcpAdapter(opts)
+  if (!gateway) return followingAdapter(opts)
   return createHermesProfileRouter(opts)
 }
 

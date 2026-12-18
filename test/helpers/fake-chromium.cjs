@@ -44,7 +44,11 @@ if (process.env.IC_FAKE_CHROMIUM_MODE === 'failure') {
   })
   server.listen(port, '127.0.0.1')
   process.on('SIGTERM', () => {
-    fs.writeFileSync(marker, 'SIGTERM')
+    if (process.env.IC_FAKE_CHROMIUM_IGNORE_SIGTERM === '1') {
+      if (marker) fs.appendFileSync(marker, 'SIGTERM\n')
+      return
+    }
+    if (marker) fs.writeFileSync(marker, 'SIGTERM')
     server.close(() => process.exit(0))
   })
   setInterval(() => {}, 1000)

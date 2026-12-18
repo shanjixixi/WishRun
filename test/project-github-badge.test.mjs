@@ -156,9 +156,11 @@ test('mounts: Sidebar / SettingsView / KanbanBoard use the badge, interactive on
 test('CSS block: before the #81 mobile block, token colours only, badge never shrinks, card label keeps its ellipsis', () => {
   const css = read('frontend/src/styles/app.css')
   const start = css.indexOf('/* GitHub badge next to project names')
-  const end = css.indexOf('#81 Mobile touch targets')
+  const k81 = css.indexOf('#81 Mobile touch targets')
   // sits before the #81 mobile media block, which must stay the last rule of app.css
-  assert.ok(start > 0 && end > start)
+  assert.ok(start > 0 && k81 > start)
+  const nextSection = css.indexOf('/* ====', start)
+  const end = nextSection > start && nextSection < k81 ? nextSection : k81
   const block = css.slice(start, end)
   assert.match(block, /\.ic-project-gh-badge \{[^}]*flex-shrink: 0;/)
   // 24x24 hit box folded back by -5px margins, 14px glyph, no faded opacity

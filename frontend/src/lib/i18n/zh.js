@@ -1087,6 +1087,7 @@ export const zh = {
   'guide.version': "版本",
   'guide.wizardIntro': "先体检引擎，再接入第一个项目（或用示例项目），然后确认总管配置。",
 
+  'harnessMatrix.adapterVersion': "适配器 v{version}",
   'harnessMatrix.agentClientProtocolWithPersistentResumable': "Agent Client Protocol：常驻会话，可恢复",
   'harnessMatrix.checking': "检测中…",
   'harnessMatrix.checkpoint': "检查点",
@@ -1096,13 +1097,32 @@ export const zh = {
   'harnessMatrix.copyFailedSelectTextManually': "复制失败，请手动选择文本",
   'harnessMatrix.engineProtocol': "引擎 · 协议",
   'harnessMatrix.error': "出错",
+  'harnessMatrix.followDraining': "旧版本收尾",
+  'harnessMatrix.followDrainingText': "{version} 不再承接新调用，等待 {calls} 个在飞调用、{sessions} 个会话、{stops} 个待确认停止结束",
+  'harnessMatrix.followExplicit': "指定路径",
+  'harnessMatrix.followExplicitText': "由环境变量 {env} 指定：{path}",
+  'harnessMatrix.followInstallLabel': "安装 {id}",
+  'harnessMatrix.followMissing': "等待安装",
+  'harnessMatrix.followMissingText': "本机命令自北京时间 {time} 起找不到（可能正在更新），恢复后自动切到新版本",
+  'harnessMatrix.followNoReason': "引擎未给出原因",
+  'harnessMatrix.followOff': "本机版本跟随已关闭（INFINITE_CODE_FOLLOW_LOCAL=0）：按清单固定版本启动，运行中的引擎进程不随本机更新切换。",
+  'harnessMatrix.followPinned': "固定版本",
+  'harnessMatrix.followPinnedText': "未找到本机安装，按清单固定版本 v{version} 启动",
+  'harnessMatrix.followPreflightFailed': "新版本启动失败",
+  'harnessMatrix.followPreflightFailedText': "未回退旧版本：{error}",
+  'harnessMatrix.followPreflightPending': "新版本预检中",
+  'harnessMatrix.followPreflightPendingText': "正在启动本机新版本并握手",
+  'harnessMatrix.followRunning': "运行中进程 pid {pid}，自报版本 {version}",
+  'harnessMatrix.followRunningPid': "运行中进程 pid {pid}",
+  'harnessMatrix.followSwitched': "已切换",
+  'harnessMatrix.followSwitchedText': "{from} → {to}（北京时间 {time}）",
   'harnessMatrix.install': "安装",
   'harnessMatrix.interject': "插话",
   'harnessMatrix.login': "登录",
   'harnessMatrix.loginRequired': "需登录",
+  'harnessMatrix.manifestVersion': "清单版本 v{version}",
   'harnessMatrix.missingLocally': "个（未在本机检测到）",
   'harnessMatrix.models': "{first}{modelCount} 模型",
-  'harnessMatrix.manifestVersion': "清单版本 v{version}",
   'harnessMatrix.noEnginesRegisteredHarnessesHarnessJson': "没有已注册的引擎（harnesses/*/harness.json）",
   'harnessMatrix.oneProcessPerTurnWithJson': "一回合一个进程，逐行 JSON 事件；不支持插话，检查点=重开",
   'harnessMatrix.rescan': "重新扫描",
@@ -2012,6 +2032,13 @@ export const zh = {
   'notifications.thisBrowserDoesNotSupportDesktop': "当前浏览器没有桌面通知能力，开关打开也不会弹出。",
   'notifications.unsupportedBrowser': "浏览器不支持",
   'notifications.webAudioUnavailable': "浏览器不支持 Web Audio",
+
+  'paneResize.cardDrawerLabel': "调整任务卡详情宽度",
+  'paneResize.cardDrawerTitle': "拖动调整详情抽屉宽度（双击恢复默认）",
+  'paneResize.composerLabel': "调整输入框高度",
+  'paneResize.composerTitle': "拖动调整输入框高度（双击恢复随内容自动增高）",
+  'paneResize.sidebarLabel': "调整侧栏宽度",
+  'paneResize.sidebarTitle': "拖动调整侧栏宽度（双击恢复默认）",
 
   'phase.building': "构建中",
   'phase.closed': "已关闭",
@@ -3098,6 +3125,19 @@ export const zh = {
   'topicLocator.workbenchCopyDiagnosticHint': "复制话题编号、ID、错误码、runId、sessionId、时间与报错摘要，便于排障",
   'topicLocator.workbenchDiagnosticCopied': "已复制排障信息",
 
+  'topicOwnership.keepIndependent': "保持独立（不归属项目）",
+  'topicOwnership.missing': "原项目已不存在",
+  'topicOwnership.missingTitle': "本话题原归属的项目（{id}）已不存在，点击重新选择归属",
+  'topicOwnership.projectTitle': "本话题归属项目：{name}。点击改绑或取消归属",
+  'topicOwnership.unassigned': "未归属",
+  'topicOwnership.unassignedAuto': "未归属 · 自动判断",
+  'topicOwnership.unassignedTitle': "本话题尚未归属任何项目：大总管会在首回合按你的意图判断归属（明确指向单一项目时自动归属，跨项目或日常沟通保持独立，拿不准时先问你）。点击可手动选择",
+
+  'topicOwnershipPill.ariaLabel': "话题归属：{label}，点击更改",
+  'topicOwnershipPill.current': "当前归属",
+  'topicOwnershipPill.menuHead': "话题归属",
+  'topicOwnershipPill.menuLabel': "选择话题归属项目",
+
   'topicScope.activePendingDone': "进行中 {active} / 待你处理 {human} / 已完成 {done}",
   'topicScope.noProjectClickToAssign': "未归属任何项目，点击归属到项目",
   'topicScope.previousProjectMissingClickToReassign': "原归属项目已不存在，点击重新归属",
@@ -3105,6 +3145,15 @@ export const zh = {
   'topicScope.topic': "话题：{title}",
   'topicScope.topicUnavailable': "话题不可用",
   'topicScope.topicUnavailableDeletedOrArchived': "话题不可用（已删除或已归档）",
+
+  'topicUnread.empty': "没有待看的话题",
+  'topicUnread.filter': "待看",
+  'topicUnread.filterTitleNone': "暂无待看：没有未读新回复，也没有待决",
+  'topicUnread.filterTitleOff': "待看 {attention} 个（未读 {unread} · 待决 {waiting}），点击只看这些",
+  'topicUnread.filterTitleOn': "只看待看（未读 {unread} · 待决 {waiting}），点击显示全部",
+  'topicUnread.railTip': "{base} · {unread} 个有新回复未读",
+  'topicUnread.srSuffix': "，有新回复未读",
+  'topicUnread.unreadReply': "有新回复未读",
 
   'updates.automatic': "自动检查版本更新",
   'updates.available': "有新版本",
@@ -3432,3 +3481,5 @@ export const DOCTOR_LIST = '，'
 export const KERNEL_SEPARATOR = '；'
 export const EXTRA_FILES_RE = / 等 (\d+) 个文件$/
 export const GATE_FAILURE_RE = /^失败用例 (\d+) 条(?:：(.+?))?(?:（另有 (\d+) 条）)?$/
+// #229 The kernel's name for an installation whose version it could not verify (src/harness/acp/follow.mjs labelOf).
+export const INSTALL_LABEL_RE = /^安装 ([0-9a-f]{8})$/

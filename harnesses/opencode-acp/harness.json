@@ -47,6 +47,11 @@
         "checkpoint": false,
         "compaction": false
       },
+      "follow": {
+        "commands": [
+          "opencode"
+        ]
+      },
       "setup": {
         "install": "npm install -g opencode-ai@1.19.6",
         "login": "opencode auth login",

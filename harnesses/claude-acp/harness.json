@@ -67,6 +67,10 @@
         "checkpoint": false,
         "compaction": true
       },
+      "follow": {
+        "commands": ["claude-agent-acp"],
+        "companion": { "env": "CLAUDE_CODE_EXECUTABLE", "commands": ["claude"] }
+      },
       "setup": { "login": "claude", "note": "交互运行后执行 /login" },
       "redact": [
         "\\bsk-ant-(?:api\\d{2}-|oat\\d{2}-|admin\\d{2}-)?[A-Za-z0-9_-]{20,}\\b"

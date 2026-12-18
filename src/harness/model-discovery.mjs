@@ -13,6 +13,7 @@ import {
   readDiscoveryFile, resolveHermesDiscoveryHome, resolveHermesProfile, resolveNativeBinary,
 } from './detect-specs.mjs'
 import { hermesBinaryId } from './hermes-version.mjs'
+import { resolveHarnessLaunch } from './launch-resolver.mjs'
 import { hermesDefault } from './hermes-default.mjs'
 import { hermesCacheRows } from './hermes-cache-rows.mjs'
 import { AUTHORITATIVE_STATUSES, discoverHermesCustom, HERMES_STALE_SERVE_S } from './hermes-custom-models.mjs'
@@ -554,14 +555,17 @@ async function discoverAcpOptions(manifest, meta, { cwd, env, timeoutMs, binaryP
   const parseSession = result => parseAcpSessionModels(result, meta, { hasApiKey: Boolean(env?.DEEPSEEK_API_KEY) })
   const l = launchOf(manifest)
   const spec = detectSpecFor(manifest)
-  const useNativeDirect = Boolean(binaryPath && (l.via === 'launch' || spec?.nativeReplacesNpx))
-  const spawnCmd = useNativeDirect ? binaryPath : l.command
-  const spawnArgs = useNativeDirect && l.via === 'npx'
-    ? [...(manifest?.distribution?.npx?.args || [])]
-    : [...l.args]
+  // #229 The probe starts what the adapter would start (../launch-resolver.mjs): the CLI installed on this host in
+  // place of an npx/uvx pin, and the local CLI handed to an ACP wrapper through its companion variable.
+  const followed = resolveHarnessLaunch(manifest, { env })
+  const local = l.via !== 'launch' && followed.source === 'local' && followed.found
+  const useNativeDirect = Boolean(binaryPath && l.via === 'launch')
+  const spawnCmd = local ? followed.command : useNativeDirect ? binaryPath : l.command
+  const spawnArgs = local ? [...followed.args] : [...l.args]
   if (!spawnCmd) return []
   // A native Claude install alone must not trigger a package download for preview.
-  if (spec?.discovery === 'claude-init' && l.via === 'npx') spawnArgs.unshift('--offline')
+  if (spec?.discovery === 'claude-init' && l.via === 'npx' && !local) spawnArgs.unshift('--offline')
+  if (followed.companion) env = { ...env, [followed.companion.env]: followed.companion.path }
   const child = spawnCli(spawnCmd, spawnArgs, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   let buf = ''
   let totalBytes = 0
@@ -990,6 +994,9 @@ export function createHarnessDiscoveryService({
   workspaceDir = tmpdir(),
   log = console,
   onChange = () => {},
+  // #229 Called on every watch tick before the harnesses are sampled (the orchestrator compares each adapter's
+  // installation there, so idle harnesses follow a local upgrade within one interval).
+  onPoll = () => {},
   clock = () => Date.now(),
   env = process.env,
   home = homedir(),
@@ -1086,6 +1093,7 @@ export function createHarnessDiscoveryService({
             checkedAt: Number(rec.checkedAt || 0),
             authFingerprint: String(rec.authFingerprint || ''),
             binaryPath: String(rec.binaryPath || ''),
+            ...(/^[a-f0-9]{64}$/.test(rec.installId || '') ? { installId: rec.installId } : {}),
             ...(hermes && {
               binaryId: String(rec.binaryId || ''),
               // #131 A version 2 entry predates the identity and age checks of its local rows. Naming no
@@ -1140,10 +1148,14 @@ export function createHarnessDiscoveryService({
     const profileId = hermesProfileId(hermesHome)
     const binaryId = native.found && manifest.id === 'hermes-acp' ? hermesBinaryId(native.path) : ''
     const dshStamp = native.found && manifest.id === 'dsh-acp' ? dshBinaryStamp(native.path) : ''
+    // #229 The installation the next launch resolves to (the local CLI, an ACP wrapper's local companion CLI, or the
+    // pin). '' while a local command is missing or being replaced, and with INFINITE_CODE_FOLLOW_LOCAL=0.
+    let installId = ''
+    try { installId = resolveHarnessLaunch(manifest, { env, home }).identity } catch {}
     return {
-      binaryId, dshStamp, found: native.found, path: native.path || '', command: native.command, fp,
+      binaryId, dshStamp, installId, found: native.found, path: native.path || '', command: native.command, fp,
       hermesHome, profileId, hermesRows, selectCustom, readDefault, readRows,
-      key: `${native.found ? 1 : 0}:${native.path || ''}:${binaryId}:${dshStamp}:${fp}`,
+      key: `${native.found ? 1 : 0}:${native.path || ''}:${binaryId}:${dshStamp}:${fp}:${installId}`,
     }
   }
 
@@ -1182,7 +1194,7 @@ export function createHarnessDiscoveryService({
 
   function armPending(id, state) {
     if (disposed || !state.pending || state.inFlight || state.timer) return
-    const remaining = Math.max(0, state.lastProbeAt + minInterval - clock())
+    const remaining = state.installChanged ? 0 : Math.max(0, state.lastProbeAt + minInterval - clock())
     state.timer = setTimeout(() => {
       state.timer = null
       const manifest = manifestFor(id)
@@ -1203,11 +1215,19 @@ export function createHarnessDiscoveryService({
     // A watch-only restart must also revalidate a pre-upgrade or config-drifted cache once.
     const dshDrifted = id === 'dsh-acp' && watch && state.lastProbeAt === undefined && prev
       && (prev.authFingerprint !== obs.fp || (obs.dshStamp && (prev.binaryStamp || '') !== obs.dshStamp))
+    // #229 A catalog read from another installation is out of date, also across a kernel restart. Entries written
+    // before #229 name no installation and are left to the checks above.
+    const otherInstall = Boolean(obs.installId && prev?.installId && prev.installId !== obs.installId)
+    // The installation changed while this service watched: the catalog of the replaced one must not wait out the
+    // reprobe interval. A command that is merely missing (mid-upgrade) has no identity and changes nothing here.
+    if (obs.installId && state.installId && state.installId !== obs.installId) state.installChanged = true
+    if (obs.installId) state.installId = obs.installId
     const changed = state.lastObserved !== obs.key || dshDrifted || (watch && state.lastProbeAt === undefined
-      && prev && obs.binaryId && prev.localBinaryId !== obs.binaryId)
+      && prev && ((obs.binaryId && prev.localBinaryId !== obs.binaryId) || otherInstall))
     const now = clock()
     if (!changed) {
       clearPending(state)
+      state.installChanged = false
       // A named endpoint can change with no local edits, and an ordinary row ages out on Hermes' clock.
       // Let expired local entries through the normal in-flight, throttle and cache checks.
       const expiredCustom = (obs.selectCustom || obs.hermesRows?.length) && state.revalidateHermes !== false
@@ -1218,7 +1238,7 @@ export function createHarnessDiscoveryService({
     // A missing command may just be mid-update. Keep the previous observation
     // and catalog until the same gate admits the change or the command returns.
     const manual = force === true
-    const throttled = state.lastProbeAt !== undefined && now - state.lastProbeAt < minInterval
+    const throttled = !state.installChanged && state.lastProbeAt !== undefined && now - state.lastProbeAt < minInterval
     if (state.inFlight || (!manual && throttled)) {
       if (changed) {
         state.pending = true
@@ -1244,6 +1264,7 @@ export function createHarnessDiscoveryService({
     if (!changed && !manual && !revalidate && prev && prev.binaryPath === obs.path && prev.authFingerprint === obs.fp
       && (prev.localBinaryId || '') === obs.binaryId
       && (id !== 'dsh-acp' || !obs.dshStamp || (prev.binaryStamp || '') === obs.dshStamp)
+      && !otherInstall
       && now - prev.checkedAt < cacheTtlMs
       && ((prev.state !== 'unknown' && (prev.state !== 'available' || prev.models.length > 0)) || prev.stage === 'version' || prev.stage === 'preview' || prev.stage === 'local')) {
       if (id === 'hermes-acp' && prev.stage === 'local') state.hermesHome = obs.hermesHome
@@ -1253,6 +1274,7 @@ export function createHarnessDiscoveryService({
     clearPending(state)
     state.lastObserved = obs.key
     state.lastProbeAt = now
+    state.installChanged = false
     state.lastManualAt = manual ? now : undefined
     // Reserve the slot before even a synchronous discovery callback can re-enter.
     const { promise, resolve, reject } = Promise.withResolvers()
@@ -1366,6 +1388,7 @@ export function createHarnessDiscoveryService({
       checkedAt: now,
       authFingerprint: obs.fp,
       binaryPath: String(res?.binaryPath || obs.path || ''),
+      ...(obs.installId ? { installId: obs.installId } : {}),
       ...(hermes && {
         binaryId: obs.binaryId, localBinaryId: obs.binaryId, localIds: [...localIds], staleIds, named,
         runtimeIds: [...runtimeIds].filter(modelId => models.some(m => m.id === modelId)),
@@ -1437,6 +1460,7 @@ export function createHarnessDiscoveryService({
 
   function pollAuthChanges() {
     if (disposed) return []
+    try { onPoll() } catch (err) { log?.warn?.('[discovery] poll hook failed', { error: String(err?.message || err) }) }
     return manifests().filter(pollOne).map(m => m.id)
   }
 
@@ -1563,6 +1587,7 @@ export function createHarnessDiscoveryService({
       checkedAt: prev?.checkedAt || 0,
       authFingerprint: prev?.authFingerprint || '',
       binaryPath: prev?.binaryPath || '',
+      ...(prev?.installId ? { installId: prev.installId } : {}),
       ...(hermes && {
         binaryId, localBinaryId: prev?.localBinaryId || '',
         localIds: [...localIds], runtimeIds: [...runtimeIds], staleIds: prev?.staleIds || [], named: prev?.named || {},

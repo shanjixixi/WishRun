@@ -475,7 +475,10 @@ export function stop(proc, signal = 'SIGTERM', graceMs) {
 // process is killed while the browser keeps running, the root stays until the browser has exited too; only then do
 // the hygiene sweep and the card's terminal cleanup reclaim it. Registered roots this process has already removed are
 // unregistered at the end of each renderTest and at exit.
+const canonicalRoots = roots => (roots || []).map(r => canonicalPath(r))
+
 export function registerRenderRoot(path, roots = systemTempRoots(), holders = []) {
+  roots = canonicalRoots(roots)
   let cur = canonicalPath(path)
   for (;;) {
     const parent = dirname(cur)
@@ -496,8 +499,9 @@ export function registerRenderRoot(path, roots = systemTempRoots(), holders = []
 // exited, the leftover goes through safeRemove; the registration is dropped only when the dir is really gone, so a
 // failed removal stays claimable by the hygiene sweep.
 function trackChromeSingleton(proc, userDataDir, roots) {
-  if (proc.chromeSingleton !== undefined) return
+  if (proc.chromeSingleton || proc.chromeSingletonCleanup) return
   proc.chromeSingleton = ''
+  roots = canonicalRoots(roots)
   const dir = findChromeSingletonDir(userDataDir)
   if (!dir) return
   if (!roots.includes(dirname(dir))) {
@@ -515,31 +519,145 @@ function trackChromeSingleton(proc, userDataDir, roots) {
 
 const SINGLETON_PROTECT = makeProtection({ contain: [REPO_ROOT, join(homedir(), '.hermes')], inside: [REPO_ROOT, join(homedir(), '.hermes')] })
 
-async function afterStop(proc) {
-  const dir = proc.chromeSingleton
-  if (!dir) return
-  proc.chromeSingleton = ''
-  if (!(await exitsWithin(exited(proc), 2000))) {
-    proc.chromeSingletonCleanup = { name: basename(dir), reason: 'browser-alive' }
+// ---- Active child tracking (#218) ---------------------------------------------------------------------------
+// launchChromium spawns Chrome detached (own POSIX process group) so stop() can reap renderer/gpu helpers cleanly.
+// Because a detached process group does not receive signals sent to the test runner's process group (gate-runner
+// timeout/abort sends SIGTERM then SIGKILL 1500ms later; Ctrl-C sends SIGINT) and survives an abrupt process.exit(),
+// real-render tracks every live child it spawns. Signal listeners are attached only while at least one child is live
+// and detached as soon as all children exit.
+const SHUTDOWN_SIGNALS = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
+const SIGNAL_GRACE_MS = 800
+const SIGNAL_HARD_DEADLINE_MS = 1100
+const activeChildren = new Set()
+let signalHandlersAttached = false
+let signalShutdown = null
+
+function sendChildSignal(proc, sig) {
+  try {
+    if (proc.killTree) proc.killTree(sig)
+    else if (proc.processGroup && process.platform !== 'win32' && proc.pid) process.kill(-proc.pid, sig)
+    else proc.kill(sig)
+  } catch {}
+}
+
+function childOrGroupAlive(proc) {
+  if (!proc?.pid) return false
+  if (proc.exitCode === null && proc.signalCode === null) return true
+  return Boolean(proc.processGroup && process.platform !== 'win32' && groupAlive(proc.pid))
+}
+
+function killRemainingChildrenOnExit() {
+  for (const proc of [...activeChildren]) {
+    if (childOrGroupAlive(proc)) sendChildSignal(proc, 'SIGTERM')
+    activeChildren.delete(proc)
+  }
+  detachSignalHandlers()
+}
+
+function detachSignalHandlers() {
+  if (!signalHandlersAttached) return
+  signalHandlersAttached = false
+  offExit(killRemainingChildrenOnExit)
+  for (const sig of SHUTDOWN_SIGNALS) process.off(sig, onTerminationSignal)
+}
+
+function syncSignalHandlers() {
+  if (activeChildren.size > 0 && !signalHandlersAttached) {
+    signalHandlersAttached = true
+    onExit(killRemainingChildrenOnExit)
+    for (const sig of SHUTDOWN_SIGNALS) process.on(sig, onTerminationSignal)
+  } else if (activeChildren.size === 0 && signalHandlersAttached) {
+    detachSignalHandlers()
+  }
+}
+
+function untrackChild(proc) {
+  if (activeChildren.delete(proc)) syncSignalHandlers()
+}
+
+function trackChild(proc) {
+  if (!proc?.pid) return
+  activeChildren.add(proc)
+  syncSignalHandlers()
+  proc.once('exit', () => {
+    if (!proc.processGroup || process.platform === 'win32' || !groupAlive(proc.pid)) untrackChild(proc)
+  })
+}
+
+function reRaiseSignal(sig) {
+  detachSignalHandlers()
+  if (process.listenerCount(sig) > 0) {
+    signalShutdown = null
+    syncSignalHandlers()
     return
   }
-  const r = await safeRemove(dir, { root: proc.chromeSingletonRoot, expect: 'dir', protect: SINGLETON_PROTECT })
-  proc.chromeSingletonCleanup = { name: basename(dir), ...r }
-  if (r.removed || r.reason === 'gone') unregisterTemp(dir)
-  trace(`cleanup chrome singleton ${basename(dir)}: ${r.removed ? 'removed' : r.reason}${r.error ? ` (${r.error})` : ''}`)
+  if (process.platform === 'win32') process.exit(sig === 'SIGINT' ? 130 : 143)
+  process.kill(process.pid, sig)
+}
+
+function onTerminationSignal(sig) {
+  // Second signal while tearing down: escalate immediately to SIGKILL and re-raise.
+  if (signalShutdown) {
+    for (const proc of [...activeChildren]) {
+      if (childOrGroupAlive(proc)) sendChildSignal(proc, 'SIGKILL')
+    }
+    activeChildren.clear()
+    detachSignalHandlers()
+    runAtExit()
+    releaseGoneTemps()
+    reRaiseSignal(sig)
+    return
+  }
+  signalShutdown = sig
+  const snapshot = [...activeChildren]
+  trace(`signal ${sig}: stopping ${snapshot.length} active child(ren)`)
+  const stops = snapshot.map(proc => {
+    if (proc.chromeSingletonLookup && !proc.chromeSingleton && !proc.chromeSingletonCleanup) {
+      trackChromeSingleton(proc, proc.chromeSingletonLookup.userDataDir, proc.chromeSingletonLookup.tempRoots)
+    }
+    return stop(proc, 'SIGTERM', SIGNAL_GRACE_MS)
+  })
+  let deadlineTimer
+  const deadline = new Promise(resolve => { deadlineTimer = setTimeout(resolve, SIGNAL_HARD_DEADLINE_MS) })
+  Promise.race([Promise.allSettled(stops), deadline]).finally(() => {
+    clearTimeout(deadlineTimer)
+    for (const proc of snapshot) {
+      if (childOrGroupAlive(proc)) sendChildSignal(proc, 'SIGKILL')
+      activeChildren.delete(proc)
+    }
+    detachSignalHandlers()
+    runAtExit()
+    releaseGoneTemps()
+    reRaiseSignal(sig)
+  })
+}
+
+async function afterStop(proc) {
+  try {
+    if (!proc.chromeSingleton && !proc.chromeSingletonCleanup && proc.chromeSingletonLookup) {
+      trackChromeSingleton(proc, proc.chromeSingletonLookup.userDataDir, proc.chromeSingletonLookup.tempRoots)
+    }
+    const dir = proc.chromeSingleton
+    if (!dir) return
+    proc.chromeSingleton = ''
+    if (!(await exitsWithin(exited(proc), 2000))) {
+      proc.chromeSingletonCleanup = { name: basename(dir), reason: 'browser-alive' }
+      return
+    }
+    const r = await safeRemove(dir, { root: proc.chromeSingletonRoot, expect: 'dir', protect: SINGLETON_PROTECT })
+    proc.chromeSingletonCleanup = { name: basename(dir), ...r }
+    if (r.removed || r.reason === 'gone') unregisterTemp(dir)
+    trace(`cleanup chrome singleton ${basename(dir)}: ${r.removed ? 'removed' : r.reason}${r.error ? ` (${r.error})` : ''}`)
+  } finally {
+    if (!childOrGroupAlive(proc)) untrackChild(proc)
+  }
 }
 
 async function stopOnce(proc, signal, graceMs) {
   const gracefulBrowser = proc.gracefulStop === true
   const requestedSignal = gracefulBrowser && signal === 'SIGKILL' ? 'SIGTERM' : signal
   const waitMs = graceMs ?? (gracefulBrowser ? 1500 : 5000)
-  const send = sig => {
-    try {
-      if (proc.killTree) proc.killTree(sig)
-      else if (proc.processGroup && process.platform !== 'win32' && proc.pid) process.kill(-proc.pid, sig)
-      else proc.kill(sig)
-    } catch {}
-  }
+  const send = sig => sendChildSignal(proc, sig)
   if (proc.exitCode === null && proc.signalCode === null) {
     trace(`cleanup ${requestedSignal} pid=${proc.pid} processGroup=${proc.processGroup === true}`)
     send(requestedSignal)
@@ -565,12 +683,14 @@ export function startKernel({ repo, root, port, mcpPort }) {
   const dataDir = join(root, 'data')
   const proc = spawn(process.execPath, ['main.mjs', '--no-engine', '--port', String(port), '--mcp-port', String(mcpPort),
     '--data-dir', dataDir, '--workspace', join(root, 'ws')], { cwd: repo, stdio: 'ignore', env: { ...process.env, HERMES_HOME: join(root, 'hermes') } })
+  trackChild(proc)
   registerRenderRoot(root, undefined, proc.pid ? [{ pid: proc.pid, group: false }] : [])
   return { proc, dataDir, base: `http://127.0.0.1:${port}` }
 }
 
 /** Launch headless Chromium and wait for its first page target; fail fast with stderr if it dies first. */
 export async function launchChromium({ binary, debugPort, userDataDir, extraArgs = [], tempRoots = systemTempRoots() }) {
+  renderSignal.getStore()?.throwIfAborted()
   const proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`,
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
     // --headless=new still plays page audio (e.g. Web Audio notification chimes) through the host's speakers.
@@ -580,6 +700,8 @@ export async function launchChromium({ binary, debugPort, userDataDir, extraArgs
   proc.gracefulStop = true
   proc.processGroup = process.platform !== 'win32'
   proc.killTree = signal => killTree(proc, signal)
+  proc.chromeSingletonLookup = { userDataDir, tempRoots }
+  trackChild(proc)
   // Synchronously after the spawn: the browser (its whole group) joins this test process as a holder of the root.
   registerRenderRoot(userDataDir, tempRoots, proc.pid ? [{ pid: proc.pid, group: proc.processGroup }] : [])
   let stderr = ''

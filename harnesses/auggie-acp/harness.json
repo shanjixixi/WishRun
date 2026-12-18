@@ -47,6 +47,11 @@
         "checkpoint": false,
         "compaction": false
       },
+      "follow": {
+        "commands": [
+          "auggie"
+        ]
+      },
       "setup": {
         "install": "npm install -g @augmentcode/auggie@1.2.3",
         "login": "auggie auth login",

@@ -52,6 +52,7 @@ export function createCoreEngine({
   // #133 Host env/home for the shared Hermes profile selection (catalog, quota reads, error hints).
   discoveryEnv = undefined,
   discoveryHome = undefined,
+  harnessWatchIntervalMs = undefined,
   // Opt-in automatic compaction of Chief topics (createOrchestrator autoCompact); off unless the caller turns it on.
   autoCompact = false,
   autoCompactCooldownMs = undefined,
@@ -87,6 +88,7 @@ export function createCoreEngine({
     hygiene,
     discoveryEnv,
     discoveryHome,
+    ...(harnessWatchIntervalMs === undefined ? {} : { harnessWatchIntervalMs }),
     autoCompact,
     ...(autoCompactCooldownMs === undefined ? {} : { autoCompactCooldownMs }),
   })

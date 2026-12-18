@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { createServer } from 'node:net'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { launchChromium, stop } from './real-render.mjs'
 import { sweepTemp } from '../../src/core/hygiene.mjs'
-import { readTempRegistry } from '../../src/shared/temp-registry.mjs'
+import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 import { makeTempRoot } from './temp-dir.mjs'
 
 const freePort = () => new Promise((resolve, reject) => {
@@ -147,5 +148,153 @@ export async function runChromeSingletonRemoveFailureProbe() {
     if (browser) await stop(browser.proc)
     try { chmodSync(locked, 0o700) } catch {}
     rmSync(root, { recursive: true, force: true })
+  }
+}
+
+/** #218: registerRenderRoot / trackChromeSingleton canonicalize caller-supplied tempRoots (e.g. symlinked TMPDIR or
+ *  macOS /var vs /private/var) so neither the browser holder nor the chrome-singleton registration is silently lost. */
+export async function runChromeSymlinkTempRootsProbe() {
+  const root = realpathSync(makeTempRoot('ic-chrome-symlink-probe-'))
+  const realTmp = join(root, 'real-tmp')
+  const aliasTmp = join(root, 'alias-tmp')
+  mkdirSync(realTmp)
+  symlinkSync(realTmp, aliasTmp)
+  const renderRoot = join(realTmp, 'ic-alias-AbC123')
+  mkdirSync(renderRoot)
+  const singleton = join(realTmp, 'com.google.chrome.for.testing.Als123')
+  const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_SINGLETON: singleton })
+  let browser
+  try {
+    browser = await launchChromium({
+      binary: ok.binary, debugPort: await freePort(), userDataDir: join(renderRoot, 'chrome'), tempRoots: [aliasTmp],
+    })
+    const entries = readTempRegistry(realTmp).filter(e => e.valid).map(e => e.entry)
+    assert.deepEqual(entries.map(e => [basename(e.path), e.kind]).sort(), [
+      ['com.google.chrome.for.testing.Als123', 'chrome-singleton'],
+      ['ic-alias-AbC123', 'render-root'],
+    ])
+    const renderEntry = entries.find(e => e.kind === 'render-root')
+    assert.ok(renderEntry.holders.some(h => h.pid === browser.proc.pid && h.group === (process.platform !== 'win32')),
+      'browser holder recorded on render-root even when tempRoots is a symlink alias')
+    await stop(browser.proc)
+    assert.equal(existsSync(singleton), false, 'singleton removed on stop')
+  } finally {
+    if (browser) await stop(browser.proc)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+const waitUntil = async (fn, ms = 4000) => {
+  const until = Date.now() + ms
+  while (Date.now() < until) {
+    if (fn()) return true
+    await new Promise(r => setTimeout(r, 20))
+  }
+  return Boolean(fn())
+}
+
+const pidGone = pid => { try { process.kill(pid, 0); return false } catch (e) { return e.code === 'ESRCH' } }
+
+/** #218: terminating a worker via SIGTERM / SIGINT (including when Chromium ignores SIGTERM and must be escalated to
+ *  SIGKILL within gate-runner's 1500ms window) or abrupt process.exit() stops the detached browser process group,
+ *  cleans its singleton dir and render lock, and leaves zero leaked signal listeners after normal stop(). */
+export async function runSignalAndExitCleanupProbe(t) {
+  const root = realpathSync(makeTempRoot('ic-signal-cleanup-probe-'))
+  const realRenderUrl = pathToFileURL(fileURLToPath(new URL('./real-render.mjs', import.meta.url))).href
+  const toKill = []
+  t?.after(() => {
+    for (const pid of toKill) {
+      try { process.kill(-pid, 'SIGKILL') } catch {}
+      try { process.kill(pid, 'SIGKILL') } catch {}
+    }
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1) Normal launch + stop leaves zero extra signal listeners on the process.
+  const before = {
+    SIGTERM: process.listenerCount('SIGTERM'),
+    SIGINT: process.listenerCount('SIGINT'),
+    SIGHUP: process.listenerCount('SIGHUP'),
+  }
+  const ok = fakeBinary(root, 'success')
+  let normal
+  try {
+    normal = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'prof-normal'), tempRoots: [root] })
+    assert.equal(process.listenerCount('SIGTERM'), before.SIGTERM + 1, 'SIGTERM listener attached while browser runs')
+    await stop(normal.proc)
+    normal = null
+    assert.deepEqual({
+      SIGTERM: process.listenerCount('SIGTERM'),
+      SIGINT: process.listenerCount('SIGINT'),
+      SIGHUP: process.listenerCount('SIGHUP'),
+    }, before, 'signal listeners detached once all browsers stop')
+  } finally {
+    if (normal) await stop(normal.proc)
+  }
+
+  // 2) Child worker killed by SIGTERM (normal & stubborn SIGTERM-ignoring browser), SIGINT, and abrupt process.exit(1).
+  const cases = [
+    { name: 'sigterm-graceful', tag: 'Stg123', signal: 'SIGTERM', stubborn: false },
+    { name: 'sigterm-stubborn', tag: 'Stb123', signal: 'SIGTERM', stubborn: true },
+    { name: 'sigint-graceful', tag: 'Sin123', signal: 'SIGINT', stubborn: false },
+    { name: 'abrupt-exit', tag: 'Ext123', signal: null, stubborn: false },
+  ]
+  for (const c of cases) {
+    const tmp = join(root, `tmp-${c.name}`)
+    mkdirSync(tmp)
+    const lockDir = join(tmp, 'render.lock')
+    const singleton = join(tmp, `com.google.chrome.for.testing.${c.tag}`)
+    const bin = fakeBinary(root, c.name, {
+      IC_FAKE_CHROMIUM_SINGLETON: singleton,
+      ...(c.stubborn ? { IC_FAKE_CHROMIUM_IGNORE_SIGTERM: '1' } : {}),
+    })
+    const port = await freePort()
+    const script = `
+      import { join } from 'node:path'
+      import { acquireRenderLock, launchChromium } from ${JSON.stringify(realRenderUrl)}
+      await acquireRenderLock({ dir: process.argv[1] })
+      const browser = await launchChromium({
+        binary: process.argv[2], debugPort: Number(process.argv[3]),
+        userDataDir: join(process.argv[4], 'profile'), tempRoots: [process.argv[4]],
+      })
+      process.stdout.write(JSON.stringify({ browserPid: browser.proc.pid }) + '\\n')
+      if (process.argv[5] === 'exit') setTimeout(() => process.exit(17), 30)
+      else setInterval(() => {}, 1000)
+    `
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
+    const worker = spawn(process.execPath, ['--input-type=module', '-e', script, lockDir, bin.binary, String(port), tmp, c.signal ? 'hold' : 'exit'], {
+      env: { ...env, TMPDIR: tmp }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    toKill.push(worker.pid)
+    let err = ''
+    worker.stderr.on('data', d => { err += d })
+    const exit = new Promise(resolve => worker.once('exit', (code, signal) => resolve({ code, signal })))
+    const made = await new Promise((resolve, reject) => {
+      let out = ''
+      worker.stdout.on('data', d => { out += d; if (out.includes('\n')) resolve(JSON.parse(out.split('\n')[0])) })
+      exit.then(s => reject(new Error(`${c.name} exited early (${JSON.stringify(s)}): ${err}`)))
+    })
+    toKill.push(made.browserPid)
+    assert.ok(existsSync(lockDir), `${c.name}: lock held before termination`)
+    assert.ok(existsSync(singleton), `${c.name}: singleton created before termination`)
+
+    const started = Date.now()
+    if (c.signal) worker.kill(c.signal)
+    const status = await exit
+    const elapsed = Date.now() - started
+
+    if (c.signal) {
+      assert.equal(status.signal, c.signal, `${c.name}: preserves ${c.signal} exit signal`)
+      assert.ok(elapsed < 1450, `${c.name}: finished teardown within gate-runner 1500ms grace (${elapsed}ms)`)
+    } else {
+      assert.equal(status.code, 17, `${c.name}: preserves exit code`)
+    }
+    assert.ok(await waitUntil(() => pidGone(made.browserPid) && !processGroupAlive(made.browserPid), 3000),
+      `${c.name}: detached browser process group ${made.browserPid} must not survive`)
+    assert.equal(existsSync(lockDir), false, `${c.name}: render lock released`)
+    if (c.signal) {
+      assert.equal(existsSync(singleton), false, `${c.name}: chrome singleton cleaned during signal teardown`)
+      assert.match(readFileSync(bin.marker, 'utf8'), /^SIGTERM/, `${c.name}: browser received SIGTERM before any SIGKILL`)
+    }
   }
 }

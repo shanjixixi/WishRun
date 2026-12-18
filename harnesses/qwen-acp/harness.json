@@ -47,6 +47,11 @@
         "checkpoint": false,
         "compaction": false
       },
+      "follow": {
+        "commands": [
+          "qwen"
+        ]
+      },
       "setup": {
         "install": "npm install -g @qwen-code/qwen-code@0.29.8",
         "login": "qwen",

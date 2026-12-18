@@ -210,12 +210,13 @@ test('#186 总管 SOUL 与章程送达上限 = 存储上限：4000 字之后的�
 })
 
 test('#186 规则签名：4000 字以内的数据签名与改前逐字节相同；4000 字之后的修改现在会改变签名', () => {
-  // Golden keys: computed by main (be7d6f1, before this card) for these exact inputs. They pin "existing data keeps its
-  // signature", so no live session gets a spurious rules update from this change.
+  // Golden keys: pinned so unrelated prompt edits do not cause spurious rules updates on live sessions.
+  // #211 (PR #28) intentionally appended TOPIC_TRIAGE_RULES_TAG to unassigned topics (entries 1 & 3) so existing
+  // unassigned sessions receive the three-way triage once; bound topics (entry 2) keep the exact pre-#186/#211 key.
   const golden = [
-    ['a56c4de80778e5663e39958a', { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200 }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
+    ['56e11b3b94b5ac5bc3282918', { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200 }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
     ['b075473802c1f0e47309f799', { chief: chiefOf(filler(4000, '灵魂')), settings: { charter: filler(4000, '章程'), maxConcurrentBuilds: 6 }, project: mkProjects(1)[0], projects: mkProjects(3), agents, topic: { id: 't-2', autopilot: false } }],
-    ['35f9a196f41339dbabd5447f', { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程') }, project: null, projects: mkProjects(2), agents, topic: null }],
+    ['471635b2aa6c6084d8603ac5', { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程') }, project: null, projects: mkProjects(2), agents, topic: null }],
   ]
   for (const [key, input] of golden) assert.equal(computeChiefInstructionsKey(input), key)
 

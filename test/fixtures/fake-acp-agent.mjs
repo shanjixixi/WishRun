@@ -44,7 +44,19 @@
 //   FAKE_ACP_EFFORT_STALE "1" → a set effort is not applied (the readback keeps the old level)
 //   FAKE_ACP_EFFORT_PROFILE  level a Hermes `default` reset reads back (the profile's level in force; default "default")
 //
-// Prompts: text containing "hang" never answers (until session/cancel); "perm" first asks session/request_permission
+//   FAKE_ACP_VERSION      agentInfo.version of initialize (default 1.2.3); when set, an echo answer carries `v=<version>`
+//   FAKE_ACP_VERSION_FILE  the version is read once at start from this file's `version: x.y.z` line (an ACP wrapper
+//                         that runs the CLI it was handed: #229 companion); FAKE_ACP_VERSION_ENV names the
+//                         environment variable that holds the file's path instead (CLAUDE_CODE_EXECUTABLE, CODEX_PATH)
+//   FAKE_ACP_PROTOCOL_VERSION  protocolVersion of initialize (default 1)
+//   FAKE_ACP_INIT_ERROR   initialize answers a JSON-RPC error with this message (a CLI that needs a login)
+//   FAKE_ACP_EXIT_AT_START  exit at once with this code after writing "fake-acp: cannot start" to stderr
+//   FAKE_ACP_LATE_CONFIG  "1" → an "until=" turn announces its session's model list again (config_option_update) right
+//                         before it answers: what a process still finishing a turn can send after it was replaced
+//
+// Prompts: text containing "slow<ms>" (slow300) echoes after that many milliseconds, as a turn still running;
+// text containing "until=<path>" echoes once that file exists (a turn the test ends when it has looked at everything);
+// text containing "hang" never answers (until session/cancel); "perm" first asks session/request_permission
 // and echoes the chosen option; "twoallow" / "qaperm" ask ordinary approvals with two allow_once options / with
 // question+choices tool arguments; "execperm" asks a Hermes exec approval (perm-check-*), "clarify" a Hermes clarify card
 // (two answers + Skip; "clarify-open" only Skip, "clarify-noskip" answers only), "modelwarn" Hermes' guarded-model card,
@@ -53,6 +65,14 @@
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
+if (process.env.FAKE_ACP_EXIT_AT_START) {
+  process.stderr.write('fake-acp: cannot start\n')
+  process.exit(Number(process.env.FAKE_ACP_EXIT_AT_START) || 1)
+}
+const versionFile = process.env.FAKE_ACP_VERSION_FILE || (process.env.FAKE_ACP_VERSION_ENV ? process.env[process.env.FAKE_ACP_VERSION_ENV] || '' : '')
+let fileVersion = ''
+if (versionFile) { try { fileVersion = (/version:\s*(\S+)/.exec(readFileSync(versionFile, 'utf8')) || [])[1] || '' } catch {} }
+const declaredVersion = fileVersion || process.env.FAKE_ACP_VERSION || ''
 const logFile = process.env.FAKE_ACP_LOG || ''
 const busyFile = process.env.FAKE_ACP_BUSY_FILE || ''
 const busyState = () => (busyFile && existsSync(busyFile) ? readFileSync(busyFile, 'utf8') : '').split(':')
@@ -149,7 +169,8 @@ rl.on('line', line => {
   switch (f.method) {
     case 'initialize':
       if (process.env.FAKE_ACP_HANG_INIT === '1') return
-      return reply({ protocolVersion: 1, agentInfo: { name: 'fake-acp', version: '1.2.3' }, agentCapabilities: caps })
+      if (process.env.FAKE_ACP_INIT_ERROR) return fail(process.env.FAKE_ACP_INIT_ERROR)
+      return reply({ protocolVersion: Number(process.env.FAKE_ACP_PROTOCOL_VERSION) || 1, agentInfo: { name: 'fake-acp', version: declaredVersion || '1.2.3' }, agentCapabilities: caps })
     case 'session/new': {
       if (process.env.FAKE_ACP_HANG_NEW === '1') return
       const sessionId = `fake-${process.pid}-${++seq}`
@@ -432,11 +453,28 @@ rl.on('line', line => {
         } })
         return
       }
-      text(sid, `pid=${process.pid} echo:${t}`)
       const promptUsage = process.env.FAKE_ACP_PROMPT_USAGE
         ? JSON.parse(process.env.FAKE_ACP_PROMPT_USAGE)
         : { inputTokens: 3, outputTokens: 4 }
-      return reply({ stopReason: 'end_turn', usage: promptUsage })
+      const answerEcho = () => {
+        text(sid, `pid=${process.pid}${declaredVersion ? ` v=${declaredVersion}` : ''} echo:${t}`)
+        reply({ stopReason: 'end_turn', usage: promptUsage })
+      }
+      const slow = /slow(\d+)/.exec(t)
+      if (slow) { setTimeout(() => { if (!rl.closed) answerEcho() }, Number(slow[1])); return }
+      const gate = /until=(\S+)/.exec(t)
+      if (gate) {
+        const timer = setInterval(() => {
+          if (rl.closed) return clearInterval(timer)
+          if (!existsSync(gate[1])) return
+          clearInterval(timer)
+          const st = process.env.FAKE_ACP_LATE_CONFIG === '1' && sessionModels.get(sid)
+          if (st) update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
+          answerEcho()
+        }, 15)
+        return
+      }
+      return answerEcho()
     }
     default:
       if (f.id !== undefined) send({ jsonrpc: '2.0', id: f.id, error: { code: -32601, message: `unknown method ${f.method}` } })

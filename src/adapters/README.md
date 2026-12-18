@@ -9,6 +9,8 @@
 | --- | --- |
 | `src/acp/client.mjs` | ACP 传输：JSON-RPC 2.0 over stdio，一行一帧；帧日志与 stderr 先脱敏再落盘（G17/G27）；进程退出时 reject 全部待决请求并回调 `onExit` |
 | `src/harness/acp/adapter.mjs` | 通用 ACP 适配器 `createAcpAdapter({ manifest, … })`。所有 harness 差异都从 manifest 读 |
+| `src/harness/acp/follow.mjs` | #229 跟随层 `createFollowingAcpAdapter`：每个本机安装一个通用适配器实例，安装变了就换实例，旧实例只收尾。对外仍是同一份适配器接口 |
+| `src/harness/launch-resolver.mjs` / `install-identity.mjs` | #229 统一启动解析 `resolveHarnessLaunch`（适配器、状态行、模型发现、doctor 共用）与安装身份 |
 | `src/harness/acp/map-update.mjs` | `session/update` → HarnessEvent，ACP schema-v1.36.1 的 19 种 kind 逐一决定映射或忽略 |
 | `src/harness/types.d.ts` | 冻结的接口类型 |
 | `src/adapters/hermes-acp.mjs` | Hermes 薄封装：`HERMES_ACP_MANIFEST`（profile 为空时继承当前默认 Hermes profile；Agent 配置非空 `profile` 时按 profile 独立进程与 `HERMES_HOME` 隔离） |
@@ -58,6 +60,7 @@ interface HarnessAdapter {
 | `….permission` | `session/request_permission` 的默认策略，可被适配器参数 `permission`（`INFINITE_CODE_PERMISSION`）覆盖 | `allow` |
 | `….mode` | 权限的另一条控制面：每次开会话后发 `session/set_mode{modeId}`；`null` = 不设，用 agent 默认模式。可被参数 `mode`（`INFINITE_CODE_ACP_MODE`）覆盖 | `null`（Hermes 提供 `default/accept_edits/dont_ask`；tds 用 `dont_ask`） |
 | `….timeouts` | `initializeMs` / `sessionNewMs`（也用于 `set_mode` 与 `/model`）/ `loadMs`（`session/load` 与 `session/resume` 含历史回放等待）/ `compactMs`（`compact()` 与 `/compact`·`/compress` 全上下文摘要）/ `exitGraceMs`（关 `stdin` 后自退出宽限，超时升级 `SIGTERM`→`SIGKILL`）/ `mcpListedMs`（开会话后等 `tools/list` 宽限）/ `reattachRetries` / `reattachRetryMs`，默认 `60000 / 120000 / 300000 / 300000 / 10000 / 10000 / 5 / 1000`；普通 `session/prompt` 不设超时；各引擎取值与依据见 `harnesses/README.md` | `60000 / 120000 / 300000 / 300000 / 15000 / 10000`（`reattach*` 走默认） |
+| `….follow` | #229 `commands`：本机装了这些命令之一就用它替代 npx/uvx 固定包；`companion`：把本机命令经环境变量交给适配器。由启动解析读取，适配器拿到的是解析后的命令行 | 不声明（只有 `launch`，本来就启动本机 `hermes`） |
 | `….capabilities` | 声明值。`resumeSession` / `loadSession` 与 agent 的 `initialize` 宣告**同时为真**才使用；`usage:false` 时丢弃 usage；`http_mcp` 与宣告不符时记警告 | `loadSession/resumeSession/usage: true`，`http_mcp: false` |
 
 ## 运行期行为
@@ -66,6 +69,7 @@ interface HarnessAdapter {
   `agent_thought_chunk`、`tool_call`、`tool_call_update`（仅 `completed`/`failed`）、`plan`、`plan_update`、
   `current_mode_update`、`notice`、`compaction_update`、`usage_update`；忽略 9 种，原因写在 `IGNORED_SESSION_UPDATES`，
   清单由 `test/harness-acp.test.mjs` 锁定。v1 以外的 kind（如 `agent_message_delta`）不映射，首次出现记一条警告。
+- **跟随本机安装（#229）**：`createAcpAdapter` 返回的是跟随层。每次要开始工作的调用之前（以及后台 20 秒轮询、手动刷新时）重新解析启动命令并比较安装身份，变了就新建一个实例作为当前实例，新调用只进当前实例。旧实例把空闲会话以 detached 记录交给当前实例（之后按 ACP 会话号 `session/resume` → `session/load` 恢复），自己只留在飞回合和尚未确认的停止（#130 的释放条件不变：原回合应答或 `acknowledgeStop`），两者都清空后进程退出。旧实例在用时，新实例立刻 `initialize` 一次作预检，失败原因记在 `followStatus().preflight`，后续调用以同一原因失败，不回退旧实例。命令短暂缺失时等 60 秒（`INSTALL_MISSING_GRACE_MS`）。`INFINITE_CODE_FOLLOW_LOCAL=0` 时不比较、不换实例。口径与逐引擎来源见 `harnesses/README.md`「本机版本跟随」。
 - **进程退出（G13）**：`client.mjs` 回调 `onExit` → 适配器清空会话表、`client = null`，正在跑的 `session/prompt` 以
   `ACP_EXIT` 失败（该 run 恰好一次 `run.failed`）。下一次调用重新 spawn；之前的会话按 `session/resume` → `session/load`
   的顺序恢复，并重带 `mcpServers`；恢复期间的历史回放（`load` 按规范回放，Hermes 的 `resume` 实测也回放）不进当前 run。

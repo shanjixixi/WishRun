@@ -26,7 +26,7 @@ import {
 } from '../src/shared/temp-registry.mjs'
 import { freePorts } from './helpers/real-render.mjs'
 import {
-  runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe,
+  runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe, runChromeSymlinkTempRootsProbe,
 } from './helpers/real-render-chromium-probe.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -1260,7 +1260,7 @@ async function runProducer(t, { wt, tmp, binary, mode }) {
   })
   // The browser is detached (own process group) and outlives the producer: kill it however the test ends, or a
   // failed assertion leaves an orphaned fake browser behind.
-  if (mode === 'hold' && made.browserPid) t.after(() => { try { process.kill(-made.browserPid, 'SIGKILL') } catch {} })
+  if (mode !== 'clean' && made.browserPid) t.after(() => { try { process.kill(-made.browserPid, 'SIGKILL') } catch {} })
   return { child, made, exit }
 }
 
@@ -1356,6 +1356,56 @@ test('#150 parent killed, browser still running: card cleanup and an aged sweep 
   const after = await sweepTemp(aged)
   assert.deepEqual(names(after.removed), [basename(render), basename(singleton)].sort(), 'reclaimed once the browser is gone')
   assert.deepEqual(readTempRegistry(tmp), [])
+})
+
+// #218: when a test process is terminated by SIGTERM (as gate-runner does on timeout/abort, or Ctrl-C / worker
+// cancellation) or exits abruptly via process.exit(), real-render must stop its detached Chromium process group so the
+// browser cannot stay orphaned and block #150 hygiene reclamation with active-pid forever.
+test('#218 parent killed by SIGTERM or abrupt exit: real-render stops the detached browser so card cleanup and sweep reclaim its roots', { skip: process.platform === 'win32' && 'POSIX signals' }, async t => {
+  const root = mkRoot(t)
+  const tmp = dir(join(root, 'tmp'))
+  const wt = fakeWorktree(root, 'wt')
+
+  // 1) SIGTERM: detached browser is stopped and its singleton cleaned before exit; card cleanup reclaims both roots.
+  const held = await runProducer(t, { wt, tmp, binary: fakeChromiumBinary(root, tmp, 'Trm123'), mode: 'hold' })
+  const { browserPid: browser, render, acp } = held.made
+  const singleton = join(tmp, 'com.google.chrome.for.testing.Trm123')
+  assert.ok(isProcessAlive(browser), 'browser is running before SIGTERM')
+  assert.ok(existsSync(singleton), 'singleton dir exists before SIGTERM')
+
+  held.child.kill('SIGTERM')
+  const exit = await held.exit
+  assert.equal(exit.signal, 'SIGTERM', 'producer preserves SIGTERM exit signal')
+  assert.ok(await waitUntil(() => gone(browser) && !processGroupAlive(browser), 5000),
+    'detached browser process group must be stopped when producer gets SIGTERM')
+  assert.equal(existsSync(singleton), false, 'browser singleton dir cleaned during SIGTERM teardown')
+
+  // 2) Abrupt process.exit(1): exit hook stops the detached browser so the aged sweep reclaims render + singleton.
+  const exited = await runProducer(t, { wt, tmp, binary: fakeChromiumBinary(root, tmp, 'Ext123'), mode: 'exit' })
+  assert.equal((await exited.exit).code, 1)
+  assert.ok(await waitUntil(() => gone(exited.made.browserPid) && !processGroupAlive(exited.made.browserPid), 5000),
+    'detached browser process group must be stopped on abrupt process.exit')
+
+  const core = hygieneCore(t, join(root, 'kernel'), { tempRoots: [tmp] })
+  const { db, orchestrator: o } = core
+  const project = db.createProject({ name: 'p', repoPath: dir(join(root, 'repo')) })
+  const td = db.createTodo({ projectId: project.id, title: 'sigterm-producer', kind: 'code' })
+  db.updateTodo(td.id, { phase: 'building', worktreePath: wt })
+  await o.closeTodo({ todoId: td.id })
+  await o.flushCardHygiene()
+  const row = db.getKv('hygiene.cards', [])[0]
+  assert.equal(row.removed, 5, 'card cleanup immediately reclaims all roots from SIGTERM and abrupt-exit producers')
+  assert.equal(row.skipped, undefined)
+  for (const p of [acp, render, singleton, exited.made.acp, exited.made.render, join(tmp, 'com.google.chrome.for.testing.Ext123')]) {
+    assert.equal(existsSync(p), false, `${basename(p)} reclaimed`)
+  }
+  assert.deepEqual(readTempRegistry(tmp), [])
+})
+
+// #218: registerRenderRoot / trackChromeSingleton must canonicalize caller-supplied tempRoots (e.g. macOS /var vs
+// /private/var or symlinked TMPDIR aliases) so browser holders and singletons are never silently dropped.
+test('#218 launchChromium canonicalizes symlinked tempRoots before registering render-root and chrome-singleton', { skip: process.platform === 'win32' && 'POSIX symlinks' }, async () => {
+  await runChromeSymlinkTempRootsProbe()
 })
 
 // #150: every system temp dir a test, test helper or fixture creates goes through the registering helpers

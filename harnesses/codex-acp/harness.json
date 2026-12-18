@@ -64,6 +64,10 @@
         "checkpoint": false,
         "compaction": true
       },
+      "follow": {
+        "commands": ["codex-acp"],
+        "companion": { "env": "CODEX_PATH", "commands": ["codex"] }
+      },
       "setup": { "login": "codex login" },
       "redact": [
         "\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\\b"

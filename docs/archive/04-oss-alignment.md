@@ -361,13 +361,14 @@ main ─→ kernel ─→ host ─→ runtime ─→ harness(接口) ─→ shar
 | `….timeouts` | `{initializeMs?, sessionNewMs?, loadMs?, compactMs?, exitGraceMs?, mcpListedMs?, reattachRetries?, reattachRetryMs?}` | | K4 现值 + #32 实测 | 默认 `60000 / 120000 / 300000 / 300000 / 10000 / 10000 / 5 / 1000`（`src/harness/acp/adapter.mjs` `DEFAULT_TIMEOUTS`）；普通 `session/prompt` 不设超时，靠 `session/cancel`；`/compact` / `/compress` 走 `compactMs`；详见下方「每引擎阶段超时表与协议事实」与 `harnesses/README.md` |
 | `….capabilities.{interject, checkpoint, compaction}` | `true` \| `false` \| `"version"` | | #58 / Todos 矩阵 | 能力矩阵三列（回合中插话 / 回退检查点 / 平台压缩）。**含义是「经本内核接入后可用」**：`true` = 实测可用，`false` = 未宣告或未实测，`"version"` = 取决于上游版本；缺省 = 未声明（`get-state.harnesses[].capabilities` 返回 `null`），旧 manifest 不写不报错。运行时已接线：`compaction: false` 且会话未宣告 `compact`/`compress` 时 `adapter.compact()` 返回 `unsupported`、不发斜杠命令（dsh 实测把 `/compact` 当普通聊天回复且上下文不降反升，`evidence/k58/kernel-probe/dsh-acp.compact-unguarded.json`）。内核队列串行，ACP v1 也无回合中插话 / 回退 RPC，故现役 10 个 harness 的 `interject` / `checkpoint` 全为 `false` |
 | `….setup` | `{install?, login?, note?, docs?}` | | #58 | 未安装 / 未登录时设置页给出的可复制命令（`install` / `login` 只放命令，说明文字放 `note`，`docs` 为 URL）；npx/uvx 条目缺 `install` 时由 `src/harness/status.mjs` 推导 `npm install -g <pin>` |
+| `….follow` | `{commands?: string[], companion?: {env, commands: string[]}}` | | #229 | 跟随本机安装（仅 ACP 族）。`commands` = 可替代 npx/uvx 固定包的本机命令名（装了就用它，参数取 distribution 的参数）；`companion` = 把本机命令通过环境变量 `env` 交给适配器（`claude-acp` 的 `CLAUDE_CODE_EXECUTABLE`、`codex-acp` 的 `CODEX_PATH`）。两者至少给一个；命令名不含路径；只有 `launch` 的清单不能写 `commands`。解析与切换见 `harnesses/README.md`「本机版本跟随」 |
 | `….capabilities` | `{loadSession, resumeSession, usage, http_mcp}` 布尔 | ✔ | 本仓 | **声明值**；合约测试测出实际值，不一致拒绝注册（`本仓:src/adapters/README.md` 末段）。K6-0 实测（2026-12-09）：`codex-acp` 与 `claude-acp` 的 `http_mcp` 均为 `true`，stdio MCP 也通，见下方「K6-0 实测结论」表 |
 | `….redact` | string[] 正则 | | §3.6 | 该 harness 特有的敏感串（如 API key 前缀） |
 
 **K6-2 / K6-3 校验器与注册表的实现口径**（`src/harness/manifest.mjs`、`src/harness/registry.mjs`，与上表的差异只有这几处）：
 
 - `envAllowlist` 暂为可选：通用适配器会强制执行它（给了就不再全量继承 `process.env`），`hermes-acp` 写上就改变 K4 行为；缺省 = 继承。
-- `version` 与 `distribution`（npx/uvx）里固定的版本必须相等；只有 `launch` 的条目没有固定版本，`version` 记编写时对照的上游版本，不与 `detect()` 比较。
+- `version` 与 `distribution`（npx/uvx）里固定的版本必须相等；只有 `launch` 的条目没有固定版本，`version` 记编写时对照的上游版本，不与 `detect()` 比较。#229 起固定版本是本机没有安装对应命令时的回退：声明了 `follow` 的条目优先启动本机命令，界面显示的版本取自本机安装（`status.installedVersion`），`version` 的清单语义不变。
 - `mcp.verifyListed`（K6-1 工具清单自证）作为可选布尔接受；`mode`（K6-1 `session/set_mode`）作为可选非空字符串或 `null` 接受。
 - `timeouts` 白名单（`src/harness/manifest.mjs` `TIMEOUT_KEYS`）接受 8 个可选正整数键：`initializeMs`（默认 `60000`）、`sessionNewMs`（默认 `120000`）、`loadMs`（#32，`session/load` 与 `session/resume` 含历史回放等待，默认 `300000`）、`compactMs`（#32，`/compact` / `/compress` 全上下文压缩，默认 `300000`）、`exitGraceMs`（#32，关闭 `stdin` 后等进程写盘自退出宽限，默认 `10000`）、`mcpListedMs`（K6-1 开会话后等待 `tools/list` 宽限，默认 `10000`）、`reattachRetries`（K6-3 恢复遇到 `session_busy` 时的重试上限，默认 `5`）与 `reattachRetryMs`（K6-3 每次重试间隔 ms，默认 `1000`）；未知键或非正整数一律以 `HARNESS_MANIFEST_INVALID` 拒绝并指名字段路径。
 

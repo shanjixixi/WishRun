@@ -1912,11 +1912,10 @@ test('#137 Hermes watch follows launcher, target and stamp without changing prof
   try {
     const initial = await svc.refreshOne(id)
     svc.recordExternalModels(id, 'hermes', ['old'], { sharedEfforts: ['high'] })
-    fs.appendFileSync(wrapper, '\n')
-    assert.deepEqual(svc.pollAuthChanges(), [])
-    for (const change of [() => {}, () => fs.appendFileSync(target, '# changed\n'), () => install('1.0.22')]) {
+    // #229 A changed installation is read again on the next poll: its catalog does not wait out the reprobe interval
+    // (the clock never moves here).
+    for (const change of [() => fs.appendFileSync(wrapper, '\n'), () => fs.appendFileSync(target, '# changed\n'), () => install('1.0.22')]) {
       change()
-      now += 300_000
       assert.deepEqual(svc.pollAuthChanges(), [id])
       const entry = await svc.refreshOne(id)
       assert.equal(entry.authFingerprint, initial.authFingerprint)
@@ -1951,7 +1950,9 @@ test('#137 Hermes watch follows launcher, target and stamp without changing prof
   } finally { svc.dispose() }
 }))
 
-test('#137 Hermes manual upgrade waits for session release after an active prompt and refreshes state', { skip: NO_PYTHON }, withTemp(async (dir, t) => {
+// #229 replaces the #137 rule "the process is recycled once every session it holds is released": a session held for
+// days kept the old installation running. Now only the turn already on the wire stays with the replaced process.
+test('#229 Hermes upgrade during an active prompt: the turn ends on the replaced process, everything new runs on the new install', { skip: NO_PYTHON }, withTemp(async (dir, t) => {
   useHermesHome(t, dir)
   writeHermesProfile(dir, 'current')
   const manifest = createHarnessRegistry().get('hermes-acp')
@@ -1972,14 +1973,20 @@ test('#137 Hermes manual upgrade waits for session release after an active promp
     else process.env.INFINITE_CODE_HERMES_BIN = old
   })
   const begun = Promise.withResolvers(), reply = Promise.withResolvers()
-  let launched = 0, retired = 0, opened = 0, notify
+  const clients = []
+  let opened = 0
   const adapter = createAcpAdapter({ manifest, cwd: dir, log: silentLog, clientFactory: opts => {
-    notify = opts.onNotification
-    const version = `1.0.${++launched}`
-    return { running: true, async start() {}, async dispose() { retired++ },
-      async initialize() { return { agentInfo: { version } } },
+    const client = { version: `1.0.${clients.length + 1}`, notify: opts.onNotification, wire: [], disposed: false }
+    const first = clients.push(client) === 1
+    return { running: true, async start() {}, async dispose() { client.disposed = true },
+      async initialize() { return { agentInfo: { version: client.version } } },
       async request(method) {
-        if (method === 'session/prompt') { begun.resolve(); return reply.promise }
+        client.wire.push(method)
+        if (method === 'session/prompt') {
+          if (!first) return { stopReason: 'end_turn' }
+          begun.resolve()
+          return reply.promise
+        }
         assert.equal(method, 'session/new')
         return { sessionId: String(++opened), models: { availableModels: ['old-a', 'old-b'].map(modelId => ({ modelId })) } }
       },
@@ -1988,40 +1995,59 @@ test('#137 Hermes manual upgrade waits for session release after an active promp
   const core = createCoreEngine({ registry: { list: () => [manifest], get: () => manifest }, dataDir: dir,
     workspaceDir: dir, adapters: { hermes: adapter }, harnessAutoProbe: false, log: silentLog })
   const refresh = () => core.dispatchRpc('refresh-harnesses', { id: manifest.id })
+  const retired = () => clients.filter(c => c.disposed).length
+  const stopped = async n => { while (retired() < n) await nextTurn() }
   try {
     await refresh()
     await adapter.createSession({ sessionId: 'active', cwd: dir })
     const turn = adapter.prompt('active', 'test')
     // The public call is active before its first awaited lookup sends the wire request.
     install('1.0.2')
-    adapter.checkHermesInstall?.()
-    assert.equal(retired, 0)
+    assert.equal(adapter.checkHermesInstall(), true)
+    // The replaced process keeps the turn it runs. The new install is started at once (preflight).
+    assert.equal(retired(), 0)
     await begun.promise
     const result = await refresh()
-    assert.equal(retired, 0)
-    assert.equal(result.state.harnesses[0].status.installedVersion, '1.0.2')
-    assert.equal(result.state.harnesses[0].status.modelCount, 1)
+    assert.equal(retired(), 0)
+    assert.equal(clients.length, 2)
+    const status = result.state.harnesses[0].status
+    assert.equal(status.installedVersion, '1.0.2')
+    assert.equal(status.follow.runningVersion, '1.0.2')
+    assert.equal(status.follow.preflight.state, 'ok')
+    assert.deepEqual(status.follow.draining.map(d => [d.version, d.calls, d.sessions]), [['1.0.1', 1, 1]])
+    assert.deepEqual([status.follow.lastSwitch.from, status.follow.lastSwitch.to], ['1.0.1', '1.0.2'])
+    assert.equal(status.modelCount, 1)
     assert.deepEqual(result.models.map(m => m.id), ['example:current'])
-    notify('session/update', { sessionId: '1', update: { sessionUpdate: 'config_option_update',
+    // A late report of the replaced process changes nothing.
+    clients[0].notify('session/update', { sessionId: '1', update: { sessionUpdate: 'config_option_update',
       configOptions: [{ category: 'thought_level', options: ['late'] }] } })
     const afterLate = await core.dispatchRpc('get-model-catalog', { harness: manifest.id })
     assert.equal(afterLate.models[0].reasoningEfforts, undefined)
+    // A session opened while the old turn still runs is opened on the new install.
+    await adapter.createSession({ sessionId: 'meanwhile', cwd: dir })
+    assert.deepEqual(clients[1].wire, ['session/new'])
     reply.resolve({ stopReason: 'end_turn' })
     assert.equal((await turn).stopReason, 'end_turn')
-    assert.equal(retired, 0)
-    await adapter.discardSession('active')
-    assert.equal(retired, 1)
-    assert.equal(adapter.agentInfo, null)
-    assert.equal((await adapter.detect()).version, '1.0.2')
+    // That turn was the last thing on the wire of the replaced process: it is stopped without waiting for any
+    // session to be released, and the session moves to the new install.
+    await stopped(1)
+    assert.equal(clients[0].disposed, true)
+    assert.equal(adapter.agentInfo.version, '1.0.2')
+    while (adapter.followStatus().draining.length) await nextTurn()
+    await adapter.createSession({ sessionId: 'active', cwd: dir })
+    assert.equal((await adapter.prompt('active', 'again')).stopReason, 'end_turn')
+    assert.deepEqual(clients[0].wire, ['session/new', 'session/prompt'], 'nothing reached the replaced process after the upgrade')
+    assert.deepEqual(clients[1].wire, ['session/new', 'session/new', 'session/prompt'])
+    // The next upgrade finds only idle sessions: the process is replaced on the refresh that sees it.
     install('1.0.3')
     await refresh()
-    assert.equal(retired, 2)
-    assert.equal(opened, 1)
-    assert.equal(launched, 2)
+    await stopped(2)
+    assert.equal(clients.length, 3)
+    assert.equal((await adapter.detect()).version, '1.0.3')
   } finally { reply.resolve({}); await core.dispose(); await adapter.dispose() }
 }))
 
-test('#137 idle Hermes sessions survive refresh until last discard, then detect and catalog use B', withTemp(async (dir, t) => {
+test('#229 idle Hermes sessions move to the new install on the refresh that sees it; the replaced process gets no further call', withTemp(async (dir, t) => {
   useHermesHome(t, dir)
   const manifest = createHarnessRegistry().get('hermes-acp')
   const registry = { list: () => [manifest], get: () => manifest }
@@ -2042,12 +2068,14 @@ test('#137 idle Hermes sessions survive refresh until last discard, then detect 
     const version = hermesInstallVersion(command)
     const modelId = version === '1.0.1' ? 'A' : 'B'
     calls.push('spawn-' + modelId)
-    return { running: true, async start() {}, async dispose() { calls.push('dispose') },
-      async initialize() { return { agentInfo: { version }, agentCapabilities: { sessionCapabilities: { close: {} } } } },
-      notify(method) { calls.push(method) },
-      async request(method) {
-        calls.push(method)
-        if (method === 'session/new') return { sessionId: String(calls.length), models: { availableModels: [{ modelId }] } }
+    const call = name => calls.push(`${modelId}:${name}`)
+    return { running: true, async start() {}, async dispose() { call('dispose') },
+      async initialize() { return { agentInfo: { version }, agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } } },
+      notify(method) { call(method) },
+      async request(method, params) {
+        call(method)
+        if (method === 'session/new') return { sessionId: `${modelId}${calls.length}`, models: { availableModels: [{ modelId }] } }
+        if (method === 'session/resume') return { models: { availableModels: [{ modelId }] } }
         return { stopReason: 'end_turn' }
       },
     }
@@ -2057,32 +2085,38 @@ test('#137 idle Hermes sessions survive refresh until last discard, then detect 
   const open = sessionId => adapter.createSession({ sessionId, cwd: dir })
   const disk = () => JSON.parse(readFileSync(join(dir, 'model-catalog-cache.json'))).entries[manifest.id]
   try {
-    await open('one')
+    const one = await open('one')
     await open('two')
     await adapter.prompt('one', 'first')
+    assert.deepEqual(calls, ['spawn-A', 'A:session/new', 'A:session/new', 'A:session/prompt'])
     assert.deepEqual(disk().models.map(m => m.id), ['A'])
     install('1.0.22')
     await core.dispatchRpc('refresh-harnesses', { id: manifest.id })
-    assert.deepEqual(calls, ['spawn-A', 'session/new', 'session/new', 'session/prompt'])
-    assert.equal(adapter.agentInfo, null)
-    assert.equal((await adapter.detect()).version, '1.0.22')
-    await open('one')
-    await adapter.prompt('one', 'again')
-    assert.deepEqual(calls.slice(4), ['session/prompt'])
-    await adapter.discardSession('one')
-    assert.equal(adapter.hasSession('two'), true)
-    assert.ok(!calls.includes('dispose'))
-    await adapter.discardSession('two')
-    assert.deepEqual(calls.slice(-2), ['session/close', 'dispose'])
-    assert.equal(adapter.agentInfo, null)
-    assert.equal((await adapter.detect()).version, '1.0.22')
+    while (adapter.followStatus().draining.length) await nextTurn()
+    // Both sessions were idle: the replaced process is stopped at once (no session/close: the sessions live on),
+    // and the new install is started because the old one was in use.
+    assert.deepEqual(calls.slice(4), ['A:dispose', 'spawn-B'])
     assert.equal(adapter.agentInfo.version, '1.0.22')
+    assert.equal((await adapter.detect()).version, '1.0.22')
+    // Their next call restores them on the new install by ACP session id.
+    assert.equal(adapter.hasSession('one'), false)
+    const statuses = []
+    const off = adapter.onUpdate(e => { if (e.type === 'status') statuses.push(e.message) })
+    assert.equal((await open('one')).sessionId, one.sessionId)
+    off()
+    assert.deepEqual(statuses, ['本机引擎已更新（1.0.1 → 1.0.22）; session restored'])
+    await adapter.prompt('one', 'again')
+    assert.deepEqual(calls.slice(6), ['B:session/resume', 'B:session/prompt'])
+    await adapter.discardSession('one')
+    await adapter.discardSession('two')
     await open('new')
-    assert.deepEqual(calls.slice(-2), ['spawn-B', 'session/new'])
+    assert.equal(calls.filter(c => c.startsWith('A:')).length, 4, 'nothing reached the replaced process after the upgrade')
+    assert.equal(calls.filter(c => c.startsWith('spawn-')).length, 2)
     assert.deepEqual(disk().models.map(m => m.id), ['B'])
     const status = (await core.dispatchRpc('get-state')).harnesses[0].status
     assert.equal(status.modelCount, 1)
     assert.equal(status.installedVersion, '1.0.22')
+    assert.equal(status.follow.switches, 1)
   } finally { await core.dispose(); await adapter.dispose() }
 }))
 
@@ -2405,21 +2439,20 @@ function useHermesBin(t, path) {
   })
 }
 
-test('#137 an upgrade seen during a public call waits for it, and the retiring process stops reporting', withTemp(async (dir, t) => {
+test('#229 an upgrade seen during a public call lets it finish on the replaced process, which then stops and reports nothing', withTemp(async (dir, t) => {
   useHermesHome(t, dir)
   const base = createHarnessRegistry().get('hermes-acp')
   const path = stubCli(join(dir, 'bin'), 'hermes')
   // An absolute launch command cannot fall back to another Hermes on PATH while it is missing.
   const manifest = { ...base, launch: { ...base.launch, command: path } }
-  const calls = [], reports = []
-  let notify
+  const calls = [], reports = [], clients = []
   const adapter = createAcpAdapter({ manifest, cwd: dir, log: silentLog, clientFactory: ({ onNotification }) => {
-    const modelId = calls.includes('dispose') ? 'B' : 'A'
-    notify = onNotification
-    return { running: true, async start() {}, async dispose() { calls.push('dispose') }, notify() {},
+    const modelId = clients.length ? 'B' : 'A'
+    clients.push({ notify: onNotification })
+    return { running: true, async start() {}, async dispose() { calls.push(`${modelId}:dispose`) }, notify() {},
       async initialize() { return { agentInfo: { version: modelId } } },
       async request(method) {
-        calls.push(method)
+        calls.push(`${modelId}:${method}`)
         return { sessionId: modelId + calls.length, models: { availableModels: [{ modelId }] } }
       },
     }
@@ -2429,32 +2462,36 @@ test('#137 an upgrade seen during a public call waits for it, and the retiring p
     assert.equal((await adapter.detect()).version, 'A')
     // An installer may remove the launcher for a moment. The same file coming back is not an upgrade.
     fs.renameSync(path, path + '.moved')
-    adapter.checkHermesInstall()
+    assert.equal(adapter.checkHermesInstall(), false)
+    assert.ok(adapter.followStatus().missingSince > 0)
     fs.renameSync(path + '.moved', path)
-    adapter.checkHermesInstall()
+    assert.equal(adapter.checkHermesInstall(), false)
+    assert.equal(adapter.followStatus().missingSince, 0)
     assert.equal(adapter.agentInfo.version, 'A')
-    // No session is held yet. Only the call in flight keeps the process.
+    // No session is held yet. Only the call in flight keeps the replaced process.
     const opening = adapter.createSession({ sessionId: 'early', cwd: dir })
     fs.appendFileSync(path, '\n')
-    adapter.checkHermesInstall()
+    assert.equal(adapter.checkHermesInstall(), true)
     assert.deepEqual(calls, [])
+    assert.equal(adapter.health().state, 'unknown', 'nothing is known about the new install yet')
     await opening
-    assert.deepEqual(calls, ['session/new'])
-    assert.equal(adapter.agentInfo, null)
-    assert.equal(adapter.health().state, 'unknown')
-    notify('session/update', { sessionId: 'A1', update: { sessionUpdate: 'config_option_update',
-      configOptions: [{ category: 'thought_level', options: ['late'] }] } })
-    // Until the last release, a session opened now shares the process that still holds the others.
-    await adapter.createSession({ sessionId: 'during', cwd: dir })
-    await adapter.discardSession('early')
-    assert.deepEqual(calls, ['session/new', 'session/new'])
+    while (adapter.followStatus().draining.length) await nextTurn()
+    assert.deepEqual(calls, ['A:session/new', 'A:dispose'])
+    // The answer came from a replaced install: its catalog is not reported, nor is anything it says later.
     assert.deepEqual(reports, [])
-    await adapter.discardSession('during')
-    assert.deepEqual(calls, ['session/new', 'session/new', 'dispose'])
-    assert.equal(adapter.health().state, 'unknown')
-    await adapter.createSession({ sessionId: 'next', cwd: dir })
-    assert.deepEqual(reports, [[hermesBinaryId(path), ['B']]])
+    clients[0].notify('session/update', { sessionId: 'A1', update: { sessionUpdate: 'config_option_update',
+      configOptions: [{ category: 'thought_level', options: ['late'] }] } })
+    assert.deepEqual(reports, [])
+    // The new install was started when the old one was replaced (preflight), and takes every later call.
     assert.equal(adapter.agentInfo.version, 'B')
+    await adapter.createSession({ sessionId: 'during', cwd: dir })
+    assert.deepEqual(calls.slice(2), ['B:session/new'])
+    assert.deepEqual(reports, [[hermesBinaryId(path), ['B']]])
+    // The session the replaced process opened moved here too; this fake cannot resume it, so it is opened anew.
+    assert.equal(adapter.hasSession('early'), false)
+    await adapter.createSession({ sessionId: 'early', cwd: dir })
+    assert.deepEqual(calls.slice(3), ['B:session/new'])
+    assert.equal(clients.length, 2)
   } finally { await adapter.dispose() }
 }))
 

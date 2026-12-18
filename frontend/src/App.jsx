@@ -47,6 +47,15 @@ import {
 } from './lib/state-view.js'
 import { boardProjectIdFor, readBoardScope, writeBoardScope } from './lib/board-view.js'
 import { readSidebarRail, writeSidebarRail } from './lib/sidebar.js'
+import {
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MIN,
+  clampSidebarWidth,
+  readSidebarWidth,
+  sidebarWidthBounds,
+  sidebarWidthCss,
+  writeSidebarWidth,
+} from './lib/pane-resize.js'
 
 // #57 Human-readable live-stream state for the top-bar dot (status values come from openWorkbenchStream).
 const SSE_STATUS_LABELS = { connected: 'stream.connected', reconnecting: 'stream.reconnecting', disconnected: 'stream.disconnected' }
@@ -73,6 +82,19 @@ import AchievementCelebration from './components/AchievementCelebration.jsx'
 import WelcomeTransition from './components/WelcomeTransition.jsx'
 
 import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
+import {
+  TOPIC_READ_CURSORS_KEY,
+  latestTopicReply,
+  markTopicRead,
+  mergeTopicReadCursors,
+  newerReply,
+  readTopicReadCursors,
+  rememberTopicReplies,
+  seedTopicReadCursors,
+  shouldMarkTopicRead,
+  writeTopicReadCursors,
+} from './lib/topic-unread.js'
+import { newTopicPayload, shouldFollowTopicProject } from './lib/topic-ownership.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -99,6 +121,7 @@ import SchedulesView from './components/SchedulesView.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
 import ShortcutsDialog from './components/ShortcutsDialog.jsx'
+import PaneResizeHandle from './components/PaneResizeHandle.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
 import WorkbenchView from './components/WorkbenchView.jsx'
@@ -243,6 +266,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarRail, setSidebarRail] = useState(() => readSidebarRail())
   const isMobile = useIsMobile()
+  // Dragged sidebar width: the expanded desktop sidebar only (not the 68px rail, not the phone drawer). It lives
+  // here, outside the keyed view panel, so switching views never resets it; the browser re-clamps it to the window
+  // (sidebarWidthCss) and a drag writes --sidebar-w straight onto .ic-body without a render per move.
+  const bodyRef = useRef(null)
+  const [sidebarWidthPref, setSidebarWidthPref] = useState(() => readSidebarWidth())
+  const [sidebarResizing, setSidebarResizing] = useState(false)
+  const sidebarResizable = !isMobile && !sidebarRail
+  const sidebarWidth = sidebarResizable && sidebarWidthPref != null ? clampSidebarWidth(sidebarWidthPref) : null
   const [manualGuideOpen, setManualGuideOpen] = useState(false)
   // #146 Phone top bar: language / theme / sign-out live in one tray behind 「更多」 so the bar stays one row.
   const [topbarToolsOpen, setTopbarToolsOpen] = useState(false)
@@ -621,6 +652,42 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     [topics, activeTopicId],
   )
 
+  // Unread replies in the sidebar. Read cursors stay in this browser (localStorage). The first snapshot seeds a
+  // baseline (everything current counts as read); after that only the workbench in a visible page marks its open
+  // topic read, so a reply that lands while another view or another tab is in front keeps its dot until you return.
+  // The decision lives here, not in WorkbenchView, which remounts on every view switch.
+  const [topicReadCursors, setTopicReadCursors] = useState(() => readTopicReadCursors())
+  const [pageHidden, setPageHidden] = useState(() => document.visibilityState === 'hidden')
+  // Newest reply seen per topic: a snapshot only carries the last message of topics that are not open.
+  const [topicReplies, setTopicReplies] = useState({})
+  useEffect(() => {
+    setTopicReplies(prev => rememberTopicReplies(prev, topics))
+  }, [topics])
+  useEffect(() => {
+    const onVisibility = () => setPageHidden(document.visibilityState === 'hidden')
+    // Another tab read something: keep the newer cursor per topic.
+    const onStorage = e => {
+      if (e.key === TOPIC_READ_CURSORS_KEY) setTopicReadCursors(prev => mergeTopicReadCursors(prev, readTopicReadCursors()))
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+  useEffect(() => {
+    if (topicReadCursors || !Array.isArray(state?.topics)) return
+    setTopicReadCursors(writeTopicReadCursors(seedTopicReadCursors(state.topics, { now: state.updatedAt })))
+  }, [topicReadCursors, state])
+  useEffect(() => {
+    if (!topicReadCursors || !activeTopic) return
+    if (!shouldMarkTopicRead({ view, topicId: activeTopic.id, pageHidden })) return
+    const reply = newerReply(topicReplies[activeTopic.id], latestTopicReply(activeTopic))
+    const next = markTopicRead(topicReadCursors, activeTopic.id, reply)
+    if (next !== topicReadCursors) setTopicReadCursors(writeTopicReadCursors(next))
+  }, [topicReadCursors, activeTopic, topicReplies, view, pageHidden])
+
   // #80 Ownership is written through the existing update-topic RPC (projectId '' = unassigned).
   const handleAssignTopic = useCallback(async (topic, projectId) => {
     try {
@@ -635,6 +702,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       notify(String(err?.message || err), 'error')
     }
   }, [applySnapshot, refreshState, notify, projects])
+
+  // The board follows the active topic once its ownership moves to a project (the lead's set_topic_project, or a
+  // change from the chat header pill / the sidebar) while that topic stays open. Switching topics, the first snapshot
+  // and un-assigning leave the board alone, so a project the user picked by hand is never pulled away.
+  const ownershipFollowRef = useRef({ topicId: '', projectId: '' })
+  useEffect(() => {
+    const next = { topicId: activeTopic?.id || '', projectId: String(activeTopic?.projectId || '') }
+    const prev = ownershipFollowRef.current
+    ownershipFollowRef.current = next
+    if (!shouldFollowTopicProject(prev, next)) return
+    if (projects.some(p => p.id === next.projectId)) setActiveProjectId(next.projectId)
+  }, [activeTopic?.id, activeTopic?.projectId, projects])
 
   // #77 Pin / unpin from the sidebar (user preference, stored in topics.pinned).
   const handlePinTopic = useCallback(async (topic, pinned) => {
@@ -690,9 +769,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
   const handleCreateTopic = async () => {
     try {
-      const res = await rpc('create-topic', {
-        projectId: activeProjectId || '',
-      })
+      // A new topic starts independent, whatever project is selected; the lead triages it on the first turn.
+      const res = await rpc('create-topic', { ...newTopicPayload() })
       if (res.state) applySnapshot(res.state)
       if (res.topic?.id) setActiveTopicId(res.topic.id)
       setView('workbench')
@@ -1035,7 +1113,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       </header>
 
       {/* Main Workspace Body */}
-      <div className="ic-body">
+      <div
+        ref={bodyRef}
+        className={`ic-body${sidebarWidth != null || sidebarResizing ? ' has-sidebar-width' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
+        style={sidebarWidth != null ? { '--sidebar-w': sidebarWidthCss(sidebarWidth) } : undefined}
+      >
         {sidebarOpen && (
           <div className="ic-mobile-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
         )}
@@ -1062,6 +1144,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           todos={todos}
           activeProjectId={activeProjectId}
           activeTopicId={activeTopic?.id || ''}
+          readCursors={topicReadCursors}
+          topicReplies={topicReplies}
           rail={sidebarRail}
           isMobile={isMobile}
           mobileOpen={sidebarOpen}
@@ -1091,6 +1175,31 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             setCmdOpen(true)
           }}
         />
+        {sidebarResizable && (
+          <PaneResizeHandle
+            className="ic-sidebar-resize"
+            testId="sidebar-resize-handle"
+            label={translate('paneResize.sidebarLabel')}
+            title={translate('paneResize.sidebarTitle')}
+            valueNow={clampSidebarWidth(sidebarWidth ?? SIDEBAR_WIDTH_DEFAULT, window.innerWidth)}
+            valueMin={SIDEBAR_WIDTH_MIN}
+            valueMax={sidebarWidthBounds(window.innerWidth).max}
+            getStart={() => bodyRef.current?.querySelector('.ic-sidebar')?.getBoundingClientRect().width || SIDEBAR_WIDTH_DEFAULT}
+            clamp={w => clampSidebarWidth(w, window.innerWidth)}
+            onPreview={w => bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(w))}
+            onCommit={w => setSidebarWidthPref(writeSidebarWidth(w))}
+            onCancel={() => {
+              // A press without movement: put back exactly what the last render applied.
+              if (sidebarWidth == null) bodyRef.current?.style.removeProperty('--sidebar-w')
+              else bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(sidebarWidth))
+            }}
+            onReset={() => {
+              bodyRef.current?.style.removeProperty('--sidebar-w')
+              setSidebarWidthPref(writeSidebarWidth(null))
+            }}
+            onDragChange={setSidebarResizing}
+          />
+        )}
 
         {/* Main Content Canvas */}
         <main className="ic-main">
@@ -1190,6 +1299,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                         onStateUpdated={applySnapshot}
                         onLoadMoreTodos={() => setTodoLimit(n => n + TODO_PAGE_STEP)}
                         notify={notify}
+                        onAssignTopic={handleAssignTopic}
                       />
                     )}
                   </div>

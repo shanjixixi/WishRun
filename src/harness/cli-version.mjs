@@ -11,6 +11,7 @@
 //   • an answer counts only if the binary still has the identity it had when the read started;
 //   • a manual refresh re-reads, showing the version of an unchanged binary until the new answer arrives.
 // Not read here: Hermes (its install stamp, ./hermes-version.mjs) and npx/uvx distributions, which run their pin.
+// #229 Read as well: the CLI an ACP wrapper is told to run on this host (cliCompanionVersionTarget), under its own key.
 import { realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execCli } from './cli-process.mjs'
@@ -28,9 +29,12 @@ export function clearCliVersionCache() {
   pending.clear()
 }
 
+/** Cache key of the CLI a harness's ACP wrapper is told to run (#229 follow.companion). */
+export const companionVersionId = id => `${String(id || '')}#companion`
+
 /** Manual refresh of one harness id ('' = all): read again; an unchanged binary keeps its version until the answer. */
 export function refreshCliVersions(id = '') {
-  for (const [hid, entry] of entries) if (!id || hid === id) entry.stale = true
+  for (const [hid, entry] of entries) if (!id || hid === id || hid === companionVersionId(id)) entry.stale = true
 }
 
 function identity(path) {
@@ -72,6 +76,16 @@ export function cliVersionTarget(manifest, status) {
   if (!manifest?.id || manifest.id === 'hermes-acp' || status?.via !== 'launch' || !status.installed || !status.binaryPath) return null
   const declared = manifest._meta?.['infinite-code']?.streamJson?.versionArgs
   return { id: manifest.id, path: status.binaryPath, args: Array.isArray(declared) && declared.length ? [...declared] : ['--version'] }
+}
+
+/**
+ * #229 The companion CLI of an ACP wrapper (status.follow.companion: the local `claude` handed to claude-agent-acp,
+ * `codex` handed to codex-acp): its `--version` is what the harness runs. null without one.
+ */
+export function cliCompanionVersionTarget(manifest, status) {
+  const path = status?.installed ? String(status.follow?.companion?.path || '') : ''
+  if (!manifest?.id || !path) return null
+  return { id: companionVersionId(manifest.id), path, args: ['--version'] }
 }
 
 function readVersion(exec, path, args, { env, cwd, timeoutMs }) {

@@ -4,7 +4,9 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { test } from 'node:test'
 import { killOnAbort, stop } from './helpers/real-render.mjs'
-import { runLaunchChromiumHookProbe, runLaunchChromiumMuteAudioProbe } from './helpers/real-render-chromium-probe.mjs'
+import {
+  runLaunchChromiumHookProbe, runLaunchChromiumMuteAudioProbe, runSignalAndExitCleanupProbe,
+} from './helpers/real-render-chromium-probe.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const fixture = (script, { browserLike = false } = {}) => {
@@ -175,6 +177,10 @@ test('launchChromium fake binary exercises production hook on success and startu
 
 test('launchChromium starts the headless browser with --mute-audio so page audio never reaches the host speakers', async () => {
   await runLaunchChromiumMuteAudioProbe()
+})
+
+test('#218 worker SIGTERM / SIGINT (including stubborn browsers) and abrupt process.exit stop detached browsers without leaking listeners', { skip: process.platform === 'win32' && 'POSIX process groups and signals' }, async t => {
+  await runSignalAndExitCleanupProbe(t)
 })
 
 test('real-render UI teardown calls do not force-kill browsers and remain statically guarded', () => {

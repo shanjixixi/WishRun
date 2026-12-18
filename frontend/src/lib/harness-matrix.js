@@ -1,4 +1,7 @@
+import { formatShanghaiTime } from './api.js'
 import { t as translate } from './i18n/index.js'
+import { kernelText } from './i18n/kernel.js'
+import { INSTALL_LABEL_RE } from './i18n/zh.js'
 // #58 engine capability matrix (settings → 智能体与引擎 / 高级与诊断). Pure helpers, shared by components and tests.
 // Status values come from get-state.harnesses[].status.state (src/harness/status.mjs); nothing is guessed here.
 
@@ -97,4 +100,71 @@ export function nextStepCommand(h) {
 export function harnessVersionLabel(h) {
   if (h.status?.installedVersion) return `v${h.status.installedVersion}`
   return h.version ? translate('harnessMatrix.manifestVersion', { version: h.version }) : ''
+}
+
+// #229 What the engine actually runs. Everything below is read from get-state.harnesses[].status (follow, set by the
+// kernel's launch resolver and the ACP follower); nothing is inferred here.
+
+/** A companion harness (an ACP wrapper around another CLI) shows the wrapper's own version next to the CLI's. */
+export function harnessAdapterLabel(h) {
+  const v = String(h?.status?.adapterVersion || '')
+  return v ? translate('harnessMatrix.adapterVersion', { version: v }) : ''
+}
+
+/** Tooltip of the version: the process serving this engine now and the version it reported at initialize. */
+export function harnessRunningTitle(h) {
+  const f = h?.status?.follow
+  if (!f?.pid) return ''
+  return f.runningVersion
+    ? translate('harnessMatrix.followRunning', { pid: f.pid, version: f.runningVersion })
+    : translate('harnessMatrix.followRunningPid', { pid: f.pid })
+}
+
+// The kernel names an installation whose version it could not verify by its identity (INSTALL_LABEL_RE).
+function installLabel(label) {
+  const m = INSTALL_LABEL_RE.exec(String(label || ''))
+  return m ? translate('harnessMatrix.followInstallLabel', { id: m[1] }) : String(label || '')
+}
+
+/** True when the kernel runs with INFINITE_CODE_FOLLOW_LOCAL=0: one line for the whole matrix, not one per row. */
+export function harnessFollowDisabled(harnesses = []) {
+  return (Array.isArray(harnesses) ? harnesses : []).some(h => h?.status?.follow?.enabled === false)
+}
+
+/**
+ * Notes about the installation an engine follows, most urgent first: a new version that failed to start (the old one
+ * is not used), a version being checked, a command missing mid-update, replaced versions still finishing their
+ * turns, the last switch, and a pinned or explicitly chosen launch.
+ * @returns {{ key: string, badge: string, tone: string, text: string, title: string }[]}
+ */
+export function harnessFollowNotes(h, { formatTime = ms => formatShanghaiTime(ms, { includeSeconds: true }) } = {}) {
+  const f = h?.status?.follow
+  if (!f || f.enabled === false) return []
+  const notes = []
+  const add = (key, tone, badge, text) => notes.push({ key, tone, badge: translate(badge), text, title: text })
+  if (f.preflight?.state === 'failed') {
+    add('preflight-failed', 'danger', 'harnessMatrix.followPreflightFailed',
+      translate('harnessMatrix.followPreflightFailedText', { error: kernelText(String(f.preflight.error || '').trim()) || translate('harnessMatrix.followNoReason') }))
+  } else if (f.preflight?.state === 'pending') {
+    add('preflight-pending', 'info', 'harnessMatrix.followPreflightPending', translate('harnessMatrix.followPreflightPendingText'))
+  }
+  if (Number(f.missingSince) > 0) {
+    add('missing', 'warn', 'harnessMatrix.followMissing', translate('harnessMatrix.followMissingText', { time: formatTime(f.missingSince) }))
+  }
+  for (const [i, d] of (Array.isArray(f.draining) ? f.draining : []).entries()) {
+    add(`draining-${i}`, 'warn', 'harnessMatrix.followDraining', translate('harnessMatrix.followDrainingText', {
+      version: installLabel(d?.version), calls: Number(d?.calls) || 0, sessions: Number(d?.sessions) || 0, stops: Number(d?.stops) || 0,
+    }))
+  }
+  if (f.lastSwitch?.at) {
+    add('switched', 'success', 'harnessMatrix.followSwitched', translate('harnessMatrix.followSwitchedText', {
+      from: installLabel(f.lastSwitch.from), to: installLabel(f.lastSwitch.to), time: formatTime(f.lastSwitch.at),
+    }))
+  }
+  if (f.companion?.explicit) {
+    add('explicit', '', 'harnessMatrix.followExplicit', translate('harnessMatrix.followExplicitText', { env: String(f.companion.env || ''), path: String(f.companion.path || '') }))
+  } else if (f.source === 'pin' && f.pinnedVersion && !f.companion) {
+    add('pinned', '', 'harnessMatrix.followPinned', translate('harnessMatrix.followPinnedText', { version: f.pinnedVersion }))
+  }
+  return notes
 }

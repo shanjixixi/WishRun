@@ -17,6 +17,7 @@
 //   • `_meta["infinite-code"].timeouts` accepts `initializeMs`, `sessionNewMs`, `loadMs`, `compactMs`, `cancelMs`, `exitGraceMs`,
 //     `mcpListedMs`, `reattachRetries` and `reattachRetryMs` (optional positive integers).
 //   • unknown keys at the top level and inside `_meta["infinite-code"]` are rejected (private fields live in _meta).
+//   • #229: `_meta["infinite-code"].follow` {commands?, companion?} is accepted on ACP manifests (FOLLOW_KEYS below).
 //   • #65: `protocol` is `acp` (default when absent) or `stream-json`. A stream-json manifest drops
 //     `acpProtocolVersion`/`mode`, carries `streamJson` {dialect, prompt, mcpArgs?, versionArgs?}, accepts only the
 //     STREAM_JSON_TIMEOUT_KEYS and must declare the family's real matrix (checkStreamJson).
@@ -78,8 +79,19 @@ export const STREAM_JSON_PROMPT_MODES = Object.freeze(['arg', 'stdin'])
 export const STREAM_JSON_PLACEHOLDERS = Object.freeze(['prompt', 'cwd', 'model', 'effort', 'mcpName', 'mcpUrl', 'mcpUrlJson', 'mcpConfigJson', 'mcpServersJson'])
 const STREAM_JSON_KEYS = Object.freeze(['dialect', 'prompt', 'mcpArgs', 'versionArgs', 'modelArgs', 'effortArgs'])
 const TOP_KEYS = Object.freeze(['id', 'name', 'version', 'description', 'repository', 'license', 'license_url', 'distribution', 'launch', '_meta'])
-const META_KEYS = Object.freeze(['engine', 'vendor', 'protocol', 'acpProtocolVersion', 'modes', 'mcp', 'envAllowlist', 'permission', 'mode', 'timeouts', 'capabilities', 'redact', 'setup', 'streamJson'])
+const META_KEYS = Object.freeze(['engine', 'vendor', 'protocol', 'acpProtocolVersion', 'modes', 'mcp', 'envAllowlist', 'permission', 'mode', 'timeouts', 'capabilities', 'redact', 'setup', 'streamJson', 'follow'])
 const MCP_KEYS = Object.freeze(['transport', 'ignoreAdvertisedCapability', 'verifyListed'])
+/**
+ * #229 `_meta["infinite-code"].follow`: how an ACP harness follows the CLI installed on this host (launch-resolver.mjs).
+ *   commands   local command names that run in place of the npx/uvx pin when installed (with the distribution's args);
+ *   companion  `{ env, commands }`: an ACP wrapper around another CLI is pointed at the local one through `env`.
+ * A launch-only harness already runs the local CLI and declares neither `commands`.
+ */
+export const FOLLOW_KEYS = Object.freeze(['commands', 'companion'])
+export const FOLLOW_COMPANION_KEYS = Object.freeze(['env', 'commands'])
+const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const ENV_NAME_RE = /^[A-Z][A-Z0-9_]*$/
+const isCommandList = v => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string' && COMMAND_NAME_RE.test(x))
 /** #58 `_meta["infinite-code"].setup`: copyable commands shown when the harness is not installed / not signed in. */
 export const SETUP_KEYS = Object.freeze(['install', 'login', 'note', 'docs'])
 const ID_RE = /^[a-z][a-z0-9-]*$/
@@ -233,6 +245,24 @@ function checkMeta(id, meta, manifest = {}) {
     for (const k of MATRIX_CAPABILITY_KEYS) {
       const v = meta.capabilities[k]
       if (v !== undefined && !MATRIX_CAPABILITY_VALUES.includes(v)) throw invalid(id, `${p}.capabilities.${k}`, `must be true, false or "version", got ${JSON.stringify(v)}`)
+    }
+  }
+  if (meta.follow !== undefined) {
+    const f = meta.follow
+    if (streamJson) throw invalid(id, `${p}.follow`, 'is ACP-only: a stream-json harness starts the local CLI for every prompt')
+    if (!isObject(f)) throw invalid(id, `${p}.follow`, 'must be an object')
+    checkKeys(id, f, FOLLOW_KEYS, `${p}.follow`)
+    if (f.commands === undefined && f.companion === undefined) throw invalid(id, `${p}.follow`, `needs one of ${FOLLOW_KEYS.join(', ')}`)
+    if (f.commands !== undefined) {
+      if (!isCommandList(f.commands)) throw invalid(id, `${p}.follow.commands`, 'must be a non-empty string[] of command names (no path)')
+      const pinned = manifest.distribution?.npx || manifest.distribution?.uvx
+      if (manifest.launch !== undefined || !pinned) throw invalid(id, `${p}.follow.commands`, 'replaces an npx/uvx pin: needs distribution.npx or distribution.uvx and no launch (a launch harness already runs the local CLI)')
+    }
+    if (f.companion !== undefined) {
+      if (!isObject(f.companion)) throw invalid(id, `${p}.follow.companion`, 'must be an object')
+      checkKeys(id, f.companion, FOLLOW_COMPANION_KEYS, `${p}.follow.companion`)
+      if (typeof f.companion.env !== 'string' || !ENV_NAME_RE.test(f.companion.env)) throw invalid(id, `${p}.follow.companion.env`, `must be an environment variable name (${ENV_NAME_RE.source})`)
+      if (!isCommandList(f.companion.commands)) throw invalid(id, `${p}.follow.companion.commands`, 'must be a non-empty string[] of command names (no path)')
     }
   }
   if (meta.setup !== undefined) {

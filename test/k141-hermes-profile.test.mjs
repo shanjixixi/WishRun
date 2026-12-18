@@ -568,7 +568,7 @@ test('#141c: orchestrator 端到端 — 切换 Hermes profile 时不复用旧会
   assert.equal(Object.hasOwn(codexCalls[0].env, 'HERMES_HOME'), false)
 })
 
-test('#141d: #127 共享档位按 profile 隔离不串扰，#137 升级回收等待活跃 profile 会话并独立回收空闲 profile', async t => {
+test('#141d: #127 共享档位按 profile 隔离不串扰，#229 升级后各 profile 进程立即换新、既有会话在新版上续接', async t => {
   const f = makeHermesTree(t, {
     profiles: { alpha: {}, beta: {} },
   })
@@ -646,38 +646,35 @@ test('#141d: #127 共享档位按 profile 隔离不串扰，#137 升级回收等
   const cacheJson = JSON.parse(readFileSync(join(dataDir, 'model-catalog-cache.json'), 'utf8'))
   assert.deepEqual(cacheJson.hermesEfforts, { [hermesProfileId(f.hermes)]: ['low', 'high'] })
 
-  // Discard beta-s so beta is idle while default and alpha still hold active sessions
+  // Discard beta-s so beta holds no session while default and alpha each hold an idle one
   await adapter.discardSession('beta-s')
 
-  // #137 upgrade from 1.0.1 -> 1.0.2
+  // #229 upgrade from 1.0.1 -> 1.0.2: every profile's process is replaced at once. A held session no longer keeps
+  // the old installation alive (the #137 rule): an idle session has nothing on the wire and moves to the new one.
   setVersion('1.0.2')
-  adapter.checkHermesInstall()
+  assert.equal(adapter.checkHermesInstall(), true)
+  for (const tag of ['default', 'alpha', 'beta']) {
+    while (!spawnedByHome.get(tag)[0].disposed) await new Promise(resolve => setImmediate(resolve))
+    // Each was in use, so its new install is started right away (preflight), in its own profile home.
+    while ((spawnedByHome.get(tag)[1]?.version || '') !== '1.0.2') await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(adapter.agentInfo.version, '1.0.2')
 
-  // Idle beta recycles immediately; active alpha and default are NOT interrupted
-  assert.equal(spawnedByHome.get('beta')[0].disposed, true, 'idle beta profile adapter should recycle immediately on upgrade')
-  assert.equal(spawnedByHome.get('alpha')[0].disposed, false, 'active alpha session must survive upgrade until released')
-  assert.equal(spawnedByHome.get('default')[0].disposed, false, 'active default session must survive upgrade until released')
-
-  // Active alpha session continues working on 1.0.1 without error
+  // The alpha session goes on: its next prompt restores it on 1.0.2. The replaced process gets no further call.
   assert.equal((await adapter.prompt('alpha-s', 'still alive')).stopReason, 'end_turn')
+  assert.deepEqual(spawnedByHome.get('alpha').map(e => [e.version, e.sessions]), [['1.0.1', 1], ['1.0.2', 1]])
 
-  // New session on beta launches fresh 1.0.2 process
+  // New sessions on beta and default run on 1.0.2, each in its own profile
   await adapter.createSession({ sessionId: 'beta-s2', cwd: f.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: 'beta' } })
-  assert.equal(spawnedByHome.get('beta').length, 2)
-  assert.equal(spawnedByHome.get('beta')[1].version, '1.0.2')
+  assert.deepEqual(spawnedByHome.get('beta').map(e => [e.version, e.sessions]), [['1.0.1', 1], ['1.0.2', 1]])
+  await adapter.createSession({ sessionId: 'def-s', cwd: f.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: '' } })
+  assert.deepEqual(spawnedByHome.get('default').map(e => [e.version, e.sessions]), [['1.0.1', 1], ['1.0.2', 1]])
 
-  // Discarding alpha-s recycles alpha without disturbing default
-  await adapter.discardSession('alpha-s')
-  assert.equal(spawnedByHome.get('alpha')[0].disposed, true)
-  assert.equal(spawnedByHome.get('default')[0].disposed, false)
-
-  // Next alpha session launches 1.0.2
-  await adapter.createSession({ sessionId: 'alpha-s2', cwd: f.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: 'alpha' } })
-  assert.equal(spawnedByHome.get('alpha')[1].version, '1.0.2')
-
-  // Discarding def-s finally recycles default
-  await adapter.discardSession('def-s')
-  assert.equal(spawnedByHome.get('default')[0].disposed, true)
+  // One process per profile and installation, none started twice
+  assert.deepEqual(events.filter(e => e.startsWith('spawn:')).sort(), [
+    'spawn:alpha:1.0.1', 'spawn:alpha:1.0.2', 'spawn:beta:1.0.1', 'spawn:beta:1.0.2', 'spawn:default:1.0.1', 'spawn:default:1.0.2',
+  ])
+  assert.deepEqual(events.filter(e => e.startsWith('dispose:')).sort(), ['dispose:alpha:1.0.1', 'dispose:beta:1.0.1', 'dispose:default:1.0.1'])
 })
 
 test('#141f: 命名 profile 无模型清单时不回退读取 defaultAdapter.models，同时默认 profile 同进程上下文窗口推断不退化', async t => {

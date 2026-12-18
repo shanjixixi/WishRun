@@ -24,7 +24,7 @@ import { effortFailure, effortValue, formatEffortLabel } from '../shared/reasoni
 import { VERSION } from '../shared/version.mjs'; import { BRAND_NAME } from '../shared/brand.mjs'
 import { normalizeModelTarget } from '../harness/acp/adapter.mjs'
 import { harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
-import { cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
+import { cliCompanionVersionTarget, cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
 import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
 import { UNCONFIRMED_STOP_HINT, UNCONFIRMED_TOPIC_STOP_HINT, acpStopFailure, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
@@ -257,6 +257,8 @@ export function createOrchestrator({
   // quota/credential reads and Hermes error hints. Absent = process.env / os.homedir().
   discoveryEnv = undefined,
   discoveryHome = undefined,
+  // #229 Interval of the discovery watch (commands, credentials, local installations). Absent = the service's 20 s.
+  harnessWatchIntervalMs = undefined,
   // Kernel-side automatic compaction of a Chief topic at contextWarnPercent (see autoCompactTopic). Off by default:
   // with it off nothing compacts automatically and messages are handled exactly as before. main.mjs turns it on with
   // INFINITE_CODE_AUTO_COMPACT=1.
@@ -337,6 +339,27 @@ export function createOrchestrator({
       return null
     }
   }
+  // #229 Each ACP adapter compares the installation this host resolves to now with the one its process runs, and
+  // moves to the new one when they differ (src/harness/acp/follow.mjs). The adapter does this itself before every
+  // call that starts work; here it is asked on the discovery watch tick, when discovery sees a change and on a manual
+  // refresh, so an idle harness follows a local upgrade too. `target` = harness id or engine ('' = all).
+  function checkLocalInstalls(target = '') {
+    const want = String(target || '')
+    const seen = new Set()
+    const ask = adp => {
+      if (!adp || seen.has(adp) || typeof adp.checkInstall !== 'function') return
+      seen.add(adp)
+      try { adp.checkInstall() } catch (err) { log?.warn?.('[core] local install check failed', { error: String(err?.message || err) }) }
+    }
+    const list = typeof registry?.list === 'function' ? registry.list() : []
+    for (const m of list) {
+      const engine = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
+      if (!want || want === m.id || want === engine) ask(adapterForEngine(engine))
+    }
+    if (!list.length && adapters) {
+      for (const adp of adapters instanceof Map ? adapters.values() : Object.values(adapters)) ask(adp)
+    }
+  }
   const discovery = createHarnessDiscoveryService({
     dataDir,
     registry,
@@ -347,8 +370,10 @@ export function createOrchestrator({
     home: discoveryHome,
     enabled: Boolean(harnessAutoProbe && adapters && registry),
     ...(typeof discoverHarnessFn === 'function' ? { discoverFn: discoverHarnessFn } : {}),
+    ...(Number.isFinite(harnessWatchIntervalMs) ? { watchIntervalMs: harnessWatchIntervalMs } : {}),
+    onPoll: () => { if (!shuttingDown) checkLocalInstalls() },
     onChange: ({ harnessId, entry, source } = {}) => {
-      if (harnessId === 'hermes-acp') adapterForEngine('hermes')?.checkHermesInstall?.()
+      checkLocalInstalls(harnessId)
       if (source === 'probe' && entry && ((entry.stage === 'discovery' && entry.models?.length > 0)
         || (harnessId === 'dsh-acp' && entry.stage === 'local' && !entry.configFailed))) {
         markAdapterCatalogSuperseded(harnessId)
@@ -1225,9 +1250,12 @@ export function createOrchestrator({
   // gated like the catalog probes (never with --no-engine or in a one-shot --rpc process); the rows are re-sent once
   // an answer changes what they show.
   function requestHarnessVersion(manifest, status) {
-    const target = harnessAutoProbe && adapters && !shuttingDown ? cliVersionTarget(manifest, status) : null
-    const read = target && requestCliVersion(target.id, target.path, { args: target.args, env: discoveryEnv || process.env })
-    read?.then(changed => { if (changed && !shuttingDown) emit('core.harnesses.updated', { harnessId: target.id, harnesses: listAvailableHarnesses() }) }, () => {})
+    if (!harnessAutoProbe || !adapters || shuttingDown) return
+    // #229 Also the CLI an ACP wrapper is told to run (claude-agent-acp → claude, codex-acp → codex).
+    for (const target of [cliVersionTarget(manifest, status), cliCompanionVersionTarget(manifest, status)]) {
+      const read = target && requestCliVersion(target.id, target.path, { args: target.args, env: discoveryEnv || process.env })
+      read?.then(changed => { if (changed && !shuttingDown) emit('core.harnesses.updated', { harnessId: manifest.id, harnesses: listAvailableHarnesses() }) }, () => {})
+    }
   }
 
   function readLastAssistantReply(sessionId) {
@@ -8763,6 +8791,7 @@ export function createOrchestrator({
         const target = String(payload.id || payload.harness || '').trim()
         if (!target || target === 'hermes' || target === 'hermes-acp') clearHarnessVersionCache()
         refreshCliVersions(target ? (registry?.get?.(target) || registry?.byEngine?.(target))?.id || target : '')
+        checkLocalInstalls(target)
         const catalog = await getModelCatalog({ harness: target, refresh: payload.force !== false }, true)
         return { ...catalog, harnesses: listAvailableHarnesses(), state: getStateSnapshot() }
       }
@@ -10223,6 +10252,18 @@ export function createOrchestrator({
       const engine = m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)
       const adp = adapterForEngine(engine)
       if (!adp) continue
+      if (typeof adp.onFollow === 'function') {
+        // #229 The adapter moved to another local installation, or its preflight / draining state changed: the rows
+        // show it at once, and the catalog of the replaced installation is read again (not after the reprobe interval).
+        let switches = adp.followStatus?.().switches || 0
+        unsubscribeCatalogs.push(adp.onFollow(status => {
+          if (shuttingDown) return
+          const moved = (status?.switches || 0) !== switches
+          switches = status?.switches || 0
+          if (moved && harnessAutoProbe && adapters) void Promise.resolve(discovery.refreshOne(m.id, { revalidate: true })).catch(() => {})
+          try { emit('core.harnesses.updated', { harnessId: m.id, harnesses: listAvailableHarnesses() }) } catch {}
+        }))
+      }
       if (adp.onHermesCatalog) {
         unsubscribeCatalogs.push(adp.onHermesCatalog(report => {
           discovery.recordExternalModels(m.id, engine, report.models, report)

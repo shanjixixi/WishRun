@@ -47,6 +47,11 @@
         "checkpoint": false,
         "compaction": false
       },
+      "follow": {
+        "commands": [
+          "cline"
+        ]
+      },
       "setup": {
         "install": "npm install -g cline@3.0.76 --registry https://registry.npmjs.org",
         "login": "cline auth",
