@@ -4,7 +4,9 @@
 // Every session that sent session/request_permission becomes one kernel session with the given role; only
 // agent->client session/update and session/request_permission frames are replayed. Prints counts only (tool title,
 // chosen option, policy reason), never tool arguments or paths. Read-only: no process is spawned, nothing is written.
-import { readFileSync } from 'node:fs'
+// The engine comes from the shipped harnesses/<harness>/harness.json when there is one (antigravity-cli → antigravity,
+// whose #190 shapes the reviewer reads); a tool that carries `name` is counted by it (antigravity titles repeat the command).
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -31,10 +33,16 @@ const rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => 
 const frames = rows.filter(r => r.dir === 'agent->client').map(r => r.frame)
 const wire = [...new Set(frames.filter(f => f.method === 'session/request_permission').map(f => f.params.sessionId))]
 
+const shipped = `${root}/harnesses/${harness}/harness.json`
+const engine = existsSync(shipped) ? JSON.parse(readFileSync(shipped, 'utf8'))?._meta?.['infinite-code']?.engine : undefined
+
 let client
 let last = ''
 const adapter = createAcpAdapter({
-  manifest: { id: harness, launch: { command: process.execPath }, _meta: { 'infinite-code': { mcp: { transport: 'stdio' }, permission: policy } } },
+  manifest: {
+    id: harness, launch: { command: process.execPath },
+    _meta: { 'infinite-code': { mcp: { transport: 'stdio' }, permission: policy, ...(engine ? { engine } : {}) } },
+  },
   log: {},
   clientFactory(handlers) {
     client = handlers
@@ -55,8 +63,10 @@ for (const frame of frames) {
   const { outcome } = await client.onRequest(frame.method, frame.params)
   // The request's own title, else the merged title the decision was logged with (after the last ': ').
   const title = String(frame.params.toolCall?.title || last.slice(last.lastIndexOf(': ') + 2) || 'tool')
-  const tool = title.startsWith('mcp__') ? title : title.split(':')[0].slice(0, 40)
-  const reason = (last.match(/ — (.*): [^:]*$/) || [])[1] || ''
+  const name = typeof frame.params.toolCall?.name === 'string' ? frame.params.toolCall.name : ''
+  const tool = title.startsWith('mcp__') || name === 'call_mcp_tool' ? title.slice(0, 60) : (name || title.split(':')[0]).slice(0, 40)
+  const shown = `: ${title.slice(0, 120)}`
+  const reason = ((last.endsWith(shown) ? last.slice(0, -shown.length) : last).match(/ — (.*?)(?:: [^:]*)?$/) || [])[1] || ''
   const key = `${tool} -> ${outcome.optionId ?? outcome.outcome}${reason ? ` | ${reason}` : ''}`
   tally[key] = (tally[key] || 0) + 1
   requests++

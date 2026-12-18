@@ -1,5 +1,5 @@
 // Native infinite-code prompt builders for Chief, Builder, Reviewer, and Automated Wakes.
-import { BRIEF_SOFT_LIMITS, clampText } from './diff-budget.mjs'
+import { BRIEF_SOFT_LIMITS, MAX_CHARTER_CHARS, MAX_SYSTEM_PROMPT_CHARS, clampText } from './diff-budget.mjs'
 import {
   GLOBAL_SKILL_INDEX_HEADING,
   GLOBAL_SKILL_INDEX_MAX_CHARS,
@@ -23,6 +23,42 @@ export const CHIEF_RULES_VERSION = 'v7-topic-executor'
 export const MEMORY_INDEX_SUMMARY_CHARS = 180
 export const CHIEF_CARRY_PACK_HEADER = '## WishRun 话题上下文携带包'
 export const REWORK_STREAK_THRESHOLD = 3
+
+// #186 These caps are unchanged. What changed: a prompt now says what a cap left out and which tool or command shows it.
+export const CHIEF_PROJECT_MAP_LIMIT = 20
+export const CHIEF_ACTIVE_TODO_LIMIT = 12
+export const CARRY_PACK_TODO_LIMIT = 10
+export const CARRY_PACK_MESSAGE_LIMIT = 6
+export const CARRY_PACK_MESSAGE_CHARS = 300
+export const REVIEW_DIFF_SUMMARY_CHARS = 8000
+export const REVIEW_SUMMARY_CHARS = 2000
+
+/** Explicit disclosure when a stored review summary was clipped at REVIEW_SUMMARY_CHARS. Legacy rows without metadata return ''. */
+export function formatReviewSummaryTruncationNote(review, todo = null) {
+  if (!review || review.summaryTruncated !== true) return ''
+  const fullChars = Number(review.summaryFullChars)
+  if (!Number.isFinite(fullChars) || fullChars <= REVIEW_SUMMARY_CHARS) return ''
+  const todoId = String(todo?.id || '').trim()
+  const reviewSessionId = String(todo?.reviewSessionId || '').trim()
+  const sessionHint = reviewSessionId ? `，对应审查会话 \`reviewSessionId: "${reviewSessionId}"\`` : ''
+  const where = todoId
+    ? `\`get_todo_conversation\`（传入 \`todo_id: "${todoId}"\`，读取返回的 \`reviewMessages\`${sessionHint}）`
+    : `\`get_todo_conversation\`（传入本卡 \`todo_id\`，读取返回的 \`reviewMessages\`${sessionHint}）`
+  return `（审查意见已截断：原文 ${fullChars} 字，此处上限 ${REVIEW_SUMMARY_CHARS} 字，超出部分未列出。查看审查全文请调用 ${where}。）`
+}
+
+/** The trailing row of a capped list: nothing when every row fits, otherwise one row counting what was left out. */
+function omittedRows(total, limit, describe) {
+  return total > limit ? [describe(total - limit, total)] : []
+}
+const omittedProjectsRow = (omitted, total) => `- （另有 ${omitted} 个项目未列出，共 ${total} 个；需全量请调 \`list_projects\`，返回含各项目的专属主程与审查官绑定）`
+const omittedActiveTodosRow = (omitted, total) => `- （另有 ${omitted} 张活跃任务卡未列出，共 ${total} 张；需全量请调 \`list_todos\`，hasMore 为 true 时带 cursor 翻页）`
+const omittedCarryTodosRow = (omitted, total) => `- （另有 ${omitted} 张关联任务卡未列出，共 ${total} 张；需全量请调 \`list_todos\`）`
+
+// #186 delivered = stored: the Chief is shown the whole SOUL / charter the store accepted. The rules signature hashes
+// these same two strings, so an edit anywhere in them still reaches live sessions as a rules update.
+const chiefSoulText = chief => clampText(String(chief?.systemPrompt || ''), MAX_SYSTEM_PROMPT_CHARS)
+const charterText = settings => clampText(String(settings?.charter || ''), MAX_CHARTER_CHARS)
 
 const SHANGHAI_DAY_FMT = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 
@@ -129,8 +165,8 @@ export function computeChiefInstructionsKey({ chief = null, settings = {}, proje
   const payload = JSON.stringify([
     CHIEF_RULES_VERSION,
     String(chief?.name || '大总管'),
-    clampText(String(chief?.systemPrompt || ''), 4000),
-    clampText(String(settings?.charter || ''), 4000),
+    chiefSoulText(chief),
+    charterText(settings),
     normalizeChiefReplyMaxChars(settings?.chiefReplyMaxChars),
     Number.isFinite(Number(settings?.maxAutoReworks)) ? Number(settings.maxAutoReworks) : REWORK_STREAK_THRESHOLD,
     maxConcurrent,
@@ -159,10 +195,11 @@ export function buildChiefRulesUpdateNotice({ chief = null, settings = {}, proje
   } else if (Array.isArray(projects) && projects.length) {
     lines.push(
       `### 项目与专属主程映射（全局并发上限=${maxConcurrent}）`,
-      ...projects.slice(0, 20).map(p => {
+      ...projects.slice(0, CHIEF_PROJECT_MAP_LIMIT).map(p => {
         const ownerName = resolveAgentName(p.ownerAgentId, agents)
         return `- ${p.id} ${sanitizeTurnText(p.displayName || p.name, 48)} (${p.mode || 'repo'}) | 专属主程=${p.ownerAgentId ? `${ownerName || p.ownerAgentId} (${p.ownerAgentId})` : '未绑定'} | 审查官=${p.reviewerAgentId || '默认'} | 自动合入=${p.autoMergeAfterReview ? '开' : '关'} | 部署人工放行=${p.requireHumanForDeploy !== false ? '开' : '关'}`
       }),
+      ...omittedRows(projects.length, CHIEF_PROJECT_MAP_LIMIT, omittedProjectsRow),
     )
   }
   const owned = buildOwnedProjectsMap(projects)
@@ -173,10 +210,10 @@ export function buildChiefRulesUpdateNotice({ chief = null, settings = {}, proje
     lines.push(formatDetailedAgent(agent, bindings?.length ? ` [专属项目: ${bindings.map(p => p.id).join('、')}]` : ''))
   }
   if (chief?.systemPrompt) {
-    lines.push('### 核心灵魂（SOUL）', clampText(chief.systemPrompt, 4000))
+    lines.push('### 核心灵魂（SOUL）', chiefSoulText(chief))
   }
   if (settings?.charter) {
-    lines.push('### 工作台章程', clampText(settings.charter, 4000))
+    lines.push('### 工作台章程', charterText(settings))
   }
   return lines.join('\n')
 }
@@ -311,7 +348,7 @@ export function buildChiefInstructions({
     '核心职责与工具契约（最高优先级，优先于 SOUL 历史措辞、记忆与历史消息）：澄清需求、拆解任务卡（create_todo，支持 depends_on 与 reviewer_agent_id）、派工至独立 Git worktree（run_build）、按需续跑任务卡（message_todo）、核验产出与门禁、调度独立审查（run_review）、完成验收合入（merge_build）或收口非代码卡（complete_todo），以及通过 `manage_memory` 审核记忆、`curate_memories` 整理重复条目。',
   ]
   if (chief?.systemPrompt) {
-    parts.push('', '## 核心灵魂（SOUL）', clampText(chief.systemPrompt, 4000))
+    parts.push('', '## 核心灵魂（SOUL）', chiefSoulText(chief))
     if (chiefName) {
       parts.push(`身份锚点：若灵魂说明中出现不同名称或旧平台称谓（如旧插件名、插件体系），平台一律以原生 WishRun 工作台为准，身份名称一律以「${chiefName}」为准。`)
     }
@@ -335,7 +372,7 @@ export function buildChiefInstructions({
     COMPLETION_REPORT_RULES,
   )
   if (settings.charter) {
-    parts.push('', '## 工作台章程', clampText(settings.charter, 4000))
+    parts.push('', '## 工作台章程', charterText(settings))
   }
   if (project) {
     parts.push('', '## 当前绑定项目', ...formatProjectBindingLines({ project, agents: agentList, settings }))
@@ -344,11 +381,12 @@ export function buildChiefInstructions({
       '',
       `## 项目与专属主程映射（全局构建并发上限=${maxConcurrent}）`,
       '提示：为具体项目建卡时，`create_todo` 传对应 `project_id` 并省略 `agent_id` 即可自动路由给该项目专属主程；若本话题聚焦单一项目，可先调用 `set_topic_project`。',
-      ...allProjects.slice(0, 20).map(p => {
+      ...allProjects.slice(0, CHIEF_PROJECT_MAP_LIMIT).map(p => {
         const ownerName = p.ownerAgentId ? (agentNameById.get(p.ownerAgentId) || p.ownerAgentId) : ''
         const revName = p.reviewerAgentId ? (agentNameById.get(p.reviewerAgentId) || p.reviewerAgentId) : ''
         return `- ${p.id} ${sanitizeTurnText(p.displayName || p.name, 48)} (${p.mode || 'repo'}) | 专属主程=${p.ownerAgentId ? `${ownerName} (${p.ownerAgentId})` : '未绑定'} | 审查官=${revName || '默认'}${p.autoMergeAfterReview ? ' | 自动合入=开' : ''}${p.requireHumanForDeploy === false ? ' | 部署红线=关' : ''}`
       }),
+      ...omittedRows(allProjects.length, CHIEF_PROJECT_MAP_LIMIT, omittedProjectsRow),
     )
   }
   if (topic) {
@@ -423,13 +461,14 @@ export function buildChiefInstructions({
     parts.push(
       '',
       `## 活跃任务卡${concInfo}`,
-      ...openTodos.slice(0, 12).map(t => {
+      ...openTodos.slice(0, CHIEF_ACTIVE_TODO_LIMIT).map(t => {
         const deps = Array.isArray(t.dependsOn) && t.dependsOn.length ? ` | dependsOn=${t.dependsOn.join(',')}` : ''
         const rework = Number(t.reworkCount || 0) > 0 ? ` | rework=${t.reworkCount}` : ''
         const agName = t.agentId ? (agentNameById.get(t.agentId) || t.agentId) : ''
         const agPart = agName ? ` | agent=${agName}` : ''
         return `- #${t.number} ${t.id} [${t.phase}] ${t.title}${agPart}${deps}${rework}`
       }),
+      ...omittedRows(openTodos.length, CHIEF_ACTIVE_TODO_LIMIT, omittedActiveTodosRow),
     )
   }
   if (memoryHome) parts.push('', memoryHome)
@@ -445,6 +484,27 @@ export function buildChiefInstructions({
     )
   }
   return parts.join('\n')
+}
+
+/** The last few topic messages, each on one row. A clipped row says so and gives the original length. */
+function carryPackMessageRows(messages) {
+  const recent = messages.slice(-CARRY_PACK_MESSAGE_LIMIT)
+  const earlier = messages.length - recent.length
+  let clipped = 0
+  const rows = recent.map(m => {
+    const full = String(m.content || '')
+    if (full.length <= CARRY_PACK_MESSAGE_CHARS) return `- [${m.role}]: ${full}`
+    clipped += 1
+    return `- [${m.role}]: ${clampText(full, CARRY_PACK_MESSAGE_CHARS)}（已截断，原文 ${full.length} 字）`
+  })
+  if (!earlier && !clipped) return rows
+  // The caller may pass only a recent window of the topic, so `earlier` is a floor, not the topic total.
+  const gaps = [
+    earlier ? `仅带入最近 ${CARRY_PACK_MESSAGE_LIMIT} 条，更早的至少 ${earlier} 条未带入` : '',
+    clipped ? `以上有 ${clipped} 条超过 ${CARRY_PACK_MESSAGE_CHARS} 字已截断` : '',
+  ].filter(Boolean).join('；')
+  rows.push(`- （${gaps}。需要原文时：话题完整消息用 \`get_topic_messages\` 翻页读取（hasMore 为 true 时带 before_seq / cursor 翻页），任务卡细节用 \`get_todo_detail\` / \`get_todo_conversation\` 核对，长报告用 \`list_documents\` / \`get_document\` 读取）`)
+  return rows
 }
 
 export function buildChiefCarryPack({ topic, project = null, todos = [], messages = [], agents = [] } = {}) {
@@ -464,14 +524,15 @@ export function buildChiefCarryPack({ topic, project = null, todos = [], message
     lines.push(
       '',
       '### 关联任务卡',
-      ...todos.slice(0, 10).map(t => {
+      ...todos.slice(0, CARRY_PACK_TODO_LIMIT).map(t => {
         const ag = t.agentId ? (agentNameById.get(t.agentId) || t.agentId) : ''
         return `- #${t.number} ${t.id} [${t.phase}] ${t.title}${ag ? ` (agent=${ag})` : ''}`
       }),
+      ...omittedRows(todos.length, CARRY_PACK_TODO_LIMIT, omittedCarryTodosRow),
     )
   }
   if (messages.length) {
-    lines.push('', '### 最近对话摘要', ...messages.slice(-6).map(m => `- [${m.role}]: ${clampText(m.content || '', 300)}`))
+    lines.push('', '### 最近对话摘要', ...carryPackMessageRows(messages))
   }
   return lines.join('\n')
 }
@@ -564,7 +625,7 @@ export function buildWorkerPrompt({
     lines.push(`项目仓库路径（只读参考）: ${project.repoPath}`)
   }
   if (!workspace && codeTask && project?.testCommand) lines.push(`测试门禁命令: ${project.testCommand}`)
-  if (agent?.systemPrompt) lines.push('', '## 角色指令', clampText(agent.systemPrompt, 4000))
+  if (agent?.systemPrompt) lines.push('', '## 角色指令', clampText(agent.systemPrompt, MAX_SYSTEM_PROMPT_CHARS)) // #185 delivered = stored
   if (todo.spec) lines.push('', '## 任务规格', todo.spec)
   if (Array.isArray(todo.acceptance) && todo.acceptance.length) {
     lines.push('', '## 验收清单', ...todo.acceptance.map((item, idx) => `${idx + 1}. ${typeof item === 'string' ? item : item?.label || item?.text || JSON.stringify(item)}`))
@@ -656,6 +717,8 @@ export function buildFollowUpPrompt({ todo, project, trigger = 'changes_requeste
   }
   if (review?.summary) {
     lines.push('', '### 审查官意见', review.summary)
+    const truncationNote = formatReviewSummaryTruncationNote(review, todo)
+    if (truncationNote) lines.push(truncationNote)
   }
   // Queued instructions can outlive a workspace move. The worker's cwd is resolved at dispatch.
   const directory = queued && project?.systemKey === 'adhoc' ? '当前工作目录' : workspaceDirectory(todo, project)
@@ -689,9 +752,9 @@ export function buildReviewPrompt({
     lines.push(`工作树路径: ${todo.worktreePath || project?.repoPath || ''}`, `当前提交 HEAD: ${headSha || todo.reviewSha || '（待确认）'}`)
   }
   if (agent?.systemPrompt) {
-    lines.push('', '## 审查角色指令', clampText(agent.systemPrompt, 3000))
+    lines.push('', '## 审查角色指令', clampText(agent.systemPrompt, MAX_SYSTEM_PROMPT_CHARS))
   }
-  if (todo.spec) lines.push('', '## 任务规格', clampText(todo.spec, 6000))
+  if (todo.spec) lines.push('', '## 任务规格', todo.spec) // #185 the reviewer checks the same spec the worker got
   if (Array.isArray(todo.acceptance) && todo.acceptance.length) {
     lines.push(
       '',
@@ -706,7 +769,14 @@ export function buildReviewPrompt({
     lines.push('', '## 确定性测试门禁结果', testGate.summary || '（无门禁记录）')
   }
   if (diffSummary) {
-    lines.push('', '## 变更摘要', clampText(diffSummary, 8000))
+    const fullSummary = String(diffSummary)
+    lines.push('', '## 变更摘要', clampText(fullSummary, REVIEW_DIFF_SUMMARY_CHARS))
+    if (fullSummary.length > REVIEW_DIFF_SUMMARY_CHARS) {
+      const whereFull = workspace
+        ? `完整内容请直接只读核对交付目录 ${workspaceDirectory(todo, project)} 中的文件`
+        : `完整文件清单请在工作树内只读执行 \`git diff --name-status ${todo.baseSha || todo.baseBranch || project?.defaultBranch || 'main'}...HEAD\`（增删行数用 \`--numstat\`）`
+      lines.push(`（变更摘要已截断：原文 ${fullSummary.length} 字，此处上限 ${REVIEW_DIFF_SUMMARY_CHARS} 字，超出部分未列出。${whereFull}。）`)
+    }
   }
   lines.push(
     '',
@@ -726,15 +796,21 @@ export function buildReviewPrompt({
 
 export function parseReviewVerdict(text) {
   const raw = String(text || '')
+  const trimmed = raw.trim()
+  const summaryFullChars = trimmed.length
+  const summaryTruncated = summaryFullChars > REVIEW_SUMMARY_CHARS
+  const summary = clampText(trimmed, REVIEW_SUMMARY_CHARS)
   const matches = [...raw.matchAll(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi)]
   if (!matches.length) {
-    return { verdict: 'INCONCLUSIVE', explicit: false, summary: clampText(raw.trim(), 2000) }
+    return { verdict: 'INCONCLUSIVE', explicit: false, summary, summaryFullChars, summaryTruncated }
   }
   const last = matches[matches.length - 1][1].toUpperCase()
   return {
     verdict: last === 'APPROVED' ? 'APPROVED' : 'CHANGES_REQUESTED',
     explicit: true,
-    summary: clampText(raw.trim(), 2000),
+    summary,
+    summaryFullChars,
+    summaryTruncated,
   }
 }
 
@@ -817,6 +893,10 @@ export function buildAutomatedWakePrompt({ trigger = 'update', todo, project = n
   const emittedErrText = rawErrText ? clampText(rawErrText, 240).trim() : ''
   if (detailText && detailText !== gateText && detailText !== emittedErrText) {
     lines.push('', detailText)
+  }
+  if ((trigger === 'review_changes_requested' || trigger === 'rework_limit_reached') && !detailText.includes('审查意见已截断')) {
+    const reviewTruncationNote = formatReviewSummaryTruncationNote(todo?.review, todo)
+    if (reviewTruncationNote) lines.push('', reviewTruncationNote)
   }
   lines.push('', wakeGuidance({ trigger, todo, project }))
   return lines.join('\n')

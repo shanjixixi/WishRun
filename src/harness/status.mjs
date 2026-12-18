@@ -156,7 +156,7 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
     // the recorded `--version` of that binary, '' until read. An npx/uvx pin runs the manifest version: none.
     ...(manifest?.id === 'hermes-acp' ? { installedVersion: hermesInstallVersion(native.path) }
       : base.via === 'launch' && native?.path ? { installedVersion: cliInstallVersion(manifest.id, native.path) } : {}),
-    modelCount: (adapterCatalogSuperseded && discoveredModels > 0) ? discoveredModels : Math.max(adapterModels, discoveredModels),
+    modelCount: ((adapterCatalogSuperseded || adapter?.catalogStale) && discoveredModels > 0) ? discoveredModels : Math.max(adapterModels, discoveredModels),
     probing: Boolean(probing),
   }
   const hHasState = Boolean(h && HARNESS_STATES.includes(h.state) && h.state !== 'unknown')

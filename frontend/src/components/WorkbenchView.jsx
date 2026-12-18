@@ -434,6 +434,12 @@ export default function WorkbenchView({
   const executorId = activeTopic?.executorAgentId || ''
   const selectedExecutor = agents.find(a => a.id === executorId)
   const executorName = executorId ? selectedExecutor?.name || executorId : chiefName
+  // The chief is only offered as the leading value="" option (orchestration mode); it is never listed again as an
+  // independent executor (the backend rejects that too).
+  const globalChiefId = state?.settings?.chiefAgentId || ''
+  const isChiefExecutorOption = agent => agent?.role === 'chief'
+    || Boolean(chiefAgent && agent?.id === chiefAgent.id)
+    || Boolean(globalChiefId && agent?.id === globalChiefId)
   const changeExecutor = async agentId => {
     setSwitchingExecutor(true)
     setModelPicker(null)
@@ -2657,8 +2663,14 @@ export default function WorkbenchView({
                         onChange={e => changeExecutor(e.target.value)}
                       >
                         <option value="">{chiefName}</option>
-                        {executorId && !selectedExecutor && <option disabled value={executorId}>{executorId}</option>}
-                        {agents.map(agent => (
+                        {/* A stale value (the chief itself, or a deleted agent) keeps a disabled placeholder so React does not
+                            silently show the first option as selected; picking the first option really switches back to ''. */}
+                        {executorId && (!selectedExecutor || isChiefExecutorOption(selectedExecutor)) && (
+                          <option disabled value={executorId}>
+                            {selectedExecutor ? translate('workbench.executorChiefInvalid', { name: selectedExecutor.name || executorId }) : executorId}
+                          </option>
+                        )}
+                        {agents.map(agent => isChiefExecutorOption(agent) ? null : (
                           <option key={agent.id} value={agent.id}>{agent.name} · {agent.harness}</option>
                         ))}
                       </select>
@@ -3273,6 +3285,7 @@ export default function WorkbenchView({
                 topicsById={topicsById}
                 activeTopicId={activeTopic?.id || ''}
                 onSelectTopic={handleCardTopic}
+                schedules={state?.schedules}
                 onOpenCreateTodo={onOpenCreateTodo}
                 onClearFilters={() => setBoardFilters({ ...DEFAULT_BOARD_FILTERS })}
                 doneMore={doneMore}

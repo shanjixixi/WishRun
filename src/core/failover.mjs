@@ -253,6 +253,12 @@ export function resolveActiveConfig(agent, activeConfigId = '') {
   return { config: configs[0], index: 0, configs }
 }
 
+// Config ids already tried in one failover round, deduplicated in first-tried order. A failover chain (review,
+// build, topic) carries this list from run to run and hands it to selectNextFallbackConfig({ excludeConfigIds }).
+export function mergeTriedConfigIds(prev = [], ...ids) {
+  return [...new Set([...(Array.isArray(prev) ? prev : []), ...ids].map(id => String(id || '').trim()).filter(Boolean))]
+}
+
 export function selectNextFallbackConfig({
   agent,
   failedConfigId,
@@ -260,12 +266,20 @@ export function selectNextFallbackConfig({
   nowMs = Date.now(),
   cooldownMs = agentCooldownMs(agent),
   quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs),
+  // Configs already tried in this failover round. With modelCooldownMinutes=0 a plain failure leaves no live
+  // cooldown, so excluding only failedConfigId lets primary -> fallback -> primary repeat forever; excluding the
+  // whole tried set gives every config at most one attempt per round.
+  excludeConfigIds = [],
 }) {
   const configs = normalizeModelConfigs(agent?.modelConfigs, agent || {})
   if (configs.length <= 1) return null
 
   const cooledIds = coolingConfigIds(cooldowns, nowMs, cooldownMs, quotaCooldownMs)
   if (failedConfigId) cooledIds.add(failedConfigId)
+  for (const id of Array.isArray(excludeConfigIds) ? excludeConfigIds : []) {
+    const trimmed = String(id || '').trim()
+    if (trimmed) cooledIds.add(trimmed)
+  }
 
   for (let i = 0; i < configs.length; i += 1) {
     if (!cooledIds.has(configs[i].id)) {

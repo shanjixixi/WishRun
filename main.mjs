@@ -28,6 +28,7 @@
 //   INFINITE_CODE_PERMISSION     allow|reject permission mode (default: harness manifest)
 //   INFINITE_CODE_ACP_MODE       ACP session mode override    (default: harness manifest)
 //   INFINITE_CODE_SKIP_WEB_BUILD 1 = do not (re)build web/dist/ before listening (same as --no-build-web)
+//   INFINITE_CODE_AUTO_COMPACT   1 = opt-in automatic Chief topic compaction at contextWarnPercent (default off)
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 // #93: never process.exit() straight after writing CLI output — on a macOS pipe the tail is still queued in-process.
@@ -354,6 +355,8 @@ core = createCoreEngine({
   // owns these runs). The queue drains only when builds can really start and outlive this process.
   drainOnStartup: !isRpcMode && !noEngine,
   harnessAutoProbe: !isRpcMode && !noEngine,
+  // Opt-in: compact a Chief topic in the background once a turn leaves it at or above contextWarnPercent.
+  autoCompact: process.env.INFINITE_CODE_AUTO_COMPACT === '1',
 })
 
 log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} dataDir=${dataDir} workspace=${workspace} node=${process.versions.node}`)

@@ -1,4 +1,9 @@
 import { t as translate } from './i18n/index.js'
+import {
+  DEFAULT_CHIEF_REPLY_MAX_CHARS,
+  MAX_CHIEF_REPLY_MAX_CHARS,
+  MIN_CHIEF_REPLY_MAX_CHARS,
+} from '../../../src/shared/reply-length.mjs'
 // #41 Settings page tabs and draft handling (no JSX so `node --test` can import it).
 
 /** Primary minimalist navigation tabs for Settings. */
@@ -106,7 +111,7 @@ export function draftsFromSettings(settings = {}) {
     buildStallHealMin: String(Math.max(5, Math.round((s.buildStallHealMs || 1800000) / MIN))),
     buildStallCooldownMin: String(Math.max(1, Math.round((s.buildStallCooldownMs || 300000) / MIN))),
     contextWarnPercent: String(s.contextWarnPercent ?? 80),
-    chiefReplyMaxChars: String(s.chiefReplyMaxChars ?? 1200),
+    chiefReplyMaxChars: String(s.chiefReplyMaxChars ?? DEFAULT_CHIEF_REPLY_MAX_CHARS),
     testGateTimeoutSec: String(s.testGateTimeoutSec ?? 300),
     retentionDays: String(s.retentionDays || 30),
     topicAutoArchiveDays: String(s.topicAutoArchiveDays || 30),
@@ -184,7 +189,8 @@ export function buildSettingsPatch(drafts = {}, keys = DRAFT_SAVE_KEYS) {
     patch.buildStallCooldownMs = clampInt(drafts.buildStallCooldownMin, 1, 60, 5) * MIN
   }
   if (set.has('contextWarnPercent')) patch.contextWarnPercent = clampInt(drafts.contextWarnPercent, 10, 99, 80)
-  if (set.has('chiefReplyMaxChars')) patch.chiefReplyMaxChars = clampInt(drafts.chiefReplyMaxChars, 400, 4000, 1200)
+  // Bounds follow the kernel's shared constants (src/shared/reply-length.mjs) so the page cannot drift from the server clamp.
+  if (set.has('chiefReplyMaxChars')) patch.chiefReplyMaxChars = clampInt(drafts.chiefReplyMaxChars, MIN_CHIEF_REPLY_MAX_CHARS, MAX_CHIEF_REPLY_MAX_CHARS, DEFAULT_CHIEF_REPLY_MAX_CHARS)
   if (set.has('testGateTimeoutSec')) patch.testGateTimeoutSec = clampInt(drafts.testGateTimeoutSec, 30, 3600, 300)
   if (set.has('retentionDays')) patch.retentionDays = clampInt(drafts.retentionDays, 1, 365, 30)
   if (set.has('topicAutoArchiveDays')) patch.topicAutoArchiveDays = clampInt(drafts.topicAutoArchiveDays, 1, 365, 30)

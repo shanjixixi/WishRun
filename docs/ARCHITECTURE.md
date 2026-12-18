@@ -25,6 +25,7 @@
 | 调用预算 | MCP 工具调用与运行句柄上限 **120 秒**（`src/shared/limits.mjs` `RUN_TIMEOUT_MS`） | 防止挂死工具调用阻塞结算与重试逻辑 |
 | 探活 | `getSession` 返回 `is_running`；`connect` 首帧同步发 `resumed`（含 `isWorking` / `runStartedAt` / `queueLength`） | 浏览器重连与状态恢复依赖确定性首帧 |
 | 运行快照（#70） | `resumed` 首帧另带 `snapshot { runId, running, startedAt, text, textLength, tools[{id,name,status}] }`，`getSession` 同值放在 `live`；数据取自运行中写入的内存态（`toolsByRun` / `assistantByRun`），无运行时为空快照。前端 `lib/chat-stream.js` 以快照为底、工具按 `call_id` 去重、文本按 `message.delta.offset` 去重，忽略他 run 的帧；断线由 `openSessionStream` 关源后退避重开，每次重连都走「快照 + 增量」 | 离开会话页再回来、断线重连时工具数与文本不从 0 开始；注册监听与取快照在同一同步步骤内，二者之间不会漏帧 |
+| 看板状态增量（#188） | 工作台 SSE 事件只是"该问一次了"的提示，载荷不被采信：前端每 180 ms 一个窗口，调用 `get-state { delta: { known } }`，`known` 是本页所持**每张卡片、每个话题行**（按列表顺序）与其余各栏目的摘要（`src/shared/state-delta.mjs`，内核与前端同一实现）。卡片摘要含看板渲染的全部字段（含活动行），只排除纯时钟字段（`liveActivity.updatedAt`、`stall.silentMs` / `since`）。内核照常按当前视图构建并按预算裁剪快照，再只回摘要不同的行与栏目，外加与对方不一致时的列表顺序（`delta.todoOrder` / `topicOrder`）和对方多出的栏目（`delta.gone`）；前端合并进所持快照（`frontend/src/lib/state-sync.js`），结果再走原来的 `applySnapshot`。因此"所持快照 + 增量"恒等于同一时刻的全量快照（上述时钟字段除外）；新增快照栏目或行字段自动纳入比对，无需改协议，但带时钟的派生字段必须从摘要排除，否则每次都会回传。同时只有一个请求在途，答案只合并到它提问时所对的那份快照上。首次加载、SSE 重连、视图变化、不认识的事件、请求失败之后、答案合不上、内核不回增量（旧内核忽略 `delta`）以及合并过增量后每 60 秒一次的对账，仍取全量 `get-state`。内核无会话状态；不带 `delta` 的调用行为不变 | 密集事件下不再每 180 ms 整份重取并重建页面状态；事件重复、乱序、丢失、重连、多标签页、别处直接改库（含已完成页）都不会让页面偏离数据库 |
 | 终态只发一次 | 每个 `run_id` 只发一次 `chat.run.completed / failed / stopped`（以及 connect 流对应终态） | 重复终态会导致编排结算（测试门禁、审查派发、记忆写入）重入 |
 | 每会话串行队列 | 同一会话同时最多 1 个在途 prompt；新请求返回 `queued` + `queue_id` | 避免同会话并发污染上下文 |
 | 总管待发队列 | 新指令由运行时接收后才进入话题历史。排队时只保存在 `topic_queue`，相邻自动提醒可以合并。出队启动失败时保留原顺序并暂停 | 冷启动不能读取撤回的指令或提前执行后续要求 |
@@ -93,15 +94,15 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（41 个）
+## 原生 MCP 工具（43 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 断言为 41。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 43。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` |
-| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
+| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
 | 系统 | `get_system_config` `configure_chief` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |

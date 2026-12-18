@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+// 用进程内真内核（真 SQLite + 真 HTTP/SSE）与 Chromium，在生产规模合成库（710 张卡、94 个话题、8500 条消息）上模拟事件密集期，统计看板状态同步的 get-state 全量/增量调用数与请求/应答字节、SSE 字节、浏览器主线程任务/脚本耗时、长任务与帧率；--repo 指向另一棵已构建 web/dist 的源码树即可做改前改后对比。
+// usage: .agents/tools/board-sync-bench [--repo <srcTree>] [--label <name>] [--seconds 20] [--rate 12] [--viewports desktop,mobile] [--out <file.json>] [--profile 25]
+//        .agents/tools/board-sync-bench --compare <before.json> <after.json>
+//   before/after: mkdir <tmp>/base && git archive main | tar -x -C <tmp>/base
+//                 ln -s <repo>/frontend/node_modules <tmp>/base/frontend/node_modules && node <tmp>/base/frontend/build.mjs
+//                 .agents/tools/board-sync-bench --repo <tmp>/base --label before --out <tmp>/before.json
+//                 .agents/tools/board-sync-bench --label after --out <tmp>/after.json
+//                 .agents/tools/board-sync-bench --compare <tmp>/before.json <tmp>/after.json
+//   The kernel (src/) and the web bundle (web/dist) both come from --repo; the bench code, the seed and the event
+//   script are the same for both trees. One event = one real write to the database followed by the SSE frame the
+//   kernel sends for it (same wire format as main.mjs: { type, data: { ...payload, timestamp } }).
+//   --rate is events per second during the storm: 12 keeps every 180 ms window busy (the worst case the board
+//   refresh is bounded by), 2 is closer to a few agents working at once.
+//   Viewports: desktop = 1440×900; mobile = 390×844 with a 4× CPU throttle (CDP Emulation.setCPUThrottlingRate).
+//   --profile N samples the page's CPU during the storm and lists the N functions with the most self time.
+//   Data lives in a registered temp dir (makeRegisteredTemp, #150) that is removed on exit; INFINITE_CODE_* is
+//   dropped from the environment, so nothing reads or writes the real data dir.
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { performance } from 'node:perf_hooks'
+import { makeRegisteredTemp } from '../../src/shared/temp-registry.mjs'
+import { findChromium, freePorts, launchChromium, openPage, sleep, stop, waitFor } from '../../test/helpers/real-render.mjs'
+
+for (const key of ['INFINITE_CODE_DATA_DIR', 'INFINITE_CODE_HOME', 'INFINITE_CODE_WORKSPACE']) delete process.env[key]
+const self = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const argv = process.argv.slice(2)
+const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : fallback }
+
+if (argv[0] === '--compare') {
+  const [a, b] = [argv[1], argv[2]].map(f => JSON.parse(readFileSync(resolve(f), 'utf8')))
+  const ratio = (x, y) => (typeof x === 'number' && typeof y === 'number' && x > 0 && y > 0 ? `${(x / y).toFixed(1)}×` : '')
+  console.log(`# ${a.label} (${a.repo}) → ${b.label} (${b.repo}); ${b.node}; storm ${b.seconds}s at ${b.rate} events/s (${a.rate} before)`)
+  for (const vp of Object.keys(b.viewports)) {
+    const x = a.viewports[vp] || {}
+    const y = b.viewports[vp]
+    console.log(`\n## ${vp}`)
+    console.log(`${'metric'.padEnd(34)} ${'before'.padStart(12)} ${'after'.padStart(12)}   ${'before/after'.padStart(12)}`)
+    for (const k of Object.keys(y)) {
+      if (typeof y[k] !== 'number') { console.log(`${k.padEnd(34)} ${JSON.stringify(x[k])} → ${JSON.stringify(y[k])}`); continue }
+      console.log(`${k.padEnd(34)} ${String(x[k] ?? '—').padStart(12)} ${String(y[k]).padStart(12)}   ${ratio(x[k], y[k]).padStart(12)}`)
+    }
+  }
+  process.exit(0)
+}
+
+const repo = resolve(opt('repo', self))
+const label = opt('label', 'bench')
+const SECONDS = Math.max(3, Number(opt('seconds', 20)) || 20)
+const RATE = Math.max(0.5, Number(opt('rate', 12)) || 12)
+const outFile = opt('out', '')
+const PROFILE = Math.max(0, Number(opt('profile', 0)) || 0)
+const VIEWPORTS = {
+  desktop: { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, cpu: 1 },
+  mobile: { width: 390, height: 844, mobile: true, deviceScaleFactor: 2, cpu: 4 },
+}
+const wanted = String(opt('viewports', 'desktop,mobile')).split(',').map(s => s.trim()).filter(s => VIEWPORTS[s])
+const binary = findChromium()
+if (!binary) { console.error('board-sync-bench: no Chromium / Chrome found (set INFINITE_CODE_CHROMIUM)'); process.exit(2) }
+const distDir = join(repo, 'web', 'dist')
+if (!existsSync(join(distDir, 'app.js'))) { console.error(`board-sync-bench: ${distDir}/app.js is missing — build the web bundle of that tree first`); process.exit(2) }
+
+const load = rel => import(pathToFileURL(join(repo, rel)).href)
+const { createOrchestrator } = await load('src/core/index.mjs')
+const { createStandaloneServer } = await load('src/server.mjs')
+
+const quiet = { info() {}, warn() {}, error() {}, debug() {} }
+// Seeded PRNG: both trees get byte-identical data and the same event script.
+let seedState = 188
+const rnd = () => { seedState |= 0; seedState = seedState + 0x6D2B79F5 | 0; let t = Math.imul(seedState ^ seedState >>> 15, 1 | seedState); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+const WORDS = 'alpha beta gamma delta 调度 队列 看门狗 审查 合入 worktree session adapter 事件 快照 索引 timeline diff hunk review gate'.split(' ')
+const text = n => { let s = ''; while (s.length < n) s += WORDS[Math.floor(rnd() * WORDS.length)] + ' '; return s.slice(0, n) }
+const sessions = new Map()
+const runtime = {
+  createSession() { const id = `sess-new-${sessions.size + 1}`; sessions.set(id, { id, running: false, messages: [] }); return { id } },
+  getSession: id => sessions.get(id) || null, setSessionModelConfig() {},
+  run(id) { return { run_id: `run-${id}` } }, isRunning: () => false, async stop() { return { ok: true } },
+  messages: () => ({ messages: [] }), listSessions: () => [],
+}
+
+const root = makeRegisteredTemp('ic-board-sync-bench-', { worktree: self })
+const out = { label, repo, node: process.version, seconds: SECONDS, rate: RATE, seed: {}, viewports: {} }
+let core = null
+let web = null
+let browser = null
+try {
+  // ── kernel: the same wiring as main.mjs (emitEvent → http.broadcast), with counters around both
+  const sse = { frames: 0, bytes: 0 }
+  const send = (type, payload = {}) => {
+    const evt = { type, data: { ...payload, timestamp: Date.now() } }
+    sse.frames += 1
+    sse.bytes += Buffer.byteLength(JSON.stringify(evt)) + 8
+    web?.broadcast(evt)
+  }
+  core = createOrchestrator({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, log: quiet, emitEvent: (type, data) => { sse.frames += 1; sse.bytes += Buffer.byteLength(JSON.stringify({ type, data })) + 8; web?.broadcast({ type, data }) } })
+  await core.startupRecovery
+  const { db } = core
+
+  // ── seed at the scale of .agents/tools/core-bench (counts and byte sizes read from a production data dir, #185)
+  db.updateSettings({ onboardingCompleted: true })
+  const projects = []
+  for (let i = 0; i < 10; i += 1) projects.push(db.createProject({ name: `bench-${i}`, autoDispatch: false }))
+  const topics = []
+  for (let i = 0; i < 94; i += 1) topics.push(db.createTopic({ title: `话题 ${i}`, projectId: projects[i % 10].id }))
+  for (let i = 0; i < 8500; i += 1) {
+    const t = topics[Math.floor(rnd() * rnd() * topics.length)]
+    db.appendTopicMessage(t.id, { id: `tmsg-bench-${i}`, role: i % 2 ? 'assistant' : 'user', content: text(rnd() < 0.02 ? 12000 : 400) })
+  }
+  const mkDiffs = bytes => { const files = []; let left = bytes; let k = 0; while (left > 0) { const n = Math.min(left, 6000); files.push({ path: `src/file-${k += 1}.mjs`, status: 'M', additions: 40, deletions: 12, hunk: text(n).replace(/ /g, '\n+') }); left -= n } return files }
+  const mkChat = bytes => { const rows = []; let left = bytes; while (left > 0) { const n = Math.min(left, 1400); rows.push({ at: Date.now(), role: rows.length % 5 ? 'run' : 'agent', text: text(n) }); left -= n } return rows }
+  const mkTimeline = n => Array.from({ length: n }, (_, i) => ({ at: Date.now() - (n - i) * 1000, event: text(90) }))
+  const todoIds = []
+  const LIVE = ['building', 'building', 'building', 'reviewing', 'review', 'todo']
+  for (let i = 0; i < 710; i += 1) {
+    const big = i === 0 ? 5.6 : (0.3 + rnd() * 1.4)
+    const { id } = db.createTodo({ projectId: projects[i % 10].id, topicId: topics[i % 94].id, title: `卡片 ${i} ${text(30)}`, spec: text(2500), kind: 'research' })
+    db.updateTodo(id, {
+      diffs: mkDiffs(Math.floor(33000 * big)), buildChat: mkChat(Math.floor(33000 * big)), timeline: mkTimeline(12),
+      diffStat: { files: 6, additions: 240, deletions: 72 }, phase: i < 710 - LIVE.length ? 'done' : LIVE[i - (710 - LIVE.length)], sessionId: `sess-seed-${i}`,
+    })
+    todoIds.push(id)
+  }
+  db.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  const running = todoIds.slice(710 - LIVE.length, 710 - LIVE.length + 4) // three building cards + the one in review
+  const activeTopic = db.listTopicsPage({ limit: 1 }).topics[0]
+  out.seed = { todos: 710, live: LIVE.length, topics: topics.length, topicMessages: 8500 }
+
+  // ── get-state accounting on the RPC the browser calls (bytes = the JSON the HTTP layer sends back; request bytes
+  // = the JSON body the browser posted: a delta request lists the digests of every row the tab holds)
+  const gs = { full: 0, delta: 0, fullBytes: 0, deltaBytes: 0, requestBytes: 0, ms: 0 }
+  const dispatch = core.dispatchRpc
+  core.dispatchRpc = async (name, input, opts) => {
+    if (name !== 'get-state') return dispatch(name, input, opts)
+    const t = performance.now()
+    const res = await dispatch(name, input, opts)
+    gs.ms += performance.now() - t
+    const bytes = Buffer.byteLength(JSON.stringify(res))
+    gs.requestBytes += Buffer.byteLength(JSON.stringify({ input, view: opts?.view }))
+    if (res && res.delta) { gs.delta += 1; gs.deltaBytes += bytes } else { gs.full += 1; gs.fullBytes += bytes }
+    return res
+  }
+  web = createStandaloneServer({ core, runtime: null, log: quiet, webDistDir: distDir })
+  const { port } = await web.listen(0)
+  const base = `http://127.0.0.1:${port}`
+
+  // ── the event script: one step = one real write + the frames the kernel emits for it
+  let step = 0
+  const modelState = n => ({ configId: 'cfg-bench', modelId: 'bench-model', actualModelId: 'bench-model', effort: 'high', contextUsed: 40000 + n * 137, contextWindow: 200000, sessionId: 'sess-bench' })
+  const fire = () => {
+    step += 1
+    const k = step % 10
+    if (k < 7) {
+      // A running card reports its model / context state (the kernel writes the card and appends a timeline row).
+      const id = running[step % running.length]
+      const cur = db.getTodo(id)
+      const ms = modelState(step)
+      db.updateTodo(id, { modelState: ms, timeline: [...(cur.timeline || []), { at: Date.now(), event: `模型状态 ${step}` }] })
+      send('core.todo.model.applied', { todoId: id, sessionId: cur.sessionId, role: 'build', modelState: ms })
+    } else if (k < 9) {
+      // A message lands in another topic (lead reply / wake note).
+      const tp = topics[(step * 7) % topics.length]
+      const message = db.appendTopicMessage(tp.id, { role: 'assistant', content: text(400) })
+      send('core.topic.message', { topicId: tp.id, message })
+      send('core.topic.updated', { topicId: tp.id })
+    } else {
+      // A message lands in the topic the user has open.
+      const message = db.appendTopicMessage(activeTopic.id, { role: 'assistant', content: text(400) })
+      send('core.topic.message', { topicId: activeTopic.id, message })
+    }
+  }
+
+  const [debugPort] = await freePorts(1)
+  browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+  const page = await openPage(debugPort)
+  const metrics = async () => Object.fromEntries((await page.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]))
+  await page.send('Page.enable')
+  await page.send('Performance.enable')
+  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    localStorage.setItem('infinite-code:locale', 'zh')
+    window.__bench = { long: 0, longMs: 0, longMax: 0, frames: 0, domBatches: 0, domRecords: 0, on: false }
+    document.addEventListener('DOMContentLoaded', () => new MutationObserver(list => { if (__bench.on) { __bench.domBatches += 1; __bench.domRecords += list.length } }).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true }))
+    try {
+      new PerformanceObserver(list => { for (const e of list.getEntries()) { if (!__bench.on) continue; __bench.long += 1; __bench.longMs += e.duration; __bench.longMax = Math.max(__bench.longMax, e.duration) } }).observe({ entryTypes: ['longtask'] })
+    } catch {}
+    const tick = () => { if (__bench.on) __bench.frames += 1; requestAnimationFrame(tick) }
+    requestAnimationFrame(tick)
+  ` })
+
+  for (const name of wanted) {
+    const vp = VIEWPORTS[name]
+    await page.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, mobile: vp.mobile, deviceScaleFactor: vp.deviceScaleFactor })
+    await page.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+    await page.send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${encodeURIComponent(activeTopic.id)}` })
+    await waitFor(() => page.evaluate(`document.querySelectorAll('[data-testid^="todo-card-"]').length > 0 || document.querySelectorAll('.ic-nav-item').length > 3`), 30000, `${name}: board rendered`)
+    await sleep(2500) // first paint, follow-up view refresh, fonts
+    await page.send('Emulation.setCPUThrottlingRate', { rate: vp.cpu })
+    Object.assign(gs, { full: 0, delta: 0, fullBytes: 0, deltaBytes: 0, requestBytes: 0, ms: 0 })
+    Object.assign(sse, { frames: 0, bytes: 0 })
+    const before = await metrics()
+    if (PROFILE) {
+      await page.send('Profiler.enable')
+      await page.send('Profiler.setSamplingInterval', { interval: 250 })
+      await page.send('Profiler.start')
+    }
+    await page.evaluate('Object.assign(__bench, { long: 0, longMs: 0, longMax: 0, frames: 0, domBatches: 0, domRecords: 0, on: true }), 0')
+    const t0 = performance.now()
+    let fired = 0
+    const total = Math.round(SECONDS * RATE)
+    while (fired < total) {
+      const due = t0 + (fired / RATE) * 1000
+      const wait = due - performance.now()
+      if (wait > 1) await sleep(wait)
+      fire()
+      fired += 1
+    }
+    // One card finishes at the end of the storm (review → done): a lane move, the counts and the done notification.
+    const doneId = running[3]
+    if (db.getTodo(doneId).phase !== 'done') {
+      db.updateTodo(doneId, { phase: 'done' })
+      send('core.todo.completed', { todo: db.getTodo(doneId) })
+    }
+    await sleep(1200) // the last debounce window + its response
+    const stormMs = performance.now() - t0
+    const inPage = await page.evaluate('(__bench.on = false, JSON.stringify(__bench))')
+    const after = await metrics()
+    let hot = null
+    if (PROFILE) {
+      const { profile } = await page.send('Profiler.stop')
+      const self = new Map()
+      const byId = new Map(profile.nodes.map(n => [n.id, n]))
+      const dts = profile.timeDeltas || []
+      profile.samples.forEach((id, i) => {
+        const n = byId.get(id)
+        const key = `${n.callFrame.functionName || '(anonymous)'} ${String(n.callFrame.url).split('/').pop()}:${n.callFrame.lineNumber + 1}`
+        self.set(key, (self.get(key) || 0) + (dts[i] || 0) / 1000)
+      })
+      hot = [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, PROFILE).map(([k, ms]) => `${ms.toFixed(1).padStart(8)} ms  ${k}`)
+      // Inclusive time per function name (outermost frame of that name only, so recursion is not counted twice).
+      const selfById = new Map()
+      profile.samples.forEach((id, i) => selfById.set(id, (selfById.get(id) || 0) + (dts[i] || 0) / 1000))
+      const total = new Map()
+      const walk = (id, open) => {
+        const n = byId.get(id)
+        const name = n.callFrame.functionName || '(anonymous)'
+        let sum = selfById.get(id) || 0
+        const outer = !open.has(name)
+        if (outer) open.add(name)
+        for (const c of n.children || []) sum += walk(c, open)
+        if (outer) { open.delete(name); total.set(name, (total.get(name) || 0) + sum) }
+        return sum
+      }
+      walk(profile.nodes[0].id, new Set())
+      hot.push('— inclusive —', ...[...total.entries()].filter(([k]) => !/^\((root|idle|program)\)$/.test(k)).sort((a, b) => b[1] - a[1]).slice(0, PROFILE * 2).map(([k, ms]) => `${ms.toFixed(1).padStart(8)} ms  ${k}`))
+    }
+    await page.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+    const b = JSON.parse(inPage)
+    const d = k => +(((after[k] || 0) - (before[k] || 0)) * 1000).toFixed(1)
+    // What the page shows against the database, once the storm has settled.
+    const lastMsg = db.listTopicMessages(activeTopic.id, { limit: 1 }).messages.at(-1)
+    const shown = JSON.parse(await page.evaluate(`JSON.stringify({
+      doneCardInDoneLane: Boolean(document.querySelector('[data-testid="lane-done"] [data-testid="todo-card-${doneId}"]')),
+      runningCards: ${JSON.stringify(running.slice(0, 3))}.filter(id => document.querySelector('[data-testid="lane-active"] [data-testid="todo-card-' + id + '"]')).length,
+      lastActiveMessageShown: document.body.innerText.includes(${JSON.stringify(String(lastMsg?.content || '').slice(0, 24))}),
+      rpcLog: (window.__icRpcLog || []).filter(r => r.name === 'get-state').length,
+      otherRpc: (window.__icRpcLog || []).filter(r => r.name !== 'get-state').map(r => r.name).join(','),
+      sync: window.__icStateSync ? JSON.parse(JSON.stringify(window.__icStateSync.stats || {})) : null,
+    })`))
+    out.viewports[name] = {
+      events: fired + 1,
+      sseFrames: sse.frames,
+      sseBytes: sse.bytes,
+      getStateCalls: gs.full + gs.delta,
+      getStateFull: gs.full,
+      getStateDelta: gs.delta,
+      getStateBytes: gs.fullBytes + gs.deltaBytes,
+      getStateFullBytes: gs.fullBytes,
+      getStateDeltaBytes: gs.deltaBytes,
+      getStateRequestBytes: gs.requestBytes,
+      getStateWireBytes: gs.fullBytes + gs.deltaBytes + gs.requestBytes,
+      getStateBytesPerSec: Math.round((gs.fullBytes + gs.deltaBytes + gs.requestBytes) / (stormMs / 1000)),
+      kernelGetStateMs: +gs.ms.toFixed(1),
+      browserTaskMs: d('TaskDuration'),
+      browserScriptMs: d('ScriptDuration'),
+      browserLayoutMs: d('LayoutDuration'),
+      browserStyleMs: d('RecalcStyleDuration'),
+      styleRecalcs: Math.round((after.RecalcStyleCount || 0) - (before.RecalcStyleCount || 0)),
+      layouts: Math.round((after.LayoutCount || 0) - (before.LayoutCount || 0)),
+      mainThreadBusyPct: +(((after.TaskDuration - before.TaskDuration) * 1000 / stormMs) * 100).toFixed(1),
+      longTasks: b.long,
+      longTaskMs: +b.longMs.toFixed(1),
+      longTaskMaxMs: +b.longMax.toFixed(1),
+      fps: +(b.frames / (stormMs / 1000)).toFixed(1),
+      domMutationBatches: b.domBatches,
+      domMutationRecords: b.domRecords,
+      jsHeapMB: +((after.JSHeapUsedSize || 0) / 1048576).toFixed(1),
+      cpuThrottle: vp.cpu,
+      converged: shown,
+      ...(hot ? { hot } : {}),
+    }
+    // The card goes back to review so the next viewport starts from the same board.
+    db.updateTodo(doneId, { phase: 'review' })
+  }
+  page.close()
+  if (outFile) writeFileSync(resolve(outFile), JSON.stringify(out, null, 2))
+  console.log(`# ${out.label} @ ${out.repo} (${out.node}); storm ${SECONDS}s at ${RATE} events/s; seed ${JSON.stringify(out.seed)}`)
+  for (const [name, v] of Object.entries(out.viewports)) {
+    console.log(`\n## ${name}`)
+    for (const [k, val] of Object.entries(v)) {
+      if (k === 'hot') { console.log('hot (self time):'); for (const line of val) console.log(`  ${line}`); continue }
+      console.log(`${k.padEnd(28)} ${typeof val === 'number' ? String(val).padStart(12) : JSON.stringify(val)}`)
+    }
+  }
+} finally {
+  if (browser) await stop(browser.proc).catch(() => {})
+  if (web) await web.close().catch(() => {})
+  if (core) await Promise.resolve(core.dispose?.()).catch(() => {})
+  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+}
+process.exit(0)

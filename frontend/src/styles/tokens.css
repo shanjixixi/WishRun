@@ -190,12 +190,14 @@
   --motion-exit: 150ms;
   --motion-sheet: 260ms;
   --motion-sheet-exit: 180ms;
-  --motion-theme: 400ms;
+  --motion-theme: 850ms;
+  --motion-theme-fallback: 800ms;
   --motion-welcome: 1050ms;
   --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-theme: cubic-bezier(0.37, 0, 0.63, 1);
   --ease-spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
   --ease-spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
   --motion-shift-sm: 6px;
@@ -204,6 +206,10 @@
   --motion-press-scale: 0.89;
   --ic-vt-x: 50%;
   --ic-vt-y: 50%;
+  --ic-vt-r: 1600px;
+  --ic-vt-feather: 320px;
+  --ic-vt-progress: 1;
+  --ic-vt-anim: none;
 
   /* --- Semantic Aliases (--ic-*) for Component Compatibility --- */
   --ic-bg: var(--surface-base);

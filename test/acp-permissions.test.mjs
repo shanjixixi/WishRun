@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  createAcpAdapter, evaluatePermissionPolicy, KERNEL_MCP_SERVER_NAME, REVIEWER_KERNEL_MCP_READ_TOOLS,
+  createAcpAdapter, evaluatePermissionPolicy, KERNEL_MCP_SERVER_NAME, resolveAcpManifest, REVIEWER_KERNEL_MCP_READ_TOOLS,
 } from '../src/harness/acp/adapter.mjs'
 import { registerNativeMcpTools } from '../src/core/mcp-tools.mjs'
 import { MCP_SERVER_NAME } from '../src/core/orchestrator.mjs'
@@ -17,14 +17,15 @@ function harness(t, ...sessionIds) {
   return harnessFor(t, 'fake-acp', ...sessionIds)
 }
 
+// `id` is a harness id with a minimal manifest, or `{ manifest }` to drive a shipped harness manifest.
 function harnessFor(t, id, ...sessionIds) {
   let client
   const decisions = []
   const adapter = createAcpAdapter({
-    manifest: {
+    manifest: typeof id === 'string' ? {
       id, launch: { command: process.execPath },
       _meta: { 'infinite-code': { mcp: { transport: 'stdio' }, permission: 'allow' } },
-    },
+    } : id.manifest,
     log: {},
     clientFactory(handlers) {
       client = handlers
@@ -476,4 +477,254 @@ test('ACP: the reviewer kernel MCP allowlist only names read-only tools of the k
     const expected = tool.readOnly ? 'allow' : 'reject'
     assert.equal(evaluatePermissionPolicy({ sessionRole: 'reviewer', toolCall }).effectivePolicy, expected, name)
   }
+})
+
+// #190: antigravity-cli (`agy acp`) review sessions. Recorded shape (test/fixtures/recorded/antigravity-cli-review-permission.jsonl:
+// the two requests the #185 review was denied before it ended INCONCLUSIVE; the bridge suffix there is synthetic). Every
+// request_permission.toolCall carries its own name, kind, title and rawInput, plus `args` equal to rawInput. `run_command`
+// puts the command in rawInput.CommandLine (the title repeats it); a kernel MCP call is `call_mcp_tool` with rawInput
+// {Arguments, ServerName, ToolName} and the title `MCP Tool <tool>`.
+const AGY_MANIFEST = JSON.parse(readFileSync(new URL('../harnesses/antigravity-cli/harness.json', import.meta.url), 'utf8'))
+const AGY_OPTIONS = [
+  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+  { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+]
+const agyCommand = (CommandLine, extra = {}) => ({
+  name: 'run_command', kind: 'execute', title: String(CommandLine),
+  rawInput: { CommandLine, WaitMsBeforeAsync: 5000, toolSummary: 'Inspect' }, ...extra,
+})
+const agyMcp = (ToolName, ServerName = 'infinite-code_0123abcd', extra = {}) => ({
+  name: 'call_mcp_tool', kind: 'execute', title: `MCP Tool ${ToolName}`,
+  rawInput: { Arguments: { todo_id: 'td-00000000' }, ServerName, ToolName }, ...extra,
+})
+const reviewAs = (engine, toolCall, policy = 'allow') => evaluatePermissionPolicy({ sessionRole: 'reviewer', policy, engine, toolCall })
+const ALLOW_COMMAND = { effectivePolicy: 'allow', reason: '独立审查只读放行：命令未命中写操作规则' }
+const allowMcp = tool => ({ effectivePolicy: 'allow', reason: `独立审查只读放行：内核只读 MCP 工具 ${tool}` })
+const REJECT_WRITE = { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
+const REJECT_UNKNOWN = { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，无法确认工具类型或执行命令' }
+// Engines the #190 shapes must not touch, including near misses of the antigravity engine name.
+const OTHER_ENGINES = ['', 'kimi', 'hermes', 'codex', 'claude', 'fake', 'antigravity-cli', 'Antigravity', ' antigravity']
+
+test('ACP: the shipped antigravity-cli manifest resolves to the engine whose shapes the reviewer reads (#190)', () => {
+  assert.equal(AGY_MANIFEST.id, 'antigravity-cli')
+  assert.equal(resolveAcpManifest(AGY_MANIFEST).engine, 'antigravity')
+})
+
+test('ACP: antigravity review replay allows the read-only git command and get_document the #185 review was denied (#190)', async t => {
+  const rows = readFileSync(new URL('./fixtures/recorded/antigravity-cli-review-permission.jsonl', import.meta.url), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line))
+  const frames = rows.filter(r => r.dir === 'agent->client').map(r => r.frame)
+  const requests = frames.filter(f => f.method === 'session/request_permission')
+  // The recorded kernel (before #190) denied both.
+  const recorded = requests.map(f => rows.find(r => r.dir === 'client->agent' && r.frame.id === f.id && r.frame.result))
+  assert.deepEqual(recorded.map(r => r.frame.result.outcome.optionId), ['deny', 'deny'])
+  for (const { params: { toolCall, options } } of requests) {
+    assert.deepEqual(options, AGY_OPTIONS)
+    assert.deepEqual(Object.keys(toolCall).sort(), ['args', 'kind', 'name', 'rawInput', 'sessionUpdate', 'status', 'title', 'toolCallId'])
+    assert.equal(toolCall.kind, 'execute')
+    assert.deepEqual(toolCall.args, toolCall.rawInput)
+  }
+  const [run, mcp] = requests.map(f => f.params.toolCall)
+  assert.equal(run.name, 'run_command')
+  assert.deepEqual(Object.keys(run.rawInput).sort(), ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'])
+  assert.equal(run.title, run.rawInput.CommandLine)
+  assert.match(run.rawInput.CommandLine, /^git rev-parse HEAD main && git log --oneline main\.\.HEAD && git diff --stat main\.\.\.HEAD && /)
+  assert.equal(mcp.name, 'call_mcp_tool')
+  assert.equal(mcp.title, 'MCP Tool get_document')
+  assert.deepEqual(mcp.rawInput, { Arguments: { document_id: 'doc-00000000' }, ServerName: 'infinite-code_0123abcd', ToolName: 'get_document' })
+
+  const sid = requests[0].params.sessionId
+  async function replay(h) {
+    await h.open('review')
+    const replies = []
+    for (const frame of frames) {
+      if (frame.method === 'session/update') h.client.onNotification(frame.method, frame.params)
+      if (frame.method === 'session/request_permission') replies.push((await h.client.onRequest(frame.method, frame.params)).outcome.optionId)
+    }
+    return replies
+  }
+  const h = harnessFor(t, { manifest: AGY_MANIFEST }, sid)
+  assert.deepEqual(await replay(h), ['allow', 'allow'])
+  assert.equal(h.decisions[0], `permission allowed (allow_once) — 独立审查只读放行：命令未命中写操作规则: ${run.title.slice(0, 120)}`)
+  assert.equal(h.decisions[1], 'permission allowed (allow_once) — 独立审查只读放行：内核只读 MCP 工具 get_document: MCP Tool get_document')
+  // Other harnesses receiving the same frames keep the recorded answer.
+  for (const id of ['fake-acp', 'kimi-acp', 'codex-acp']) assert.deepEqual(await replay(harnessFor(t, id, sid)), ['deny', 'deny'], id)
+})
+
+test('ACP: antigravity run_command — the CommandLine takes the existing read-only check, unknown stays closed (#190)', () => {
+  const readOnly = [
+    'git rev-parse HEAD main && git log --oneline main..HEAD && git diff --stat main...HEAD && git diff --check main...HEAD && git diff main...HEAD -- src/ docs/',
+    'git status --short', 'git merge-base HEAD main', 'git show --stat HEAD', '  git log -1  ',
+    'git log -n 5 --oneline -- test/fixtures && rg -n "makeTempRoot|mkdtemp" test | head -n 30',
+    'node --test test/acp-permissions.test.mjs',
+  ]
+  const writes = [
+    'git commit -am wip', 'git status && git push origin HEAD', 'git add -A', 'git reset --hard main', 'git checkout -- src/a.mjs',
+    'git clean -fd', 'git rebase main', 'git cherry-pick HEAD~1', 'git merge main', 'git merge-tree --write-tree main HEAD',
+    'rm -rf src', "sed -i 's/a/b/' x.mjs", 'git diff | tee out.patch', 'git log -1 && echo done | tee -a notes.txt',
+  ]
+  for (const c of readOnly) assert.deepEqual(reviewAs('antigravity', agyCommand(c)), ALLOW_COMMAND, c)
+  for (const c of writes) {
+    assert.deepEqual(reviewAs('antigravity', agyCommand(c)), REJECT_WRITE, c)
+    // The CommandLine itself is checked, not only the title that repeats it.
+    assert.deepEqual(reviewAs('antigravity', agyCommand(c, { title: 'git status' })), REJECT_WRITE, `${c} (title git status)`)
+  }
+
+  // Unknown, ambiguous or misplaced commands fail closed.
+  const call = (rawInput, extra = {}) => ({ name: 'run_command', kind: 'execute', title: 'git status', rawInput, ...extra })
+  for (const [label, toolCall] of [
+    ['empty', agyCommand('')], ['blank', agyCommand('   ')], ['null', agyCommand(null)], ['array', agyCommand(['git', 'status'])],
+    ['number', agyCommand(42)], ['object', agyCommand({ command: 'git status' })],
+    ['no CommandLine', call({ WaitMsBeforeAsync: 5000 })],
+    ['command instead of CommandLine', call({ command: 'git status' })],
+    ['commandLine (lower c)', call({ commandLine: 'git status' })],
+    ['conflicting write rawInput.command', call({ CommandLine: 'git status', command: 'git push' })],
+    ['conflicting rawInput.command', call({ CommandLine: 'git status', command: 'git log -1' })],
+    ['conflicting input.command', call({ CommandLine: 'git status' }, { input: { command: 'git log -1' } })],
+    ['conflicting command', call({ CommandLine: 'git status' }, { command: 'git log -1' })],
+    ['another tool name', call({ CommandLine: 'git status' }, { name: 'shell' })],
+    ['call_mcp_tool', call({ CommandLine: 'git status' }, { name: 'call_mcp_tool' })],
+    ['no name', call({ CommandLine: 'git status' }, { name: undefined })],
+    ['toolName only', call({ CommandLine: 'git status' }, { name: undefined, toolName: 'run_command' })],
+    ['padded name', call({ CommandLine: 'git status' }, { name: 'run_command ' })],
+    ['kind other', call({ CommandLine: 'git status' }, { kind: 'other' })],
+    ['kind absent', call({ CommandLine: 'git status' }, { kind: undefined })],
+    ['kind unrecognized', call({ CommandLine: 'git status' }, { kind: 'unrecognized' })],
+  ]) assert.deepEqual(reviewAs('antigravity', toolCall), REJECT_UNKNOWN, label)
+  // Another command field that names the same command is no conflict.
+  for (const toolCall of [
+    call({ CommandLine: 'git status', command: 'git status' }),
+    call({ CommandLine: 'git status' }, { input: { command: 'git status' } }),
+    call({ CommandLine: 'git status', command: null }),
+    call({ CommandLine: 'git status' }, { command: null }),
+  ]) assert.deepEqual(reviewAs('antigravity', toolCall), ALLOW_COMMAND, JSON.stringify(toolCall))
+
+  // Other engines never read CommandLine: the pre-#190 answer stands, and their own `command` shape is unchanged.
+  for (const engine of OTHER_ENGINES) {
+    assert.deepEqual(reviewAs(engine, agyCommand('git status')), REJECT_UNKNOWN, engine)
+    assert.deepEqual(reviewAs(engine, agyCommand('git push', { title: 'git status' })), REJECT_UNKNOWN, engine)
+    assert.deepEqual(reviewAs(engine, { kind: 'execute', title: 'Bash', rawInput: { command: 'git status' } }), ALLOW_COMMAND, engine)
+    assert.deepEqual(reviewAs(engine, call({ command: 'git status' })), ALLOW_COMMAND, engine)
+  }
+  // A reject policy is never turned into allow.
+  assert.deepEqual(reviewAs('antigravity', agyCommand('git status'), 'reject'), { effectivePolicy: 'reject', reason: '' })
+})
+
+test('ACP: antigravity call_mcp_tool — only read tools of the kernel bridge pass, every part of the call must agree (#190)', () => {
+  const tools = registerNativeMcpTools({})
+  for (const name of ['ask_user', 'propose_memory', 'create_todo', 'run_build', 'save_document']) {
+    assert.ok(tools.has(name) && !tools.get(name).readOnly, name)
+  }
+  for (const server of ['infinite-code', 'infinite-code_0123abcd', 'infinite-code_ffffffff']) {
+    for (const name of tools.keys()) {
+      const verdict = reviewAs('antigravity', agyMcp(name, server))
+      if (REVIEWER_KERNEL_MCP_READ_TOOLS.includes(name)) assert.deepEqual(verdict, allowMcp(name), `${server} ${name}`)
+      else assert.equal(verdict.effectivePolicy, 'reject', `${server} ${name}`)
+    }
+  }
+  for (const name of ['get_document_raw', 'GET_DOCUMENT', 'get_documents', 'mcp__infinite-code__get_document', 'read_file', '']) {
+    assert.deepEqual(reviewAs('antigravity', agyMcp(name)), REJECT_UNKNOWN, name)
+  }
+  // Servers that are not the kernel bridge.
+  for (const server of [
+    'infinite-code-x', 'infinite-code_0123abc', 'infinite-code_0123abcde', 'infinite-code_0123ABCD', 'infinite-code_0123abcg',
+    'infinite-code_', 'infinite-code__0123abcd', 'infinite-code_0123abcd_0123abcd', 'xinfinite-code', ' infinite-code',
+    'infinite-code ', 'infinite-code\n', 'Infinite-Code', 'other', 'other_0123abcd', 'mcp__infinite-code', '', null, 42, ['infinite-code'],
+  ]) assert.deepEqual(reviewAs('antigravity', agyMcp('get_document', server)), REJECT_UNKNOWN, JSON.stringify(server))
+
+  // Identity fields that disagree or are missing, and rawInput outside the recorded shape.
+  const base = agyMcp('get_document')
+  const input = base.rawInput
+  for (const [label, toolCall] of [
+    ['title names another read tool', { ...base, title: 'MCP Tool get_todo_detail' }],
+    ['title names a write tool', { ...base, title: 'MCP Tool ask_user' }],
+    ['ToolName names a write tool', { ...agyMcp('ask_user'), title: 'MCP Tool get_document' }],
+    ['title missing', { ...base, title: undefined }],
+    ['title padded', { ...base, title: 'MCP Tool get_document ' }],
+    ['title lower case', { ...base, title: 'mcp tool get_document' }],
+    ['qualified title', { ...base, title: 'mcp__infinite-code__get_document' }],
+    ['name missing', { ...base, name: undefined }],
+    ['name padded', { ...base, name: 'call_mcp_tool ' }],
+    ['another name', { ...base, name: 'run_command' }],
+    ['qualified name', { ...base, name: 'mcp__infinite-code__get_document' }],
+    ['toolName', { ...base, toolName: 'call_mcp_tool' }],
+    ['tool', { ...base, tool: 'get_document' }],
+    ['input', { ...base, input: { ...input } }],
+    ['command', { ...base, command: 'git status' }],
+    ['rawInput missing', { ...base, rawInput: undefined }],
+    ['rawInput null', { ...base, rawInput: null }],
+    ['rawInput array', { ...base, rawInput: [input] }],
+    ['rawInput string', { ...base, rawInput: JSON.stringify(input) }],
+    ['ToolName missing', { ...base, rawInput: { Arguments: {}, ServerName: 'infinite-code' } }],
+    ['ServerName missing', { ...base, rawInput: { Arguments: {}, ToolName: 'get_document' } }],
+    ['Arguments missing', { ...base, rawInput: { ServerName: 'infinite-code', ToolName: 'get_document' } }],
+    ['Arguments null', { ...base, rawInput: { ...input, Arguments: null } }],
+    ['Arguments array', { ...base, rawInput: { ...input, Arguments: [] } }],
+    ['Arguments string', { ...base, rawInput: { ...input, Arguments: '{"document_id":"doc-00000000"}' } }],
+    ['ToolName array', { ...base, rawInput: { ...input, ToolName: ['get_document'] } }],
+    ['extra rawInput.tool', { ...base, rawInput: { ...input, tool: 'get_document' } }],
+    ['extra rawInput.command', { ...base, rawInput: { ...input, command: 'git status' } }],
+    ['extra rawInput.CommandLine', { ...base, rawInput: { ...input, CommandLine: 'git status' } }],
+    ['extra rawInput key', { ...base, rawInput: { ...input, toolSummary: 'Read the document' } }],
+    ['lower-case keys', { ...base, rawInput: { arguments: {}, serverName: 'infinite-code', toolName: 'get_document' } }],
+    ['kind other', { ...base, kind: 'other' }],
+    ['kind absent', { ...base, kind: undefined }],
+    ['kind unrecognized', { ...base, kind: 'unrecognized' }],
+  ]) assert.deepEqual(reviewAs('antigravity', toolCall), REJECT_UNKNOWN, label)
+  for (const toolCall of [
+    { ...base, toolName: null, tool: null, input: null, command: null },
+    { ...base, rawInput: { ...input, Arguments: {} } },
+    { ...base, rawInput: { ToolName: 'get_document', ServerName: 'infinite-code', Arguments: { document_id: 'doc-00000000' } } },
+  ]) assert.deepEqual(reviewAs('antigravity', toolCall), allowMcp('get_document'), JSON.stringify(toolCall))
+
+  // Other engines: the antigravity shape stays rejected, their #145 kernel tool shape is unchanged.
+  for (const engine of OTHER_ENGINES) {
+    for (const server of ['infinite-code', 'infinite-code_0123abcd']) {
+      assert.deepEqual(reviewAs(engine, agyMcp('get_document', server)), REJECT_UNKNOWN, `${engine} ${server}`)
+    }
+    assert.deepEqual(reviewAs(engine, { kind: 'other', title: 'mcp__infinite-code__get_document' }), allowMcp('get_document'), engine)
+  }
+  // For antigravity the #145 shape keeps its own rule: every identity field must name the same qualified tool.
+  assert.deepEqual(reviewAs('antigravity', { kind: 'other', title: 'mcp__infinite-code__get_document' }), allowMcp('get_document'))
+  assert.deepEqual(reviewAs('antigravity', { kind: 'other', name: 'call_mcp_tool', title: 'mcp__infinite-code__get_document' }), REJECT_UNKNOWN)
+  assert.deepEqual(reviewAs('antigravity', agyMcp('get_document'), 'reject'), { effectivePolicy: 'reject', reason: '' })
+})
+
+test('ACP: antigravity through the adapter — reads pass, edits and kernel writes stay rejected, builder and chief unchanged (#190)', async t => {
+  const h = harnessFor(t, { manifest: AGY_MANIFEST }, 'r', 'b', 'c')
+  await h.open('review')
+  await h.open('build', 'builder')
+  await h.open('chat', 'chief')
+  let n = 0
+  const ask = (sid, toolCall) => h.ask(sid, { sessionUpdate: 'tool_call', toolCallId: `call_${++n}`, status: 'pending', ...toolCall, args: toolCall.rawInput }, AGY_OPTIONS)
+  const path = '/Users/example/repo/src/a.mjs'
+  for (const [toolCall, ...expected] of [
+    [{ name: 'read_file', kind: 'read', title: 'File src/a.mjs', rawInput: { Path: path } }, 'allow', 'allow', 'allow'],
+    [agyCommand('git diff --stat main...HEAD'), 'allow', 'allow', 'allow'],
+    [agyMcp('get_todo_diff', 'infinite-code'), 'allow', 'allow', 'allow'],
+    [{ name: 'edit_file', kind: 'edit', title: 'Edit src/a.mjs', rawInput: { Path: path, Target: 'a', Replacement: 'b' } }, 'deny', 'allow', 'allow'],
+    [{ name: 'write_file', kind: 'edit', title: 'Write src/a.mjs', rawInput: { Path: path, Content: 'x', Overwrite: true } }, 'deny', 'allow', 'allow'],
+    [agyCommand('git commit -am wip'), 'deny', 'allow', 'allow'],
+    [agyMcp('ask_user'), 'deny', 'allow', 'allow'],
+    [agyMcp('get_document', 'infinite-code-x'), 'deny', 'allow', 'allow'],
+    [{ name: 'spawn_subagent', kind: 'other', title: 'Spawn', rawInput: {} }, 'deny', 'deny', 'allow'],
+  ]) {
+    const got = []
+    for (const sid of ['r', 'b', 'c']) got.push(await ask(sid, toolCall))
+    assert.deepEqual(got, expected, toolCall.title)
+  }
+
+  // A request without rawInput inherits the notified one; the request's own rawInput replaces it.
+  const notify = (toolCallId, toolCall) => h.update('r', { sessionUpdate: 'tool_call', toolCallId, status: 'in_progress', ...toolCall, args: toolCall.rawInput })
+  notify('call_n1', agyCommand('git status'))
+  assert.equal(await h.ask('r', { toolCallId: 'call_n1' }, AGY_OPTIONS), 'allow')
+  notify('call_n2', agyCommand('git status'))
+  assert.equal(await h.ask('r', { toolCallId: 'call_n2', rawInput: { CommandLine: 'git push' } }, AGY_OPTIONS), 'deny')
+  notify('call_n3', agyMcp('get_document'))
+  assert.equal(await h.ask('r', { toolCallId: 'call_n3' }, AGY_OPTIONS), 'allow')
+  assert.equal(await h.ask('r', { toolCallId: 'call_n3', rawInput: agyMcp('ask_user').rawInput }, AGY_OPTIONS), 'deny')
+  // Another call's fields never carry over, and a streamed argument text is not read for antigravity.
+  assert.equal(await h.ask('r', { toolCallId: 'call_other', title: 'git status' }, AGY_OPTIONS), 'deny')
+  h.update('r', { sessionUpdate: 'tool_call', toolCallId: 'call_s', name: 'run_command', kind: 'execute', title: 'Run', status: 'pending', content: text(JSON.stringify({ command: 'git status' })) })
+  assert.equal(await h.ask('r', { toolCallId: 'call_s' }, AGY_OPTIONS), 'deny')
 })

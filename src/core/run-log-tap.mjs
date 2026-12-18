@@ -3,7 +3,7 @@
 // The business events reaching orchestrator.handleRuntimeEvent carry no text and no tool input, so the first
 // event of a build/review session attaches one listener on that session's real runtime stream
 // (runtime.connect: the same frames the session SSE serves). Rows are buffered and flushed every
-// RUN_LOG_FLUSH_MS through db.appendTodoChat (cap: clampBuildChat), then one RUN_LOG_EVENT per card carries
+// RUN_LOG_FLUSH_MS through db.appendTodoRunLog (cap: clampBuildChat), then one RUN_LOG_EVENT per card carries
 // only the new rows. The terminal event flushes synchronously before the orchestrator settles the run, so the
 // final reply row lands after the run rows. Nothing here touches phase, queue, gate or review state.
 import {
@@ -98,16 +98,12 @@ export function createRunLogTap({ db, runtime, emit, owner, materializeText, clo
     if (!tap.pending.length) return
     const rows = tap.pending.splice(0)
     if (!lastSeq.has(tap.todoId)) lastSeq.set(tap.todoId, lastRunLogSeq(db.getTodo(tap.todoId)?.buildChat))
-    let seq = lastSeq.get(tap.todoId)
-    const written = []
-    for (const row of rows) {
-      const entry = { role: RUN_LOG_ROLE, seq: seq + 1, ...row }
-      if (!db.appendTodoChat(tap.todoId, entry)) break // card deleted mid-run
-      seq += 1
-      written.push(entry)
-    }
-    lastSeq.set(tap.todoId, seq)
-    if (written.length) emit(RUN_LOG_EVENT, { todoId: tap.todoId, sessionId: tap.sessionId, src: tap.src, entries: written })
+    const seq = lastSeq.get(tap.todoId)
+    const written = rows.map((row, i) => ({ role: RUN_LOG_ROLE, seq: seq + 1 + i, ...row }))
+    // #187: the rows go to the run-log table; the card row (rewritten whole on every change) is not written.
+    if (!db.appendTodoRunLog(tap.todoId, written)) return // card deleted mid-run
+    lastSeq.set(tap.todoId, seq + written.length)
+    emit(RUN_LOG_EVENT, { todoId: tap.todoId, sessionId: tap.sessionId, src: tap.src, entries: written })
   }
 
   function safeFlush(tap) {

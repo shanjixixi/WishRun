@@ -390,13 +390,47 @@ function readBalancedDestination(text, openParenIdx) {
  * Returns array of tokens:
  *   { type: 'text', value }
  * | { type: 'code', value }
- * | { type: 'bold', value }
- * | { type: 'italic', value }
- * | { type: 'strike', value }
+ * | { type: 'bold', value, children }
+ * | { type: 'italic', value, children }
+ * | { type: 'strike', value, children }
  * | { type: 'link', label, href, title }
  * | { type: 'image', alt, src, title }
+ * Bold / italic / strike keep `value` (raw inner text) and add `children`: the inner text parsed again (code /
+ * links / nested emphasis). Depth is capped at INLINE_MAX_DEPTH; at the cap the inner text stays one plain text
+ * token, so hostile input cannot recurse unboundedly. Closing ** / ~~ / * are searched outside backtick code
+ * spans (a delimiter inside `code` never closes the emphasis).
  */
-export function parseInlineTokens(source) {
+export const INLINE_MAX_DEPTH = 4
+
+// Inline code short enough (wide CJK / emoji count double) to stay on one line without risking overflow even in a
+// 390px bubble ("17:15–17:45", "npm run build:web"); RichContent marks it so CSS keeps it unbroken.
+export const SHORT_INLINE_CODE_MAX = 28
+
+export function isShortInlineCode(value, max = SHORT_INLINE_CODE_MAX) {
+  let width = 0
+  for (const ch of String(value ?? '')) {
+    width += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]|[\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u.test(ch) ? 2 : 1
+    if (width > max) return false
+  }
+  return width > 0
+}
+
+function indexOutsideCode(text, delim, from) {
+  for (let j = from; j < text.length; j++) {
+    if (text[j] === '`') {
+      const closeTick = text.indexOf('`', j + 1)
+      if (closeTick > j + 1) { j = closeTick; continue }
+    }
+    if (text.startsWith(delim, j)) return j
+  }
+  return -1
+}
+
+function emphasisChildren(inner, depth) {
+  return depth < INLINE_MAX_DEPTH ? parseInlineTokens(inner, depth + 1) : [{ type: 'text', value: inner }]
+}
+
+export function parseInlineTokens(source, depth = 0) {
   const text = String(source || '')
   if (!text) return []
   const tokens = []
@@ -458,10 +492,11 @@ export function parseInlineTokens(source) {
 
     // Bold: **text**
     if (ch === '*' && text[i + 1] === '*') {
-      const closeBold = text.indexOf('**', i + 2)
+      const closeBold = indexOutsideCode(text, '**', i + 2)
       if (closeBold > i + 2) {
         flushPlain(i)
-        tokens.push({ type: 'bold', value: text.slice(i + 2, closeBold) })
+        const value = text.slice(i + 2, closeBold)
+        tokens.push({ type: 'bold', value, children: emphasisChildren(value, depth) })
         i = closeBold + 2
         plainStart = i
         continue
@@ -470,10 +505,11 @@ export function parseInlineTokens(source) {
 
     // Strikethrough: ~~text~~
     if (ch === '~' && text[i + 1] === '~') {
-      const closeStrike = text.indexOf('~~', i + 2)
+      const closeStrike = indexOutsideCode(text, '~~', i + 2)
       if (closeStrike > i + 2) {
         flushPlain(i)
-        tokens.push({ type: 'strike', value: text.slice(i + 2, closeStrike) })
+        const value = text.slice(i + 2, closeStrike)
+        tokens.push({ type: 'strike', value, children: emphasisChildren(value, depth) })
         i = closeStrike + 2
         plainStart = i
         continue
@@ -482,10 +518,11 @@ export function parseInlineTokens(source) {
 
     // Italic: *text* (single asterisk, not followed by space)
     if (ch === '*' && text[i + 1] !== '*' && text[i + 1] !== ' ' && text[i + 1] !== undefined) {
-      const closeItalic = text.indexOf('*', i + 1)
+      const closeItalic = indexOutsideCode(text, '*', i + 1)
       if (closeItalic > i + 1 && text[closeItalic - 1] !== ' ') {
         flushPlain(i)
-        tokens.push({ type: 'italic', value: text.slice(i + 1, closeItalic) })
+        const value = text.slice(i + 1, closeItalic)
+        tokens.push({ type: 'italic', value, children: emphasisChildren(value, depth) })
         i = closeItalic + 1
         plainStart = i
         continue
@@ -510,6 +547,46 @@ function matchStandaloneImageLine(line) {
   return { alt: trimmed.slice(2, closeBracket), src: url, title }
 }
 
+// Fenced code blocks may be indented by up to 3 spaces (e.g. under a list item) and use 3+ backticks. Info strings
+// stay one word (as before); a line with a backtick after the fence is inline code, not a fence.
+// Pairing rules (column-0 ``` fences behave exactly as before):
+// - a closing fence is never indented deeper than its opening fence (a diff context line " ```" inside a column-0
+//   block does not close it);
+// - a 3-backtick fence closes only on exactly 3 backticks (old behaviour); a 4+ fence closes on at least as many;
+// - an indented fence (list item) that never closes stops right before the next column-0 ATX heading, so a cut-off
+//   field cannot swallow the following "## ..." sections and flip the code / prose pairing after it;
+// - a column-0 4+ backtick line only opens a fence when its closing fence exists; otherwise it stays text (old
+//   behaviour), so a stray / cut-off "````text" cannot swallow the rest of the message.
+const FENCE_OPEN_RE = /^( {0,3})(`{3,})([^\s`]*)\s*$/
+const FENCE_CLOSE_RE = /^( {0,3})(`{3,})\s*$/
+
+function matchFenceOpen(line) {
+  const m = FENCE_OPEN_RE.exec(line)
+  return m ? { indent: m[1].length, ticks: m[2].length, lang: m[3] || '' } : null
+}
+
+function isFenceClose(line, ticks, openIndent) {
+  const m = FENCE_CLOSE_RE.exec(line)
+  if (!m || m[1].length > openIndent) return false
+  return ticks === 3 ? m[2].length === 3 : m[2].length >= ticks
+}
+
+function hasFenceClose(lines, from, fence) {
+  for (let j = from; j < lines.length; j++) if (isFenceClose(lines[j], fence.ticks, fence.indent)) return true
+  return false
+}
+
+function endsIndentedFence(line, openIndent) {
+  return openIndent > 0 && /^#{1,6}\s+/.test(line)
+}
+
+/** Drop up to `indent` leading spaces (the opening fence's indent), keep deeper nesting. */
+function stripFenceIndent(line, indent) {
+  let n = 0
+  while (n < indent && line[n] === ' ') n++
+  return line.slice(n)
+}
+
 function isTableStart(lines, idx) {
   if (idx + 1 >= lines.length) return false
   return lines[idx].includes('|') && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[idx + 1])
@@ -528,16 +605,18 @@ export function parseBlocks(source) {
     }
 
     // Fenced code block
-    const fence = /^```([^\s`]*)\s*$/.exec(line)
-    if (fence) {
-      const lang = fence[1] || ''
+    // Also indented fences (up to 3 spaces, e.g. under a list item) and 4+ backtick fences; the body loses the
+    // opening fence's indent (pairing rules: see FENCE_OPEN_RE above).
+    const fence = matchFenceOpen(line)
+    if (fence && (fence.indent > 0 || fence.ticks === 3 || hasFenceClose(lines, i + 1, fence))) {
+      const { indent, ticks, lang } = fence
       const buf = []
       i++
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        buf.push(lines[i])
+      while (i < lines.length && !isFenceClose(lines[i], ticks, indent) && !endsIndentedFence(lines[i], indent)) {
+        buf.push(stripFenceIndent(lines[i], indent))
         i++
       }
-      if (i < lines.length) i++
+      if (i < lines.length && isFenceClose(lines[i], ticks, indent)) i++
       blocks.push({ type: 'code', lang, code: buf.join('\n') })
       continue
     }
@@ -610,11 +689,13 @@ export function parseBlocks(source) {
     // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items = []
+      // A list split by an indented code block keeps counting (2., 3., ...).
+      const start = Number(/^\s*(\d+)\./.exec(line)[1])
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
         items.push(lines[i].replace(/^\s*\d+\.\s+/, ''))
         i++
       }
-      blocks.push({ type: 'ol', items })
+      blocks.push(start > 1 && start < 1e6 ? { type: 'ol', items, start } : { type: 'ol', items })
       continue
     }
 
@@ -625,6 +706,7 @@ export function parseBlocks(source) {
       i < lines.length
       && lines[i].trim()
       && !/^```/.test(lines[i])
+      && !matchFenceOpen(lines[i]) // an indented fence ends the paragraph
       && !matchStandaloneImageLine(lines[i])
       && !/^#{1,6}\s+/.test(lines[i])
       && !/^\s*>\s?/.test(lines[i])
@@ -643,12 +725,22 @@ export function parseBlocks(source) {
 }
 
 function renderInlineToHtml(text, opts = {}) {
-  return parseInlineTokens(text).map(tok => {
+  return renderInlineTokensToHtml(parseInlineTokens(text), opts)
+}
+
+// Emphasis renders its parsed children (every leaf still escapeHtml'd).
+function renderEmphasisHtml(tag, tok, opts) {
+  const inner = Array.isArray(tok.children) ? renderInlineTokensToHtml(tok.children, opts) : escapeHtml(tok.value)
+  return `<${tag}>${inner}</${tag}>`
+}
+
+function renderInlineTokensToHtml(tokens, opts = {}) {
+  return tokens.map(tok => {
     if (tok.type === 'text') return escapeHtml(tok.value)
     if (tok.type === 'code') return `<code>${escapeHtml(tok.value)}</code>`
-    if (tok.type === 'bold') return `<strong>${escapeHtml(tok.value)}</strong>`
-    if (tok.type === 'italic') return `<em>${escapeHtml(tok.value)}</em>`
-    if (tok.type === 'strike') return `<del>${escapeHtml(tok.value)}</del>`
+    if (tok.type === 'bold') return renderEmphasisHtml('strong', tok, opts)
+    if (tok.type === 'italic') return renderEmphasisHtml('em', tok, opts)
+    if (tok.type === 'strike') return renderEmphasisHtml('del', tok, opts)
     if (tok.type === 'link') {
       const target = resolveLinkTarget(tok.href, opts)
       if (target.kind === 'local-file' || target.kind === 'attachment') {
@@ -702,7 +794,8 @@ export function renderMarkdownToSafeHtml(source, opts = {}) {
       return `<ul>${lis}</ul>`
     }
     if (block.type === 'ol') {
-      return `<ol>${block.items.map(it => `<li>${renderInlineToHtml(it, opts)}</li>`).join('')}</ol>`
+      const start = Number.isInteger(block.start) && block.start > 1 ? ` start="${block.start}"` : ''
+      return `<ol${start}>${block.items.map(it => `<li>${renderInlineToHtml(it, opts)}</li>`).join('')}</ol>`
     }
     return `<p>${renderInlineToHtml(block.text, opts)}</p>`
   }).join('\n')

@@ -7,6 +7,69 @@
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-18
+
+### Added
+
+- **#196 差异页行号 / 符号列 / 换行开关与额度消耗超前警示（公开仓 PR #19 + #20）**　任务卡差异页新增行号、独立 `+/-` 符号列、折叠 Git 头与自动换行记忆开关；额度页在周期内消耗速度超前且原状态正常时显示警示徽章与超前节奏行。
+- **#197 四个核心弹窗接入共享焦点管理（公开仓 PR #21）**　为新建任务卡、项目编辑、目录选择器与待拍板收件箱弹窗统一接入 `useDialogFocus` / `dialog-focus.js` 焦点管理，补齐焦点限定、键盘关闭与关闭后焦点恢复。
+- **#198 绑定 GitHub 仓库的项目显示标识与安全外链入口（公开仓 PR #22）**　在侧栏、项目列表、看板卡片与菜单中为绑定合法 `owner/repo` 的项目展示 GitHub 标识，并在非按钮容器提供规范化的安全外链入口，拒绝非法 URL 与本地占位符。
+- **#203 看板「待开始」列置顶可折叠「定时调度」分区（公开仓 PR #26）**　在看板「待开始」列顶部新增可折叠「定时调度」分区，按北京时间下次触发时间混排启用中的定时卡片与话题定时规则，保留抽屉打开、拖拽与跨列飞行动效契约，支持搜索命中自动展开与折叠态持久化。
+- **#192 新增总管专用删卡 MCP 工具 `delete_todo`**　新增仅总管会话可调用的 `delete_todo` 工具（双层 fail-closed 鉴权，不开放给任务卡执行者与独立只读审查），复用 `deleteTodoSafely` 安全删除链路（支持可选 `reason`、安全停止运行/排队卡、合入中或存在未确认停止时拒绝、清理内核工作树与级联记录、保留并解绑文档与生效记忆、解锁后续依赖队列，返回值脱敏不含本机路径）；继 #191 后原生 MCP 工具增至 43 个。
+- **#193 MCP 定时工具支持话题目标与 `set_topic_project` 校验加固（公开仓 PR #14 + #18）**　`create_schedule` / `update_schedule` 新增 `target`（`card` / `topic`）、`topic_id` 与 `retry_after` 重试策略支持并校验目标与 ID 互斥，兼容仅传 `todo_id` 的旧调用（不新增 MCP 工具，保持 43 个）；`set_topic_project` 补齐写前校验、归属未变幂等判定、变更时推送 `core.topic.updated` 并返回 `changed`、`previousProjectId` 与脱敏项目摘要。
+- **#200 话题上下文达警告阈值时可选自动压缩（公开仓 PR #24）**　新增可选自动压缩能力：默认关闭，仅在显式开启 `INFINITE_CODE_AUTO_COMPACT=1` 后，于总管回合结束、队列为空且上下文占用达警告阈值时后台触发，含每引擎会话 10 分钟冷却窗口、跳过与生命周期事件（`core.topic.auto_compact.*`）、失败隔离及压缩期间新消息/唤醒串行排队与结束后排空。
+- **#201 话题永久顺序编号 `T-xx` 与最近故障快照（公开仓 PR #25）**　在内核层新增话题永久顺序编号（`T-01`、`T-02`…，启动时幂等回填且不改 `updated_at`、删除不复用、支持按编号精确搜索置顶）与最近未解决运行故障快照 `lastError`（运行失败、队列启动失败或停滞中止时脱敏落库，下次正常回复后清除）；话题故障事件、内核日志与外部通知同步附带话题编号与脱敏标题（本次仅落内核，不改前端）。
+
+### Changed
+
+- **#181 亮暗主题切换动效优化**　放慢亮暗主题切换过渡时长，并用多段余弦羽化遮罩柔化明暗交界线，保留降级路径与 `prefers-reduced-motion` 兼容。
+- **#185 框架级底层性能与提示词完整性调优**　为任务看板新增专用索引 `idx_todos_board`、内核 SQLite 页缓存扩至 32 MB、合并话题尾部批量查询 `listTopicTails` 与运行日志批量写入 `appendTodoChatEntries`；独立审查官改为获取与执行者一致的完整任务规格，执行者与审查官角色指令送达上限对齐存储上限（20000 字）；新增基准工具 `.agents/tools/core-bench`（临时目录接入 `makeRegisteredTemp` 登记）。
+- **#186 提示词静默截断改显式说明与总管 SOUL / 章程送达上限对齐**　项目映射、活跃任务卡、携带包关联卡与对话、审查变更摘要触发上限时显式说明省略或截断情况及查全量工具/只读 Git 命令；总管 SOUL 与章程送达上限由 4000 字对齐至存储上限（20000 字）并与规则签名同源，避免长规则在送达时被静默截断。
+- **#187 运行日志拆独立追加表 `todo_run_log` 与核心库启用 `synchronous=NORMAL`**　将卡片 `buildChat` 中的运行日志行拆入按 `(todo_id, pos)` 索引的独立追加表 `todo_run_log`（删卡级联删除，冲刷运行日志不再重写卡片主行，读出顺序与改前一致）；旧库启动时自动幂等迁移，提供回滚工具 `scripts/run-log-restore.mjs`；核心库持久性档位设为 `synchronous=NORMAL`（保持 WAL 模式）。
+- **#188 看板状态刷新改按摘要比对的 `get-state` 增量更新**　内核与前端共用 `src/shared/state-delta.mjs` 摘要协议，SSE 事件触发每 180 ms 窗口的 `get-state` 增量拉取并由 `frontend/src/lib/state-sync.js` 合并进所持快照，保持与全量快照等价及通知/成就语义不变；首次加载、重连、视图切换、异常、旧内核及 60 秒对账保留全量兜底。
+
+### Fixed
+
+- **#174 零首字看门狗改由 `session/prompt` 起算（公开仓 PR #10）**　将零输出看门狗计时起点调整至实际发起 `session/prompt` 时，避免将会话初始化或选模耗时误判为模型无首字输出。
+- **#175 审查容错传递已选备选配置与零冷却防抖（公开仓 PR #9）**　独立审查触发容错切换时正确传递已选备选配置，并在冷却时间为 0 时防止主备模型之间来回 ping-pong 切换。
+- **#178 `hermes-acp` 丢弃重复的推理块加整段回复尾帧（公开仓 PR #13）**　在 `hermes-acp` 适配器中识别并过滤重复发出的「推理块 + 整段回复」尾帧，避免聊天记录出现重复正文。
+- **#179 话题执行 Agent 下拉去重总管与后端护栏（公开仓 PR #11）**　修复话题执行 Agent 下拉列表重复列出总管的问题，并在后端显式拒绝将总管设为话题执行者。
+- **#180 定时调度编辑对已归档/已删目标不再假选中（公开仓 PR #12）**　修复定时调度编辑表单在目标已归档或已删除时假选中首项的问题，并补齐后端保存护栏与目标改绑校验。
+- **#190 `antigravity-cli` 独立审查只读护栏权限解析修复**　`evaluatePermissionPolicy` 按 manifest 引擎门控：仅在 `antigravity` 引擎下解析 `run_command` 的 `CommandLine` 与 `call_mcp_tool` 的内核只读 MCP 工具白名单（其他引擎行为不变），并补齐脱敏录制夹具与 `acp-permission-replay` 适配。
+- **#194 仓库浏览器目录树只列 `HEAD` 已跟踪文件（公开仓 PR #16）**　仓库浏览器在 Git 仓库中改为只展示 `HEAD` 已跟踪文件，减少未跟踪产物干扰；非 Git 目录、嵌套仓库或空仓自动兜底文件系统遍历。
+- **#195 设置回复上限引用共享常量与 Agent 角色下拉显示修复（公开仓 PR #15 + #17）**　设置页总管回复上限统一引用 `src/shared/reply-length.mjs` 共享常量（400–4000，默认 1200）；Agent 配置页角色下拉补齐自定义角色（`custom`）与未知角色禁用占位，不再误显为工作台总管且未主动切换时保留原值。
+- **#202 Markdown 嵌套行内代码、缩进/多反引号围栏与有序列表续号修复（公开仓 PR #23）**　修复 Markdown 解析与渲染对强调语法内行内代码、缩进及多反引号代码块围栏和有序列表续号的处理。
+- **#207 知识库顶部主选项卡防漂移与新建文档入口位置统一**　固定知识库顶部「记忆 / 文档 / 产物中心」主选项卡与动作区槽位，消除跨页签切换时的横向位移并统一新建文档按钮位置。
+- **#191 修复 #186 后续四项发现**　审查意见摘要超 2000 字截断时在 `review_json` 记录 `summaryFullChars` / `summaryTruncated`，并在返工提示与唤醒消息中显式指向 `get_todo_conversation`；新增只读原生 MCP 工具 `get_topic_messages`（原生 MCP 工具由 41 个增至 42 个，后经 #192 增至 43 个，并加入独立审查只读白名单）支持按会话作用域与 500 KB 预算翻页读取完整话题原文，同步更新携带包原文指引；补齐总管携带包生产链路的话题关联任务卡传入；存储层 20000 字上限字段（`systemPrompt` / `charter` / `spec`）超限保存改为显式报错拒绝而非静默截断。
+- **#199 `dsh-acp` 模型目录刷新后同步刷新常驻连接并自愈 `unknown model option`**　建立 `dsh-acp` 模型目录与常驻 ACP 连接 `configOptions` 及认证指纹的一致性检测：发现不一致时标记过期，空闲时安全重启常驻连接并按既有恢复机制刷新选项，有在途回合时延后至空闲且不打断；切换模型遇 `-32602 unknown model option` 或可恢复 `ModelRejected` 时自动重探目录、重连并重试一次，仍失败则回滚状态并报明确原因，同时防止旧连接上报复活已移除的本地模型。
+
+### Docs
+
+- **#206 README 中英双语核心架构说明升级**　重构 `README.md` 与 `README.en.md` 的「核心架构 / Core architecture」章节，补充总体分层、数据与状态、任务卡流水线、全局调度、会话与工具、安全与部署与工作台前端小节，并同步本版落地能力与 43 个原生 MCP 工具口径，保持中英结构锁步。
+
+### 致谢
+
+感谢 @shanjixixi 在公开仓库贡献的以下 PR（#9–#26）。上述 PR 均已按 WishRun 维护主线完成适配、测试与吸收，并随 v0.2.8 发布：
+
+- [PR #9](https://github.com/wuyangfan234/WishRun/pull/9) `fix(failover): start the selected fallback on review failover; no primary/fallback ping-pong at cooldown 0` → 本地卡 **#175**（已合入主线）
+- [PR #10](https://github.com/wuyangfan234/WishRun/pull/10) `fix(watchdog): count the zero-output timeout from session/prompt, not from launch` → 本地卡 **#174**（已合入主线）
+- [PR #11](https://github.com/wuyangfan234/WishRun/pull/11) `fix(workbench): stop listing the chief twice in the topic executor picker` → 本地卡 **#179**（已合入主线）
+- [PR #12](https://github.com/wuyangfan234/WishRun/pull/12) `fix(schedules): stop fake-selecting an archived / missing schedule target` → 本地卡 **#180**（已合入主线）
+- [PR #13](https://github.com/wuyangfan234/WishRun/pull/13) `fix(hermes-acp): drop the duplicated reasoning tail frame` → 本地卡 **#178**（已合入主线）
+- [PR #14](https://github.com/wuyangfan234/WishRun/pull/14) `feat(mcp): let create_schedule / update_schedule target topics` → 本地卡 **#193**（已合入主线）
+- [PR #15](https://github.com/wuyangfan234/WishRun/pull/15) `refactor(settings): use the shared reply-length constants for the reply limit` → 本地卡 **#195**（已合入主线）
+- [PR #16](https://github.com/wuyangfan234/WishRun/pull/16) `fix(repo-browser): list only HEAD-tracked files in the repository tree` → 本地卡 **#194**（已合入主线）
+- [PR #17](https://github.com/wuyangfan234/WishRun/pull/17) `fix(agents): show the custom role and an explicit unknown-role placeholder` → 本地卡 **#195**（已合入主线）
+- [PR #18](https://github.com/wuyangfan234/WishRun/pull/18) `fix(mcp): validate set_topic_project, make it idempotent and push the change` → 本地卡 **#193**（已合入主线）
+- [PR #19](https://github.com/wuyangfan234/WishRun/pull/19) `feat(drawer): line numbers, a separate +/- column and wrap toggle in the diff tab` → 本地卡 **#196**（已合入主线）
+- [PR #20](https://github.com/wuyangfan234/WishRun/pull/20) `feat(quota): warn badge and pace line when consumption runs ahead of the cycle` → 本地卡 **#196**（已合入主线）
+- [PR #21](https://github.com/wuyangfan234/WishRun/pull/21) `feat(a11y): shared dialog focus for the new-card, project, directory and inbox dialogs` → 本地卡 **#197**（已合入主线）
+- [PR #22](https://github.com/wuyangfan234/WishRun/pull/22) `feat(ui): show a GitHub mark next to projects bound to a GitHub repo` → 本地卡 **#198**（已合入主线）
+- [PR #23](https://github.com/wuyangfan234/WishRun/pull/23) `fix(markdown): parse inline code inside emphasis; support indented and long fences` → 本地卡 **#202**（已合入主线）
+- [PR #24](https://github.com/wuyangfan234/WishRun/pull/24) `feat(topics): opt-in automatic compaction at the context warning threshold` → 本地卡 **#200**（已合入主线）
+- [PR #25](https://github.com/wuyangfan234/WishRun/pull/25) `feat(topics): permanent topic numbers and a last-fault snapshot (kernel)` → 本地卡 **#201**（已合入主线）
+- [PR #26](https://github.com/wuyangfan234/WishRun/pull/26) `feat(board): pin a "Scheduled" section to the top of the To do lane` → 本地卡 **#203**（已合入主线）
+
 ## [0.2.7] - 2026-12-17
 
 ### Added
@@ -330,7 +393,8 @@
 - MCP 工具只注册进内核内存表，尚未对外暴露（桥在 K4 实现）。
 - 单用户、无鉴权、无多插件注册表；`state.*` 只在内存里，重启即丢。
 
-[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.7...HEAD
+[Unreleased]: https://github.com/wuyangfan234/WishRun/compare/v0.2.8...HEAD
+[0.2.8]: https://github.com/wuyangfan234/WishRun/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.7
 [0.2.6]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.6
 [0.2.5]: https://github.com/wuyangfan234/WishRun/releases/tag/v0.2.5

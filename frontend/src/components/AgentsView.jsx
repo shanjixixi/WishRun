@@ -43,6 +43,7 @@ import {
   formatHarnessLabel,
   formatSandboxLabel,
   generateRandomAvatarSeed,
+  roleSelectValue,
 } from '../lib/agent-avatar.js'
 import { AgentAvatar, AvatarPicker } from './AgentAvatar.jsx'
 import { effortOptionsForModel } from '../lib/model-picker.js'
@@ -860,7 +861,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                       <select
                         id="ic-agent-role"
                         className="ic-select"
-                        value={draft.role}
+                        value={roleSelectValue(draft.role)}
                         disabled={isBuiltinChief}
                         onChange={e => {
                           const nextRole = e.target.value
@@ -878,6 +879,10 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                         <option value="builder">{translate('agents.developer')}</option>
                         <option value="reviewer">{translate('agents.independentReviewer')}</option>
                         <option value="specialist">{translate('agents.specialist')}</option>
+                        <option value="custom">{translate('agents.roleCustomOption')}</option>
+                        {!roleSelectValue(draft.role) && (
+                          <option value="" disabled>{translate('agents.roleUnknownOption', { role: String(draft.role || '—') })}</option>
+                        )}
                       </select>
                     </div>
                   </div>

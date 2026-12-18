@@ -35,6 +35,7 @@ import {
   rpc,
   setRpcView,
 } from './lib/api.js'
+import { createStateSync, patchLiveActivity } from './lib/state-sync.js'
 import {
   TODO_PAGE_STEP,
   TOPIC_PAGE_STEP,
@@ -437,7 +438,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
   // #67 Snapshot diff → popup (the toasts above) / chime / desktop notification. Every snapshot enters through
   // applySnapshot (SSE refreshes are already debounced to one get-state per burst), so the diff runs once per
-  // snapshot, never per SSE frame.
+  // snapshot, never per SSE frame. #188: a burst now fetches a delta; what enters here is that delta merged into
+  // the snapshot held (lib/state-sync.js), i.e. the snapshot a full get-state would have returned.
   const notifyCenterRef = useRef(null)
   if (!notifyCenterRef.current) notifyCenterRef.current = createNotificationCenter()
   const openNotificationTarget = useCallback(ev => {
@@ -452,6 +454,24 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   useEffect(() => installAudioUnlock(document), [])
 
   const latestSnapshotAt = useRef(0)
+  // #188 One sync controller per workbench: every get-state (delta or full) the SSE stream, a view change or a
+  // handler asks for goes through it, one at a time.
+  const applySnapshotRef = useRef(null)
+  const stateSyncRef = useRef(null)
+  if (!stateSyncRef.current) {
+    stateSyncRef.current = createStateSync({
+      fetchState: input => rpc('get-state', input),
+      apply: snap => applySnapshotRef.current?.(snap),
+      onOk: () => setBootError(''),
+      onError: err => setBootError(String(err?.message || err)),
+    })
+    if (typeof window !== 'undefined') window.__icStateSync = { stats: stateSyncRef.current.stats }
+  }
+  useEffect(() => {
+    const sync = stateSyncRef.current
+    sync.start()
+    return () => sync.stop()
+  }, [])
   const applySnapshot = useCallback(snap => {
     if (!snap) return
     // Settings have their own committed revision, independent of the snapshot's wall time.
@@ -459,6 +479,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     // Slow RPCs can arrive after the next SSE refresh. Ignore them before diffing notifications, too.
     if (snap.updatedAt && snap.updatedAt < latestSnapshotAt.current) return
     if (snap.updatedAt) latestSnapshotAt.current = snap.updatedAt
+    stateSyncRef.current.accept(snap)
     // A decision can be resolved before the notification timer expires.
     if (snap.todos) setToasts(prev => {
       const stale = toast => toast.questionId && !snap.todos.some(card =>
@@ -487,15 +508,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     setActiveTopicId(prev => nextActiveTopicId(prev, snap))
   }, [notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements])
 
-  const refreshState = useCallback(async () => {
-    try {
-      const snap = await rpc('get-state', {})
-      applySnapshot(snap)
-      setBootError('')
-    } catch (err) {
-      setBootError(String(err?.message || err))
-    }
-  }, [applySnapshot])
+  applySnapshotRef.current = applySnapshot
+
+  // The full snapshot (a view change, after an action, on reconnect). Never rejects; a failure shows as bootError.
+  const refreshState = useCallback(() => stateSyncRef.current.requestFull(), [])
 
   // Install the board view before the bootstrap effect so even the first get-state uses this scope.
   const viewKey = JSON.stringify(buildStateView({ activeTopicId, activeProjectId: boardProjectId, topicLimit, todoLimit, showArchivedTopics }))
@@ -526,7 +542,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       setBootError(String(err?.message || err))
     })
 
-    let debounceTimer = null
+    const sync = stateSyncRef.current
     let reconnecting = false
     const closeSse = openWorkbenchStream(
       evt => {
@@ -545,27 +561,19 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         if (type === 'core.todo.activity') {
           const tid = evt?.data?.todoId
           if (tid) {
-            setState(prev => {
-              if (!prev?.todos) return prev
-              let hit = false
-              const todos = prev.todos.map(t => {
-                if (t.id !== tid) return t
-                hit = true
-                return { ...t, liveActivity: evt.data.liveActivity ?? evt.data.activity ?? null }
-              })
-              return hit ? { ...prev, todos } : prev
-            })
+            const liveActivity = evt.data.liveActivity ?? evt.data.activity ?? null
+            setState(prev => patchLiveActivity(prev, tid, liveActivity))
+            // The snapshot deltas are merged into carries the same patch, or the next merge would undo it.
+            sync.patchBase(base => patchLiveActivity(base, tid, liveActivity))
           }
           return
         }
         // RunLogPanel consumes `core.todo.runlog.appended` directly; skip redundant full get-state fetches.
         if (type === 'core.todo.runlog.appended') return
-        // Bound the delay even when different agents keep producing events continuously.
-        if (debounceTimer) return
-        debounceTimer = setTimeout(() => {
-          debounceTimer = null
-          if (active) refreshState()
-        }, 180)
+        // #188 Every other frame: what changed since the snapshot held is fetched as a delta once per 180 ms window
+        // (the delay stays bounded while agents keep producing events); a frame the sync does not recognise takes the
+        // full snapshot.
+        sync.noteEvent(evt)
       },
       status => {
         if (!active) return
@@ -573,7 +581,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         if (status === 'connected') {
           // The first settings frame can confirm the same switch value but miss a newer release.
           loadUpdateStatus()
+          // #188 The kernel behind a new connection may be another build: ask it for deltas again.
+          sync.noteConnected()
           if (reconnecting) {
+            // Frames were lost while the stream was down: only the full snapshot is known to be complete.
             refreshState()
             syncGlobalDoneAchievements(false)
           }
@@ -584,7 +595,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
     return () => {
       active = false
-      if (debounceTimer) clearTimeout(debounceTimer)
       closeSse()
     }
   }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements])

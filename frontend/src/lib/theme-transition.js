@@ -1,9 +1,13 @@
-// Smooth lamp-switch light/dark theme transition: View Transitions API circular illumination reveal
-// with a safe CSS + translucent veil fallback and zero-motion respect for prefers-reduced-motion.
+// Smooth lamp-switch light/dark theme transition: View Transitions API feathered radial illumination
+// reveal with a soft CSS + blurred veil fallback and zero-motion respect for prefers-reduced-motion.
 import { flushSync } from 'react-dom'
 
-export const THEME_TRANSITION_MS = 400
-export const THEME_FALLBACK_MS = 360
+export const THEME_TRANSITION_MS = 850
+export const THEME_FALLBACK_MS = 800
+export const THEME_TRANSITION_EASING = 'cubic-bezier(0.37, 0, 0.63, 1)'
+export const THEME_FEATHER_MIN_PX = 180
+export const THEME_FEATHER_MAX_PX = 420
+export const THEME_FEATHER_RATIO = 0.26
 
 const telemetry = {
   count: 0,
@@ -13,6 +17,7 @@ const telemetry = {
   lastTo: '',
   lastOrigin: null,
   lastDurationMs: 0,
+  lastFeatherPx: 0,
 }
 
 if (typeof window !== 'undefined') window.__icThemeTransition = telemetry
@@ -20,6 +25,8 @@ if (typeof window !== 'undefined') window.__icThemeTransition = telemetry
 let generation = 0
 let fallbackTimer = 0
 let activeVeil = null
+let activeTransition = null
+let activeSkipCleanup = null
 
 export function prefersReducedMotion() {
   try {
@@ -56,6 +63,45 @@ export function maxRevealRadius(origin, width, height) {
   return Math.ceil(Math.hypot(dx, dy))
 }
 
+export function computeFeatherWidth(radius) {
+  const r = Number.isFinite(radius) && radius > 0 ? radius : 0
+  if (r <= 0) return THEME_FEATHER_MIN_PX
+  return Math.round(Math.max(THEME_FEATHER_MIN_PX, Math.min(THEME_FEATHER_MAX_PX, r * THEME_FEATHER_RATIO)))
+}
+
+export function supportsFeatheredViewTransition() {
+  if (typeof document === 'undefined' || typeof document.startViewTransition !== 'function') return false
+  if (typeof CSS !== 'undefined') {
+    if (typeof CSS.registerProperty !== 'function') return false
+    if (typeof CSS.supports === 'function') {
+      const ok = CSS.supports('mask-image', 'radial-gradient(circle, currentColor, transparent)')
+        || CSS.supports('-webkit-mask-image', 'radial-gradient(circle, currentColor, transparent)')
+      if (!ok) return false
+    }
+  }
+  return true
+}
+
+function clearSkipListener() {
+  if (activeSkipCleanup) {
+    activeSkipCleanup()
+    activeSkipCleanup = null
+  }
+}
+
+function attachSkipListener(onSkip) {
+  clearSkipListener()
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  const handler = () => {
+    clearSkipListener()
+    onSkip()
+  }
+  window.addEventListener('pointerdown', handler, { capture: true, once: true, passive: true })
+  activeSkipCleanup = () => {
+    window.removeEventListener('pointerdown', handler, { capture: true })
+  }
+}
+
 function cleanupFallback(root) {
   if (fallbackTimer) {
     clearTimeout(fallbackTimer)
@@ -69,8 +115,18 @@ function cleanupFallback(root) {
   telemetry.active = false
 }
 
+function cancelActiveTransition(root) {
+  clearSkipListener()
+  if (activeTransition) {
+    const prev = activeTransition
+    activeTransition = null
+    try { prev.skipTransition?.() } catch {}
+  }
+  cleanupFallback(root)
+}
+
 /**
- * Execute a light/dark switch with a lamp-like reveal transition.
+ * Execute a light/dark switch with a slowed, feathered lamp-like reveal transition.
  * `applyAndCommit` must apply the DOM theme attributes and commit React state, returning `{ pref, resolved }`.
  */
 export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrigin, applyAndCommit }) {
@@ -79,6 +135,10 @@ export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrig
   const reduced = prefersReducedMotion()
 
   if (!root || !changed || reduced) {
+    if (root && (activeTransition || activeVeil || root.dataset.themeTransition)) {
+      generation += 1
+      cancelActiveTransition(root)
+    }
     const res = applyAndCommit()
     telemetry.count += 1
     telemetry.active = false
@@ -87,22 +147,31 @@ export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrig
     telemetry.lastTo = res?.resolved || nextResolved || ''
     telemetry.lastOrigin = null
     telemetry.lastDurationMs = 0
+    telemetry.lastFeatherPx = 0
     return res
   }
 
   const seq = ++generation
-  cleanupFallback(root)
+  cancelActiveTransition(root)
   const origin = resolveTransitionOrigin(rawOrigin)
   const radius = maxRevealRadius(origin, window.innerWidth || 1440, window.innerHeight || 900)
+  const feather = computeFeatherWidth(radius)
   const dir = nextResolved === 'dark' ? 'to-dark' : 'to-light'
   root.style.setProperty('--ic-vt-x', `${origin.x}px`)
   root.style.setProperty('--ic-vt-y', `${origin.y}px`)
   root.style.setProperty('--ic-vt-r', `${radius}px`)
+  root.style.setProperty('--ic-vt-feather', `${feather}px`)
 
   let result = null
-  if (typeof document.startViewTransition === 'function') {
+  if (supportsFeatheredViewTransition()) {
     try {
       root.dataset.themeTransition = dir
+      const vt = document.startViewTransition(() => {
+        flushSync(() => {
+          result = applyAndCommit()
+        })
+      })
+      activeTransition = vt
       telemetry.count += 1
       telemetry.active = true
       telemetry.lastMode = 'view-transition'
@@ -110,50 +179,30 @@ export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrig
       telemetry.lastTo = nextResolved
       telemetry.lastOrigin = origin
       telemetry.lastDurationMs = THEME_TRANSITION_MS
+      telemetry.lastFeatherPx = feather
 
-      const vt = document.startViewTransition(() => {
-        flushSync(() => {
-          result = applyAndCommit()
-        })
+      attachSkipListener(() => {
+        if (seq !== generation) return
+        try { vt.skipTransition?.() } catch {}
       })
 
-      const skipOnInput = () => {
-        try { vt.skipTransition?.() } catch {}
-      }
-      window.addEventListener('pointerdown', skipOnInput, { capture: true, once: true, passive: true })
-
-      vt.ready.then(() => {
+      Promise.resolve(vt?.ready).catch(() => {})
+      Promise.resolve(vt?.finished).catch(() => {}).finally(() => {
+        if (activeTransition === vt) activeTransition = null
         if (seq !== generation) return
-        try {
-          root.animate(
-            {
-              clipPath: [
-                `circle(0px at ${origin.x}px ${origin.y}px)`,
-                `circle(${radius}px at ${origin.x}px ${origin.y}px)`,
-              ],
-            },
-            {
-              duration: THEME_TRANSITION_MS,
-              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-              pseudoElement: '::view-transition-new(root)',
-            },
-          )
-        } catch {}
-      }).catch(() => {})
-
-      vt.finished.finally(() => {
-        window.removeEventListener('pointerdown', skipOnInput, { capture: true })
-        if (seq !== generation) return
+        clearSkipListener()
         delete root.dataset.themeTransition
         telemetry.active = false
       })
       return result || { pref: nextResolved, resolved: nextResolved }
     } catch {
+      activeTransition = null
+      clearSkipListener()
       delete root.dataset.themeTransition
     }
   }
 
-  // Fallback path (browsers without View Transitions API): smooth token fade + soft non-blocking lamp veil.
+  // Fallback path (browsers without feathered View Transitions): smooth color fade + soft blurred veil.
   root.dataset.themeTransition = 'fallback'
   result = applyAndCommit()
   telemetry.count += 1
@@ -163,6 +212,7 @@ export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrig
   telemetry.lastTo = result?.resolved || nextResolved
   telemetry.lastOrigin = origin
   telemetry.lastDurationMs = THEME_FALLBACK_MS
+  telemetry.lastFeatherPx = feather
 
   if (typeof document.createElement === 'function' && document.body) {
     const veil = document.createElement('div')
@@ -173,10 +223,16 @@ export function runThemeTransition({ prevResolved, nextResolved, origin: rawOrig
     activeVeil = veil
   }
 
-  fallbackTimer = setTimeout(() => {
+  attachSkipListener(() => {
     if (seq !== generation) return
     cleanupFallback(root)
-  }, THEME_FALLBACK_MS + 30)
+  })
+
+  fallbackTimer = setTimeout(() => {
+    if (seq !== generation) return
+    clearSkipListener()
+    cleanupFallback(root)
+  }, THEME_FALLBACK_MS + 40)
 
   return result
 }

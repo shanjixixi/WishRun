@@ -653,33 +653,17 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   )
 
   return (
-    <div className="ic-page-scroll">
+    <div className="ic-page-scroll ic-kb-page">
       <div className="ic-page-inner">
-        <div className="ic-between">
-          <div>
+        <header className="ic-kb-header" data-testid="kb-header">
+          <div className="ic-kb-title-block">
             <div className="ic-eyebrow">KNOWLEDGE BASE</div>
             <h1 className="ic-page-title">{translate('nav.knowledge')}</h1>
-            <div className="ic-hint">{showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}</div>
           </div>
-          <div className="ic-row">
-            <div className="ic-tab-group">
-              <button type="button" className={`ic-tab-btn ${tab === 'memories' ? 'active' : ''}`} onClick={() => setTab('memories')}>
-                <OrbitSparkIcon size={14} />
-                {translate('knowledge.memories2')} {liveMemories.length}
-              </button>
-              <button type="button" className={`ic-tab-btn ${tab === 'documents' ? 'active' : ''}`} onClick={() => setTab('documents')}>
-                <BookOpen size={14} />
-                {translate('diagnostics.documents')} {documents.length}
-              </button>
-              <button type="button" className={`ic-tab-btn ${showArtifacts ? 'active' : ''}`} onClick={() => setTab('artifacts')} data-testid="kb-artifacts">
-                <FolderOpen size={14} />{translate('knowledge.artifacts')}
-              </button>
-            </div>
-            <button type="button" className="ic-btn icon" onClick={loadData} disabled={loading} title={translate('agents.refresh')} aria-label={translate('agents.refresh')}>
-              <RefreshCw size={14} />
-            </button>
-            {tab === 'memories' ? (
-              <>
+
+          <div className="ic-kb-head-actions" data-testid="kb-actions">
+            {tab === 'memories' && (
+              <div className="ic-kb-secondary-actions" data-testid="kb-secondary-actions">
                 <button
                   type="button"
                   className="ic-btn ghost"
@@ -701,19 +685,91 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                   <OrbitSparkIcon size={14} />
                   {tidyBusy ? translate('knowledge.scanning') : translate('knowledge.cleanUp')}
                 </button>
-                <button type="button" className="ic-btn primary" onClick={openNewMemory}>
-                  <Plus size={14} />
-                  {translate('knowledge.addMemory')}
-                </button>
-              </>
-            ) : !showArtifacts && (
-              <button type="button" className="ic-btn primary" onClick={openNewDoc}>
-                <Plus size={14} />
-                {translate('knowledge.newDocument')}
-              </button>
+              </div>
             )}
+            <div className="ic-kb-core-actions" data-testid="kb-core-actions">
+              {!showArtifacts && (
+                <span className="ic-kb-primary-slot">
+                  <button
+                    type="button"
+                    className="ic-btn primary ic-kb-primary-btn"
+                    onClick={tab === 'memories' ? openNewMemory : openNewDoc}
+                    data-testid={tab === 'memories' ? 'kb-btn-add-memory' : 'kb-btn-new-document'}
+                  >
+                    <Plus size={14} />
+                    <span>{tab === 'memories' ? translate('knowledge.addMemory') : translate('knowledge.newDocument')}</span>
+                  </button>
+                  <span className="ic-kb-primary-sizer" aria-hidden="true">
+                    <Plus size={14} />
+                    <span>{translate('knowledge.addMemory')}</span>
+                  </span>
+                  <span className="ic-kb-primary-sizer" aria-hidden="true">
+                    <Plus size={14} />
+                    <span>{translate('knowledge.newDocument')}</span>
+                  </span>
+                </span>
+              )}
+              <button
+                type="button"
+                className="ic-btn icon ic-kb-refresh-btn"
+                onClick={loadData}
+                disabled={loading}
+                title={translate('agents.refresh')}
+                aria-label={translate('agents.refresh')}
+                data-testid="kb-btn-refresh"
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
           </div>
-        </div>
+
+          <div
+            className="ic-tab-group ic-kb-primary-tabs"
+            role="tablist"
+            aria-label={translate('nav.knowledge')}
+            data-testid="kb-primary-tabs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'memories'}
+              className={`ic-tab-btn ${tab === 'memories' ? 'active' : ''}`}
+              onClick={() => setTab('memories')}
+              data-testid="kb-tab-memories"
+            >
+              <OrbitSparkIcon size={14} />
+              <span className="ic-kb-tab-label">{translate('knowledge.memories2')}</span>
+              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-memories">{liveMemories.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'documents'}
+              className={`ic-tab-btn ${tab === 'documents' ? 'active' : ''}`}
+              onClick={() => setTab('documents')}
+              data-testid="kb-tab-documents"
+            >
+              <BookOpen size={14} />
+              <span className="ic-kb-tab-label">{translate('diagnostics.documents')}</span>
+              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-documents">{documents.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={showArtifacts}
+              className={`ic-tab-btn ${showArtifacts ? 'active' : ''}`}
+              onClick={() => setTab('artifacts')}
+              data-testid="kb-artifacts"
+            >
+              <FolderOpen size={14} />
+              <span className="ic-kb-tab-label">{translate('knowledge.artifacts')}</span>
+            </button>
+          </div>
+
+          <div className="ic-hint ic-kb-subtitle">
+            {showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}
+          </div>
+        </header>
 
         {tab === 'memories' && (
           <MaintenanceStopNotice items={tidyHeld} onStateUpdated={onStateUpdated} notify={notify} />

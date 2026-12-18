@@ -4888,6 +4888,100 @@ code, pre, .ic-mono {
   color: var(--diff-hunk-text);
 }
 
+/* Task drawer diff body (DiffLines): old / new line-number columns, a separate +/- column (an added "- item" no
+ * longer reads "+-"), the raw git header folded, and long lines wrapped unless the toggle turns it off. */
+.ic-diff-body {
+  --ic-diff-ln-ch: 3; /* DiffLines overrides it inline with the digit count of the largest line number */
+  --ic-diff-ln-w: calc(var(--ic-diff-ln-ch) * 1ch + 12px);
+  min-width: 0;
+}
+
+.ic-diff-meta {
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-row);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.ic-diff-meta > summary {
+  padding: 4px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ic-diff-meta > pre {
+  margin: 0;
+  padding: 0 12px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ic-diff-row {
+  display: grid;
+  grid-template-columns: var(--ic-diff-ln-w) var(--ic-diff-ln-w) 22px minmax(0, 1fr);
+  min-width: 0;
+}
+
+.ic-diff-ln {
+  padding: 0 6px 0 4px;
+  text-align: right;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.ic-diff-ln + .ic-diff-ln {
+  border-right: 1px solid var(--border-subtle);
+}
+
+.ic-diff-sign {
+  text-align: center;
+  user-select: none;
+}
+
+.ic-diff-code {
+  padding-right: 12px;
+  white-space: pre;
+}
+
+.ic-diff-body.is-wrap .ic-diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Wrap off: rows grow to the longest line so the add / del backgrounds span the scrolled width. The track minimum
+ * is max-content (minmax(100%, max-content) stays at 100% in a fixed-width scroller); 1fr still fills short diffs. */
+.ic-diff-body:not(.is-wrap) .ic-diff-rows {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+}
+
+.ic-diff-row.add {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.ic-diff-row.del {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+
+.ic-diff-row.hunk {
+  background: var(--diff-hunk-bg);
+  color: var(--diff-hunk-text);
+}
+
+.ic-diff-row.meta,
+.ic-diff-row.note {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.ic-diff-wrap-toggle.is-on {
+  color: var(--text-accent);
+}
+
 .ic-code-pre {
   margin: 0;
   padding: var(--space-3) var(--space-4);
@@ -5023,7 +5117,130 @@ code, pre, .ic-mono {
   color: var(--text-heading);
 }
 
-/* Knowledge base: compact summary rows + read-only detail drawer */
+/* Knowledge base: fixed header/tab/action slots + compact summary rows + read-only detail drawer */
+.ic-kb-page {
+  scrollbar-gutter: stable;
+}
+
+.ic-kb-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "title actions"
+    "tabs tabs"
+    "hint hint";
+  column-gap: var(--space-3);
+  row-gap: 0;
+  align-items: end;
+}
+
+.ic-kb-title-block {
+  grid-area: title;
+  min-width: 0;
+}
+
+.ic-kb-head-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  min-height: 36px;
+  flex-wrap: nowrap;
+}
+
+.ic-kb-secondary-actions,
+.ic-kb-core-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+  flex-shrink: 0;
+}
+
+.ic-kb-core-actions {
+  justify-content: flex-end;
+}
+
+.ic-kb-primary-slot {
+  display: inline-grid;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ic-kb-primary-slot > .ic-kb-primary-btn,
+.ic-kb-primary-slot > .ic-kb-primary-sizer {
+  grid-area: 1 / 1;
+}
+
+.ic-kb-primary-slot > .ic-kb-primary-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.ic-kb-primary-sizer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 var(--space-3);
+  border-inline: 1px solid transparent;
+  border-block: 0;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ic-btn.icon.ic-kb-refresh-btn {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.ic-kb-primary-tabs {
+  grid-area: tabs;
+  justify-self: start;
+  align-items: stretch;
+  margin-top: var(--space-3);
+}
+
+:where(.ic-kb-primary-tabs) .ic-tab-btn {
+  justify-content: center;
+  min-height: 30px;
+}
+
+.ic-kb-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  opacity: 1;
+}
+
+.ic-kb-primary-tabs .ic-tab-btn.active .ic-kb-tab-count {
+  background: var(--accent-soft);
+  color: var(--text-accent);
+}
+
+.ic-kb-subtitle {
+  grid-area: hint;
+  margin-top: var(--space-2);
+}
+
 .ic-kb-toolbar {
   display: flex;
   align-items: center;
@@ -5262,6 +5479,22 @@ code, pre, .ic-mono {
   background: var(--surface-code);
   border: 1px solid var(--border-subtle);
   font-size: 0.9em;
+  /* Long paths / URLs / commands may wrap anywhere instead of widening their container. */
+  overflow-wrap: anywhere;
+}
+
+/* In chat bubbles a wrapped span repeats its padding / border / background on every line instead of two
+ * half-boxes. Scoped to bubbles on purpose: every cloned line fragment ends up to 7px (padding + border) past
+ * the text column, which the bubble's own padding absorbs; flush containers such as the card timeline would
+ * overflow instead. */
+.ic-msg-bubble .ic-md-inline-code {
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* Short spans (RichContent marks them via isShortInlineCode) never break at "-" or ":". */
+.ic-md-inline-code.is-short {
+  white-space: nowrap;
 }
 
 .ic-md-link {
@@ -9247,6 +9480,23 @@ code, pre, .ic-mono {
 .ic-quota-pace {
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+/* Consumption ahead of the cycle is a warning, not grey small print (matches the "pace ahead" badge). */
+.ic-quota-pace.is-warn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--status-warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.ic-quota-pace.is-warn > svg {
+  flex: none;
 }
 
 .ic-quota-stale-hint {
@@ -14412,6 +14662,22 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* 1. Lamp-switch light/dark theme transition (View Transitions API + safe fallback) */
+@property --ic-vt-progress {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+
+:root[data-theme-transition="to-dark"],
+:root[data-theme-transition="to-light"] {
+  --ic-vt-anim: ic-theme-reveal var(--motion-theme) var(--ease-theme) both;
+}
+
+@keyframes ic-theme-reveal {
+  from { --ic-vt-progress: 0; }
+  to { --ic-vt-progress: 1; }
+}
+
 ::view-transition,
 ::view-transition-group(root),
 ::view-transition-image-pair(root),
@@ -14430,45 +14696,65 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   z-index: 1;
 }
 
+/* Raised-cosine multi-stop radial mask feathers the light/dark boundary into a wide blurred twilight band. */
 ::view-transition-new(root) {
   z-index: 2;
+  animation: var(--ic-vt-anim);
+  -webkit-mask-image: radial-gradient(
+    circle at var(--ic-vt-x) var(--ic-vt-y),
+    var(--surface-base) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather)),
+    color-mix(in srgb, var(--surface-base) 93%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.833),
+    color-mix(in srgb, var(--surface-base) 75%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.667),
+    color-mix(in srgb, var(--surface-base) 50%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.5),
+    color-mix(in srgb, var(--surface-base) 25%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.333),
+    color-mix(in srgb, var(--surface-base) 7%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.167),
+    transparent calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)))
+  );
+  mask-image: radial-gradient(
+    circle at var(--ic-vt-x) var(--ic-vt-y),
+    var(--surface-base) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather)),
+    color-mix(in srgb, var(--surface-base) 93%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.833),
+    color-mix(in srgb, var(--surface-base) 75%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.667),
+    color-mix(in srgb, var(--surface-base) 50%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.5),
+    color-mix(in srgb, var(--surface-base) 25%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.333),
+    color-mix(in srgb, var(--surface-base) 7%, transparent) calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)) - var(--ic-vt-feather) * 0.167),
+    transparent calc(var(--ic-vt-progress) * (var(--ic-vt-r) + var(--ic-vt-feather)))
+  );
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
 }
 
+:root[data-theme-transition="fallback"],
 :root[data-theme-transition="fallback"] body,
-:root[data-theme-transition="fallback"] .ic-shell,
-:root[data-theme-transition="fallback"] .ic-topbar,
-:root[data-theme-transition="fallback"] .ic-sidebar,
-:root[data-theme-transition="fallback"] .ic-main,
-:root[data-theme-transition="fallback"] .ic-chat-pane,
-:root[data-theme-transition="fallback"] .ic-board-pane,
-:root[data-theme-transition="fallback"] .ic-todo-card,
-:root[data-theme-transition="fallback"] .ic-composer-box,
-:root[data-theme-transition="fallback"] .ic-modal,
-:root[data-theme-transition="fallback"] .ic-drawer {
-  transition:
-    background-color 340ms var(--ease-enter),
-    color 300ms var(--ease-enter),
-    border-color 300ms var(--ease-enter),
-    box-shadow 340ms var(--ease-enter);
+:root[data-theme-transition="fallback"] *,
+:root[data-theme-transition="fallback"] *::before,
+:root[data-theme-transition="fallback"] *::after {
+  transition-property: background-color, color, border-color, box-shadow, fill, stroke;
+  transition-duration: var(--motion-theme-fallback);
+  transition-timing-function: var(--ease-theme);
 }
 
 .ic-theme-veil {
   position: fixed;
-  inset: 0;
+  inset: -48px;
   pointer-events: none;
   z-index: 98;
+  filter: blur(28px);
   background: radial-gradient(
     circle at var(--ic-vt-x, 95%) var(--ic-vt-y, 26px),
-    color-mix(in srgb, var(--surface-base) 26%, transparent) 0%,
-    color-mix(in srgb, var(--surface-base) 14%, transparent) 55%,
+    color-mix(in srgb, var(--surface-base) 30%, transparent) 0%,
+    color-mix(in srgb, var(--surface-base) 22%, transparent) 28%,
+    color-mix(in srgb, var(--surface-base) 10%, transparent) 60%,
     transparent 100%
   );
-  animation: ic-theme-veil-fade var(--motion-theme) var(--ease-enter) forwards;
+  animation: ic-theme-veil-fade var(--motion-theme-fallback) var(--ease-theme) forwards;
 }
 
 @keyframes ic-theme-veil-fade {
-  0% { opacity: 0.95; transform: scale(0.985); }
-  100% { opacity: 0; transform: scale(1.02); }
+  0% { opacity: 0; transform: scale(0.96); }
+  18% { opacity: 0.88; transform: scale(0.99); }
+  58% { opacity: 0.42; transform: scale(1.015); }
+  100% { opacity: 0; transform: scale(1.04); }
 }
 
 .ic-theme-toggle-btn svg {
@@ -16264,6 +16550,11 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
 /* Global reduced-motion contract (TONE-MOT-004): zero spatial transform/loops, subtle opacity only */
 @media (prefers-reduced-motion: reduce) {
+  :root[data-theme-transition="to-dark"],
+  :root[data-theme-transition="to-light"] {
+    --ic-vt-anim: none;
+  }
+
   .ic-theme-veil,
   .ic-waking-card,
   .ic-waking-cadence > span,
@@ -16348,7 +16639,12 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-adv-nav::after,
   .ic-adv-nav-link,
   .ic-set-disclosure-chevron,
-  .ic-diag-disclosure-chevron {
+  .ic-diag-disclosure-chevron,
+  :root[data-theme-transition="fallback"],
+  :root[data-theme-transition="fallback"] body,
+  :root[data-theme-transition="fallback"] *,
+  :root[data-theme-transition="fallback"] *::before,
+  :root[data-theme-transition="fallback"] *::after {
     transition-duration: 0ms !important;
   }
 
@@ -16376,6 +16672,71 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-achievement-crest {
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
+}
+
+/* GitHub badge next to project names (sidebar project rows and menus, settings project list, board card chip).
+   14px solid Octocat mark in a 24x24 hit box. The -5px margins fold the box back to a 14px layout footprint, so it
+   never makes a row taller or pushes the label; it never shrinks and never steals the label's ellipsis. Colour is
+   --text-secondary at full opacity; hover / focus lifts it to --text-primary on a --surface-row chip. */
+.ic-project-gh-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  width: 24px;
+  height: 24px;
+  margin: -5px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  line-height: 0;
+  text-decoration: none;
+  overflow: visible;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ic-project-gh-badge > .ic-project-gh-mark {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.ic-project-gh-badge.is-link {
+  cursor: pointer;
+}
+
+.ic-project-gh-badge.is-link:hover,
+.ic-project-gh-badge.is-link:focus-visible {
+  color: var(--text-primary);
+  background: var(--surface-row);
+}
+
+.ic-project-gh-badge.is-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-sidebar .ic-nav-item-left > .ic-project-gh-badge {
+  margin-left: -7px;
+}
+
+.ic-project-row-title > .ic-project-gh-badge {
+  margin: -5px -3px;
+}
+
+/* Board card chip: the chip is an overflow-hidden .ic-badge inside the card <button>, so the mark keeps a plain
+   14px box there (nothing to click) and the project name, no longer the chip's last child, keeps its ellipsis. */
+.ic-todo-card-project > .ic-project-gh-badge {
+  width: 14px;
+  height: 14px;
+  margin: 0 0 0 -1px;
+}
+
+.ic-todo-card-project > .ic-project-avatar + span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 /* ==========================================================================
@@ -16478,6 +16839,232 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   .ic-project-avatar-picker-actions .ic-btn {
     max-width: 100%;
+  }
+}
+
+/* ==========================================================================
+ * Board "To do" lane: "Scheduled" section pinned atop the lane + compact two-row schedule entries.
+ * 12px type floor, colour tokens only (no colour literals). Selectors carry an extra class / attribute so later
+ * same-specificity card rules (including the narrow-board media queries) cannot re-inflate the compact entries.
+ * ========================================================================== */
+.ic-todo-sched {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+/* A dashed rule under the section only when regular cards follow it. */
+.ic-kanban-col-body > .ic-todo-sched.has-regular-below {
+  margin-bottom: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-strong);
+}
+
+.ic-todo-sched-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ic-todo-sched-toggle:hover {
+  background: var(--surface-control-hover);
+  color: var(--text-primary);
+}
+
+.ic-todo-sched-toggle:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: -2px;
+}
+
+.ic-todo-sched-toggle > svg {
+  flex: none;
+}
+
+.ic-todo-sched-toggle-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-todo-sched-toggle > .ic-count-pill {
+  flex: none;
+  font-size: 12px;
+}
+
+.ic-todo-sched-chevron {
+  margin-left: auto;
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.ic-todo-sched.is-folded .ic-todo-sched-chevron {
+  transform: rotate(-90deg);
+}
+
+.ic-todo-sched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  /* Width tier for the second row (no position:fixed descendants here, so a container is safe). */
+  container: todo-sched / inline-size;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact[data-scheduled-compact="true"] {
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic {
+  background: var(--surface-row);
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic:hover {
+  background: var(--surface-control-hover);
+}
+
+.ic-todo-card.is-scheduled-compact.is-scheduled-topic.is-current {
+  border-color: var(--accent-border);
+}
+
+.ic-todo-card.is-scheduled-compact .ic-todo-sched-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 18px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact .ic-todo-sched-row > .ic-todo-card-num {
+  flex: none;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ic-kanban-col-body .ic-todo-card.is-scheduled-compact .ic-todo-sched-row > .ic-todo-card-title {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-line-clamp: unset;
+}
+
+.ic-todo-card.is-scheduled-compact .ic-todo-sched-row.is-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ic-todo-sched-clock {
+  flex: none;
+  color: var(--text-accent);
+}
+
+.ic-todo-sched-when {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-todo-sched-more {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ic-todo-sched-topic-badge {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  color: var(--text-accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.ic-todo-sched-topic-name,
+.ic-todo-sched-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The topic name gives way first; the (short) project tag keeps its name as long as it can. */
+.ic-todo-sched-topic-name {
+  flex: 0 1000 auto;
+}
+
+.ic-todo-sched-project {
+  flex: 0 1 auto;
+}
+
+.ic-todo-sched-topic-name > svg {
+  flex: none;
+}
+
+.ic-todo-sched-topic-name > span,
+.ic-todo-sched-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-todo-sched-project {
+  margin-left: auto;
+  max-width: 45%;
+  min-width: 14px;
+}
+
+.ic-todo-sched-project > .ic-project-avatar {
+  flex: none;
+  font-size: 12px; /* a 14px avatar would otherwise draw its initial below the 12px floor */
+}
+
+/* Narrow lanes: the topic name and the project name step aside first (both stay in the tooltip) so the time keeps
+   its room; the project keeps its 14px avatar. In an extremely narrow lane the time itself ellipsizes too. */
+@container todo-sched (max-width: 239px) {
+  .ic-todo-sched-topic-name,
+  .ic-todo-sched-project-name,
+  .ic-todo-card[data-when-year="true"] .ic-todo-sched-project,
+  .ic-todo-card[data-when-year="true"] .ic-todo-sched-more {
+    display: none;
   }
 }
 
@@ -16797,6 +17384,89 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   .ic-composer-expand-hint--mobile {
     display: inline;
+  }
+
+  /* Knowledge base primary header & tabs (k207): keep tabs and core actions fixed on phone widths. */
+  .ic-btn.icon.ic-kb-refresh-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  @media (max-width: 680px) {
+    .ic-kb-header {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas:
+        "title core"
+        "tabs tabs"
+        "secondary secondary"
+        "hint hint";
+      column-gap: var(--space-2);
+      row-gap: 0;
+      align-items: end;
+    }
+
+    .ic-kb-head-actions {
+      display: contents;
+    }
+
+    .ic-kb-core-actions {
+      grid-area: core;
+      min-height: 40px;
+      gap: 6px;
+    }
+
+    .ic-kb-secondary-actions {
+      grid-area: secondary;
+      justify-self: start;
+      flex-wrap: wrap;
+      margin-top: var(--space-2);
+      min-height: 40px;
+    }
+
+    .ic-kb-primary-tabs {
+      display: flex;
+      width: 100%;
+      max-width: 100%;
+      justify-self: stretch;
+      margin-top: var(--space-3);
+      overflow-x: hidden;
+    }
+
+    .ic-kb-primary-tabs .ic-tab-btn {
+      flex: 1 0 auto;
+      padding: 0 8px;
+      gap: 5px;
+    }
+  }
+
+  @media (max-width: 420px) {
+    .ic-kb-title-block .ic-page-title {
+      font-size: 22px;
+    }
+
+    .ic-kb-primary-slot > .ic-kb-primary-btn,
+    .ic-kb-primary-sizer {
+      padding: 0 10px;
+      gap: 5px;
+      font-size: 12.5px;
+    }
+
+    .ic-kb-primary-tabs .ic-tab-btn {
+      padding: 0 6px;
+      gap: 4px;
+      font-size: 12px;
+    }
+
+    .ic-kb-tab-count {
+      min-width: 30px;
+      height: 17px;
+      padding: 0 4px;
+      font-size: 10.5px;
+    }
+
+    html:lang(en) .ic-kb-primary-tabs .ic-tab-btn svg {
+      display: none;
+    }
   }
 
   /* Knowledge filter tabs & 4 selects: prevent horizontal clipping on 390px screens. */

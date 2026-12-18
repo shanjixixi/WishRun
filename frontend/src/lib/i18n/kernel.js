@@ -38,6 +38,13 @@ export function kernelText(value) {
   return formatKernelText(value, 0)
 }
 
+// The quota cycle pace line (quota-engine formatCyclePaceSummary) saying consumption runs ahead of the cycle. The
+// kernel always sends the Chinese template, so the raw value is matched in full against it, in any UI locale.
+const paceAheadFormat = compileFormat(zh['kernelFormat.paceAhead'])
+export function isKernelPaceAhead(value) {
+  return typeof value === 'string' && paceAheadFormat.test(value.trim())
+}
+
 function formatKernelText(value, depth) {
   const key = keys.get(value)
   if (key) return t(key)

@@ -12,6 +12,8 @@ import {
   parseContextWindow,
 } from '../shared/context-window.mjs'
 import { DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
+import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
+import { redactText } from '../shared/redact.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
 import {
   MAX_BRIEF_TEXT_CHARS,
@@ -37,6 +39,7 @@ import {
   clampText,
   clampTimeline,
 } from './diff-budget.mjs'
+import { RUN_LOG_SCHEMA_SQL, RUN_LOG_TABLE, createRunLogStore, isRunRow, mergeBuildChat, migrateRunLogRows } from './run-log-store.mjs'
 import { duplicateGroups, memoryConflicts, similarMemories, staleCandidates, summarizeMemoryGovernance } from './memory-governance.mjs'
 import { buildDocumentIndex } from './document-index.mjs'
 import { buildMemoryHome, projectConvention } from './memory-home.mjs'
@@ -181,11 +184,119 @@ function ensureColumn(db, table, column, definition) {
   return false
 }
 
+// Run fn inside a savepoint: works on its own and nested in a caller's transaction; a throw rolls back all of it.
+// Take a write lock up front (BEGIN IMMEDIATE) when not already inside a transaction so concurrent connections wait
+// on busy_timeout instead of colliding on lock upgrade (works on Node >=22.13 without relying on db.isTransaction).
+function withSavepoint(db, name, fn) {
+  let startOuter = false
+  try { db.exec('BEGIN IMMEDIATE'); startOuter = true } catch (err) {
+    if (!/within a transaction/i.test(String(err?.message || err))) throw err
+  }
+  try {
+    db.exec(`SAVEPOINT ${name}`)
+    const out = fn()
+    db.exec(`RELEASE ${name}`)
+    if (startOuter) db.exec('COMMIT')
+    return out
+  } catch (err) {
+    try { db.exec(`ROLLBACK TO ${name}`); db.exec(`RELEASE ${name}`) } catch {}
+    if (startOuter) { try { db.exec('ROLLBACK') } catch {} }
+    throw err
+  }
+}
+
+// Topic numbers (T-01 …): permanent and never reused. A monotonic counter in kv_state hands them out; MAX(number)
+// backs it up if the counter row is ever lost, and a partial unique index rules out duplicates.
+export const TOPIC_NUMBER_COUNTER_KEY = 'topic_number_counter'
+
+function topicNumberCounter(db) {
+  const row = db.prepare('SELECT value_json FROM kv_state WHERE key = ?').get(TOPIC_NUMBER_COUNTER_KEY)
+  const n = Math.floor(Number(safeParseJson(row?.value_json, 0)))
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
+}
+
+function setTopicNumberCounter(db, n) {
+  db.prepare(`
+    INSERT INTO kv_state (key, value_json, updated_at) VALUES (?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run(TOPIC_NUMBER_COUNTER_KEY, JSON.stringify(n), nowMs())
+}
+
+function lastTopicNumber(db) {
+  const max = Number(db.prepare('SELECT COALESCE(MAX(number), 0) AS n FROM topics').get()?.n || 0)
+  return Math.max(topicNumberCounter(db), max)
+}
+
+/** The next topic number; advances the counter. Call inside the savepoint of the write that uses it. */
+function allocateTopicNumber(db) {
+  const n = lastTopicNumber(db) + 1
+  setTopicNumberCounter(db, n)
+  return n
+}
+
+/**
+ * Startup migration (idempotent): topics without a number (an older database, or a row written by another path) get
+ * one in created_at ASC, id ASC order — archived ones included — after any number already handed out. Only `number`
+ * is written: updated_at, messages and cards stay as they are, so list order does not change.
+ */
+function ensureTopicNumbers(db) {
+  if (!db.prepare('SELECT 1 FROM topics WHERE number <= 0 LIMIT 1').get()) return 0
+  return withSavepoint(db, 'topic_numbers', () => {
+    const pending = db.prepare('SELECT id FROM topics WHERE number <= 0 ORDER BY created_at ASC, id ASC').all()
+    if (!pending.length) return 0
+    const assign = db.prepare('UPDATE topics SET number = ? WHERE id = ?')
+    let n = lastTopicNumber(db)
+    for (const row of pending) assign.run(++n, row.id)
+    setTopicNumberCounter(db, n)
+    return pending.length
+  })
+}
+
+const MAX_TOPIC_ERROR_CHARS = 500
+
+// The last unresolved run fault of a topic (topics.last_error_json): short redacted fields only, never a transcript.
+function normalizeTopicLastError(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const str = (value, max) => clampText(redactText(String(value ?? '').trim()), max)
+  const error = str(raw.error, MAX_TOPIC_ERROR_CHARS)
+  const errorCode = str(raw.errorCode, 80)
+  if (!error && !errorCode) return null
+  return {
+    error,
+    errorCode,
+    runId: str(raw.runId, 120),
+    sessionId: str(raw.sessionId, 160),
+    messageId: str(raw.messageId, 120),
+    at: Math.max(0, Math.floor(Number(raw.at) || 0)),
+  }
+}
+
+// #185 Page cache of the core database connection (per connection, not stored in the file). A card row carries its
+// diff and conversation JSON in overflow pages (~70 KB per row in production), and the columns the board reads sit
+// after them, so one board page walks ~10 MB of pages. SQLite's 2 MB default re-read those from the OS on every
+// get-state; 32 MB keeps a board page in memory. Allocated lazily, so a small database never reaches it.
+export const CORE_DB_CACHE_KIB = 32 * 1024
+
+// #187 Durability of the core database connection: synchronous = NORMAL. A decision the user made (task #187,
+// follow-up B of #185), not a default to revisit; the SQLite default it replaces is FULL. Per connection, not stored
+// in the file.
+//   FULL    every commit waits for an fsync of the WAL.
+//   NORMAL  a commit is written to the WAL without an fsync; the WAL is synced when it is checkpointed.
+// What NORMAL keeps (WAL mode): the database is never corrupted, and a crash or kill of this process loses nothing
+// that was committed (the data is already with the operating system).
+// What it gives up: after a power cut or an operating-system crash the last commits that were not yet synced can be
+// missing. The database then reopens intact at a slightly earlier state, each transaction all or nothing (so the
+// run-log migration is either done or not started). Card state may trail Git by those commits; Git itself is not
+// affected. To go back, set this to 'FULL'; nothing else has to change.
+export const CORE_DB_SYNCHRONOUS = 'NORMAL'
+
 function initSchema(db) {
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = ${CORE_DB_SYNCHRONOUS};
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA cache_size = -${CORE_DB_CACHE_KIB};
 
     CREATE TABLE IF NOT EXISTS settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -573,6 +684,12 @@ function initSchema(db) {
   // on that, so every tick scanned the whole table. (The topic page reuses idx_topics_pinned.)
   db.exec('CREATE INDEX IF NOT EXISTS idx_todos_phase_updated ON todos(phase, updated_at DESC)')
   db.exec('CREATE INDEX IF NOT EXISTS idx_todos_counts ON todos(archived, project_id, topic_id, phase)')
+  // #185 board page (listTodosPage without a project): filter and order come from this index alone, so only the
+  // rows of the returned page are read. Without it the planner seeks idx_todos_counts on archived and fetches every
+  // matching row (through its overflow pages) just to sort by updated_at.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_todos_board ON todos(archived, phase, updated_at DESC, id DESC)')
+  // #187 run-log rows of a card, one SQL row each, out of todos.build_chat_json (layout: run-log-store.mjs).
+  db.exec(RUN_LOG_SCHEMA_SQL)
   // #59 topic archive audit: who/when on the row, every archive/restore as one log row (never deleted).
   ensureColumn(db, 'topics', 'archived_at', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'topics', 'archived_by', "TEXT NOT NULL DEFAULT ''")
@@ -699,6 +816,11 @@ function initSchema(db) {
   ensureColumn(db, 'todo_queue', 'dispatch_id', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'projects', 'avatar_file', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'projects', 'avatar_updated_at', 'INTEGER NOT NULL DEFAULT 0')
+  // Permanent topic numbers (T-01 …, see ensureTopicNumbers) and the last unresolved run fault of a topic.
+  ensureColumn(db, 'topics', 'number', 'INTEGER NOT NULL DEFAULT 0')
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_number ON topics(number) WHERE number > 0')
+  ensureColumn(db, 'topics', 'last_error_json', 'TEXT')
+  ensureTopicNumbers(db)
 }
 
 export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp' } = {}) {
@@ -708,6 +830,23 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   const db = new DatabaseSync(dbPath)
   initSchema(db)
   ensureColumn(db, 'quota_providers', 'config_version', "TEXT NOT NULL DEFAULT ''")
+  // #187 Databases from before the run-log table: move the run rows out of build_chat_json (one transaction, nothing
+  // to do once moved). A failure leaves every row where it was and is retried at the next open; such a card still
+  // reads and writes correctly, its older run rows just stay in the card row until then.
+  const runLog = createRunLogStore(db)
+  const runLogMigration = { cards: 0, rows: 0, ms: 0, error: '' }
+  {
+    const startedAt = nowMs()
+    try {
+      Object.assign(runLogMigration, migrateRunLogRows(db, runLog))
+    } catch (err) {
+      runLogMigration.error = String(err?.message || err)
+    }
+    // A large first pass leaves a WAL of its size (about the run-log bytes moved); hand the space back now rather
+    // than at the next clean shutdown.
+    if (runLogMigration.cards) { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch {} }
+    runLogMigration.ms = nowMs() - startedAt
+  }
   const ts = nowMs()
   // A workspace can move between launches. DB-only clients do not override the kernel's workspace.
   const adhoc = db.prepare(`
@@ -974,6 +1113,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     knownDocuments: safeParseJson(row.known_documents_json, null),
     activeWorkKey: row.active_work_key || '',
     queuePaused: Boolean(row.queue_paused),
+    number: Number(row.number) > 0 ? Number(row.number) : 0,
+    lastError: normalizeTopicLastError(safeParseJson(row.last_error_json, null)),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
   })
@@ -1193,7 +1334,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       maxConcurrentBuilds: patch.maxConcurrentBuilds !== undefined ? Math.max(1, Math.min(16, Number(patch.maxConcurrentBuilds) || 2)) : cur.maxConcurrentBuilds,
       defaultHarness: patch.defaultHarness !== undefined ? String(patch.defaultHarness || 'hermes-acp').trim() : cur.defaultHarness,
       defaultCloneRoot: patch.defaultCloneRoot !== undefined ? assertMaxLength('defaultCloneRoot', String(patch.defaultCloneRoot || '').trim(), MAX_CLONE_ROOT_CHARS) : cur.defaultCloneRoot,
-      charter: patch.charter !== undefined ? clampText(String(patch.charter || ''), MAX_CHARTER_CHARS) : cur.charter,
+      charter: patch.charter !== undefined
+        ? (String(patch.charter ?? '') === cur.charter ? cur.charter : assertMaxLength('charter', String(patch.charter ?? ''), MAX_CHARTER_CHARS))
+        : cur.charter,
       memoryEnabled: patch.memoryEnabled !== undefined ? Boolean(patch.memoryEnabled) : cur.memoryEnabled,
       onboardingCompleted: patch.onboardingCompleted !== undefined ? Boolean(patch.onboardingCompleted) : cur.onboardingCompleted,
       retentionDays: patch.retentionDays !== undefined ? Math.max(1, Math.min(365, Number(patch.retentionDays) || 30)) : cur.retentionDays,
@@ -1495,7 +1638,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const approvalPolicy = String(input.approvalPolicy ?? existing?.approvalPolicy ?? 'on-request').trim()
     const baseUrl = String(input.baseUrl ?? existing?.baseUrl ?? '').trim()
     const customModel = input.customModel !== undefined ? Boolean(input.customModel) : Boolean(existing?.customModel)
-    const systemPrompt = clampText(String(input.systemPrompt ?? existing?.systemPrompt ?? ''), MAX_SYSTEM_PROMPT_CHARS)
+    const rawSystemPrompt = input.systemPrompt !== undefined ? String(input.systemPrompt ?? '') : String(existing?.systemPrompt ?? '')
+    if (!existing || rawSystemPrompt !== String(existing.systemPrompt ?? '')) {
+      assertMaxLength('systemPrompt', rawSystemPrompt, MAX_SYSTEM_PROMPT_CHARS)
+    }
+    const systemPrompt = rawSystemPrompt
     const modelCooldownMinutes = normalizeCooldownMinutes(input.modelCooldownMinutes ?? existing?.modelCooldownMinutes)
     const quotaCooldownMinutes = normalizeQuotaCooldownMinutes(input.quotaCooldownMinutes ?? existing?.quotaCooldownMinutes)
     const autoFallback = input.autoFallback !== undefined ? Boolean(input.autoFallback) : (existing ? existing.autoFallback : true)
@@ -2652,18 +2799,19 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ? settings.newTopicAutopilotDefault !== false
       : Boolean(input.autopilot)
     const t = nowMs()
-    db.prepare(`
+    // The number is taken in the same savepoint as the row: a failed insert hands no number out.
+    withSavepoint(db, 'create_topic', () => db.prepare(`
       INSERT INTO topics (
         id, title, is_user_named, project_id, chief_agent_id, executor_agent_id, session_id, active_config_id,
-        autopilot, brief_json, waiting_json, running, active_run_id, last_message_at, archived, created_at, updated_at
-      ) VALUES (?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?)
+        autopilot, brief_json, waiting_json, running, active_run_id, last_message_at, archived, created_at, updated_at, number
+      ) VALUES (?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id, title, isUserNamed ? 1 : 0, String(input.projectId || ''), String(input.chiefAgentId || settings.chiefAgentId || 'agent-chief'),
       String(input.sessionId || ''), String(input.activeConfigId || ''),
       autopilot ? 1 : 0, JSON.stringify(clampBrief(input.brief || {})),
       input.waiting ? JSON.stringify(clampQuestion(input.waiting)) : null,
-      0, '', 0, 0, t, t,
-    )
+      0, '', 0, 0, t, t, allocateTopicNumber(db),
+    ))
     return getTopic(id)
   }
 
@@ -2780,6 +2928,31 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
   function countTopicMessages(topicId) {
     return Number(db.prepare('SELECT COUNT(*) AS n FROM topic_messages WHERE topic_id = ?').get(String(topicId))?.n || 0)
+  }
+
+  /**
+   * #185 lastTopicMessage + countTopicMessages + listTopicQueue for a page of topics in three statements per 500
+   * ids (get-state used to run three per topic on every refresh). Map(topicId → { last, total, queue }); every
+   * requested id has an entry, and each field equals what the per-topic function returns.
+   */
+  function listTopicTails(topicIds = []) {
+    const ids = [...new Set((topicIds || []).map(x => String(x || '')).filter(Boolean))]
+    const out = new Map(ids.map(id => [id, { last: null, total: 0, queue: [] }]))
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500)
+      const marks = chunk.map(() => '?').join(',')
+      // idx_topic_messages_topic (topic_id, seq) answers both aggregates without reading a message body.
+      const agg = db.prepare(`SELECT topic_id, COUNT(*) AS n, MAX(seq) AS last_seq FROM topic_messages WHERE topic_id IN (${marks}) GROUP BY topic_id`).all(...chunk)
+      for (const r of agg) out.get(r.topic_id).total = Number(r.n || 0)
+      if (agg.length) {
+        const rows = db.prepare(`SELECT * FROM topic_messages WHERE seq IN (${agg.map(() => '?').join(',')})`).all(...agg.map(r => r.last_seq))
+        for (const row of rows) out.get(row.topic_id).last = mapTopicMessage(row)
+      }
+      // Index order (topic_id, position, created_at): the same order listTopicQueue reads each topic in.
+      const queued = db.prepare(`SELECT * FROM topic_queue WHERE status = 'queued' AND topic_id IN (${marks}) ORDER BY topic_id, position ASC, created_at ASC`).all(...chunk)
+      for (const row of queued) out.get(row.topic_id).queue.push(mapTopicQueueItem(row))
+    }
+    return out
   }
 
   /**
@@ -2907,6 +3080,32 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { messages: rows.map(mapTopicMessage), total }
   }
 
+  function listTopicMessagesPage(topicId, { limit = 50, beforeSeq = 0, afterSeq = 0, executorAgentId = '' } = {}) {
+    const tid = String(topicId || '')
+    const lim = Math.max(1, Math.min(200, Math.floor(Number(limit)) || 50))
+    const execId = String(executorAgentId || '').trim()
+    const channelClause = execId
+      ? "AND json_valid(meta_json) AND json_extract(meta_json, '$.role') = 'executor' AND json_extract(meta_json, '$.agentId') = ?"
+      : "AND (NOT json_valid(meta_json) OR json_extract(meta_json, '$.role') IS NOT 'executor')"
+    const channelParams = execId ? [execId] : []
+    let rows
+    if (beforeSeq > 0) {
+      rows = db.prepare(`SELECT * FROM topic_messages WHERE topic_id = ? ${channelClause} AND seq < ? ORDER BY seq DESC LIMIT ?`)
+        .all(tid, ...channelParams, Number(beforeSeq), lim + 1)
+    } else if (afterSeq > 0) {
+      rows = db.prepare(`SELECT * FROM topic_messages WHERE topic_id = ? ${channelClause} AND seq > ? ORDER BY seq ASC LIMIT ?`)
+        .all(tid, ...channelParams, Number(afterSeq), lim + 1)
+    } else {
+      rows = db.prepare(`SELECT * FROM topic_messages WHERE topic_id = ? ${channelClause} ORDER BY seq DESC LIMIT ?`)
+        .all(tid, ...channelParams, lim + 1)
+    }
+    const hasMore = rows.length > lim
+    const slice = rows.slice(0, lim)
+    if (!(afterSeq > 0)) slice.reverse()
+    const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM topic_messages WHERE topic_id = ? ${channelClause}`).get(tid, ...channelParams)?.n || 0)
+    return { messages: slice.map(mapTopicMessage), total, hasMore }
+  }
+
   // #73: length stats over the most recent Chief replies (assistant rows of topic_messages).
   // Rows written before #73 carry no charCount meta; they are counted from content and flagged `measured:false`.
   function chiefReplyStats({ limit = 50, replyLimit = DEFAULT_CHIEF_REPLY_MAX_CHARS } = {}) {
@@ -3012,7 +3211,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (phase) { clauses.push('phase = ?'); params.push(String(phase)) }
     if (!includeArchived) clauses.push('archived = 0')
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
-    return db.prepare(`SELECT * FROM todos ${where} ORDER BY updated_at DESC, created_at DESC`).all(...params).map(mapTodo)
+    return withRunLogs(db.prepare(`SELECT * FROM todos ${where} ORDER BY updated_at DESC, created_at DESC`).all(...params).map(mapTodo))
   }
 
   // The Chief reads this on every turn, including hot sessions. Seek the phase index and
@@ -3031,6 +3230,25 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         dependsOn: Array.isArray(deps) ? deps.filter(x => typeof x === 'string' && x.trim()) : [],
       }
     })
+  }
+
+  // #191 Narrow projection for buildChiefCarryPack on fresh/cold-resumed Chief sessions: non-archived cards
+  // linked to this topic, open phases first then recently updated, avoiding large JSON columns.
+  function listTopicCarryTodos(topicId) {
+    const tid = String(topicId || '').trim()
+    if (!tid) return []
+    return db.prepare(`
+      SELECT id, number, title, phase, agent_id
+      FROM todos
+      WHERE archived = 0 AND topic_id = ?
+      ORDER BY CASE WHEN phase IN ('done', 'closed') THEN 1 ELSE 0 END ASC, updated_at DESC, created_at DESC, id DESC
+    `).all(tid).map(row => ({
+      id: row.id,
+      number: Number(row.number),
+      title: row.title,
+      phase: row.phase,
+      agentId: row.agent_id || '',
+    }))
   }
 
   // #59: run-state projection for the watchdog orphan scan / boot reconciliation. Seeks idx_todos_phase_updated
@@ -3120,6 +3338,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const rows = db.prepare(`SELECT ${columns} FROM todos ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, lim + 1)
     const hasMore = rows.length > lim
     const page = rows.slice(0, lim).map(mapRow)
+    if (mapRow === mapTodo) withRunLogs(page) // the whole card: buildChat with its run-log rows (#187)
     const last = page[page.length - 1]
     return { todos: page, hasMore, nextCursor: hasMore && last ? encodeCursor([last.updatedAt, last.id]) : '' }
   }
@@ -3149,13 +3368,44 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { total, byPhase, byProject, byTopic }
   }
 
-  function getTodo(id) {
+  // #187 A card row by itself: buildChat is only what the row stores, the conversation rows.
+  function readTodoRow(id) {
     return mapTodo(db.prepare('SELECT * FROM todos WHERE id = ?').get(String(id || '')))
+  }
+
+  // buildChat as every reader gets it: conversation rows and run-log rows (todo_run_log) in append order.
+  function withRunLog(todo) {
+    if (todo) todo.buildChat = mergeBuildChat(todo.buildChat, runLog.slots(todo.id))
+    return todo
+  }
+
+  function withRunLogs(todos) {
+    if (!todos.length) return todos
+    const slots = runLog.slotsOf(todos.map(todo => todo.id))
+    if (slots.size) for (const todo of todos) todo.buildChat = mergeBuildChat(todo.buildChat, slots.get(todo.id))
+    return todos
+  }
+
+  // Several statements as one unit, also inside a transaction the caller has open.
+  function atomic(name, fn) {
+    db.exec(`SAVEPOINT ${name}`)
+    try {
+      const out = fn()
+      db.exec(`RELEASE ${name}`)
+      return out
+    } catch (err) {
+      try { db.exec(`ROLLBACK TO ${name}; RELEASE ${name}`) } catch {}
+      throw err
+    }
+  }
+
+  function getTodo(id) {
+    return withRunLog(readTodoRow(id))
   }
 
   function getTodoBySessionId(sessionId) {
     if (!sessionId) return null
-    return mapTodo(db.prepare('SELECT * FROM todos WHERE session_id = ? OR review_session_id = ? LIMIT 1').get(String(sessionId), String(sessionId)))
+    return withRunLog(mapTodo(db.prepare('SELECT * FROM todos WHERE session_id = ? OR review_session_id = ? LIMIT 1').get(String(sessionId), String(sessionId))))
   }
 
   function normalizeDependsOn(raw, selfId = '') {
@@ -3220,7 +3470,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const target = String(depTodoId || '').trim()
     if (!target) return []
     const rows = db.prepare("SELECT * FROM todos WHERE archived = 0 AND depends_on_json LIKE ? ESCAPE '\\'").all(`%${escapeLike(target)}%`)
-    return rows.map(mapTodo).filter(t => Array.isArray(t.dependsOn) && t.dependsOn.includes(target))
+    return withRunLogs(rows.map(mapTodo).filter(t => Array.isArray(t.dependsOn) && t.dependsOn.includes(target)))
   }
 
   function createTodo(input = {}) {
@@ -3228,6 +3478,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (!projectId) throw new Error('projectId 不能为空')
     const title = clampText(String(input.title || '').trim(), MAX_TITLE_CHARS)
     if (!title) throw new Error('任务标题不能为空')
+    const spec = assertMaxLength('spec', String(input.spec || ''), MAX_SPEC_CHARS)
     const id = String(input.id || genId('td')).trim()
     const dependsOn = input.dependsOn !== undefined ? normalizeDependsOn(input.dependsOn, id) : []
     const number = nextTodoNumber(projectId)
@@ -3237,7 +3488,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const t = nowMs()
     const timeline = Array.isArray(input.timeline) ? [...input.timeline] : [{ at: t, event: '创建任务卡' }]
     if (dir) timeline.push({ at: t, event: `临时任务默认存放目录：${dir}` })
-    db.prepare(`
+    const chat = clampBuildChat(input.buildChat || [])
+    const hasRunRows = chat.some(isRunRow)
+    const insertCard = () => db.prepare(`
       INSERT INTO todos (
         id, project_id, number, title, spec, kind, phase, topic_id, agent_id, reviewer_agent_id,
         active_config_id, session_id, review_session_id, worktree_path, branch_name, base_branch,
@@ -3247,7 +3500,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id, projectId, number, title,
-      clampText(String(input.spec || ''), MAX_SPEC_CHARS),
+      spec,
       normalizeTodoKind(input.kind, 'code'),
       phase,
       String(input.topicId || ''),
@@ -3271,7 +3524,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       input.review ? JSON.stringify(input.review) : null,
       dir ? JSON.stringify({ workspaceDir: dir }) : null,
       JSON.stringify(clampTimeline(timeline)),
-      JSON.stringify(clampBuildChat(input.buildChat || [])),
+      JSON.stringify(hasRunRows ? chat.filter(entry => !isRunRow(entry)) : chat),
       JSON.stringify(clampTags(input.tags || [])),
       JSON.stringify(dependsOn),
       clampText(String(input.lastError || ''), MAX_LAST_ERROR_CHARS),
@@ -3280,15 +3533,46 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       input.archived ? 1 : 0,
       t, t, t,
     )
+    if (!hasRunRows) insertCard()
+    else atomic('create_todo', () => { insertCard(); runLog.write(id, chat, { replace: true }) })
     return getTodo(id)
   }
 
   function updateTodo(id, patch = {}) {
     const cur = getTodo(id)
     if (!cur) throw new Error(`Todo not found: ${id}`)
+    return writeTodo(cur, patch)
+  }
+
+  // `cur` must be the row as getTodo just returned it (same synchronous turn): the append helpers below read the
+  // card once and hand it over instead of making updateTodo read and parse the whole row a second time (#185).
+  // #187 buildChat is stored in two places (run-log-store.mjs): the conversation rows in the card row, the run rows
+  // in todo_run_log.
+  //  - patch.buildChat replaces the whole list: the row gets its conversation rows, the table is rewritten.
+  //  - `appended` adds rows behind the list. `cur` then comes from readTodoRow, so cur.buildChat is what the row
+  //    holds: the row gets the new conversation rows, the table only the new rows. A row that still holds run rows
+  //    (from before #187) is written as a whole list once instead, which splits it.
+  //  - With neither, the column keeps its value, the table is not touched and the returned card carries the list the
+  //    caller read.
+  function writeTodo(cur, patch, appended = null) {
+    const nextSpec = patch.spec !== undefined
+      ? (String(patch.spec ?? '') === cur.spec ? cur.spec : assertMaxLength('spec', String(patch.spec ?? ''), MAX_SPEC_CHARS))
+      : cur.spec
+    let replaceChat = patch.buildChat !== undefined
+    let chatRows = replaceChat ? clampBuildChat(patch.buildChat || []) : (appended ? clampBuildChat(appended) : null)
+    let conv = null
+    if (chatRows) {
+      const inRow = Array.isArray(cur.buildChat) ? cur.buildChat : []
+      if (!replaceChat && inRow.some(isRunRow)) {
+        chatRows = clampBuildChat([...mergeBuildChat(inRow, runLog.slots(cur.id)), ...appended])
+        replaceChat = true
+      }
+      conv = chatRows.filter(entry => !isRunRow(entry))
+      if (!replaceChat) conv = clampBuildChat([...inRow, ...conv])
+    }
     const next = {
       title: patch.title !== undefined ? clampText(String(patch.title || '').trim() || cur.title, MAX_TITLE_CHARS) : cur.title,
-      spec: patch.spec !== undefined ? clampText(String(patch.spec || ''), MAX_SPEC_CHARS) : cur.spec,
+      spec: nextSpec,
       kind: patch.kind !== undefined ? normalizeTodoKind(patch.kind, cur.kind) : cur.kind,
       phase: patch.phase !== undefined ? (TODO_PHASES.includes(patch.phase) ? patch.phase : cur.phase) : cur.phase,
       topicId: patch.topicId !== undefined ? String(patch.topicId || '') : cur.topicId,
@@ -3317,7 +3601,6 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       deployApprovedAt: patch.deployApprovedAt !== undefined ? Number(patch.deployApprovedAt || 0) : cur.deployApprovedAt,
       unreviewedMergeAskSha: patch.unreviewedMergeAskSha !== undefined ? String(patch.unreviewedMergeAskSha || '') : cur.unreviewedMergeAskSha,
       timeline: patch.timeline !== undefined ? clampTimeline(patch.timeline || []) : cur.timeline,
-      buildChat: patch.buildChat !== undefined ? clampBuildChat(patch.buildChat || []) : cur.buildChat,
       tags: patch.tags !== undefined ? clampTags(patch.tags || []) : cur.tags,
       dependsOn: patch.dependsOn !== undefined ? normalizeDependsOn(patch.dependsOn, cur.id) : (cur.dependsOn || []),
       lastError: patch.lastError !== undefined ? clampText(String(patch.lastError || ''), MAX_LAST_ERROR_CHARS) : cur.lastError,
@@ -3337,7 +3620,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (cur.projectId === adhoc.id && cur.deliverable?.workspaceDir && patch.deliverable !== undefined) {
       next.deliverable = { ...next.deliverable, workspaceDir: cur.deliverable.workspaceDir }
     }
-    db.prepare(`
+    const writeRow = () => db.prepare(`
       UPDATE todos SET
         build_intent_json = CASE WHEN ? = 'building' THEN build_intent_json END,
         title = ?, spec = ?, kind = ?, phase = ?, topic_id = ?, agent_id = ?, reviewer_agent_id = ?,
@@ -3345,7 +3628,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         base_branch = ?, base_sha = ?, review_sha = ?, merge_commit_sha = ?, plan_json = ?, acceptance_json = ?,
         question_json = ?, diffs_json = ?, diff_stat_json = ?, test_gate_json = ?, review_json = ?,
         model_state_json = ?, review_model_state_json = ?, deliverable_json = ?, deploy_approved_at = ?, unreviewed_merge_ask_sha = ?,
-        timeline_json = ?, build_chat_json = ?, tags_json = ?, depends_on_json = ?, last_error = ?, rework_count = ?, failed_count = ?,
+        timeline_json = ?, build_chat_json = COALESCE(?, build_chat_json), tags_json = ?, depends_on_json = ?, last_error = ?, rework_count = ?, failed_count = ?,
         quota_fail_count = ?, quota_blocked_at = ?, archived = ?, lane_entered_at = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -3365,12 +3648,23 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.deployApprovedAt,
       next.unreviewedMergeAskSha,
       JSON.stringify(next.timeline),
-      JSON.stringify(next.buildChat),
+      conv ? JSON.stringify(conv) : null,
       JSON.stringify(next.tags),
       JSON.stringify(next.dependsOn),
       next.lastError, next.reworkCount, next.failedCount, next.quotaFailCount, next.quotaBlockedAt,
       next.archived ? 1 : 0, next.laneEnteredAt, next.updatedAt, cur.id,
     )
+    if (!chatRows) {
+      writeRow()
+      const row = readTodoRow(cur.id)
+      if (row) row.buildChat = cur.buildChat
+      return row
+    }
+    atomic('todo_chat', () => {
+      writeRow()
+      runLog.write(cur.id, chatRows, { replace: replaceChat })
+      if (!replaceChat) runLog.trim(cur.id)
+    })
     return getTodo(cur.id)
   }
 
@@ -3378,14 +3672,34 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const cur = getTodo(todoId)
     if (!cur) return null
     const timeline = [...(cur.timeline || []), { at: nowMs(), event: String(event || ''), ...extra }]
-    return updateTodo(todoId, { timeline })
+    return writeTodo(cur, { timeline })
   }
 
   function appendTodoChat(todoId, entry) {
-    const cur = getTodo(todoId)
+    return appendTodoChatEntries(todoId, [entry])
+  }
+
+  // #185 Several rows in one row write. The stored result equals appending the entries one by one: clampBuildChat
+  // keeps the newest rows of each kind either way. #187: one write of the card row (its conversation rows) plus the
+  // new table rows; the rows already in todo_run_log are not rewritten.
+  function appendTodoChatEntries(todoId, entries) {
+    const cur = readTodoRow(todoId)
     if (!cur) return null
-    const buildChat = [...(cur.buildChat || []), { at: nowMs(), ...entry }]
-    return updateTodo(todoId, { buildChat })
+    return writeTodo(cur, {}, (entries || []).map(entry => ({ at: nowMs(), ...entry })))
+  }
+
+  // #187 The run-log flush (run-log-tap.mjs): run rows only, appended to todo_run_log. The card row is neither read
+  // nor written, so a flush costs a few small rows instead of the whole card row, and updated_at does not move.
+  // Same caps and `at` default as appendTodoChatEntries. False when the card is gone.
+  function appendTodoRunLog(todoId, rows) {
+    const id = String(todoId || '')
+    const stored = clampBuildChat((rows || []).map(row => ({ at: nowMs(), ...row })))
+    if (!stored.every(isRunRow)) throw new Error('appendTodoRunLog: run-log rows only')
+    if (!stored.length) return Boolean(db.prepare('SELECT 1 FROM todos WHERE id = ?').get(id))
+    // A card whose row was not split yet (only after a failed migration pass): written the way it was before #187,
+    // which splits it; every flush after that takes the fast path.
+    if (runLog.pending(id)) return Boolean(appendTodoChatEntries(id, stored))
+    return runLog.appendRuns(id, stored)
   }
 
   // Single-table delete of the todo row only. Kept for internal/test use; the todo-action delete RPC goes
@@ -3459,6 +3773,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       for (const [t, spec] of Object.entries(TODO_CASCADE_SQL)) {
         if (spec.deleteWhere) owned.push(...db.prepare(`SELECT * FROM ${t} WHERE ${spec.col} = ? AND (${spec.deleteWhere})`).all(tid))
       }
+      // #187 The card's run rows leave with the card row (ON DELETE CASCADE); they count as its text as before.
+      owned.push(...db.prepare(`SELECT entry_json FROM ${RUN_LOG_TABLE} WHERE todo_id = ? AND entry_json IS NOT NULL`).all(tid))
       const candidates = attachmentIdsIn(JSON.stringify(owned.filter(Boolean)))
 
       cascade.schedule_runs = Number(db.prepare('DELETE FROM schedule_runs WHERE schedule_id IN (SELECT id FROM schedules WHERE todo_id = ?)').run(tid).changes || 0)
@@ -3844,9 +4160,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const rows = db.prepare(`
       SELECT s.*, tp.title AS j_topic_title, tp.archived AS j_topic_archived, td.title AS j_todo_title, td.number AS j_todo_number
+        , td.topic_id AS j_todo_topic_id, tdp.title AS j_todo_topic_title, tdp.archived AS j_todo_topic_archived
       FROM schedules s
       LEFT JOIN topics tp ON s.target = 'topic' AND tp.id = s.topic_id
       LEFT JOIN todos td ON s.target <> 'topic' AND td.id = s.todo_id
+      LEFT JOIN topics tdp ON s.target <> 'topic' AND tdp.id = td.topic_id -- card rule → its managing topic
       ${where} ORDER BY s.created_at DESC
     `).all(...params)
     const runsStmt = withRuns ? db.prepare('SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY at DESC, rowid DESC LIMIT 5') : null
@@ -3857,6 +4175,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       sch.targetState = isTopic
         ? (row.j_topic_title == null ? 'missing' : (Number(row.j_topic_archived) ? 'archived' : 'ok'))
         : (row.j_todo_title == null ? 'missing' : 'ok')
+      // Card rules: read-only view of the card's managing topic (tdp join above) so the UI
+      // can warn when that topic is archived. targetState keeps meaning "the card itself"; nothing is auto-disabled.
+      if (!isTopic) {
+        sch.targetTopicId = String(row.j_todo_topic_id || '')
+        sch.targetTopicName = row.j_todo_topic_title == null ? '' : String(row.j_todo_topic_title)
+        sch.targetTopicArchived = row.j_todo_topic_title != null && Boolean(Number(row.j_todo_topic_archived))
+      }
       if (runsStmt) sch.recentRuns = runsStmt.all(sch.id).map(mapScheduleRun)
       return sch
     })
@@ -4430,6 +4755,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           ['spec', 'plan_json', 'deliverable_json', 'question_json', 'build_chat_json', 'timeline_json'],
           prefix, [], res,
         )
+        // #187 … and their run-log rows, which used to be part of build_chat_json
+        scanSources(
+          `SELECT entry_json FROM ${RUN_LOG_TABLE} WHERE todo_id IN (SELECT id FROM todos WHERE archived = 0 OR phase NOT IN ('done', 'closed'))`,
+          ['entry_json'],
+          prefix, [], res,
+        )
         // 2. Active / approved memories
         scanSources(
           "SELECT title, content FROM memories WHERE archived_at = 0 AND status = 'approved'",
@@ -4644,7 +4975,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       pageBytes = new Map()
       const idx = new Map(db.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'").all().map(r => [r.name, r.tbl_name]))
       for (const r of db.prepare('SELECT name, SUM(pgsize) AS b FROM dbstat GROUP BY name').all()) {
-        const owner = idx.get(r.name) || r.name
+        // #187 the run-log table is card content that moved out of the card row: its pages stay under «todos»
+        const table = idx.get(r.name) || r.name
+        const owner = table === RUN_LOG_TABLE ? 'todos' : table
         pageBytes.set(owner, (pageBytes.get(owner) || 0) + Number(r.b || 0))
       }
     } catch {
@@ -4656,10 +4989,18 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       const rows = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${name}"`).get()?.n || 0)
       tables.push({ name, rows, bytes: pageBytes ? (pageBytes.get(name) || 0) : null })
     }
+    // #187 buildChat bytes = the JSON length of the whole list, as when it was one column: the conversation rows
+    // in the card row plus each run row and its separating comma (a list of run rows only has one comma less).
     const col = db.prepare(`
-      SELECT COALESCE(SUM(length(diffs_json)), 0) AS diffs, COALESCE(SUM(length(build_chat_json)), 0) AS chat,
+      WITH run AS (
+        SELECT todo_id, SUM(length(entry_json)) + COUNT(entry_json) AS bytes FROM ${RUN_LOG_TABLE} WHERE entry_json IS NOT NULL GROUP BY todo_id
+      ), chat AS (
+        SELECT length(t.build_chat_json) + COALESCE(run.bytes - (t.build_chat_json = '[]'), 0) AS bytes
+        FROM todos t LEFT JOIN run ON run.todo_id = t.id
+      )
+      SELECT COALESCE(SUM(length(diffs_json)), 0) AS diffs, (SELECT COALESCE(SUM(bytes), 0) FROM chat) AS chat,
         COALESCE(SUM(length(timeline_json)), 0) AS timeline, COALESCE(SUM(length(spec)), 0) AS spec,
-        COALESCE(MAX(length(diffs_json)), 0) AS maxDiffs, COALESCE(MAX(length(build_chat_json)), 0) AS maxChat,
+        COALESCE(MAX(length(diffs_json)), 0) AS maxDiffs, (SELECT COALESCE(MAX(bytes), 0) FROM chat) AS maxChat,
         COALESCE(MAX(length(timeline_json)), 0) AS maxTimeline
       FROM todos
     `).get() || {}
@@ -4697,7 +5038,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   /**
    * #59 retention trim (explicit, never automatic). Two targets, both reversible from the backup file:
    *  - archived topics: messages older than the newest `keepMessages` of that topic;
-   *  - archived todos: build_chat trimmed to the newest `keepChat` entries, diff hunks dropped (path/stat kept).
+   *  - archived todos: build_chat (conversation + run-log rows, #187) trimmed to the newest `keepChat` entries,
+   *    diff hunks dropped (path/stat kept).
    * Timeline, review, test gate, deliverable, spec, plan and every audit table are never touched.
    * dryRun (default) only counts. A real run first writes every row it will change, in full, to
    * <dataDir>/backups/trim-<ts>.jsonl (one JSON object per line), then applies the changes in one transaction.
@@ -4713,19 +5055,22 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     `).all(keepM - 1)
     const todoRows = db.prepare('SELECT id, diffs_json, build_chat_json FROM todos WHERE archived = 1').all()
     const todoChanges = []
+    const runSlots = runLog.slotsOf(todoRows.map(r => r.id))
     for (const r of todoRows) {
-      const chat = safeParseJson(r.build_chat_json, [])
+      const chat = mergeBuildChat(safeParseJson(r.build_chat_json, []), runSlots.get(r.id))
       const diffs = safeParseJson(r.diffs_json, [])
       const chatTrim = Array.isArray(chat) && chat.length > keepC
       const hunks = Array.isArray(diffs) && diffs.some(d => d && typeof d.hunk === 'string' && d.hunk.length > 0)
       if (!chatTrim && !hunks) continue
       todoChanges.push({
         row: r,
+        chatBytes: runSlots.has(r.id) ? JSON.stringify(chat).length : String(r.build_chat_json).length,
+        chatTrim,
         chat: chatTrim ? chat.slice(-keepC) : chat,
         diffs: hunks ? diffs.map(d => (d && typeof d === 'object' ? { ...d, hunk: '', truncated: true } : d)) : diffs,
       })
     }
-    const before = (todoChanges.reduce((n, c) => n + String(c.row.diffs_json).length + String(c.row.build_chat_json).length, 0))
+    const before = (todoChanges.reduce((n, c) => n + String(c.row.diffs_json).length + c.chatBytes, 0))
       + msgRows.reduce((n, m) => n + String(m.content || '').length + String(m.meta_json || '').length, 0)
     const after = todoChanges.reduce((n, c) => n + JSON.stringify(c.diffs).length + JSON.stringify(c.chat).length, 0)
     const report = {
@@ -4745,6 +5090,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const lines = [
       ...msgRows.map(m => JSON.stringify({ table: 'topic_messages', row: m })),
       ...todoChanges.map(c => JSON.stringify({ table: 'todos', row: c.row })),
+      ...todoChanges.filter(c => c.chatTrim).flatMap(c => runLog.rawRows(c.row.id).map(row => JSON.stringify({ table: RUN_LOG_TABLE, row }))),
     ]
     writeFileSync(backupPath, lines.join('\n') + '\n')
     db.exec('BEGIN IMMEDIATE')
@@ -4752,7 +5098,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       const delMsg = db.prepare('DELETE FROM topic_messages WHERE seq = ?')
       for (const m of msgRows) delMsg.run(m.seq)
       const upd = db.prepare('UPDATE todos SET diffs_json = ?, build_chat_json = ? WHERE id = ?')
-      for (const c of todoChanges) upd.run(JSON.stringify(c.diffs), JSON.stringify(c.chat), c.row.id)
+      const updDiffs = db.prepare('UPDATE todos SET diffs_json = ? WHERE id = ?')
+      for (const c of todoChanges) {
+        if (!c.chatTrim) { updDiffs.run(JSON.stringify(c.diffs), c.row.id); continue }
+        upd.run(JSON.stringify(c.diffs), JSON.stringify(c.chat.filter(entry => !isRunRow(entry))), c.row.id)
+        runLog.write(c.row.id, c.chat, { replace: true })
+      }
       db.exec('COMMIT')
     } catch (err) {
       try { db.exec('ROLLBACK') } catch {}
@@ -4768,12 +5119,17 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const like = `%${escapeLike(q)}%`
     const lim = Math.max(1, Math.min(100, Number(limit) || 20))
     const pid = String(projectId || '').trim()
-    const todos = pid
+    const todos = withRunLogs(pid
       ? db.prepare("SELECT * FROM todos WHERE project_id = ? AND (title LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapTodo)
-      : db.prepare("SELECT * FROM todos WHERE title LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapTodo)
-    const topics = pid
-      ? db.prepare("SELECT * FROM topics WHERE project_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(pid, like, lim).map(mapTopic)
-      : db.prepare("SELECT * FROM topics WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, lim).map(mapTopic)
+      : db.prepare("SELECT * FROM todos WHERE title LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapTodo))
+    // A topic number (T-70 / #70 / 70 …) names one topic: that exact hit comes first, archived or in another
+    // project included, then the title matches as before.
+    const number = parseTopicNumberQuery(q)
+    const numbered = number ? db.prepare('SELECT * FROM topics WHERE number = ?').all(number) : []
+    const titled = pid
+      ? db.prepare("SELECT * FROM topics WHERE project_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(pid, like, lim)
+      : db.prepare("SELECT * FROM topics WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, lim)
+    const topics = [...numbered, ...titled.filter(row => !numbered.some(hit => hit.id === row.id))].slice(0, lim).map(mapTopic)
     const memories = pid
       ? db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (scope = 'global' OR (scope = 'project' AND scope_id = ?)) AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapMemory)
       : db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapMemory)
@@ -4781,6 +5137,27 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ? db.prepare("SELECT * FROM documents WHERE project_id = ? AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapDocument)
       : db.prepare("SELECT * FROM documents WHERE title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapDocument)
     return { todos, topics, memories, documents }
+  }
+
+  function getTopicByNumber(number) {
+    const n = Math.floor(Number(number))
+    if (!Number.isSafeInteger(n) || n <= 0) return null
+    return mapTopic(db.prepare('SELECT * FROM topics WHERE number = ?').get(n)) || null
+  }
+
+  // The last unresolved run fault of a topic. Set by the orchestrator when a turn fails, a queued turn cannot start or
+  // the stall watchdog aborts a turn; cleared by the next successful reply. updated_at is left alone (the system
+  // message that reports the fault already moved it).
+  function setTopicLastError(topicId, input = {}) {
+    const value = normalizeTopicLastError({ ...input, at: input.at || nowMs() })
+    if (!value) return null
+    db.prepare('UPDATE topics SET last_error_json = ? WHERE id = ?').run(JSON.stringify(value), String(topicId || ''))
+    return value
+  }
+
+  function clearTopicLastError(topicId) {
+    const res = db.prepare('UPDATE topics SET last_error_json = NULL WHERE id = ? AND last_error_json IS NOT NULL').run(String(topicId || ''))
+    return Number(res.changes || 0) > 0
   }
 
   // Attachments
@@ -5037,12 +5414,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     getTopicsByIds,
     lastTopicMessage,
     countTopicMessages,
+    listTopicTails,
     setTopicArchived,
     listTopicArchiveLog,
     selectTopicAutoArchiveCandidates,
     appendTopicMessage,
     chiefReplyStats,
     listTopicMessages,
+    listTopicMessagesPage,
     enqueueTopicMessage,
     listTopicQueue,
     shiftTopicQueue,
@@ -5051,12 +5430,16 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     clearTopicQueue,
     listTodos,
     listChiefTodos,
+    listTopicCarryTodos,
     getTodo,
     getTodoBySessionId,
     createTodo,
     updateTodo,
     appendTodoTimeline,
     appendTodoChat,
+    appendTodoChatEntries,
+    appendTodoRunLog,
+    runLogMigration,
     deleteTodo,
     deleteTodoCascade,
     countTodoReferences,
@@ -5143,6 +5526,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     acknowledgeWorkJournal,
     listWorkJournal,
     searchWorkspace,
+    getTopicByNumber,
+    setTopicLastError,
+    clearTopicLastError,
     close() { try { db.close() } catch {} },
   }
 }

@@ -8,7 +8,7 @@ import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } fro
 import { join, resolve } from 'node:path'
 import { resolveAttachmentFilePath } from '../attachments.mjs'; import { isSensitiveLocalPath, materializeLocalImagesInMarkdown } from '../local-files.mjs'
 import { ERROR_CODES } from '../shared/errors.mjs'
-import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'
+import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'; import { buildStateDelta, readStateDeltaRequest } from '../shared/state-delta.mjs' // #188
 import {
   collectModelWindowsMap,
   evaluateContextThreshold,
@@ -34,6 +34,8 @@ import { createWebhookNotifier } from './webhook-notify.mjs'
 import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
 import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
 import {
+  MAX_CHARTER_CHARS,
+  MAX_CLONE_ROOT_CHARS,
   MAX_DELIVERABLE_TEXT_CHARS,
   MAX_LAST_ERROR_CHARS,
   MAX_TAGS,
@@ -42,9 +44,10 @@ import {
   MAX_QUEUED_ITEMS_IN_VIEW,
   MAX_QUEUED_TEXT_CHARS,
   MAX_TOPIC_MESSAGE_CHARS,
+  assertMaxLength,
   clampTags,
   clampText,
-  fitSnapshotBudget,
+  fitSnapshotBudget, SNAPSHOT_BUDGET, byteLen,
   fitTodoDetail,
   todoCardStub,
 } from './diff-budget.mjs'
@@ -61,6 +64,7 @@ import {
   quotaGateStatus,
   matchQuotaProvidersForAgent,
   quotaExhaustionFromProviders,
+  mergeTriedConfigIds,
   selectNextFallbackConfig,
 } from './failover.mjs'
 import { runDeterministicTestGate } from './gate-runner.mjs'
@@ -87,6 +91,7 @@ import {
 } from './git-engine.mjs'
 import { registerNativeMcpTools } from './mcp-tools.mjs'
 import {
+  REVIEW_SUMMARY_CHARS,
   REWORK_STREAK_THRESHOLD,
   buildAutomatedWakePrompt,
   buildChiefCarryPack,
@@ -99,6 +104,7 @@ import {
   buildReviewPrompt,
   buildWorkerPrompt,
   computeChiefInstructionsKey,
+  formatReviewSummaryTruncationNote,
   parseReviewVerdict,
 } from './prompts.mjs'
 import {
@@ -154,6 +160,7 @@ import {
   safeFolderName,
 } from './project-setup.mjs'
 import { listGithubRepos } from './github-cli.mjs'
+import { topicLocatorFields } from '../shared/topic-code.mjs'
 import { isInsideStudioPlugins } from '../config.mjs'
 
 export { applyModelConfig }
@@ -167,10 +174,31 @@ export const STALL_HEARTBEAT_EVENTS = Object.freeze([
 const STALL_HEARTBEAT_SET = new Set(STALL_HEARTBEAT_EVENTS)
 const STALL_UNKNOWN_HEAL_MS = 3 * 60 * 1000
 const STALL_TOOL_HEAL_FACTOR = 2
+// Topic fault events: their payloads carry the topic number (topicNumber / topicCode) and each one is also written to
+// the kernel log with it, so a failure in the log or a notification can be traced back to its topic.
+const TOPIC_FAULT_EVENTS = new Set([
+  'core.topic.run.failed',
+  'core.topic.stall.warn',
+  'core.topic.stall.healed',
+  'core.topic.compact.failed',
+])
+// Opt-in automatic compaction of a Chief topic: one attempt per engine session per window, whatever the outcome.
+const AUTO_COMPACT_COOLDOWN_MS = 10 * 60 * 1000
 
 function isStallHeartbeat(type) {
   const bare = String(type || '').replace(/^(chat|group)\./, '')
   return STALL_HEARTBEAT_SET.has(bare) || bare.startsWith('transport.')
+}
+
+// How long a run has been waiting for its first output, for the zero-output fast-fail. Counted from the moment the
+// runtime sent session/prompt (prompt_started_at), not from the kernel's launch: a slow session/new (MCP start-up)
+// or model selection is not a silent model. While the runtime still reports run_phase 'initializing' this returns
+// -1 (never times out; those requests are bounded by the adapter's sessionNewMs / initializeMs, and silence by the
+// stall watchdog). A runtime without these fields keeps the previous launch-time clock.
+function zeroOutputElapsedMs(sess, entry, now) {
+  if (sess?.run_phase === 'initializing') return -1
+  const promptAt = sess?.run_phase === 'prompting' ? Number(sess.prompt_started_at) || 0 : 0
+  return Math.max(0, now - (promptAt || Number(entry?.startedAt || entry?.lastActivityAt || 0)))
 }
 
 function stripAcpSuffix(name) {
@@ -229,9 +257,16 @@ export function createOrchestrator({
   // quota/credential reads and Hermes error hints. Absent = process.env / os.homedir().
   discoveryEnv = undefined,
   discoveryHome = undefined,
+  // Kernel-side automatic compaction of a Chief topic at contextWarnPercent (see autoCompactTopic). Off by default:
+  // with it off nothing compacts automatically and messages are handled exactly as before. main.mjs turns it on with
+  // INFINITE_CODE_AUTO_COMPACT=1.
+  autoCompact = false,
+  autoCompactCooldownMs = AUTO_COMPACT_COOLDOWN_MS,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
   const db = openCoreDb({ dataDir, workspaceDir, defaultHarness })
+  if (db.runLogMigration.error) log?.warn?.('[core] run-log rows not moved to todo_run_log, retried at the next start', db.runLogMigration)
+  else if (db.runLogMigration.cards) log?.info?.('[core] run-log rows moved to todo_run_log', db.runLogMigration)
   const notifications = createWebhookNotifier({ db, clock, sleep: notificationSleep, log })
   runtime?.setColdPromptProvider?.(({ sessionId, role, projectId, agentId }) => {
     const todo = db.getTodoBySessionId(sessionId)
@@ -283,6 +318,25 @@ export function createOrchestrator({
     if (mark.seq !== null && typeof adp.catalogSeq === 'number') return adp.catalogSeq === mark.seq
     return adapterModelsSig(adp.models) === mark.sig
   }
+  async function syncDshAdapterCatalog(entry) {
+    const adp = adapterForEngine('dsh')
+    if (!adp || typeof adp.syncCatalog !== 'function' || !entry || entry.configFailed) return null
+    if (['error', 'not-installed', 'needs-auth'].includes(entry.state)) return null
+    try {
+      const res = await adp.syncCatalog({
+        models: entry.models || [],
+        authFingerprint: entry.authFingerprint || '',
+        stage: entry.stage || '',
+        localProviders: entry.localProviders || [],
+        configFailed: Boolean(entry.configFailed),
+      })
+      if (res?.stale) markAdapterCatalogSuperseded('dsh-acp')
+      return res
+    } catch (err) {
+      log?.warn?.('[core] dsh catalog sync failed', { error: String(err?.message || err) })
+      return null
+    }
+  }
   const discovery = createHarnessDiscoveryService({
     dataDir,
     registry,
@@ -298,6 +352,9 @@ export function createOrchestrator({
       if (source === 'probe' && entry && ((entry.stage === 'discovery' && entry.models?.length > 0)
         || (harnessId === 'dsh-acp' && entry.stage === 'local' && !entry.configFailed))) {
         markAdapterCatalogSuperseded(harnessId)
+      }
+      if (source === 'probe' && harnessId === 'dsh-acp' && entry && !entry.configFailed) {
+        void syncDshAdapterCatalog(entry)
       }
       try {
         emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() })
@@ -1043,6 +1100,7 @@ export function createOrchestrator({
   }
 
   function emit(type, payload = {}) {
+    if (TOPIC_FAULT_EVENTS.has(type) && payload?.topicId) payload = withTopicLocator(type, payload)
     try {
       notifications.enqueue(type, payload)
     } catch {
@@ -1052,6 +1110,28 @@ export function createOrchestrator({
       emitEvent(type, { ...payload, timestamp: Date.now() })
     } catch (err) {
       log?.warn?.('[core] emitEvent failed', { type, error: String(err?.message || err) })
+    }
+  }
+
+  function withTopicLocator(type, payload) {
+    let out = payload
+    try {
+      out = { ...payload, ...topicLocatorFields(db.getTopic(payload.topicId)) }
+      log?.warn?.(`[core] ${type.slice('core.'.length)}`, {
+        topicId: out.topicId, topicNumber: out.topicNumber, topicCode: out.topicCode,
+        sessionId: out.sessionId || '', runId: out.runId || '', errorCode: out.errorCode || out.stopReason || '',
+        ...(out.silentMs !== undefined ? { silentMs: out.silentMs } : {}),
+      })
+    } catch {}
+    return out
+  }
+
+  // The topic's last unresolved fault (topics.last_error_json); a failed write never breaks the failure path itself.
+  function recordTopicFault(topicId, fault) {
+    try {
+      db.setTopicLastError(topicId, fault)
+    } catch (err) {
+      log?.warn?.('[core] record topic fault failed', { topicId, error: String(err?.message || err) })
     }
   }
 
@@ -1533,14 +1613,29 @@ export function createOrchestrator({
     return dc ? { ...dc } : null
   }
 
-  function requireTopicExecutor(id) {
-    return requireAdhocAgent(id, '执行 Agent 不存在，请重新选择')
+  // The chief is the default orchestration mode of a topic (executorAgentId === ''). Selecting the chief agent itself as an
+  // independent executor would open a separate adhoc session for it with a rewritten system prompt, detached from the
+  // topic's normal chief context. Reject it: role === 'chief', or the topic's / the global chiefAgentId.
+  function assertNonChiefTopicExecutor(agent, topic) {
+    if (!agent) return agent
+    const chiefIds = [topic?.chiefAgentId, db.getSettings()?.chiefAgentId].filter(Boolean)
+    if (agent.role === 'chief' || chiefIds.includes(agent.id)) {
+      throw Object.assign(new Error('总管为默认编排模式，不能作为独立执行 Agent；切回总管请留空（选择首项「大总管」）'), {
+        code: 'AGENT_DISPATCH_FORBIDDEN', status: 400,
+      })
+    }
+    return agent
+  }
+
+  function requireTopicExecutor(id, topic) {
+    return assertNonChiefTopicExecutor(requireAdhocAgent(id, '执行 Agent 不存在，请重新选择'), topic)
   }
 
   function setTopicExecutor(topicId, agentId) {
-    if (!db.getTopic(topicId)) throw Object.assign(new Error('话题不存在'), { status: 404 })
+    const existing = db.getTopic(topicId)
+    if (!existing) throw Object.assign(new Error('话题不存在'), { status: 404 })
     if (agentId !== '') {
-      requireTopicExecutor(agentId)
+      requireTopicExecutor(agentId, existing)
       ensureTopicWorkspace(workspaceDir, topicId)
     }
     const topic = db.setTopicExecutor(topicId, agentId)
@@ -1550,11 +1645,11 @@ export function createOrchestrator({
 
   // The selection is for the next send. An accepted turn keeps its recipient through queueing,
   // failover, reconnect and stop, even when the user changes the selector mid-turn.
-  function launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId }) {
+  function launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId, triedConfigIds = [] }) {
     const rt = ensureRuntimeAvailable()
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
-    const agent = requireTopicExecutor(meta.agentId)
+    const agent = requireTopicExecutor(meta.agentId, topic)
     const { config } = pickStartConfig({
       agent, preferredConfigId: overrideConfigId, explicit: Boolean(overrideConfigId),
       cooldowns: db.listCooldownsForAgent(agent.id),
@@ -1596,6 +1691,7 @@ export function createOrchestrator({
     const executor = { role: 'executor', agentId: agent.id, agentName: meta.agentName, baseDir: cwd }
     activeTopicRuns.set(topic.id, {
       sessionId, runId, messageId, agentId: agent.id, configId: config.id, executor, text: turnBody, dispatchId: nextDispatchId(),
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, config.id),
     })
     topicStallWatch.set(topic.id, { sessionId, startedAt: clock(), lastActivityAt: clock(), suspicious: false, warnedAt: 0 })
     emit('core.topic.run.started', { topicId: topic.id, sessionId, runId, configId: config.id, ...executor })
@@ -1604,8 +1700,9 @@ export function createOrchestrator({
 
   // ---- Topic serial conversation & queue ----
   // Synchronous through rt.run and activeTopicRuns registration. Queue removal follows acceptance.
-  function launchTopicTurn(topic, text, { overrideConfigId = '', freshSession = false, meta = {}, logged = true, messageId = '' } = {}) {
-    if (meta.role === 'executor') return launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId })
+  // triedConfigIds: configs already tried in the current failover round (see mergeTriedConfigIds).
+  function launchTopicTurn(topic, text, { overrideConfigId = '', freshSession = false, meta = {}, logged = true, messageId = '', triedConfigIds = [] } = {}) {
+    if (meta.role === 'executor') return launchExecutorTurn(topic, text, { meta, overrideConfigId, freshSession, logged, messageId, triedConfigIds })
     const rt = ensureRuntimeAvailable()
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
@@ -1697,8 +1794,9 @@ export function createOrchestrator({
         ? recentTopicMsgs.slice(0, -1)
         : recentTopicMsgs
       const hasBrief = Boolean(topic.brief?.goal || topic.brief?.progress || topic.brief?.next)
-      const carryPack = (hasBrief || priorMsgs.length > 0)
-        ? buildChiefCarryPack({ topic, project, messages: priorMsgs, agents: allAgents })
+      const topicTodos = db.listTopicCarryTodos(topic.id)
+      const carryPack = (hasBrief || priorMsgs.length > 0 || topicTodos.length > 0)
+        ? buildChiefCarryPack({ topic, project, todos: topicTodos, messages: priorMsgs, agents: allAgents })
         : ''
       nextKnownMemory = buildKnownMemoryMap(memSelection.memories)
       nextKnownDocuments = buildKnownDocumentMap(docSelection.documents)
@@ -1806,6 +1904,7 @@ export function createOrchestrator({
       },
       agentId: chief?.id || '',
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       dispatchId,
       text: turnBody,
       wakeId: carriedWakeIds[0] || '', // #64: primary ledgered wake carried by this turn ('' = none)
@@ -1932,7 +2031,7 @@ export function createOrchestrator({
   async function drainTopicQueue(topicId) {
     if (shuttingDown || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId)) return null
     const topic = db.getTopic(topicId)
-    if (!topic || topic.running || topic.queuePaused || topic.archived) return null
+    if (!topic || topic.running || topic.queuePaused || topic.archived || topicCompacting(topic)) return null
     // #130: queued messages wait for an unconfirmed stop instead of going out on a fresh session.
     if (topicStopPending(topic)) return null
     // Peek first. An unavailable engine must leave the exact same rows, IDs and order for manual retry.
@@ -1985,6 +2084,7 @@ export function createOrchestrator({
         role: 'system', content: `队列启动失败，待发消息已保留。请检查引擎后点击「继续发送」。${reason}`,
         meta: { kind: 'queue_launch_failed', ...(combinedMeta.role === 'executor' ? { role: 'executor', agentId: combinedMeta.agentId } : {}) },
       })
+      recordTopicFault(topicId, { error: reason, errorCode: 'queue_launch_failed', messageId: message?.id })
       emit('core.topic.message', { topicId, message })
       return null
     }
@@ -2015,11 +2115,13 @@ export function createOrchestrator({
     delete baseMeta.provisionalTitle
     const ordinary = role === 'user' && (!meta?.role || meta.role === 'user') && !replyToWaiting
       && !baseMeta.automatedWake && !baseMeta.trigger && !baseMeta.scheduleId && !collectMetaWakeIds(baseMeta).length
+    // An explicit chief executor is a bad request (400), checked before the executor-changed conflict (409).
+    if (ordinary && executorAgentId) assertNonChiefTopicExecutor(db.getAgent(executorAgentId), topic)
     if (ordinary && executorAgentId !== undefined && executorAgentId !== topic.executorAgentId) {
       throw Object.assign(new Error('执行对象已变化，请确认后重新发送'), { status: 409 })
     }
     if (ordinary && topic.executorAgentId) {
-      const agent = requireTopicExecutor(topic.executorAgentId)
+      const agent = requireTopicExecutor(topic.executorAgentId, topic)
       Object.assign(baseMeta, { role: 'executor', agentId: agent.id, agentName: agent.name, baseDir: topicWorkspace(workspaceDir, topic.id) })
     }
     const resolvedAttachments = resolveMessageAttachments(rawAttachments)
@@ -2032,6 +2134,7 @@ export function createOrchestrator({
 
     // #130: with an unconfirmed stop on any of the topic's sessions a message queues until confirmStopped.
     const mustQueue = activeTopicRuns.has(topic.id) || topic.running || topic.queuePaused || stoppingTopics.has(topic.id)
+      || topicCompacting(topic)
       || topicStopPending(topic)
     if (mustQueue && !mergedMeta.automatedWake && text.length > MAX_TOPIC_MESSAGE_CHARS) {
       throw Object.assign(new Error(`排队消息超过 ${MAX_TOPIC_MESSAGE_CHARS} 字符，请分段发送或添加文档附件`), { status: 400 })
@@ -2306,6 +2409,7 @@ export function createOrchestrator({
     retryOf = null,
     fromQueue = false,
     restart = false,
+    triedConfigIds = [], // configs already tried in the current failover round
     allowAgentOverride = false,
     overrideReason = '',
     // #75: true for kernel-initiated starts (queue drain, failover retry, schedules). Together with caller !== 'user'
@@ -2650,6 +2754,7 @@ export function createOrchestrator({
       sessionId,
       agentId: builder.id,
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       withPlan: Boolean(withPlan),
       // Save only the inputs. Repeated restarts must not accumulate restart notices or nested headings.
       instructions: prepared.startNotes.join('\n\n'),
@@ -3208,6 +3313,7 @@ export function createOrchestrator({
         sessionId: todo.sessionId,
         agentId: todo.agentId,
         configId: buildConfig?.id || todo.activeConfigId,
+        triedConfigIds: mergeTriedConfigIds([], buildConfig?.id || todo.activeConfigId),
         withPlan: false,
         instructions: prompt,
         dispatchId: nextDispatchId(),
@@ -3391,7 +3497,10 @@ export function createOrchestrator({
     }
   }
 
-  async function runIndependentReview({ todoId, reviewerAgentId = '', caller = 'user' }) {
+  // configId / explicitConfig / triedConfigIds are set by the failover paths: they start the fallback config that
+  // selectNextFallbackConfig chose (otherwise pickStartConfig goes back to the config that has just failed when
+  // modelCooldownMinutes=0) and carry the configs already tried in this round.
+  async function runIndependentReview({ todoId, reviewerAgentId = '', caller = 'user', configId = '', explicitConfig = false, triedConfigIds = [] }) {
     if (shuttingDown) return { cancelled: true }
     const todo = db.getTodo(todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
@@ -3470,7 +3579,12 @@ export function createOrchestrator({
       : transitionPhase(baseReviewTodo.phase, 'START_REVIEW')
 
     const cooldowns = db.listCooldownsForAgent(reviewer.id)
-    const pick = pickStartConfig({ agent: reviewer, cooldowns })
+    const pick = pickStartConfig({
+      agent: reviewer,
+      preferredConfigId: configId,
+      explicit: Boolean(explicitConfig && configId),
+      cooldowns,
+    })
     const engine = resolveRuntimeEngine(pick.config.harness)
     const session = rt.createSession({
       title: `Review #${todo.number}: ${todo.title}`,
@@ -3517,6 +3631,7 @@ export function createOrchestrator({
       sessionId: session.id,
       agentId: reviewer.id,
       configId: pick.config.id,
+      triedConfigIds: mergeTriedConfigIds(triedConfigIds, pick.config.id),
       targetHeadSha: headSha,
       dispatchId: preparation.dispatchId,
     })
@@ -4474,7 +4589,7 @@ export function createOrchestrator({
    *    skipped untouched. Failures are reported and do not block the deletion;
    * 4) deleteTodoCascade clears all 8 todo_id tables: deletes its own rows (+ orphaned attachments), detaches documents, approved memories and usage.
    */
-  async function deleteTodoSafely({ todoId }) {
+  async function deleteTodoSafely({ todoId, reason = '' }) {
     const todo = db.getTodo(todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
     if (inFlightMerges.has(todo.id)) {
@@ -4488,7 +4603,7 @@ export function createOrchestrator({
         todo.sessionId, todo.reviewSessionId,
       ].filter(Boolean))]
       try {
-        const res = await cancelBuild({ todoId: todo.id, reason: '任务卡被删除，运行已停止', drain: false })
+        const res = await cancelBuild({ todoId: todo.id, reason: clampText(String(reason || '').trim(), 200) ? `任务卡被删除（${clampText(String(reason || '').trim(), 200)}），运行已停止` : '任务卡被删除，运行已停止', drain: false })
         const ended = await waitSessionsEnded(sessionIds, TODO_DELETE_STOP_WAIT_MS)
         stopped.push({
           todoId: todo.id, number: todo.number, fromPhase: todo.phase, toPhase: res.todo?.phase || '', sessionIds,
@@ -4550,7 +4665,7 @@ export function createOrchestrator({
     }
     emit('core.todo.deleted', { todoId: todo.id, stopped: stopped.length })
     await drainTodoQueue().catch(() => {})
-    return { ...result, todoId: todo.id, number: todo.number, stopped, worktrees }
+    return { ...result, todoId: todo.id, number: todo.number, title: todo.title, stopped, worktrees }
   }
 
   /**
@@ -5321,6 +5436,8 @@ export function createOrchestrator({
           })
           const meta = active.executor || buildReplyLengthMeta(materializedReply, db.getSettings()?.chiefReplyMaxChars)
           const msg = db.appendTopicMessage(topicId, { role: 'assistant', content: materializedReply, runId, meta })
+          // A real reply resolves the topic's last fault; sending or queueing a message does not.
+          try { db.clearTopicLastError(topicId) } catch {}
           emit('core.topic.message', { topicId, message: msg })
         }
         if (!active.executor && active.runId) {
@@ -5329,7 +5446,9 @@ export function createOrchestrator({
         }
         settleTopicTurn(topicId, active)
         emit('core.topic.run.completed', { topicId, sessionId, runId })
-        await drainTopicQueue(topicId)
+        const next = await drainTopicQueue(topicId)
+        // Not awaited: the compaction runs in the background; messages arriving meanwhile queue (topicCompacting).
+        if (!next && !active.executor) autoCompactTopic(topicId)
         return
       }
 
@@ -5363,10 +5482,12 @@ export function createOrchestrator({
         if (cls.switchable && chief?.autoFallback) {
           db.recordConfigCooldown({ agentId: chief.id, configId: active.configId, category: chiefQuotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
           if (chiefQuotaKind === 'quota') syncQuotaPause(chief)
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: chief,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(chief.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
             db.appendTopicMessage(topicId, {
@@ -5379,6 +5500,7 @@ export function createOrchestrator({
               launchTopicTurn(topic, active.text, {
                 messageId: active.messageId,
                 overrideConfigId: fallback.config.id,
+                triedConfigIds: tried,
                 freshSession: true,
                 meta: active.executor || (retryWakeIds.length ? { wakeId: retryWakeIds[0], wakeIds: retryWakeIds } : {}),
               })
@@ -5390,12 +5512,14 @@ export function createOrchestrator({
           }
         }
         const remedySuffix = failure.remedy ? `\n建议处置：${failure.remedy}` : ''
-        db.appendTopicMessage(topicId, {
+        const failedMessage = db.appendTopicMessage(topicId, {
           role: 'system',
           content: `执行失败：${errText}${remedySuffix}`,
           meta: {
             ...active.executor,
             kind: 'run_failed',
+            runId: runId || '',
+            sessionId: sessionId || '',
             ...(refused ? { stopReason: 'refusal' } : {}),
             error: errText,
             errorCode: failure.code,
@@ -5404,6 +5528,7 @@ export function createOrchestrator({
           },
         })
         settleTopicTurn(topicId, active)
+        recordTopicFault(topicId, { error: errText, errorCode: failure.code, runId, sessionId, messageId: failedMessage?.id })
         emit('core.topic.run.failed', {
           topicId,
           sessionId,
@@ -5777,10 +5902,12 @@ export function createOrchestrator({
         }
         if (!abnormalStop && cls.switchable && builder?.autoFallback && !quotaGuard.reached) {
           db.recordConfigCooldown({ agentId: builder.id, configId: active.configId, category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: builder,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(builder.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
             db.appendTodoTimeline(todoId, `构建故障（${cls.label}），自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重跑`)
@@ -5789,6 +5916,7 @@ export function createOrchestrator({
               agentId: builder.id,
               configId: fallback.config.id,
               explicitConfig: true,
+              triedConfigIds: tried,
               withPlan: active.withPlan,
               retryOf: active,
               fresh: true,
@@ -5903,13 +6031,23 @@ export function createOrchestrator({
         if (reply) db.appendTodoChat(todoId, { role: 'assistant', src: 'review', text: displayReply, runId })
         // Only the original reviewer output decides the verdict. Rewrite links for display.
         const parsed = parseReviewVerdict(reply)
-        if (displayReply !== reply) parsed.summary = clampText(displayReply.trim(), 2000)
+        const displayTrimmed = displayReply.trim()
+        let summaryFullChars = displayTrimmed.length
+        let summaryTruncated = summaryFullChars > REVIEW_SUMMARY_CHARS
+        if (displayReply !== reply) parsed.summary = clampText(displayTrimmed, REVIEW_SUMMARY_CHARS)
         // Preserve Turn-1 substantive review findings when Turn-2 auto-nudge answers with a terse VERDICT line.
-        const strippedNudgeReply = String(parsed.summary || '').replace(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi, '').trim()
-        const mergedSummary = (active.verdictNudged && active.priorReviewSummary && strippedNudgeReply.length < 40)
-          ? clampText(`${active.priorReviewSummary}\n\n${parsed.summary}`.trim(), 2000)
-          : parsed.summary
-        parsed.summary = mergedSummary
+        const strippedNudgeReply = displayTrimmed.replace(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi, '').trim()
+        if (active.verdictNudged && active.priorReviewSummary && strippedNudgeReply.length < 40) {
+          const combined = `${active.priorReviewSummary}\n\n${displayTrimmed}`.trim()
+          const priorFull = Number(active.priorReviewFullChars) || active.priorReviewSummary.length
+          summaryFullChars = active.priorReviewTruncated
+            ? priorFull + (displayTrimmed ? 2 + displayTrimmed.length : 0)
+            : combined.length
+          summaryTruncated = Boolean(active.priorReviewTruncated) || combined.length > REVIEW_SUMMARY_CHARS
+          parsed.summary = clampText(combined, REVIEW_SUMMARY_CHARS)
+        }
+        parsed.summaryFullChars = summaryFullChars
+        parsed.summaryTruncated = summaryTruncated
         const binding = todo.worktreePath
           ? await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
           : { headSha: active.targetHeadSha, clean: true, dirtyCount: 0, dirtyFiles: [] }
@@ -5931,6 +6069,8 @@ export function createOrchestrator({
           verdict: parsed.verdict,
           explicit: parsed.explicit,
           summary: parsed.summary,
+          summaryFullChars,
+          summaryTruncated,
           reviewerAgentId: active.agentId,
           reviewerModel,
           headSha: boundSha,
@@ -5972,6 +6112,8 @@ export function createOrchestrator({
                 runId: String(nudgeRes?.run_id || ''),
                 verdictNudged: true,
                 priorReviewSummary: parsed.summary,
+                priorReviewFullChars: summaryFullChars,
+                priorReviewTruncated: summaryTruncated,
               })
               watchStall(todoId, latestTodo.reviewSessionId, 'reviewing')
               return
@@ -6078,7 +6220,8 @@ export function createOrchestrator({
           })
           emit('core.todo.review.changes_requested', { todo: escalated, review: reviewObj, reworkLimitReached: true })
           emit('core.todo.question', { todo: escalated, question })
-          await wakeManagingTopic(escalated, 'rework_limit_reached', `已达自动返工上限（${maxAutoReworks} 次），请结合以下审查意见决定下一步：\n${parsed.summary}`)
+          const escalatedSummary = [parsed.summary, formatReviewSummaryTruncationNote(reviewObj, escalated)].filter(Boolean).join('\n')
+          await wakeManagingTopic(escalated, 'rework_limit_reached', `已达自动返工上限（${maxAutoReworks} 次），请结合以下审查意见决定下一步：\n${escalatedSummary}`)
           await drainTodoQueue()
           return
         }
@@ -6104,7 +6247,11 @@ export function createOrchestrator({
         const pivotNotice = nextReworkCount >= 2
           ? `提示：本卡已连续第 ${nextReworkCount} 次被审查打回，请先核查根因并调整方案/拆卡，勿原样重试。`
           : '卡片已停靠在待处理（review），请结合审查意见调用 message_todo 或 run_build 安排返工。'
-        await wakeManagingTopic(parkedReview, 'review_changes_requested', [pivotNotice, parsed.summary].filter(Boolean).join('\n'))
+        await wakeManagingTopic(
+          parkedReview,
+          'review_changes_requested',
+          [pivotNotice, parsed.summary, formatReviewSummaryTruncationNote(reviewObj, parkedReview)].filter(Boolean).join('\n'),
+        )
         await drainTodoQueue()
         return
       }
@@ -6127,13 +6274,22 @@ export function createOrchestrator({
         }
         if (!abnormalStop && cls.switchable && reviewer?.autoFallback && !quotaGuard.reached) {
           db.recordConfigCooldown({ agentId: reviewer.id, configId: active.configId, category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category, reason: errText })
+          const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
           const fallback = selectNextFallbackConfig({
             agent: reviewer,
             failedConfigId: active.configId,
             cooldowns: db.listCooldownsForAgent(reviewer.id),
+            excludeConfigIds: tried,
           })
           if (fallback) {
-            await runIndependentReview({ todoId, reviewerAgentId: reviewer.id })
+            db.appendTodoTimeline(todoId, `审查故障（${cls.label}），自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重审`)
+            await runIndependentReview({
+              todoId,
+              reviewerAgentId: reviewer.id,
+              configId: fallback.config.id,
+              explicitConfig: true,
+              triedConfigIds: tried,
+            })
             return
           }
         }
@@ -6196,8 +6352,9 @@ export function createOrchestrator({
       throw new Error(`定时规则数量已达上限（${MAX_SCHEDULES}）`)
     }
     const normalized = normalizeScheduleInput(input, existing)
-    // #61: card target → the card must exist; topic target → the topic must exist and not be archived.
-    const { projectId, todo } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic })
+    // #61: card target → the card must exist; topic target → the topic must exist and not be archived. An archived topic
+    // is never (re)saved as the target, projectId follows a retarget, and a stale "target gone" auto-disable reason is cleared.
+    const { projectId, todo, targetFix } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic }, { existing, input })
     let scheduleOverrideNote = ''
     const cardProject = todo && normalized.agentId ? db.getProject(todo.projectId) : null
     if (cardProject?.systemKey === 'adhoc') {
@@ -6241,6 +6398,7 @@ export function createOrchestrator({
       projectId,
       nextRunAt,
       ...lifecycle,
+      ...targetFix,
     })
     if (scheduleOverrideNote && normalized.todoId) {
       db.appendTodoTimeline(normalized.todoId, `定时调度${scheduleOverrideNote}`)
@@ -6422,7 +6580,7 @@ export function createOrchestrator({
       const effectiveWarnMs = openTools > 0 ? cfg.warnMs * STALL_TOOL_HEAL_FACTOR : cfg.warnMs
       const effectiveHealMs = openTools > 0 ? cfg.healMs * STALL_TOOL_HEAL_FACTOR : cfg.healMs
       const unknownStalled = entry.unknownSince > 0 && openTools === 0 && (now - entry.unknownSince) >= STALL_UNKNOWN_HEAL_MS && silentMs >= STALL_UNKNOWN_HEAL_MS
-      const zeroOutputElapsed = Math.max(0, now - Number(entry.startedAt || entry.lastActivityAt || 0))
+      const zeroOutputElapsed = zeroOutputElapsedMs(sess, entry, now)
       const zeroOutputTimedOut = Boolean(
         sess?.has_output === false
         && openTools === 0
@@ -6468,16 +6626,24 @@ export function createOrchestrator({
           if (entry.phase === 'reviewing') {
             activeReviews.delete(todoId)
             if (activeAgent?.autoFallback) {
+              const tried = mergeTriedConfigIds(activeRun.triedConfigIds, activeRun.configId)
               const fallback = selectNextFallbackConfig({
                 agent: activeAgent,
                 failedConfigId: activeRun.configId || '',
                 cooldowns: db.listCooldownsForAgent(activeAgent.id),
+                excludeConfigIds: tried,
               })
               if (fallback) {
                 db.appendTodoTimeline(todoId, `${diagMsg}，已冷却原线路并自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重审`)
                 healed.push(todoId)
                 try {
-                  await runIndependentReview({ todoId, reviewerAgentId: activeAgent.id })
+                  await runIndependentReview({
+                    todoId,
+                    reviewerAgentId: activeAgent.id,
+                    configId: fallback.config.id,
+                    explicitConfig: true,
+                    triedConfigIds: tried,
+                  })
                   continue
                 } catch {}
               }
@@ -6498,10 +6664,12 @@ export function createOrchestrator({
           }
           activeBuilds.delete(todoId)
           if (activeAgent?.autoFallback) {
+            const tried = mergeTriedConfigIds(activeRun.triedConfigIds, activeRun.configId)
             const fallback = selectNextFallbackConfig({
               agent: activeAgent,
               failedConfigId: activeRun.configId || '',
               cooldowns: db.listCooldownsForAgent(activeAgent.id),
+              excludeConfigIds: tried,
             })
             if (fallback) {
               db.appendTodoTimeline(todoId, `${diagMsg}，已冷却原线路并自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重跑`)
@@ -6512,6 +6680,7 @@ export function createOrchestrator({
                   agentId: activeAgent.id,
                   configId: fallback.config.id,
                   explicitConfig: true,
+                  triedConfigIds: tried,
                   withPlan: Boolean(activeRun.withPlan),
                   retryOf: activeRun,
                   fresh: true,
@@ -6668,7 +6837,7 @@ export function createOrchestrator({
         tEntry.suspicious = false
       }
       const silentMs = Math.max(0, now - tEntry.lastActivityAt)
-      const topicZeroElapsed = Math.max(0, now - Number(tEntry.startedAt || tEntry.lastActivityAt || 0))
+      const topicZeroElapsed = zeroOutputElapsedMs(sess, tEntry, now)
       const topicZeroTimedOut = Boolean(sess?.has_output === false && topicZeroElapsed >= cfg.firstResponseMs)
       if (topicZeroTimedOut) {
         markWatchdogStopping(active.sessionId, 'topic', topicId, active.dispatchId)
@@ -6695,10 +6864,12 @@ export function createOrchestrator({
           topicStallWatch.delete(topicId)
           const curTopic = db.getTopic(topicId)
           if (chief?.autoFallback && curTopic) {
+            const tried = mergeTriedConfigIds(active.triedConfigIds, active.configId)
             const fallback = selectNextFallbackConfig({
               agent: chief,
               failedConfigId: active.configId,
               cooldowns: db.listCooldownsForAgent(chief.id),
+              excludeConfigIds: tried,
             })
             if (fallback) {
               db.appendTopicMessage(topicId, {
@@ -6711,6 +6882,7 @@ export function createOrchestrator({
                 launchTopicTurn(curTopic, active.text, {
                   messageId: active.messageId,
                   overrideConfigId: fallback.config.id,
+                  triedConfigIds: tried,
                   freshSession: true,
                   meta: active.executor || (retryWakeIds.length ? { wakeId: retryWakeIds[0], wakeIds: retryWakeIds } : {}),
                 })
@@ -6718,12 +6890,15 @@ export function createOrchestrator({
               } catch {}
             }
           }
-          db.appendTopicMessage(topicId, {
+          const healedMessage = db.appendTopicMessage(topicId, {
             role: 'system',
             content: `${diagMsg}，已中止当前请求并解锁队列。`,
             meta: { ...active.executor, kind: 'topic.stall.healed', silentMs: topicZeroElapsed },
           })
           settleTopicTurn(topicId, active)
+          recordTopicFault(topicId, {
+            error: diagMsg, errorCode: 'topic_stall_healed', runId: active.runId, sessionId: active.sessionId, messageId: healedMessage?.id,
+          })
           emit('core.topic.stall.healed', { topicId, sessionId: active.sessionId, silentMs: topicZeroElapsed })
           topicsHealed.push(topicId)
           await drainTopicQueue(topicId)
@@ -6747,12 +6922,16 @@ export function createOrchestrator({
           releaseTopicRun(topicId, 'pending')
           topicStallWatch.delete(topicId)
           const mins = Math.max(1, Math.round(silentMs / 60000))
-          db.appendTopicMessage(topicId, {
+          const healedMessage = db.appendTopicMessage(topicId, {
             role: 'system',
             content: `${active.executor?.agentName || '大总管'}会话已静默约 ${mins} 分钟，停滞看门狗已自动中止并解锁队列。`,
             meta: { ...active.executor, kind: 'topic.stall.healed', silentMs },
           })
           settleTopicTurn(topicId, active)
+          recordTopicFault(topicId, {
+            error: `会话静默约 ${mins} 分钟，停滞看门狗已中止`, errorCode: 'topic_stall_healed',
+            runId: active.runId, sessionId: active.sessionId, messageId: healedMessage?.id,
+          })
           emit('core.topic.stall.healed', { topicId, sessionId: active.sessionId, silentMs })
           topicsHealed.push(topicId)
           await drainTopicQueue(topicId)
@@ -7208,7 +7387,7 @@ export function createOrchestrator({
   // confirms, so an automatic wake there would only use up its attempts.
   function chiefIdle(topic) {
     return Boolean(topic && !activeTopicRuns.has(topic.id) && !stoppingTopics.has(topic.id) && !topic.running && !topic.queuePaused
-      && !topicStopPending(topic))
+      && !topicStopPending(topic) && !topicCompacting(topic))
   }
 
   function hasOpenWake(todoId) {
@@ -7979,6 +8158,13 @@ export function createOrchestrator({
   async function configureChief(args = {}, { caller = 'user' } = {}) {
     const effectiveCaller = (caller === 'chief' || args?.caller === 'chief') ? 'chief' : 'user'
     const settings = db.getSettings()
+    if (args.charter !== undefined && String(args.charter ?? '') !== settings.charter) {
+      assertMaxLength('charter', String(args.charter ?? ''), MAX_CHARTER_CHARS)
+    }
+    const rawCloneRoot = args.default_clone_root ?? args.defaultCloneRoot
+    if (rawCloneRoot !== undefined) {
+      assertMaxLength('defaultCloneRoot', String(rawCloneRoot || '').trim(), MAX_CLONE_ROOT_CHARS)
+    }
     const chiefId = String(args.chief_agent_id || args.chiefAgentId || settings.chiefAgentId || 'agent-chief')
     const curChief = db.getAgent(chiefId) || pickAgentByRole('', 'chief')
     const updatedChief = db.saveAgent({
@@ -8173,6 +8359,7 @@ export function createOrchestrator({
   // The view comes from the call's input or, for RPCs that return `state`, from the HTTP envelope (rpcView).
   const STATE_TOPIC_PAGE = 100
   const STATE_TODO_PAGE = 200
+  let lastStateStamp = 0 // #188: updatedAt never repeats
   const LIVE_TODO_CAP = 2000
   const RECENT_TERMINAL_MS = 24 * 60 * 60 * 1000
   const LIVE_PHASES = Object.freeze(TODO_PHASES.filter(p => !isTerminalPhase(p)))
@@ -8199,10 +8386,8 @@ export function createOrchestrator({
     const projectsList = db.listProjects()
     const projectById = new Map(projectsList.map(p => [p.id, p]))
     const ctx = { warnPercent, modelWindows, projectById }
-    const queueView = topicId => {
-      const queue = db.listTopicQueue(topicId)
-      return { queueCount: queue.length, queue: queue.slice(0, MAX_QUEUED_ITEMS_IN_VIEW) }
-    }
+    const queueOf = queue => ({ queueCount: queue.length, queue: queue.slice(0, MAX_QUEUED_ITEMS_IN_VIEW) })
+    const queueView = topicId => queueOf(db.listTopicQueue(topicId))
     const executorState = id => {
       const active = activeTopicRuns.get(id)
       return active?.executor ? { executorRun: { ...active.executor, sessionId: active.sessionId, runId: active.runId } } : {}
@@ -8268,20 +8453,23 @@ export function createOrchestrator({
       // Referenced-only topics follow the archive filter (a card's badge reads a missing and an archived topic alike);
       // the active topic always comes along so an archived topic opened from search still renders.
       const extra = db.getTopicsByIds(extraIds).filter(t => includeArchivedTopics || !t.archived || t.id === activeTopicId)
+      // #185: newest message, message count and queue of every non-active topic of the page in three statements
+      // (was three per topic on every refresh).
+      const tails = db.listTopicTails(tp.topics.filter(t => t.id !== activeTopicId).map(t => t.id))
       const tail = t => {
-        const last = db.lastTopicMessage(t.id)
-        const total = last ? db.countTopicMessages(t.id) : 0
+        const { last, total, queue } = tails.get(t.id)
         return {
           ...t,
           modelState: enrichModelStateWithContext(t.modelState, { warnPercent, modelWindows }),
           messages: last ? [last] : [],
           messagesOmitted: Math.max(0, total - (last ? 1 : 0)),
           messagesWindow: 'tail',
-          ...queueView(t.id), ...executorState(t.id), ...stopState(t),
+          ...queueOf(queue), ...executorState(t.id), ...stopState(t),
         }
       }
       const slim = t => ({
-        id: t.id, title: t.title, projectId: t.projectId, archived: t.archived, archivedAt: t.archivedAt, archivedBy: t.archivedBy,
+        id: t.id, number: t.number, lastError: t.lastError,
+        title: t.title, projectId: t.projectId, archived: t.archived, archivedAt: t.archivedAt, archivedBy: t.archivedBy,
         pinned: t.pinned, running: t.running, autopilot: t.autopilot, lastMessageAt: t.lastMessageAt, createdAt: t.createdAt,
         updatedAt: t.updatedAt, messages: [], messagesOmitted: 0, messagesWindow: 'none', queue: [],
       })
@@ -8329,9 +8517,19 @@ export function createOrchestrator({
       maintenanceStopUnconfirmed: maintenanceStopView(),
       // #75: live quota pauses (one per paused agent): reason, agent, pausedAt, untilMs (ETA), queuedCount.
       quotaPauses: quotaGateSnapshot(),
-      updatedAt: Date.now(),
+      // #188: strictly increasing within this kernel, so "built later" is decidable between any two answers.
+      updatedAt: (lastStateStamp = Math.max(Date.now(), lastStateStamp + 1)),
     }
-    return fitSnapshotBudget(snapshot)
+    // #188 delta: the web client names the digests of the rows and sections it holds (input.delta.known, never the
+    // view of the HTTP envelope) and gets this very answer without them. What is compared is the snapshot after its
+    // budget cut, so the client's merge equals the full answer also when that one is trimmed. A request that is not
+    // well formed gets the full answer.
+    const known = readStateDeltaRequest(input?.delta)
+    if (!known) return fitSnapshotBudget(snapshot)
+    // Within the budget (the usual case) the snapshot is its own fit: only the small answer is copied.
+    const fitted = byteLen(snapshot) <= SNAPSHOT_BUDGET ? snapshot : fitSnapshotBudget(snapshot)
+    const delta = buildStateDelta(fitted, known)
+    return delta ? structuredClone(delta) : fitSnapshotBudget(snapshot)
   }
 
   async function getDiagnostics() {
@@ -8411,6 +8609,9 @@ export function createOrchestrator({
           const entry = discovery.getEntry(m.id)
           if (entry?.stage === 'discovery' && entry.models?.length > 0) markAdapterCatalogSuperseded(m.id)
         }
+      }
+      if (!harnessFilter || harnessFilter === 'dsh-acp' || harnessFilter === 'dsh' || filterBase === 'dsh') {
+        await syncDshAdapterCatalog(discovery.getEntry('dsh-acp'))
       }
     }
     const manifests = typeof registry?.list === 'function' ? registry.list() : []
@@ -9442,7 +9643,8 @@ export function createOrchestrator({
   }
 
   // ── #56: manual context compaction of a Chief topic's engine session ─────────────────────────────────────────
-  // Never automatic: the only caller is the `compact-topic-session` RPC behind the user's「立即压缩」button.
+  // Callers: the `compact-topic-session` RPC behind the user's「立即压缩」button, and autoCompactTopic below, which only
+  // runs when the kernel was started with autoCompact (opt-in; off by default).
   // The engine work is adapter.compact() (ACP has no compact RPC: it sends the advertised /compact or /compress
   // slash command, bounded by the manifest's timeouts.compactMs). Figures before/after come from the topic's
   // modelState (fed by usage_update); "after" is only what the engine itself reported during the compaction turn.
@@ -9495,7 +9697,24 @@ export function createOrchestrator({
     return { agent, harness: harnessId, engine, adapter, protocol, compaction, compactMs, supported: !reason, reason }
   }
 
-  async function compactTopicSession(input = {}) {
+  // With autoCompact on, a topic's messages and wakes queue while its session compacts (drainTopicQueue, mustQueue,
+  // chiefIdle) and are delivered once the compaction is over, whatever its outcome, so nothing interleaves with it.
+  function topicCompacting(topic) {
+    return Boolean(autoCompact && topic?.sessionId && compactingSessions.has(String(topic.sessionId)))
+  }
+
+  async function compactTopicSession(input = {}, options = {}) {
+    try {
+      return await runTopicCompaction(input, options)
+    } finally {
+      const topicId = String(input?.topicId || '').trim()
+      if (autoCompact && topicId && !input?.dryRun && !shuttingDown) {
+        drainTopicQueue(topicId).catch(err => log?.warn?.('[core] topic queue drain after compaction failed', { topicId, error: String(err?.message || err) }))
+      }
+    }
+  }
+
+  async function runTopicCompaction(input = {}, { auto = false } = {}) {
     const topicId = String(input?.topicId || '').trim()
     if (!topicId) throw makeRpcError('compact-topic-session: topicId is required', ERROR_CODES.RPC_BAD_INPUT, 400)
     const topic = db.getTopic(topicId)
@@ -9611,8 +9830,8 @@ export function createOrchestrator({
     const fmtPct = f => (f.percent === null || f.percent === undefined ? '未知' : `${f.percent}%`)
     db.appendTopicMessage(topicId, {
       role: 'system',
-      content: `上下文已手动压缩（${result?.command || 'compact'}，耗时 ${(durationMs / 1000).toFixed(1)}s）：占用 ${fmtPct(before)} → ${reported ? fmtPct(after) : '引擎未回报（下一轮对话后更新）'}`,
-      meta: { kind: 'context.compacted', durationMs, before, after },
+      content: `上下文已${auto ? '自动' : '手动'}压缩（${result?.command || 'compact'}，耗时 ${(durationMs / 1000).toFixed(1)}s）：占用 ${fmtPct(before)} → ${reported ? fmtPct(after) : '引擎未回报（下一轮对话后更新）'}`,
+      meta: { kind: 'context.compacted', durationMs, before, after, ...(auto ? { auto: true } : {}) },
     })
     emit('core.topic.compact.completed', { topicId, sessionId, durationMs, before, after })
     return {
@@ -9625,6 +9844,60 @@ export function createOrchestrator({
       before,
       after,
       state: getStateSnapshot(),
+    }
+  }
+
+  // ── Opt-in automatic compaction of a Chief topic (autoCompact) ─────────────────────────────────────────────────
+  // A fallback behind the engine's own compression. When a Chief turn completes with an empty queue and the topic's
+  // context occupancy is >= settings.contextWarnPercent, compactTopicSession runs in the background. One attempt per
+  // engine session per autoCompactCooldownMs (default 10 min), whatever the outcome, so a compaction that fails or
+  // leaves the figure above the threshold cannot loop. Below the threshold nothing is emitted or logged.
+  const autoCompactAttempts = new Map() // engine sessionId -> clock() of the last automatic attempt
+
+  function autoCompactTopic(topicId) {
+    if (!autoCompact || shuttingDown) return null
+    try {
+      const topic = db.getTopic(topicId)
+      const sessionId = String(topic?.sessionId || '')
+      if (!topic || topic.archived || !sessionId) return null
+      // status 'warn' is evaluateContextThreshold's exact integer comparison (used * 100 >= window * threshold).
+      const figures = topicContextFigures(topic.modelState)
+      if (figures.status !== 'warn') return null
+      const base = { topicId, sessionId, percent: figures.percent, thresholdPercent: figures.thresholdPercent }
+      const skip = (reason, extra = {}) => {
+        emit('core.topic.auto_compact.skipped', { ...base, reason, ...extra })
+        log?.info?.(`[core] topic auto-compact skipped (${reason})`, { ...base, ...extra })
+        return { skipped: reason }
+      }
+      if (topic.running || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId) || runtime?.isRunning?.(sessionId)) return skip('busy')
+      if (topicStopPending(topic)) return skip('stop-pending')
+      if (db.listTopicQueue(topicId).length) return skip('queued')
+      if (compactingSessions.has(sessionId)) return skip('compacting')
+      const now = clock()
+      const last = autoCompactAttempts.get(sessionId)
+      if (last !== undefined && now - last < autoCompactCooldownMs) return skip('cooldown', { retryInMs: autoCompactCooldownMs - (now - last) })
+      autoCompactAttempts.set(sessionId, now)
+      for (const [sid, at] of autoCompactAttempts) if (now - at >= autoCompactCooldownMs) autoCompactAttempts.delete(sid)
+      const target = topicCompactionTarget(topic)
+      if (!target.supported) return skip('unsupported', { detail: target.reason })
+      emit('core.topic.auto_compact.triggered', { ...base, engine: target.engine, cooldownMs: autoCompactCooldownMs })
+      log?.info?.('[core] topic auto-compact triggered', { ...base, engine: target.engine })
+      const promise = compactTopicSession({ topicId }, { auto: true }).then(
+        res => {
+          emit('core.topic.auto_compact.completed', { ...base, durationMs: res?.durationMs, after: res?.after?.percent ?? null })
+          return res
+        },
+        err => {
+          const error = String(err?.message || err).slice(0, 300)
+          emit('core.topic.auto_compact.failed', { ...base, code: err?.code || '', error, retryInMs: autoCompactCooldownMs })
+          log?.warn?.('[core] topic auto-compact failed', { ...base, code: err?.code || '', error })
+          return null
+        },
+      )
+      return { triggered: true, promise }
+    } catch (err) {
+      log?.warn?.('[core] topic auto-compact check failed', { topicId, error: String(err?.message || err) })
+      return null
     }
   }
 
@@ -9837,6 +10110,27 @@ export function createOrchestrator({
     return updated
   }
 
+  // Bind a topic to a project, or unbind it with projectId ''. Both IDs are checked before anything is written; an
+  // unchanged binding is a no-op (no write, no event), a real change is pushed as core.topic.updated so open clients
+  // refresh the topic's project right away.
+  function setTopicProject({ topicId, projectId } = {}) {
+    const id = String(topicId ?? '').trim()
+    if (!id) throw Object.assign(new Error('topicId 不能为空'), { status: 400 })
+    if (projectId === undefined || projectId === null) {
+      throw Object.assign(new Error('projectId 必须显式传入（传空串表示解除项目归属）'), { status: 400 })
+    }
+    const current = db.getTopic(id)
+    if (!current) throw Object.assign(new Error(`Topic not found: ${id}`), { status: 404 })
+    const nextProjectId = String(projectId).trim()
+    const project = nextProjectId ? db.getProject(nextProjectId) : null
+    if (nextProjectId && !project) throw Object.assign(new Error(`Project not found: ${nextProjectId}`), { status: 404 })
+    const previousProjectId = String(current.projectId || '')
+    const changed = previousProjectId !== nextProjectId
+    const topic = changed ? db.updateTopic(id, { projectId: nextProjectId }) : current
+    if (changed) emit('core.topic.updated', { topicId: id, projectId: nextProjectId, previousProjectId })
+    return { topic, project, changed, previousProjectId }
+  }
+
   const orchestrator = {
     mcpServerName: MCP_SERVER_NAME,
     dataDir: resolve(dataDir),
@@ -9873,6 +10167,7 @@ export function createOrchestrator({
     confirmMaintenanceStopped,
     probeHarness,
     deleteTopicSafely,
+    setTopicProject,
     deleteProjectSafely,
     completeTodo,
     closeTodo,
@@ -9934,6 +10229,19 @@ export function createOrchestrator({
         }))
       } else if (adp.onCatalog) {
         const authoritative = discoveryStrategy(m) === 'acp-options'
+        if (m.id === 'dsh-acp' && typeof adp.setCatalogReprobe === 'function') {
+          adp.setCatalogReprobe(async () => {
+            const entry = await discovery.refreshOne(m.id, { force: true, revalidate: true })
+            return entry ? {
+              models: entry.models || [],
+              authFingerprint: entry.authFingerprint || '',
+              stage: entry.stage || '',
+              localProviders: entry.localProviders || [],
+              configFailed: Boolean(entry.configFailed),
+            } : null
+          })
+          unsubscribeCatalogs.push(() => adp.setCatalogReprobe?.(null))
+        }
         unsubscribeCatalogs.push(adp.onCatalog(report => {
           const prev = discovery.getEntry(m.id)
           const staleDsh = Boolean(
@@ -9941,12 +10249,12 @@ export function createOrchestrator({
             && report.authFingerprint !== prev.authFingerprint
             && (prev.localIds?.length || prev.localProviders?.length)
           )
-          discovery.recordExternalModels(m.id, engine, report.models, {
+          const recRes = discovery.recordExternalModels(m.id, engine, report.models, {
             authoritative: authoritative && report.authoritative !== false,
             ...(report.authFingerprint ? { authFingerprint: report.authFingerprint } : {}),
             emitChange: true,
           })
-          if (staleDsh) markAdapterCatalogSuperseded(m.id)
+          if (staleDsh || recRes?.stale) markAdapterCatalogSuperseded(m.id)
           else supersededAdapterCatalog.delete(m.id)
         }))
       }

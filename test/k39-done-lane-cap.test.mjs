@@ -37,10 +37,10 @@ function seed(dataDir) {
 }
 
 renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独立', {
-  skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 90000,
+  skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
   assert.equal(DONE_LANE_PAGE_SIZE, 50)
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k39-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -48,10 +48,21 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
     seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
+    const [debugPort] = await freePorts(1)
     browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    const { page: connected, product } = await waitFor(async () => {
+      const candidate = await openPage(debugPort)
+      try {
+        const version = await candidate.send('Browser.getVersion')
+        return { page: candidate, product: version.product }
+      } catch (err) {
+        candidate.close()
+        throw err
+      }
+    }, 35000, 'cdp')
+    page = connected
     const { evaluate, send } = page
-    const report = { browser: (await send('Browser.getVersion')).product, kernel: 'main.mjs --no-engine', checks: [] }
+    const report = { browser: product, kernel: 'main.mjs --no-engine', checks: [] }
     const byId = id => `document.querySelector('[data-testid="${id}"]')`
     const click = id => evaluate(`${byId(id)}.click()`)
     const more = 'lane-done-show-more'
@@ -59,8 +70,8 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
     const toggle = 'lane-done-window-toggle'
     const open = async (width, height, theme) => {
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
-      await send('Page.navigate', { url: kernel.base + '/?theme=' + theme })
-      await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && !!${byId(width === 390 ? 'phone-board' : 'lane-done')}`), 'board')
+      await send('Page.navigate', { url: kernel.base + '/?theme=' + theme + '&welcome=0' })
+      await waitFor(() => evaluate(`!!document.querySelector('.ic-shell[data-ic-ready="true"]') && document.documentElement.dataset.theme === '${theme}' && !!${byId(width === 390 ? 'phone-board' : 'lane-done')}`), 'board')
       if (width === 390) await click('phone-board')
     }
     const check = async (step, count, rendered, server = 0, capture = false) => {

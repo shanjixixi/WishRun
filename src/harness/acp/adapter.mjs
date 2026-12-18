@@ -28,9 +28,15 @@ import {
   resolveHermesAgentProfile, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand,
 } from '../detect-specs.mjs'
 import { classifyHarnessAvailability, flattenAcpConfigOptions } from '../status.mjs'
-import { acpBaseModels, dshAccountDefault, splitAcpVariant } from './model-options.mjs'
+import { readDshLocalConfig } from '../dsh-config.mjs'
+import {
+  acpBaseModels, catalogContainsModel, detectDshCatalogMismatch,
+  dshAccountDefault, isRecoverableModelRejection, pickDshFallbackModel, splitAcpVariant,
+} from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
 import { releaseSession } from './session-cleanup.mjs'
+// hermes-acp: drop the gateway's duplicated "💭 reasoning block + same reply" tail frame.
+import { filterHermesReasoningTail, isHermesAcpManifest, newReasoningTailState } from './hermes-reasoning-tail.mjs'
 
 export const PERMISSION_POLICIES = Object.freeze(['allow', 'reject'])
 export const MCP_TRANSPORTS = Object.freeze(['http', 'stdio'])
@@ -213,6 +219,7 @@ export const KERNEL_MCP_SERVER_NAME = 'infinite-code'
 export const REVIEWER_KERNEL_MCP_READ_TOOLS = Object.freeze([
   'list_projects', 'inspect_project_repo', 'list_agents', 'list_todos', 'get_todo_conversation', 'get_todo_detail',
   'get_todo_diff', 'get_system_config', 'list_memories', 'get_memory', 'list_schedules', 'list_documents', 'get_document',
+  'get_topic_messages',
 ])
 const KERNEL_MCP_READ_TOOL_SET = new Set(REVIEWER_KERNEL_MCP_READ_TOOLS)
 const KERNEL_MCP_QUALIFIED_RE = new RegExp(`^mcp__${KERNEL_MCP_SERVER_NAME}__([a-z_]+)$`)
@@ -231,6 +238,32 @@ function kernelReadOnlyMcpTool(toolCall) {
   return KERNEL_MCP_READ_TOOL_SET.has(tool) ? tool : ''
 }
 
+// #190 antigravity (`agy acp`, manifest engine `antigravity`) shapes, read for that engine only. Recorded requests:
+//  - `run_command` (kind execute) carries its command as rawInput.CommandLine, never `command`.
+//  - a kernel MCP call is the generic `call_mcp_tool` (kind execute, title `MCP Tool <tool>`) whose rawInput is exactly
+//    {ServerName, ToolName, Arguments}. The server is the session's kernel bridge: antigravity reports it as
+//    `infinite-code` or with a suffix it adds itself, `infinite-code_<8 lowercase hex>`. Any other server name
+//    (`infinite-code-x`, `infinite-code_<other suffix>`, ...) is not the kernel.
+export const ANTIGRAVITY_ENGINE = 'antigravity'
+const ANTIGRAVITY_RUN_COMMAND = 'run_command'
+const ANTIGRAVITY_MCP_CALL = 'call_mcp_tool'
+const ANTIGRAVITY_KERNEL_SERVER_RE = new RegExp(`^${KERNEL_MCP_SERVER_NAME}(?:_[0-9a-f]{8})?$`)
+const ANTIGRAVITY_MCP_INPUT_KEYS = Object.freeze(['Arguments', 'ServerName', 'ToolName'])
+const plainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+
+// The read-only kernel tool an antigravity `call_mcp_tool` names, or ''. Everything must match the recorded shape: the
+// exact name, no other identity or command field, rawInput with exactly the three keys, a kernel bridge server, a
+// listed read tool, object Arguments and the title `MCP Tool <ToolName>`.
+function antigravityReadOnlyMcpTool(toolCall) {
+  if (toolCall?.name !== ANTIGRAVITY_MCP_CALL) return ''
+  if ([toolCall.toolName, toolCall.tool, toolCall.input, toolCall.command].some(v => v !== undefined && v !== null)) return ''
+  const raw = toolCall.rawInput
+  if (!plainObject(raw) || Object.keys(raw).sort().join() !== ANTIGRAVITY_MCP_INPUT_KEYS.join()) return ''
+  if (typeof raw.ServerName !== 'string' || !ANTIGRAVITY_KERNEL_SERVER_RE.test(raw.ServerName)) return ''
+  if (!KERNEL_MCP_READ_TOOL_SET.has(raw.ToolName) || !plainObject(raw.Arguments)) return ''
+  return toolCall.title === `MCP Tool ${raw.ToolName}` ? raw.ToolName : ''
+}
+
 /**
  * Role guards for tools the agent submits to session/request_permission:
  *  - `builder` / `reviewer`: hard-reject subagent spawning / delegation tools to prevent runaway nested agent trees.
@@ -239,16 +272,22 @@ function kernelReadOnlyMcpTool(toolCall) {
  *    MCP tools named exactly by every identity field the call carries (kind absent or `other`).
  * `streamedCommand` is the command parsed from the agent's streamed tool arguments (see mergePermissionToolCall). It is
  * consulted only when the call declares no rawInput / input / command of its own.
+ * `engine` is the harness engine (manifest `engine`). For `antigravity` the command is the CommandLine of `run_command`
+ * alone (#190 shapes above): any other tool, or a `command` the call also declares that differs from it, leaves the
+ * command unknown. Its `call_mcp_tool` passes for the kernel's read-only tools. Other engines ignore both shapes.
  */
-export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {} } = {}) {
+export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {}, engine = '' } = {}) {
   const role = String(sessionRole || 'chief').trim().toLowerCase()
   const toolName = String(toolCall?.name || toolCall?.toolName || toolCall?.tool || toolCall?.rawInput?.tool || '').trim()
   const title = String(toolCall?.title || '').trim()
   const kind = typeof toolCall?.kind === 'string' ? toolCall.kind.trim().toLowerCase() : ''
+  const antigravity = engine === ANTIGRAVITY_ENGINE
   const declared = ['rawInput', 'input', 'command'].some(key => toolCall?.[key] !== undefined && toolCall?.[key] !== null)
-  const command = declared
-    ? toolCall?.rawInput?.command ?? toolCall?.input?.command ?? toolCall?.command
-    : toolCall?.streamedCommand
+  const own = toolCall?.rawInput?.command ?? toolCall?.input?.command ?? toolCall?.command
+  const line = toolCall?.name === ANTIGRAVITY_RUN_COMMAND ? toolCall?.rawInput?.CommandLine : undefined
+  const command = !declared ? toolCall?.streamedCommand
+    : !antigravity ? own
+      : own === undefined || own === null || own === line ? line : undefined
   const cmd = typeof command === 'string' ? command.trim() : ''
   if (role === 'builder' || role === 'reviewer') {
     const checkTitleForSubagent = !FILE_OR_EXEC_KINDS.has(kind)
@@ -267,7 +306,8 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
     if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay)) {
       return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
     }
-    const mcpTool = (kind === '' || kind === 'other') ? kernelReadOnlyMcpTool(toolCall) : ''
+    const mcpTool = (kind === '' || kind === 'other') ? kernelReadOnlyMcpTool(toolCall)
+      : (antigravity && kind === 'execute') ? antigravityReadOnlyMcpTool(toolCall) : ''
     if (mcpTool) return pass(`内核只读 MCP 工具 ${mcpTool}`)
     // A benign display title cannot establish the tool kind or the command to be executed.
     if (kind !== 'execute' || !cmd) {
@@ -356,6 +396,7 @@ function createSingleAcpAdapter({
   // MCP self-check: did the agent fetch tools/list for this kernel session at/after `since`? The kernel's bridge
   // answers it (bridge.toolsListedSince). Absent → no check (tests, or a harness whose MCP side is not ours).
   mcpListed = null,
+  reprobeCatalog = null,
 } = {}) {
   const m = resolveAcpManifest(manifest)
   const modeId = mode === undefined ? m.mode : (mode || null)
@@ -374,6 +415,7 @@ function createSingleAcpAdapter({
   const gatewayTurns = new Set()
   const epochs = new Map() // A cancel invalidates even operations still awaiting their first session lookup.
   const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
+  const isDsh = m.id === 'dsh-acp' || m.engine === 'dsh'
   // #130 round 8: what proves a Hermes gateway turn ended. Hermes runs the turn in its gateway, and the answer to its
   // session/prompt settles it only when it is a terminal answer: a stopReason the protocol defines, or the error
   // Hermes raises from its terminal branch for an admitted turn that failed (`admitted_turn_failed`,
@@ -410,6 +452,14 @@ function createSingleAcpAdapter({
   let lastModels = []
   let catalogSeq = 0
   let dshAuthFp = ''
+  let dshEnvSnapshot = null
+  let catalogStale = false
+  let catalogStaleReason = ''
+  let deferredCatalogRestart = false
+  let expectedCatalog = null
+  let catalogReprobe = typeof reprobeCatalog === 'function' ? reprobeCatalog : null
+  let restarting = null
+  let activeSetModel = 0
   const catalogListeners = new Set()
   const acpCatalogListeners = new Set()
   let profileId = ''
@@ -422,7 +472,7 @@ function createSingleAcpAdapter({
       models,
       seq: catalogSeq,
       authoritative: Boolean(authoritative),
-      ...(m.id === 'dsh-acp' && dshAuthFp ? { authFingerprint: dshAuthFp } : {}),
+      ...(isDsh && dshAuthFp ? { authFingerprint: dshAuthFp } : {}),
     }
     for (const fn of acpCatalogListeners) { try { fn(lastAcpCatalog) } catch { log.warn?.('[acp] catalog listener failed') } }
   }
@@ -494,7 +544,14 @@ function createSingleAcpAdapter({
     agentInfo = null
     agentCapabilities = null
     for (const [sid, entry] of sessions) {
-      detached.set(sid, { acpSessionId: entry.acpSessionId, cwd: entry.cwd, mcpServers: entry.mcpServers, sessionRole: entry.sessionRole || 'chief', prompting: entry.prompting > 0 })
+      detached.set(sid, {
+        acpSessionId: entry.acpSessionId,
+        cwd: entry.cwd,
+        mcpServers: entry.mcpServers,
+        sessionRole: entry.sessionRole || 'chief',
+        prompting: entry.prompting > 0,
+        ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+      })
     }
     const n = sessions.size
     sessions.clear()
@@ -534,7 +591,7 @@ function createSingleAcpAdapter({
       if (!option) return { outcome: { outcome: 'cancelled' } }
       return { outcome: { outcome: 'selected', optionId: option.optionId ?? option.id ?? option.kind } }
     }
-    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({ sessionRole, policy, toolCall })
+    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({ sessionRole, policy, toolCall, engine: m.engine })
     const option = selectPermissionOption(params?.options, effectivePolicy)
     const decision = option
       ? `${effectivePolicy === 'allow' ? 'allowed' : 'rejected'} (${option.kind})${guardReason ? ` — ${guardReason}` : ''}`
@@ -633,7 +690,11 @@ function createSingleAcpAdapter({
           log.warn?.(`[acp] ${m.id} sent a session/update kind outside ACP v1: ${String(kind).slice(0, 80)} (dropped)`)
         }
         if (!m.capabilities.usage && kind === 'usage_update') return
-        for (const event of mapSessionUpdate(update)) emitFor(acpSessionId, event)
+        // hermes-acp only: the tail frame repeating the streamed reply behind a "💭 reasoning" block is dropped
+        // (or cut to its unstreamed suffix); agent_thought_chunk is untouched.
+        const mapped = sess && sess.reasoningTail ? filterHermesReasoningTail(sess.reasoningTail, update) : update
+        if (!mapped) return
+        for (const event of mapSessionUpdate(mapped)) emitFor(acpSessionId, event)
       },
       async onRequest(method, params) {
         if (gen === generation) activity++
@@ -671,9 +732,21 @@ function createSingleAcpAdapter({
       profileId = nextId
     }
     if (m.engine === 'dsh') hasDshApiKey = Boolean(baseEnv.DEEPSEEK_API_KEY ?? (m.envAllowlist ? '' : process.env.DEEPSEEK_API_KEY))
-    if (m.id === 'dsh-acp') {
+    if (isDsh) {
       const child = m.envAllowlist ? baseEnv : { ...process.env, ...baseEnv }
-      dshAuthFp = authFingerprintFor(manifest, { env: child, ...(child.HOME ? { home: child.HOME } : {}) })
+      const childHome = process.platform === 'win32'
+        ? (child.USERPROFILE || child.HOME || undefined)
+        : (child.HOME || undefined)
+      dshEnvSnapshot = { env: child, ...(childHome ? { home: childHome } : {}) }
+      const nextAuthFp = authFingerprintFor(manifest, dshEnvSnapshot)
+      if (dshAuthFp && nextAuthFp && dshAuthFp !== nextAuthFp) {
+        lastModels = []
+        lastAcpCatalog = null
+      }
+      dshAuthFp = nextAuthFp
+      catalogStale = false
+      catalogStaleReason = ''
+      deferredCatalogRestart = false
     }
     const c = makeClient(extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv, gen, command)
     client = c
@@ -727,6 +800,8 @@ function createSingleAcpAdapter({
   }
 
   async function start() {
+    if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
+    if (restarting) await restarting
     if (disposed || draining) throw new Error(`${m.id}: adapter disposed`)
     // Process launch precedes the initialize reply. All callers need the negotiated MCP capabilities.
     if (starting) return starting
@@ -845,6 +920,7 @@ function createSingleAcpAdapter({
     } finally {
       pendingRpcs.delete(rpc)
       observeIdleStops()
+      maybeFlushDeferredRestart()
     }
   }
 
@@ -865,6 +941,129 @@ function createSingleAcpAdapter({
     let exited = false
     try { exited = (await c.dispose({ timeoutMs: m.timeouts.exitGraceMs })) !== false } catch {}
     finishProcessStops(gen, exited ? 'exited' : 'abandoned')
+  }
+
+  function currentDshEnv() {
+    if (dshEnvSnapshot) return dshEnvSnapshot
+    const picked = {}
+    if (m.envAllowlist) for (const k of m.envAllowlist) if (process.env[k] !== undefined) picked[k] = process.env[k]
+    const base = { ...picked, ...m.env, ...(env || {}) }
+    const child = m.envAllowlist ? base : { ...process.env, ...base }
+    const home = process.platform === 'win32'
+      ? (child.USERPROFILE || child.HOME || undefined)
+      : (child.HOME || undefined)
+    return { env: child, ...(home ? { home } : {}) }
+  }
+
+  function currentDshAuthFp() {
+    if (!isDsh) return ''
+    return authFingerprintFor(manifest, currentDshEnv())
+  }
+
+  function liveAuthDrifted() {
+    if (!isDsh || !client || client.running === false || !dshAuthFp) return false
+    const cur = currentDshAuthFp()
+    return Boolean(cur && cur !== dshAuthFp)
+  }
+
+  function liveModelOptionValues() {
+    const values = []
+    for (const entry of sessions.values()) {
+      const modelOpt = (entry.configOptions || []).find(o => o && (o.id === 'model' || o.category === 'model'))
+      for (const opt of flattenAcpConfigOptions(modelOpt?.options)) values.push(opt.value)
+    }
+    if (!values.length && lastModels.length) {
+      for (const item of lastModels) {
+        const id = typeof item === 'string' ? item : String(item?.id || item?.modelId || item?.value || '').trim()
+        if (id) values.push(id)
+      }
+    }
+    return [...new Set(values)]
+  }
+
+  function hasInFlightWork({ duringOpen = false, exceptTurn = null, allowSelfSetModel = false } = {}) {
+    const livePrompting = [...sessions.values()].some(s => (s.prompting || 0) > 0)
+    const busySetModel = activeSetModel > (allowSelfSetModel ? 1 : 0)
+    return clientBusy({ duringOpen, exceptTurn }) || livePrompting || busySetModel
+      || Boolean(starting) || Boolean(restarting) || [...stops].some(s => !s.exited)
+  }
+
+  async function restartStaleClient(reason, { allowSelfSetModel = false } = {}) {
+    if (!isDsh || disposed || draining) return false
+    if (!client) {
+      catalogStale = false
+      catalogStaleReason = ''
+      deferredCatalogRestart = false
+      if (restarting) await restarting
+      return false
+    }
+    if (hasInFlightWork({ allowSelfSetModel })) {
+      catalogStale = true
+      catalogStaleReason = reason || catalogStaleReason || 'dsh 模型目录已更新，常驻连接待空闲后重连'
+      deferredCatalogRestart = true
+      return false
+    }
+    catalogStale = false
+    catalogStaleReason = ''
+    deferredCatalogRestart = false
+    lastModels = []
+    lastAcpCatalog = null
+    const task = restartClient(reason || 'dsh model catalog changed').finally(() => {
+      if (restarting === task) restarting = null
+    })
+    restarting = task
+    await restarting
+    return true
+  }
+
+  function maybeFlushDeferredRestart() {
+    if (!isDsh || !deferredCatalogRestart || disposed || draining || !client || hasInFlightWork()) return
+    void restartStaleClient(catalogStaleReason || 'dsh catalog changed (deferred)').catch(err => {
+      log.warn?.(`[acp] ${m.id}: deferred catalog restart failed`, { error: String(err?.message || err) })
+    })
+  }
+
+  async function syncCatalog(catalog) {
+    if (!isDsh || disposed || draining || !catalog || typeof catalog !== 'object' || catalog.configFailed) {
+      return { stale: catalogStale, restarted: false, deferred: deferredCatalogRestart }
+    }
+    expectedCatalog = {
+      models: Array.isArray(catalog.models) ? catalog.models : [],
+      authFingerprint: String(catalog.authFingerprint || '').trim(),
+      stage: String(catalog.stage || '').trim(),
+      localProviders: Array.isArray(catalog.localProviders) ? catalog.localProviders : [],
+    }
+    if (!client || client.running === false) {
+      catalogStale = false
+      catalogStaleReason = ''
+      deferredCatalogRestart = false
+      return { stale: false, restarted: false, deferred: false }
+    }
+    const check = detectDshCatalogMismatch({
+      liveOptionValues: liveModelOptionValues(),
+      liveAuthFingerprint: dshAuthFp,
+      catalog: expectedCatalog,
+    })
+    const drifted = check.mismatch || liveAuthDrifted()
+    if (!drifted) {
+      catalogStale = false
+      catalogStaleReason = ''
+      deferredCatalogRestart = false
+      return { stale: false, restarted: false, deferred: false }
+    }
+    catalogStale = true
+    catalogStaleReason = check.missingInLive.length
+      ? `dsh 模型目录新增模型（${check.missingInLive.slice(0, 2).join(', ')}），常驻连接配置已过期`
+      : 'dsh 模型目录或配置已更新，常驻连接配置已过期'
+    if (hasInFlightWork()) {
+      deferredCatalogRestart = true
+      log.info?.(`[acp] ${m.id}: catalog stale while in-flight work active; deferring reconnect`, {
+        missing: check.missingInLive.length, extra: check.extraInLive.length, fpMismatch: check.fpMismatch,
+      })
+      return { stale: true, restarted: false, deferred: true }
+    }
+    const restarted = await restartStaleClient(catalogStaleReason)
+    return { stale: true, restarted, deferred: deferredCatalogRestart }
   }
 
   // Never leak a wedged agent process after ACP_TIMEOUT: if another session is prompting on this shared process,
@@ -945,6 +1144,14 @@ function createSingleAcpAdapter({
     // A locally abandoned turn can still be running at the gateway. Keep the same
     // kernel session serial through the observation window, without blocking others.
     if (stops.size && await waitForCancellation(kernelId) === 'abandoned') throw new Error('上一回合尚未确认停止')
+    if (isDsh && client && client.running !== false && (catalogStale || liveAuthDrifted())) {
+      if (!hasInFlightWork()) {
+        await restartStaleClient(catalogStaleReason || 'dsh 模型配置已变化，重启常驻连接以刷新模型选项')
+      } else {
+        catalogStale = true
+        deferredCatalogRestart = true
+      }
+    }
     await start()
     const existing = sessions.get(kernelId)
     // K4 shape kept as-is (G9 freezes the code as it is): a reused session answers with the kernel id, a new one
@@ -1069,10 +1276,48 @@ function createSingleAcpAdapter({
           }
         }
       }
+      if (isDsh && opened.how !== 'new') {
+        const opt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
+        const flatOpts = flattenAcpConfigOptions(opt?.options)
+        const currentVal = String(entry.currentModelId || '').trim()
+        if (opt && flatOpts.length > 0 && currentVal && !flatOpts.some(o => o.value === currentVal)) {
+          const reqRaw = String(modelConfig?.model || '').trim()
+          const reqProv = reqRaw.startsWith('[') ? '' : String(modelConfig?.provider || '').trim()
+          const reqTarget = reqRaw ? resolveModelTarget({ provider: reqProv, model: reqRaw }, { choices: flatOpts }) : null
+          const callerSwitchingToValid = Boolean(reqRaw && matchConfigOptionModelValue(opt, reqRaw, reqTarget).matched)
+          if (!callerSwitchingToValid) {
+            const fallbackValue = pickDshFallbackModel(opt, hasDshApiKey)
+            if (fallbackValue) {
+              try {
+                const res = await requestRpc('session/set_config_option', {
+                  sessionId: acpSessionId, configId: opt.id, value: fallbackValue,
+                }, { timeoutMs: m.timeouts.sessionNewMs })
+                if (Array.isArray(res?.configOptions)) applyConfigOptions(entry, res.configOptions, { publish: false })
+                else {
+                  entry.currentModelId = fallbackValue
+                  entry.contextWindow = resolveModelContextWindow(entry.models?.length ? entry.models : lastModels, fallbackValue)
+                }
+                notes.push(`旧会话模型 ${currentVal} 已从新配置移除，已自动切回可用模型 ${entry.currentModelId || fallbackValue}`)
+              } catch (fallbackErr) {
+                log.warn?.(`[acp] ${m.id}: conservative resume model fallback failed for ${kernelId}`, {
+                  removedModel: currentVal, fallbackValue, error: String(fallbackErr?.message || fallbackErr),
+                })
+                notes.push(`旧会话记录的模型 ${currentVal} 已从新配置移除，且自动切回可用模型失败，请手动切换可用模型或新建会话`)
+              }
+            } else {
+              notes.push(`旧会话记录的模型 ${currentVal} 已从新配置移除，请手动切换可用模型或新建会话`)
+            }
+          }
+        } else if (prev?.currentModelId && !opt && expectedCatalog?.models?.length
+          && !catalogContainsModel(expectedCatalog.models, { rawModel: prev.currentModelId, model: prev.currentModelId })) {
+          notes.push(`旧会话模型 ${prev.currentModelId} 已从最新目录移除，若续聊失败请手动切换可用模型或新建会话`)
+        }
+      } else if (isDsh && prev && opened.how === 'new' && prev.currentModelId) {
+        notes.push(`旧会话（原模型 ${prev.currentModelId}）无法按原配置恢复，已自动新建会话以应用最新模型目录`)
+      }
       if (!gateway && entry.models.length && (modelMeta.models.length || early?.configOptions)) {
         publishAcpCatalog(entry.models, true)
       }
-      const currentContextWindow = entry.contextWindow
       sessions.set(kernelId, entry)
       activity++
       byAcpId.set(acpSessionId, kernelId)
@@ -1084,10 +1329,10 @@ function createSingleAcpAdapter({
         sessionId: acpSessionId,
         acpSessionId,
         sessionOpened: opened.how,
-        models,
+        models: entry.models,
         currentModelId: entry.currentModelId,
         currentEffort: entry.currentEffort,
-        contextWindow: currentContextWindow,
+        contextWindow: entry.contextWindow,
       }
     } catch (err) {
       // #58: a session that could not be opened (MCP refused, tools never listed, auth, exit) is what the user must
@@ -1097,17 +1342,24 @@ function createSingleAcpAdapter({
     } finally {
       opening--
       observeIdleStops()
+      maybeFlushDeferredRestart()
     }
   }
 
-  async function ensureLiveSessionEntry(sessionId) {
+  async function ensureLiveSessionEntry(sessionId, { modelConfig = null } = {}) {
     await start()
     const kernelId = String(sessionId)
     let entry = sessions.get(kernelId)
     if (!entry) {
       const det = detached.get(kernelId)
       if (!det) throw new Error(`ACP session not created: ${sessionId}`)
-      await createSession({ sessionId: kernelId, cwd: det.cwd, mcpServers: det.mcpServers || [], sessionRole: det.sessionRole || 'chief' })
+      await createSession({
+        sessionId: kernelId,
+        cwd: det.cwd,
+        mcpServers: det.mcpServers || [],
+        sessionRole: det.sessionRole || 'chief',
+        ...(modelConfig ? { modelConfig } : {}),
+      })
       entry = sessions.get(kernelId)
       if (!entry) throw new Error(`ACP session not created: ${sessionId}`)
     }
@@ -1147,6 +1399,7 @@ function createSingleAcpAdapter({
     stops.delete(stop)
     stopChanged(stop)
     retireIfIdle()
+    maybeFlushDeferredRestart()
     stop.settled.resolve(outcome)
     stop.confirmed.resolve(outcome)
   }
@@ -1259,7 +1512,10 @@ function createSingleAcpAdapter({
     }
     if (gatewayTurns.delete(turn)) recordChanged(turn.kernelId, turn.entry.acpSessionId)
     if (outcome !== 'exiting') finishStop(turn.stop, outcome)
-    if (outcome !== 'exiting') observeIdleStops()
+    if (outcome !== 'exiting') {
+      observeIdleStops()
+      maybeFlushDeferredRestart()
+    }
   }
 
   // Keep watching the wire after the caller has stopped waiting. A late reply cancels the
@@ -1306,6 +1562,7 @@ function createSingleAcpAdapter({
     } finally {
       entry.prompting--
       if (!entry.prompting) entry.toolCalls.clear()
+      maybeFlushDeferredRestart()
     }
   }
 
@@ -1455,19 +1712,19 @@ function createSingleAcpAdapter({
     }
   }
 
-  function resolveConfigOptionModelValue(modelOpt, rawModel, target) {
+  function matchConfigOptionModelValue(modelOpt, rawModel, target) {
     const flat = flattenAcpConfigOptions(modelOpt?.options)
     const exact = flat.find(o => o.value === rawModel || o.value === target.displayId)
-    if (exact) return exact.value
+    if (exact) return { value: exact.value, matched: true, flat }
     const lowerRaw = String(rawModel || '').toLowerCase()
     const lowerModel = String(target.model || '').toLowerCase()
     const ciExact = flat.find(o => o.value.toLowerCase() === lowerRaw || o.value.toLowerCase() === lowerModel)
-    if (ciExact) return ciExact.value
+    if (ciExact) return { value: ciExact.value, matched: true, flat }
     // Strip trailing bracketed effort/context suffix (e.g. codex-acp `gpt-6.2-sol[low]` -> `gpt-6.2-sol`).
     const strippedModel = String(target.model || '').replace(/\[[^\]]+\]$/, '').trim()
     if (strippedModel && strippedModel !== target.model) {
       const strippedHit = flat.find(o => o.value === strippedModel || o.value.toLowerCase() === strippedModel.toLowerCase())
-      if (strippedHit) return strippedHit.value
+      if (strippedHit) return { value: strippedHit.value, matched: true, flat }
     }
     for (const o of flat) {
       if (o.value.startsWith('[') && o.value.endsWith(']')) {
@@ -1476,67 +1733,357 @@ function createSingleAcpAdapter({
           if (Array.isArray(tuple) && tuple.length >= 2) {
             const prov = String(tuple[0] || '').trim()
             const mod = String(tuple[tuple.length - 1] || '').trim()
-            if (target.provider && prov === target.provider && mod === target.model) return o.value
-            if (!target.provider && mod === target.model) return o.value
+            if (target.provider && prov === target.provider && mod === target.model) return { value: o.value, matched: true, flat }
+            if (!target.provider && mod === target.model) return { value: o.value, matched: true, flat }
           }
         } catch {}
       }
-      if (modelMatchesTarget(o.value, target, { choices: flat })) return o.value
+      if (modelMatchesTarget(o.value, target, { choices: flat })) return { value: o.value, matched: true, flat }
     }
     const byName = flat.filter(o => o.name && o.name.toLowerCase() === lowerModel)
-    if (byName.length === 1) return byName[0].value
+    if (byName.length === 1) return { value: byName[0].value, matched: true, flat }
     // Family alias resolution (e.g. claude-acp returns option values `default`/`opus`/`fable`/`sonnet`/`haiku`
     // while claude CLI init discovery returns full model IDs like `claude-sonnet-5-5[1M]`).
-    const wants1m = /\[1m\]|\b1m\b/i.test(lowerRaw)
-    for (const family of ['opus', 'sonnet', 'haiku', 'fable']) {
-      if (!lowerModel.includes(family)) continue
-      const familyHits = flat.filter(o => {
-        const v = o.value.toLowerCase()
-        const n = String(o.name || '').toLowerCase()
-        return v === family || v.includes(family) || n.includes(family)
-      })
-      if (familyHits.length === 1) return familyHits[0].value
-      if (familyHits.length > 1) {
-        const with1m = familyHits.find(o => /\[1m\]|\b1m\b/i.test(`${o.value} ${o.name || ''}`))
-        const without1m = familyHits.find(o => !/\[1m\]|\b1m\b/i.test(`${o.value} ${o.name || ''}`))
-        if (wants1m && with1m) return with1m.value
-        if (!wants1m && without1m) return without1m.value
-        return familyHits[0].value
+    // Never alias JSON-tuple IDs (e.g. dsh `["provider","vendor/opus-5-5"]`) across unrelated tuple options.
+    if (!String(rawModel || '').startsWith('[')) {
+      const wants1m = /\[1m\]|\b1m\b/i.test(lowerRaw)
+      for (const family of ['opus', 'sonnet', 'haiku', 'fable']) {
+        if (!lowerModel.includes(family)) continue
+        const familyHits = flat.filter(o => {
+          const v = o.value.toLowerCase()
+          const n = String(o.name || '').toLowerCase()
+          return v === family || v.includes(family) || n.includes(family)
+        })
+        if (familyHits.length === 1) return { value: familyHits[0].value, matched: true, flat }
+        if (familyHits.length > 1) {
+          const with1m = familyHits.find(o => /\[1m\]|\b1m\b/i.test(`${o.value} ${o.name || ''}`))
+          const without1m = familyHits.find(o => !/\[1m\]|\b1m\b/i.test(`${o.value} ${o.name || ''}`))
+          if (wants1m && with1m) return { value: with1m.value, matched: true, flat }
+          if (!wants1m && without1m) return { value: without1m.value, matched: true, flat }
+          return { value: familyHits[0].value, matched: true, flat }
+        }
       }
     }
-    return rawModel || target.displayId
+    return { value: rawModel || target.displayId, matched: false, flat }
+  }
+
+  function resolveConfigOptionModelValue(modelOpt, rawModel, target) {
+    return matchConfigOptionModelValue(modelOpt, rawModel, target).value
   }
 
   async function setModel(sessionId, { provider = '', model = '', effort = '' } = {}) {
     const guard = cancellationGuard(sessionId)
-    const entry = await ensureLiveSessionEntry(sessionId)
-    // One change may span multiple RPCs. A normal reply racing cancel must not start the next one.
-    const cancelled = () => guard(entry)
+    const kernelId = String(sessionId)
+    const epochBefore = epochs.get(kernelId)
     const stopped = { ok: false, rejected: true, reason: 'ACP model selection cancelled' }
-    if (cancelled()) return stopped
     const requested = String(model || '').trim()
-    const modelOpt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
-    const variant = splitAcpVariant(m.engine, requested, flattenAcpConfigOptions(modelOpt?.options), entry.models)
-    const rawModel = variant?.model || requested
-    const cleanProvider = rawModel.startsWith('[') ? '' : provider
-    // #132 What the session advertises decides which colon is a provider delimiter (resolveModelTarget).
-    const choices = [...(entry.models?.length ? entry.models : lastModels), ...flattenAcpConfigOptions(modelOpt?.options)]
-    const target = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices })
-    const reqEffort = String(effort || '').trim() || variant?.effort || ''
-    // Restrict slash `/model` strictly to Hermes ACP. Non-Hermes ACP engines (claude-acp, codex-acp, dsh-acp,
-    // devin-acp) MUST use standard ACP `session/set_config_option` (or `session/set_model`), never `/model` chat!
-    const useHermesSlashModel = Boolean(m.engine === 'hermes' || m.id === 'hermes-acp')
+    const preCleanProvider = requested.startsWith('[') ? '' : String(provider || '').trim()
+    activeSetModel++
+    try {
+      let entry = await ensureLiveSessionEntry(sessionId, {
+        modelConfig: requested || preCleanProvider ? { provider: preCleanProvider, model: requested } : null,
+      })
+      // One change may span multiple RPCs. A normal reply racing cancel must not start the next one.
+      const cancelled = () => guard(entry)
+      const cancelledDuringReconnect = () => draining || disposed || epochs.get(kernelId) !== epochBefore || sessionStops(kernelId).length > 0
+      if (cancelled()) return stopped
+      const prevModelId = entry.currentModelId || ''
+      const modelOpt = entry.configOptions.find(o => o?.id === 'model' || o?.category === 'model')
+      const variant = splitAcpVariant(m.engine, requested, flattenAcpConfigOptions(modelOpt?.options), entry.models)
+      const rawModel = variant?.model || requested
+      const cleanProvider = rawModel.startsWith('[') ? '' : provider
+      // #132 What the session advertises decides which colon is a provider delimiter (resolveModelTarget).
+      const choices = [...(entry.models?.length ? entry.models : lastModels), ...flattenAcpConfigOptions(modelOpt?.options)]
+      const target = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices })
+      const reqEffort = String(effort || '').trim() || variant?.effort || ''
+      // Restrict slash `/model` strictly to Hermes ACP. Non-Hermes ACP engines (claude-acp, codex-acp, dsh-acp,
+      // devin-acp) MUST use standard ACP `session/set_config_option` (or `session/set_model`), never `/model` chat!
+      const useHermesSlashModel = Boolean(m.engine === 'hermes' || m.id === 'hermes-acp')
 
-    let modelResult = {
-      ok: true,
-      skipped: true,
-      unsupported: false,
-      rejected: false,
-      reason: '',
-      currentModelId: entry.currentModelId || '',
-    }
+      let modelResult = {
+        ok: true,
+        skipped: true,
+        unsupported: false,
+        rejected: false,
+        reason: '',
+        currentModelId: entry.currentModelId || '',
+      }
 
-    if (target.model) {
+      if (target.model && isDsh) {
+        const resolveDshEntry = curEntry => {
+          const curOpt = (curEntry.configOptions || []).find(o => o?.id === 'model' || o?.category === 'model')
+          const curFlat = flattenAcpConfigOptions(curOpt?.options)
+          const curChoices = [...(curEntry.models?.length ? curEntry.models : lastModels), ...curFlat]
+          const curTarget = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices: curChoices })
+          const match = curOpt
+            ? matchConfigOptionModelValue(curOpt, rawModel, curTarget)
+            : { value: rawModel || curTarget.displayId, matched: false, flat: [] }
+          return { modelOpt: curOpt, flat: match.flat, choices: curChoices, target: curTarget, chosenValue: match.value, matched: match.matched }
+        }
+        const checkCatalogKnowledge = (chosenValue, curTarget) => {
+          const authDrifted = liveAuthDrifted()
+          let inCatalog = catalogContainsModel(expectedCatalog?.models, {
+            rawModel: chosenValue, provider: curTarget.provider, model: curTarget.model,
+          })
+          if (!inCatalog) {
+            const local = readDshLocalConfig({ ...currentDshEnv(), meta: { harness: m.id, engine: m.engine } })
+            if (local.hasConfig && !local.configFailed) {
+              inCatalog = catalogContainsModel(local.models, {
+                rawModel: chosenValue, provider: curTarget.provider, model: curTarget.model,
+              })
+            }
+          }
+          return { inCatalog, authDrifted, stale: catalogStale }
+        }
+        const rollbackDshModel = async curEntry => {
+          if (!curEntry || !prevModelId || curEntry.currentModelId === prevModelId) return
+          const curOpt = (curEntry.configOptions || []).find(o => o?.id === 'model' || o?.category === 'model')
+          const curFlat = flattenAcpConfigOptions(curOpt?.options)
+          if (!curOpt || !curFlat.some(o => o.value === prevModelId)) {
+            curEntry.contextWindow = resolveModelContextWindow(curEntry.models?.length ? curEntry.models : lastModels, curEntry.currentModelId)
+            return
+          }
+          try {
+            const rbRes = await requestRpc(
+              'session/set_config_option',
+              { sessionId: curEntry.acpSessionId, configId: curOpt.id, value: prevModelId },
+              { timeoutMs: m.timeouts.sessionNewMs },
+            )
+            if (Array.isArray(rbRes?.configOptions)) applyConfigOptions(curEntry, rbRes.configOptions)
+            else curEntry.currentModelId = prevModelId
+          } catch (rbErr) {
+            log.warn?.(`[acp] ${m.id}: model rollback to ${prevModelId} failed`, { error: String(rbErr?.message || rbErr) })
+          }
+          curEntry.contextWindow = resolveModelContextWindow(curEntry.models?.length ? curEntry.models : lastModels, curEntry.currentModelId)
+        }
+        const tryReconnectDsh = async reason => {
+          if (hasInFlightWork({ allowSelfSetModel: true })) {
+            catalogStale = true
+            catalogStaleReason = reason
+            deferredCatalogRestart = true
+            return { ok: false, busy: true }
+          }
+          const restarted = await restartStaleClient(reason, { allowSelfSetModel: true })
+          if (cancelledDuringReconnect()) return { ok: false, cancelled: true }
+          if (!restarted && client && hasInFlightWork({ allowSelfSetModel: true })) return { ok: false, busy: true }
+          try {
+            const nextEntry = await ensureLiveSessionEntry(sessionId, {
+              modelConfig: { provider: cleanProvider, model: rawModel },
+            })
+            if (cancelledDuringReconnect()) return { ok: false, cancelled: true }
+            return { ok: true, entry: nextEntry }
+          } catch (recErr) {
+            return { ok: false, error: recErr }
+          }
+        }
+
+        let info = resolveDshEntry(entry)
+        const preStatus = checkCatalogKnowledge(info.chosenValue, info.target)
+        let reconnected = false
+        let earlyDone = false
+
+        const preStale = Boolean(preStatus.stale || preStatus.authDrifted || (!info.matched && preStatus.inCatalog))
+        if (preStale && (!info.matched || !hasInFlightWork({ allowSelfSetModel: true }))) {
+          const rec = await tryReconnectDsh('dsh 模型目录与常驻连接不一致，触发安全重连恢复')
+          if (rec.cancelled) return stopped
+          if (rec.busy) {
+            if (!info.matched) {
+              modelResult = {
+                ok: false,
+                skipped: false,
+                unsupported: false,
+                rejected: true,
+                deferred: true,
+                reason: `ModelRejected: dsh-acp 模型目录已更新，当前有进行中的回合，暂不中断连接；已延后至回合结束后自动重连，请待回合完成后重试切换模型 ${info.chosenValue}`,
+                currentModelId: entry.currentModelId || '',
+              }
+              earlyDone = true
+            }
+          } else if (rec.error) {
+            modelResult = {
+              ok: false,
+              skipped: false,
+              unsupported: false,
+              rejected: true,
+              reason: `ModelRejected: dsh-acp 重连恢复失败：${String(rec.error?.message || rec.error).slice(0, 200)}`,
+              currentModelId: entry.currentModelId || prevModelId,
+            }
+            earlyDone = true
+          } else if (rec.ok) {
+            entry = rec.entry
+            reconnected = true
+            info = resolveDshEntry(entry)
+            if (info.modelOpt && info.flat.length > 0 && !info.matched) {
+              await rollbackDshModel(entry)
+              modelResult = {
+                ok: false,
+                skipped: false,
+                unsupported: false,
+                rejected: true,
+                reason: `ModelRejected: 已自动重连 dsh-acp 并刷新配置，但引擎仍未提供模型 ${info.chosenValue}，请检查 DSH 配置或手动刷新引擎后改选可用模型`,
+                currentModelId: entry.currentModelId || '',
+              }
+              earlyDone = true
+            }
+          }
+        }
+
+        for (let attempt = 0; !earlyDone && attempt < 2; attempt++) {
+          if (cancelled()) return stopped
+          const configId = info.modelOpt?.id || 'model'
+          let attemptErr = null
+          let readbackMismatch = false
+          try {
+            const cfgRes = await requestRpc(
+              'session/set_config_option',
+              { sessionId: entry.acpSessionId, configId, value: info.chosenValue },
+              { timeoutMs: m.timeouts.sessionNewMs },
+            )
+            if (Array.isArray(cfgRes?.configOptions)) {
+              applyConfigOptions(entry, cfgRes.configOptions)
+            } else {
+              entry.currentModelId = info.chosenValue
+            }
+            const readbackId = entry.currentModelId || ''
+            const readbackMatches = !readbackId
+              || readbackId === info.chosenValue
+              || readbackId.toLowerCase() === info.chosenValue.toLowerCase()
+              || modelMatchesTarget(readbackId, info.target, { choices: info.choices })
+            if (readbackMatches) {
+              modelResult = {
+                ok: true,
+                skipped: false,
+                unsupported: false,
+                rejected: false,
+                reason: '',
+                currentModelId: readbackId || info.chosenValue,
+              }
+              break
+            }
+            readbackMismatch = true
+            attemptErr = new Error(`模型切换回读不一致：期望 ${info.chosenValue}，实际 ${readbackId}`)
+          } catch (err) {
+            attemptErr = err
+            if (err?.code === 'ACP_TIMEOUT') {
+              await cleanupTimedOutClient('setModel timed out', entry.acpSessionId)
+            }
+            const isUnsupported = err?.code === -32601 || /(?:unknown|unsupported) method|method not found|set_config_option.*unsupported|unsupported (?:operation|request|config(?:uration)?(?: option)?)/i.test(String(err?.message || ''))
+            if (isUnsupported) {
+              if (cancelled()) return stopped
+              try {
+                await requestRpc(
+                  'session/set_model',
+                  { sessionId: entry.acpSessionId, modelId: info.chosenValue },
+                  { timeoutMs: m.timeouts.sessionNewMs },
+                )
+                entry.currentModelId = info.chosenValue
+                modelResult = {
+                  ok: true,
+                  skipped: false,
+                  unsupported: false,
+                  rejected: false,
+                  reason: '',
+                  currentModelId: info.chosenValue,
+                }
+              } catch (setModelErr) {
+                const smUnsupported = setModelErr?.code === -32601 || /(?:unknown|unsupported) method|method not found/i.test(String(setModelErr?.message || ''))
+                modelResult = {
+                  ok: false,
+                  skipped: false,
+                  unsupported: smUnsupported,
+                  rejected: !smUnsupported,
+                  reason: smUnsupported
+                    ? `${m.id} 不支持运行时 model 配置项切换`
+                    : `ModelRejected: ${String(setModelErr?.data?.details || setModelErr?.message || setModelErr).slice(0, 240)}`,
+                  currentModelId: entry.currentModelId || '',
+                }
+              }
+              break
+            }
+          }
+
+          const detail = attemptErr?.data?.details || attemptErr?.data?.message || attemptErr?.message || String(attemptErr)
+          if (!reconnected && isRecoverableModelRejection(attemptErr, { readbackMismatch })) {
+            let freshStatus = checkCatalogKnowledge(info.chosenValue, info.target)
+            if (!freshStatus.inCatalog && !freshStatus.stale && !freshStatus.authDrifted && typeof catalogReprobe === 'function') {
+              try {
+                const probed = await catalogReprobe()
+                if (cancelled()) return stopped
+                if (probed && typeof probed === 'object' && !probed.configFailed) {
+                  expectedCatalog = {
+                    models: Array.isArray(probed.models) ? probed.models : [],
+                    authFingerprint: String(probed.authFingerprint || '').trim(),
+                    stage: String(probed.stage || '').trim(),
+                    localProviders: Array.isArray(probed.localProviders) ? probed.localProviders : [],
+                  }
+                  freshStatus = checkCatalogKnowledge(info.chosenValue, info.target)
+                }
+              } catch (probeErr) {
+                log.warn?.(`[acp] ${m.id}: catalog reprobe failed during setModel recovery`, { error: String(probeErr?.message || probeErr) })
+              }
+            }
+            if (freshStatus.inCatalog || freshStatus.stale || freshStatus.authDrifted) {
+              const rec = await tryReconnectDsh('dsh set_config_option 拒绝新目录模型，触发重连自愈')
+              if (rec.cancelled) return stopped
+              if (rec.busy) {
+                await rollbackDshModel(entry)
+                modelResult = {
+                  ok: false,
+                  skipped: false,
+                  unsupported: false,
+                  rejected: true,
+                  deferred: true,
+                  reason: `ModelRejected: dsh-acp 返回 ${String(detail).slice(0, 140)}；新模型已存在于目录但当前仍有进行中的回合，无法立即重连，已延后至回合结束后自动重连`,
+                  currentModelId: entry.currentModelId || '',
+                }
+                break
+              }
+              if (rec.error) {
+                modelResult = {
+                  ok: false,
+                  skipped: false,
+                  unsupported: false,
+                  rejected: true,
+                  reason: `ModelRejected: dsh-acp 切模失败（${String(detail).slice(0, 120)}），重连恢复失败：${String(rec.error?.message || rec.error).slice(0, 120)}`,
+                  currentModelId: entry.currentModelId || prevModelId,
+                }
+                break
+              }
+              if (rec.ok) {
+                entry = rec.entry
+                reconnected = true
+                info = resolveDshEntry(entry)
+                if (info.modelOpt && info.flat.length > 0 && !info.matched) {
+                  await rollbackDshModel(entry)
+                  modelResult = {
+                    ok: false,
+                    skipped: false,
+                    unsupported: false,
+                    rejected: true,
+                    reason: `ModelRejected: 已自动重探并重连 dsh-acp，但新连接仍不支持模型 ${info.chosenValue}（原始错误：${String(detail).slice(0, 140)}）`,
+                    currentModelId: entry.currentModelId || '',
+                  }
+                  break
+                }
+                continue
+              }
+            }
+          }
+
+          await rollbackDshModel(entry)
+          modelResult = {
+            ok: false,
+            skipped: false,
+            unsupported: false,
+            rejected: true,
+            reason: reconnected
+              ? `ModelRejected: 已自动重连 dsh-acp 并重试，但模型仍被拒绝：${String(detail).slice(0, 200)}`
+              : (readbackMismatch ? String(detail) : `ModelRejected: ${String(detail).slice(0, 240)}`),
+            currentModelId: entry.currentModelId || '',
+          }
+          break
+        }
+      } else if (target.model) {
       if (!useHermesSlashModel && modelOpt) {
         const chosenValue = resolveConfigOptionModelValue(modelOpt, rawModel, target)
         try {
@@ -1851,25 +2398,40 @@ function createSingleAcpAdapter({
     const contextWindow = resolveModelContextWindow(modelPool, currentModelId)
     entry.contextWindow = contextWindow
 
-    if (target.model && modelResult.rejected) {
-      return { ok: false, unsupported: false, rejected: true, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
-    }
-    if (target.model && modelResult.unsupported) {
-      return { ok: false, unsupported: true, rejected: false, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
-    }
-    if (!target.model && reqEffort && effortResult.unsupported) {
-      return { ok: false, unsupported: true, rejected: false, reason: effortResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
-    }
-    return {
-      ok: true,
-      unsupported: false,
-      rejected: false,
-      reason: effortResult.unsupported || !effortResult.ok ? effortResult.reason : '',
-      currentModelId,
-      currentEffort,
-      contextWindow,
-      model: modelResult,
-      effort: effortResult,
+      if (target.model && modelResult.rejected) {
+        return {
+          ok: false,
+          unsupported: false,
+          rejected: true,
+          ...(modelResult.deferred ? { deferred: true } : {}),
+          reason: modelResult.reason,
+          currentModelId,
+          currentEffort,
+          contextWindow,
+          model: modelResult,
+          effort: effortResult,
+        }
+      }
+      if (target.model && modelResult.unsupported) {
+        return { ok: false, unsupported: true, rejected: false, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
+      }
+      if (!target.model && reqEffort && effortResult.unsupported) {
+        return { ok: false, unsupported: true, rejected: false, reason: effortResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
+      }
+      return {
+        ok: true,
+        unsupported: false,
+        rejected: false,
+        reason: effortResult.unsupported || !effortResult.ok ? effortResult.reason : '',
+        currentModelId,
+        currentEffort,
+        contextWindow,
+        model: modelResult,
+        effort: effortResult,
+      }
+    } finally {
+      activeSetModel--
+      maybeFlushDeferredRestart()
     }
   }
 
@@ -1915,7 +2477,6 @@ function createSingleAcpAdapter({
     get agentCapabilities() { return agentCapabilities },
     get models() { return retiring ? [] : lastModels },
     get catalogSeq() { return catalogSeq },
-    ...(m.id === 'dsh-acp' ? { get authFingerprint() { return dshAuthFp } } : {}),
     ...(gateway ? { onHermesCatalog(fn) {
       catalogListeners.add(fn)
       if (lastCatalog) fn(lastCatalog)
@@ -1997,6 +2558,8 @@ function createSingleAcpAdapter({
             : '/compact')
       const extra = String(instruction || '').trim()
       const body = extra ? `${cmd} ${extra}` : cmd
+      // The compaction turn starts its own reasoning-tail segment (hermes-acp only).
+      entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
       let result
       try {
         result = await requestPrompt(entry, body, { timeoutMs: m.timeouts.compactMs })
@@ -2025,6 +2588,8 @@ function createSingleAcpAdapter({
       const reqOpts = isCompact ? { timeoutMs: m.timeouts.compactMs } : undefined
       const turnTail = newTurnTail()
       entry.turnTail = turnTail
+      // New turn → new reasoning-tail segment (hermes-acp only).
+      entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
       let result
       try {
         result = await requestPrompt(entry, body, reqOpts)
@@ -2176,7 +2741,16 @@ function createSingleAcpAdapter({
       agentInfo = null
       agentCapabilities = null
       if (c && await c.dispose({ timeoutMs: m.timeouts.exitGraceMs }) !== false) finishProcessStops(gen, 'exited')
+      if (restarting) { try { await restarting } catch {} }
     },
+  }
+  if (isDsh) {
+    Object.defineProperties(adapter, {
+      authFingerprint: { get: () => dshAuthFp, enumerable: true },
+      catalogStale: { get: () => catalogStale, enumerable: true },
+    })
+    adapter.syncCatalog = syncCatalog
+    adapter.setCatalogReprobe = fn => { catalogReprobe = typeof fn === 'function' ? fn : null }
   }
   if (gateway) {
     adapter.checkHermesInstall = checkHermesInstall

@@ -126,25 +126,90 @@ node main.mjs --no-engine --rpc get-diagnostics
 
 ## Core architecture
 
-One Node.js process hosts the workbench, task orchestration and sessions. External engines receive tasks through adapters and call kernel tools through a separate MCP identity per session.
+The WishRun kernel is a single Node.js process: the HTTP server, task orchestration, the session runtime, the MCP bridge and the engine adapters run in the same process, and state is kept in two local SQLite databases. Inference and code changes are done by external coding engine CLIs, which call kernel tools back through a separate MCP identity per session. The module list and the full set of runtime constraints are in the [architecture document](docs/ARCHITECTURE.md).
+
+### Layers
 
 ```text
-Browser          frontend/ → web/dist/     React 19 + esbuild
+Browser          frontend/ → web/dist/       React 19 + esbuild single-page workbench
    ↕ HTTP / SSE
-Server           src/server.mjs            static assets, RPC, session streams and file browsing
+Server           src/server.mjs              static assets, RPC, message and session streams, file browsing
+                 src/http.mjs                Host / Origin guards and LAN detection
    ↕
-Orchestration    src/core/                 SQLite state machine, queue, worktrees, gates, review and merge
-   ↕                                       infinite-code.sqlite stores projects, topics and tasks
-Sessions         src/session-runtime.mjs   kernel.sqlite stores sessions and run history
-   ↕             src/mcp-bridge.mjs        loopback HTTP MCP bridge that verifies the caller of each tool call per session
-Adapters         src/harness/registry.mjs  loads harnesses/*/harness.json
+Orchestration    src/core/                   state machine, dependency and build queues, worktrees, gates, review, merge,
+                                             failover, schedules, quota, native MCP tools
+   ↕                                         infinite-code.sqlite: projects, topics, task cards and settings
+Sessions         src/session-runtime.mjs     per-session serial queue and final-state dispatch; kernel.sqlite: sessions and run history
+   ↕             src/mcp-bridge.mjs          loopback Streamable HTTP MCP bridge that identifies the caller by session token
+Adapters         src/harness/registry.mjs    picks the adapter family from the protocol in harnesses/*/harness.json
    ↕             src/harness/{acp,stream-json}/adapter.mjs
-External procs   coding engine CLIs        11 ACP + 4 stream-json
+External procs   coding engine CLIs          11 ACP + 4 stream-json
 ```
 
 The 15 manifests in the registry describe the engines that can be plugged in; actual availability depends on local installation and sign-in. See the [multi-engine audit](docs/engine-audit.md).
 
-Requests within one session run serially, and every run emits its final state exactly once. A tool call handle has a budget of **120 seconds**. The project test gate is timed separately: 300 seconds by default, configurable per project from 30 to 3600 seconds, or 0 to inherit. See the [runtime invariants](docs/ARCHITECTURE.md#关键运行期不变量).
+### Data and state
+
+| Store | Contents | Role |
+| --- | --- | --- |
+| `infinite-code.sqlite` | Projects, Agents, topics and messages, task cards, dependencies and queues, schedules, memories, knowledge base documents, quota and settings | The single source of truth for orchestration; board snapshots and MCP tools read and write it |
+| `todo_run_log` | Run-log rows of each task card, append-only in card order | Stored apart from the card rows and deleted with the card. Older databases are migrated automatically at startup, and reads return the same content as before |
+| `kernel.sqlite` | Sessions, messages and run records | Owned by the session runtime; holds runtime state such as serial queues, final run states and unconfirmed stops |
+| `<data-dir>/worktrees/` | Isolated worktrees of `repo` code cards | One per task branch; discarding or deleting a card reclaims only worktrees inside this directory |
+
+`infinite-code.sqlite` runs in WAL mode and its connection uses `synchronous=NORMAL`. A process crash or kill loses no committed data; after a power cut or an operating-system crash the last few commits not yet synced can be missing, and the database reopens at a slightly earlier consistent state. Each data directory is limited to a single instance by `kernel.lock`. For upgrade migration, backup and rollback, see [LaunchAgent operations](docs/local-launchd-ops.md).
+
+### Task card pipeline
+
+1. **Dispatch**: a card leaves the queue once all its prerequisites are done and a build slot is free, and goes to its executing Agent; project tasks default to the project's dedicated Developer. A `repo` code card gets its own branch and worktree, while `workspace` mode works directly in the project directory.
+2. **Build**: the Developer implements the change in that working directory. When it lacks the information to decide, it can call `ask_user` to pause until the Lead or the user answers.
+3. **Test gate**: the project test command runs in the same working directory, recording the exit code, duration, an output summary and the HEAD it ran on. For a project with a test command, merging requires a gate that actually ran on the current commit and exited with 0. Without a test command the gate is recorded as `Skipped`, which means skipped, not passed.
+4. **Independent review**: the Reviewer checks the change read-only in a separate session, and the verdict is bound to a commit SHA. Once the worktree has uncommitted changes or HEAD moves, a regular merge cannot reuse that verdict. When the review asks for changes, the card goes back to the Developer automatically; after more consecutive reworks than the limit (3 by default) it waits for a decision.
+5. **Merge**: after approval, the kernel merges automatically (a project switch, off by default), the Lead calls `merge_build`, or the user approves. Auto-merges in the same repository run one at a time, and a card whose merge failed can be sent back for review with `retry_merge` and merged again. When a project turns on `require_human_for_deploy`, deploy cards can only be released by the user; the Lead cannot merge them or mark them done.
+
+| Invariant | Constraint |
+| --- | --- |
+| Serial sessions | At most one prompt in flight per session; new requests are queued |
+| Single final state | Every run emits exactly one completed, failed or stopped final state, so orchestration settlement never re-enters |
+| Tool call budget | MCP tool calls and run handles are capped at **120 seconds** |
+| Gate semantics | Judged by the exit code of a gate that actually ran; `Skipped` is not a pass |
+| Review binding | A review verdict is valid only for the commit SHA it is bound to |
+| Stop confirmation | When the original turn cannot be confirmed finished, the stop stays "unconfirmed": the slot and worktree are kept, and the card is neither resumed nor re-dispatched |
+
+The project test gate is timed separately: 300 seconds by default, configurable per project from 30 to 3600 seconds, or 0 to inherit. See the [runtime invariants](docs/ARCHITECTURE.md#关键运行期不变量).
+
+### Global scheduling
+
+- **Dependencies and concurrency**: `depends_on` forms the task dependency graph. Cards with unfinished prerequisites wait in the build queue and unlock automatically once the prerequisites are done. The global build concurrency limit defaults to 2, and slots are reserved synchronously before dispatch; one dedicated Developer can work on several cards at once.
+- **Isolation**: every `repo` code card has its own branch and worktree, and cards never share a working directory. A project's dedicated Developer cannot be dispatched to another project.
+- **Auto wake-up**: with AUTO on in a topic, phase changes, questions and failures of its cards wake the Lead to keep going, and each wake-up is recorded in the wake log.
+- **Watchdog and stall self-healing**: stalls are detected from session heartbeats and tool activity. A silent build session is stopped and the card returns to To do with its worktree and branch kept; a silent review returns to awaiting review; a model route that produced no output is also put on cooldown.
+- **Failover and cooldown**: model failures are classified to decide whether switching helps. If so, the Agent moves to the next configuration in its fallback chain (up to 8 per Agent). A failed route cools down for 60 minutes by default, or 360 minutes when quota is spent.
+- **Quota gate**: quota probes refresh usage periodically. A quota pause stops dispatching and is recorded in the pause history; the queue resumes after recovery.
+- **Schedules**: one-off, hourly, daily or weekly rules fire in Beijing time, and both the web form and the `create_schedule` / `update_schedule` MCP tools target task cards or topics; quota or rate-limit failures can be retried later according to `retry_after`. The To do column of the board starts with a collapsible schedules section.
+- **Startup recovery and hygiene**: at startup the kernel settles runs interrupted last time and restores queue entries. At startup and in the daily maintenance tick it sweeps regenerable temporary artifacts; see [software hygiene](docs/hygiene.md).
+
+### Sessions and tools
+
+- **Session identity**: the kernel issues a separate MCP token to each session, resolves the caller's session and role from the token, and revokes it when the session is removed.
+- **Tool boundaries**: the 43 native MCP tools are defined by a single list in `src/core/mcp-tools.mjs`, in seven groups: projects and Agents, task cards, topics, system, memory, schedules and documents. Write operations are open to the Lead by default (including `delete_todo`, which reuses the safe stop, unconfirmed-stop guard and cascade cleanup path); task card sessions can call only the write tools explicitly allowed to them, within their project scope, and read-only tools (including `get_topic_messages`, which paginates full topic transcripts within caller scope) also return only what the caller may see.
+- **Read-only review**: review sessions on ACP engines answer permission requests with a read-only policy, refuse write operations, and parse engine-specific read-only tool and command shapes by manifest (including `antigravity-cli` read-only commands and the kernel read-only MCP tool allowlist).
+- **Topic identity and context**: each topic gets a permanent sequential number `T-xx` (never reused on delete, searchable by exact number, and included in fault events, kernel logs and external notifications) together with a snapshot `lastError` of its latest unresolved run fault. When `INFINITE_CODE_AUTO_COMPACT=1` is enabled (off by default), automatic compaction runs in the background after a settled Lead turn if the queue is empty and context reaches the warning threshold, queueing incoming messages and wake-ups while compacting.
+- **Engine connection sync**: `dsh-acp` checks its resident connection's model options and auth fingerprint against refreshed catalogs, restarts the connection safely when idle without interrupting in-flight turns, and re-probes, reconnects and retries once on stale model-option rejections.
+- **Memory and knowledge base**: with memory enabled, a new session loads active global, project and Agent memories within a budget. Workers can propose new memories: project-level ones take effect directly, global ones need approval. Long content is saved as knowledge base documents, indexed by project, topic and card, with retention cleanup.
+- **Skills and scripts**: team skills `.agents/skills/<name>/SKILL.md` and scripts `.agents/tools/<name>` are committed and reviewed with a task card, and after merging into the base branch they appear in the prompt index of later cards.
+- **Repository browser**: the directory tree lists only files tracked at HEAD; non-Git directories, nested repositories and empty repositories fall back to a file-system walk.
+
+### Security and deployment
+
+- **Network**: HTTP listens only on `127.0.0.1` by default. LAN access must be turned on explicitly and still validates Host and Origin. The MCP bridge always listens on the loopback address only, and single-user login can be enabled.
+- **Cross-project isolation**: a dedicated Developer serves only its own project, and memory writes and document reads are narrowed to the project.
+- **Public surface**: the [privacy scan](scripts/privacy-scan.mjs) guards the public surface of committed files; the public export tree reads only committed content and leaves out evidence and internal audit files.
+- **Residency and self-check**: on macOS a LaunchAgent can keep the kernel resident. `--doctor` checks Node.js, the build output, the data directory, the registry and the engine CLIs read-only; see [LaunchAgent operations](docs/local-launchd-ops.md).
+
+### Workbench frontend
+
+The workbench is a React 19 single-page app that receives kernel events over SSE and requests incremental board and topic updates through `get-state` using digests of the snapshot it holds, falling back to full snapshots on initial load, reconnect, view changes, errors and periodic reconciliation. Task details include overview and checks, a diff tab and the conversation; the diff tab offers line numbers, an added/removed column and a wrap toggle. The quota page warns when consumption runs ahead of pace, projects bound to a GitHub repository show a GitHub badge with an external link, and the role picker in Agent settings can show custom roles. Dialogs such as new card, new project, the folder picker and the decision inbox share one focus manager, and all pages share the same Markdown renderer.
 
 ## Brand and visuals
 
@@ -190,6 +255,7 @@ The UI uses the [Moon palette](frontend/src/lib/theme.js) by default. The first 
 | `--set-password [--username <name>] [--enable-auth]` | off | Set the password and invalidate old sessions. The password is read only from stdin or `IC_PASSWORD`; in a terminal it is entered twice without echo. Passing a password on the command line is refused with exit code 2 |
 | `--disable-auth` | off | If you forget the password, turn off login locally; the username and password hash are kept |
 | `--trust-proxy` / `INFINITE_CODE_TRUST_PROXY=1` | off | Trust the proxy's `X-Forwarded-Proto` and `X-Forwarded-For`; enable only behind a trusted proxy |
+| `INFINITE_CODE_AUTO_COMPACT=1` | off | When enabled, runs background automatic compaction after a settled Lead turn if the queue is empty and context reaches the warning threshold; off by default |
 
 ## Development and testing
 

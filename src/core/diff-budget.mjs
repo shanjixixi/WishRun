@@ -2,6 +2,7 @@
 
 export const SNAPSHOT_BUDGET = 1_500_000
 export const TODO_DETAIL_BUDGET = 500_000
+export const TOPIC_MESSAGES_BUDGET = 500_000
 export const DIFF_JSON_BUDGET = 220_000
 
 export const MAX_LINE_CHARS = 500
@@ -118,7 +119,9 @@ export function clampUtf8(value, maxBytes) {
 export function assertMaxLength(field, value, maxChars) {
   const text = String(value ?? '')
   if (text.length > maxChars) {
-    throw new Error(`${field} 超过 ${maxChars} 字符上限（当前 ${text.length} 字符），未保存`)
+    const err = new Error(`${field} 超过 ${maxChars} 字符上限（当前 ${text.length} 字符），未保存`)
+    err.status = 400
+    throw err
   }
   return text
 }

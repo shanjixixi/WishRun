@@ -5,12 +5,17 @@ import { OrbitBoardIcon, OrbitInboxIcon, OrbitTopicIcon } from './Icons.jsx'
 import { AllClearIllustration } from './BrandIllustrations.jsx'
 import { collectPendingApprovals } from '../lib/approvals.js'
 import { usePresence } from '../lib/motion.js'
+import useDialogFocus from './useDialogFocus.js'
 
 /** Topbar aggregated human-approval inbox pill + popover. Quiet icon when clear, crisp pill when pending. */
 export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
   const [open, setOpen] = useState(false)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
   const wrapRef = useRef(null)
+  // Non-modal popover: on open, focus moves to the first pending item (or the popover when the inbox is empty); after
+  // Esc it returns to the inbox button. No Tab trap, and a click elsewhere keeps the focus it chose.
+  const popoverRef = useRef(null)
+  useDialogFocus(popoverRef, { open, trap: false, bodySelector: '.ic-inbox-list' })
   const items = useMemo(() => collectPendingApprovals(state), [localeTag(), state])
   const count = items.length
 
@@ -55,9 +60,11 @@ export default function ApprovalInbox({ state, onSelectTopic, onSelectTodo }) {
 
       {mounted && (
         <div
+          ref={popoverRef}
           className={`ic-inbox-popover${closing ? ' is-closing' : ''}`}
           role="dialog"
           aria-label={translate('approvalInbox.myApprovals')}
+          tabIndex={-1}
           data-testid="approval-inbox-popover"
           data-presence={closing ? 'closing' : 'open'}
           inert={closing ? true : undefined}

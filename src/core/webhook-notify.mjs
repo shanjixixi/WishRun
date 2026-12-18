@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { redactText } from '../shared/redact.mjs'; import { BRAND_NAME } from '../shared/brand.mjs'
 import { isDeployKind } from './text-deliverable.mjs'
+import { formatTopicCode } from '../shared/topic-code.mjs'
 
 // #77: the second channel is Server酱 (Turbo). The retired generic webhook keeps its stored row
 // (`notifications_json.webhook`) untouched and is never sent; see `legacyWebhook` below.
@@ -130,15 +131,19 @@ function silent({ enabled, start, end }, at) {
   return start < end ? now >= start && now < end : now >= start || now < end
 }
 
-function payloadFor(event, { todo, topic, question, testGate, errorCode }, project, origin, at) {
+function payloadFor(event, { todo, topic, relatedTopic, question, testGate, errorCode }, project, origin, at) {
   // Keep raw errors, transcripts, specs, repository paths and model state out of external payloads.
   const text = value => redactText(String(value || '')).replace(/[\r\n]+/g, ' ').slice(0, 180)
+  // A topic event names its own topic; a card event the topic that manages the card (number and redacted title only).
+  const named = topic || relatedTopic || null
+  const topicNumber = Number(named?.number) > 0 ? Number(named.number) : 0
   const failure = event.endsWith('_failed')
   const code = event === 'gate_failed' ? `exit_${testGate?.exitCode ?? 'unknown'}` : errorCode
   const result = {
     event, at: new Date(at).toISOString(),
     project: project ? { id: project.id, name: text(project.displayName || project.name) } : null,
     todo: todo ? { id: todo.id, number: todo.number, title: text(todo.title), phase: todo.phase } : null,
+    topic: named ? { id: named.id, number: topicNumber, code: formatTopicCode(topicNumber), title: text(named.title) } : null,
     sessions: [todo?.sessionId, todo?.reviewSessionId, topic?.sessionId].filter(Boolean),
     summary: LABELS[event], count: 1,
     link: origin + '/' + (todo ? '?todo=' + encodeURIComponent(todo.id) : topic ? '?topic=' + encodeURIComponent(topic.id) : ''),
@@ -157,9 +162,15 @@ function payloadFor(event, { todo, topic, question, testGate, errorCode }, proje
   return result
 }
 
+// 「T-70 Title」; a topic from before numbering shows its title only.
+function topicLine(data) {
+  return data.topic ? [data.topic.code, data.topic.title].filter(Boolean).join(' ') : ''
+}
+
 function feishuBody(data, secret, now) {
   const title = data.todo ? `#${data.todo.number} ${data.todo.title}` : ''
-  const text = [data.project?.name, title, data.summary, data.count > 1 ? `共 ${data.count} 次` : '', data.link].filter(Boolean).join('\n')
+  const topic = topicLine(data) ? `话题 ${topicLine(data)}` : ''
+  const text = [data.project?.name, title, topic, data.summary, data.count > 1 ? `共 ${data.count} 次` : '', data.link].filter(Boolean).join('\n')
   const body = { msg_type: 'text', content: { text } }
   if (secret) {
     body.timestamp = String(Math.floor(now / 1000))
@@ -190,13 +201,15 @@ function clipBytes(text, max) {
 // Server酱 free accounts only display the title, so it carries the event and card. `desp` is Markdown
 // built from the same redacted payload as Feishu: no raw errors, transcripts or repository paths.
 function serverchanBody(data, target) {
-  const card = data.todo ? `#${data.todo.number} ${data.todo.title}` : data.project?.name || BRAND_NAME
+  const topicText = topicLine(data)
+  const card = data.todo ? `#${data.todo.number} ${data.todo.title}` : topicText || data.project?.name || BRAND_NAME
   const title = clip((LABELS[data.event] + ' · ' + card).replace(/[\r\n]+/g, ' '), 32)
   // Escape what could turn card text into markup or a link; intraword `_` and mid-line `#` stay readable.
   const escape = value => String(value).replace(/([\\`*[\]<>])/g, '\\$1')
   const lines = [
     data.project && `**项目**：${escape(data.project.name)}`,
     data.todo && `**任务**：${escape(card)}（${escape(data.todo.phase)}）`,
+    topicText && `**话题**：${escape(topicText)}`,
     `**事件**：${escape(data.summary)}`,
     data.count > 1 && `**累计**：${data.count} 次`,
     `**时间**：${new Date(Date.parse(data.at) + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}（北京时间）`,
@@ -385,7 +398,12 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
         const subject = payload.todo || payload.topic
         const project = db.getProject(subject.projectId)
         if (event === 'deploy_pending' && !project?.requireHumanForDeploy) return
-        const data = payloadFor(event, payload, project, snapshot.boardOrigin || boardOrigin, at)
+        // A card event also names the topic that manages the card, when there is one.
+        let relatedTopic = null
+        if (!payload.topic && payload.todo?.topicId) {
+          try { relatedTopic = db.getTopic(payload.todo.topicId) } catch {}
+        }
+        const data = payloadFor(event, { ...payload, relatedTopic }, project, snapshot.boardOrigin || boardOrigin, at)
         for (const channel of CHANNELS) {
           const target = snapshot[channel]
           if (!target.enabled) continue

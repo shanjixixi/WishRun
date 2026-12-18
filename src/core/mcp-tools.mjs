@@ -1,4 +1,4 @@
-// Registers all 41 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 43 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { documentIndexHash, documentInInjectionScope, summarizeDocumentContent } from './document-index.mjs'
@@ -10,6 +10,7 @@ import {
   MAX_TAGS,
   MAX_TITLE_CHARS,
   SNAPSHOT_BUDGET,
+  TOPIC_MESSAGES_BUDGET,
   clampText,
   findOversizedBriefFields,
 } from './diff-budget.mjs'
@@ -18,6 +19,15 @@ import { countReplyChars, documentReference, documentUrl } from '../shared/reply
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
 const DEFAULT_TODO_LIST_LIMIT = 50
 const MAX_TODO_LIST_LIMIT = 100
+const DEFAULT_TOPIC_MESSAGES_LIMIT = 50
+const MAX_TOPIC_MESSAGES_LIMIT = 200
+const SAFE_TOPIC_META_KEYS = Object.freeze([
+  'kind', 'role', 'agentId', 'agentName', 'automatedWake', 'trigger', 'todoId',
+  'expectedPhase', 'scheduleId', 'coalesced', 'coalescedCount', 'coalescedTodoIds',
+  'stopReason', 'charCount', 'replyLimit', 'overLength', 'docRefs',
+  'durationMs', 'from', 'to', 'running', 'freshSessionNext', 'pendingQueue',
+  'stopUnconfirmed', 'queued',
+])
 
 export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'list_projects',
@@ -61,6 +71,8 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'save_document',
   'list_documents',
   'get_document',
+  'get_topic_messages',
+  'delete_todo',
 ])
 
 function ok(data, content = '') {
@@ -79,6 +91,26 @@ function fail(message, data = undefined) {
   }
 }
 
+// set_topic_project: what the chief needs about the target project right after switching (read-only, no memories).
+function topicProjectSummary(db, project) {
+  const agentName = id => (id && db.getAgent(id)?.name) || ''
+  return {
+    id: project.id,
+    name: project.name,
+    displayName: project.displayName || project.name,
+    mode: project.mode,
+    defaultBranch: project.defaultBranch || '',
+    ownerAgentId: project.ownerAgentId || '',
+    ownerAgentName: agentName(project.ownerAgentId),
+    reviewerAgentId: project.reviewerAgentId || '',
+    reviewerAgentName: agentName(project.reviewerAgentId),
+    testCommand: project.testCommand || '',
+    autoDispatch: Boolean(project.autoDispatch),
+    autoMergeAfterReview: Boolean(project.autoMergeAfterReview),
+    requireHumanForDeploy: project.requireHumanForDeploy !== false,
+  }
+}
+
 export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   const tools = targetMap instanceof Map ? targetMap : new Map()
 
@@ -90,6 +122,16 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   const isRetiredWorker = run => {
     const sid = callerSessionId(run)
     return Boolean(sid && orchestrator.isRetiredCardSession?.(sid))
+  }
+  const isChiefCaller = run => {
+    if (isRetiredWorker(run)) return false
+    const sid = callerSessionId(run)
+    if (!sid || !sid.trim()) return false
+    if (callerTodoOf(run)) return false
+    const ctx = orchestrator.sessionContext?.(sid)
+    const role = String(ctx?.role || '')
+    if (role && role !== 'chief') return false
+    return role === 'chief' || Boolean(orchestrator.db?.getTopicBySessionId?.(sid))
   }
 
   function register({ name, description, inputSchema, readOnly = false, workerAllowed = false, execute }) {
@@ -726,22 +768,32 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 22. set_topic_project
   register({
     name: 'set_topic_project',
-    description: '绑定或切换话题所属项目归属。',
+    description: '绑定或切换话题所属项目（project_id 传空串 = 解除归属）。话题与目标项目须存在；归属未变化时不写库、不推送；变化后实时推送 core.topic.updated。返回 changed、previousProjectId 与目标项目摘要 project（名称、模式、默认分支、专属主程 / 审查官、测试命令与自动化开关），解除归属时 project 为 null。',
     inputSchema: {
       type: 'object',
       required: ['topic_id', 'project_id'],
       properties: {
         topic_id: { type: 'string' },
-        project_id: { type: 'string' },
+        project_id: { type: 'string', description: '目标项目 ID；传空串表示解除项目归属' },
         reason: { type: 'string' },
       },
     },
     execute: async args => {
-      if (args.project_id && !orchestrator.db.getProject(args.project_id)) {
-        return fail(`Project not found: ${args.project_id}`)
+      if (!String(args.topic_id ?? '').trim()) return fail('set_topic_project 需要 topic_id')
+      if (args.project_id === undefined || args.project_id === null) {
+        return fail('set_topic_project 需要 project_id（传空串表示解除项目归属）')
       }
-      const topic = orchestrator.db.updateTopic(args.topic_id, { projectId: args.project_id || '' })
-      return ok({ topic, reason: args.reason || '' })
+      const { topic, project, changed, previousProjectId } = orchestrator.setTopicProject({
+        topicId: args.topic_id,
+        projectId: args.project_id,
+      })
+      return ok({
+        topic,
+        reason: args.reason || '',
+        changed,
+        previousProjectId,
+        project: project ? topicProjectSummary(orchestrator.db, project) : null,
+      })
     },
   })
 
@@ -1376,52 +1428,70 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   })
 
   // 36. create_schedule
+  // target defaults to 'card', so calls that only pass todo_id behave exactly as before. Topic existence / archived
+  // checks and the project-owner agent guard stay in orchestrator.saveSchedule.
   register({
     name: 'create_schedule',
-    description: '为指定任务卡创建定时调度规则（hourly/daily/weekly/once，支持 IANA 时区）。',
+    description: '创建定时调度规则（hourly/daily/weekly/once，支持 IANA 时区）。target=card（默认）到点启动 todo_id 任务卡的构建；target=topic 到点给 topic_id 话题发定时推进消息（话题须存在且未归档）。',
     inputSchema: {
       type: 'object',
-      required: ['todo_id', 'frequency'],
+      required: ['frequency'],
       properties: {
-        todo_id: { type: 'string' },
+        target: { type: 'string', enum: ['card', 'topic'], description: '调度目标，默认 card；card 时必须传 todo_id，topic 时必须传 topic_id' },
+        todo_id: { type: 'string', description: 'target=card（默认）时必填' },
+        topic_id: { type: 'string', description: 'target=topic 时必填（未归档话题）' },
         frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
         hour: { type: 'number' },
         minute: { type: 'number' },
         weekday: { type: 'number' },
         run_at: { type: 'string' },
         timezone: { type: 'string' },
-        agent_id: { type: 'string', description: '可选，留空自动使用任务卡/项目专属主程；遵守项目专属归属约束' },
+        agent_id: { type: 'string', description: '可选（仅 card），留空自动使用任务卡/项目专属主程；遵守项目专属归属约束' },
         allow_agent_override: { type: 'boolean' },
         override_reason: { type: 'string' },
+        retry_after: { type: 'string', description: "额度/限流失败后的重试策略：''（不重试，默认）、'quota-recovered'（额度恢复后）或 'HH:mm'" },
         note: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      schedule: orchestrator.saveSchedule({
-        todoId: args.todo_id,
-        frequency: args.frequency,
-        hour: args.hour,
-        minute: args.minute,
-        weekday: args.weekday,
-        runAtIso: args.run_at || '',
-        timezone: args.timezone,
-        agentId: args.agent_id || '',
-        allowAgentOverride: Boolean(args.allow_agent_override),
-        overrideReason: String(args.override_reason || ''),
-        note: args.note || '',
-      }, { caller: 'chief' }),
-    }),
+    execute: async args => {
+      const target = scheduleTargetArg(args.target) || 'card'
+      if (target === 'topic' && !String(args.topic_id || '').trim()) throw new Error('create_schedule：target=topic 时必须传 topic_id')
+      if (target === 'card' && !String(args.todo_id || '').trim()) throw new Error('create_schedule：target=card（默认）时必须传 todo_id')
+      return ok({
+        schedule: orchestrator.saveSchedule({
+          target,
+          todoId: target === 'card' ? args.todo_id : '',
+          topicId: target === 'topic' ? args.topic_id : '',
+          frequency: args.frequency,
+          hour: args.hour,
+          minute: args.minute,
+          weekday: args.weekday,
+          runAtIso: args.run_at || '',
+          timezone: args.timezone,
+          agentId: target === 'card' ? (args.agent_id || '') : '',
+          allowAgentOverride: Boolean(args.allow_agent_override),
+          overrideReason: String(args.override_reason || ''),
+          ...(args.retry_after !== undefined && args.retry_after !== null ? { retryAfter: args.retry_after } : {}),
+          note: args.note || '',
+        }, { caller: 'chief' }),
+      })
+    },
   })
 
   // 37. update_schedule
+  // target / topic_id / todo_id / retry_after are forwarded only when passed, so an omitted field keeps its stored
+  // value. Re-binding to another topic or card goes through the same saveSchedule checks as create.
   register({
     name: 'update_schedule',
-    description: '更新或启停已存在的定时调度规则。',
+    description: '更新或启停已存在的定时调度规则；可传 target + topic_id / todo_id 把规则改绑到其他话题或任务卡（话题须未归档），只覆写显式传入的字段。',
     inputSchema: {
       type: 'object',
       required: ['schedule_id'],
       properties: {
         schedule_id: { type: 'string' },
+        target: { type: 'string', enum: ['card', 'topic'], description: '可选，改调度目标类型；改成 topic 要同时传 topic_id，改成 card 要同时传 todo_id' },
+        topic_id: { type: 'string', description: '可选，改绑到该话题（未归档）；规则目标须为 topic' },
+        todo_id: { type: 'string', description: '可选，改绑到该任务卡；规则目标须为 card' },
         frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
         hour: { type: 'number' },
         minute: { type: 'number' },
@@ -1431,26 +1501,48 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         agent_id: { type: 'string' },
         allow_agent_override: { type: 'boolean' },
         override_reason: { type: 'string' },
+        retry_after: { type: 'string', description: "''（不重试）、'quota-recovered' 或 'HH:mm'" },
         enabled: { type: 'boolean' },
         note: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      schedule: orchestrator.saveSchedule({
-        id: args.schedule_id,
-        frequency: args.frequency,
-        hour: args.hour,
-        minute: args.minute,
-        weekday: args.weekday,
-        runAtIso: args.run_at,
-        timezone: args.timezone,
-        agentId: args.agent_id,
-        allowAgentOverride: Boolean(args.allow_agent_override),
-        overrideReason: String(args.override_reason || ''),
-        enabled: args.enabled,
-        note: args.note,
-      }, { caller: 'chief' }),
-    }),
+    execute: async args => {
+      const existing = orchestrator.db.getSchedule(args.schedule_id)
+      if (!existing) throw new Error(`update_schedule：定时规则不存在：${String(args.schedule_id || '').slice(0, 80)}`)
+      const explicitTarget = scheduleTargetArg(args.target)
+      const target = explicitTarget || existing.target || 'card'
+      const hasTopicId = args.topic_id !== undefined && args.topic_id !== null
+      const hasTodoId = args.todo_id !== undefined && args.todo_id !== null
+      if (target === 'topic' && hasTodoId) throw new Error('update_schedule：话题定时（target=topic）不能传 todo_id；改绑任务卡请同时传 target=card')
+      if (target === 'card' && hasTopicId) throw new Error('update_schedule：任务卡定时（target=card）不能传 topic_id；改绑话题请同时传 target=topic')
+      if (target !== existing.target) {
+        if (target === 'topic' && !String(args.topic_id || '').trim()) throw new Error('update_schedule：把规则改成话题定时（target=topic）时必须同时传 topic_id')
+        if (target === 'card' && !String(args.todo_id || '').trim()) throw new Error('update_schedule：把规则改成任务卡定时（target=card）时必须同时传 todo_id')
+      }
+      const patch = {}
+      if (explicitTarget) patch.target = explicitTarget
+      if (hasTopicId) patch.topicId = args.topic_id
+      if (hasTodoId) patch.todoId = args.todo_id
+      if (args.retry_after !== undefined && args.retry_after !== null) patch.retryAfter = args.retry_after
+      return ok({
+        schedule: orchestrator.saveSchedule({
+          id: args.schedule_id,
+          ...patch,
+          frequency: args.frequency,
+          hour: args.hour,
+          minute: args.minute,
+          weekday: args.weekday,
+          runAtIso: args.run_at,
+          timezone: args.timezone,
+          // A topic rule carries no executor agent: switching a card rule to a topic clears it unless passed.
+          agentId: target === 'topic' && existing.target !== 'topic' && args.agent_id === undefined ? '' : args.agent_id,
+          allowAgentOverride: Boolean(args.allow_agent_override),
+          overrideReason: String(args.override_reason || ''),
+          enabled: args.enabled,
+          note: args.note,
+        }, { caller: 'chief' }),
+      })
+    },
   })
 
   // 38. delete_schedule
@@ -1730,5 +1822,258 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     },
   })
 
+  // Whose topics the calling session may read (mirrors #140 memoryReadScope & #154 documentReadScope).
+  // `readOnly` grants no visibility: retired, unbound, or unidentified callers fail closed (see nothing).
+  function topicReadScope(run) {
+    if (isRetiredWorker(run)) return { role: 'none' }
+    const sid = callerSessionId(run)
+    const card = callerTodoOf(run)
+    if (card) {
+      return { role: 'card', projectId: card.projectId || '', todoId: card.id, topicId: card.topicId || '' }
+    }
+    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
+    const role = String(ctx?.role || '')
+    if (role === 'executor') {
+      const execTopic = sid ? orchestrator.db.getExecutorTopic(sid) : null
+      const agentId = String(ctx?.agentId || '').trim()
+      return execTopic?.id && agentId
+        ? { role: 'executor', topicId: execTopic.id, agentId }
+        : { role: 'none' }
+    }
+    if (role === 'builder' || role === 'reviewer') return { role: 'none' }
+    if (role && role !== 'chief') {
+      return ctx.projectId
+        ? { role: 'project', projectId: ctx.projectId }
+        : { role: 'none' }
+    }
+    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
+    return { role: 'none' }
+  }
+
+  function topicInReadScope(topic, scope) {
+    if (!topic || !topic.id) return false
+    if (!scope) return true
+    if (scope.role === 'none') return false
+    if (scope.role === 'executor') {
+      return Boolean(scope.topicId) && topic.id === scope.topicId
+    }
+    const adhocId = orchestrator.db.getAdhocProject?.()?.id || ''
+    if (scope.role === 'card') {
+      if (scope.topicId && topic.id === scope.topicId) return true
+      return Boolean(scope.projectId && scope.projectId !== adhocId) && topic.projectId === scope.projectId
+    }
+    if (scope.role === 'project') {
+      return Boolean(scope.projectId && scope.projectId !== adhocId) && topic.projectId === scope.projectId
+    }
+    return false
+  }
+
+  function sanitizeTopicMessageMeta(rawMeta) {
+    if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) return {}
+    const out = {}
+    for (const key of SAFE_TOPIC_META_KEYS) {
+      if (rawMeta[key] !== undefined) out[key] = rawMeta[key]
+    }
+    if (Array.isArray(rawMeta.attachments) && rawMeta.attachments.length) {
+      out.attachments = rawMeta.attachments.map(a => ({
+        id: String(a?.id || ''),
+        originalName: String(a?.originalName || ''),
+        mime: String(a?.mime || ''),
+        size: Number(a?.size || 0),
+        ...(a?.width ? { width: Number(a.width) } : {}),
+        ...(a?.height ? { height: Number(a.height) } : {}),
+        url: String(a?.url || ''),
+      }))
+    }
+    if (rawMeta.provisionalTitle && typeof rawMeta.provisionalTitle === 'object') {
+      out.provisionalTitle = {
+        previous: String(rawMeta.provisionalTitle.previous || ''),
+        generated: String(rawMeta.provisionalTitle.generated || ''),
+      }
+    }
+    return out
+  }
+
+  function parseTopicMessagesCursor(raw) {
+    const str = String(raw ?? '').trim()
+    if (!str) return null
+    const m = /^(?:(before|after):)?([1-9]\d*)$/.exec(str)
+    if (!m) return { error: 'cursor 格式无效，应为正整数或 before:<seq> / after:<seq>' }
+    const seq = Number(m[2])
+    if (!Number.isSafeInteger(seq) || seq < 1) return { error: 'cursor 序号超出有效范围' }
+    return { direction: m[1] || 'before', seq }
+  }
+
+  // 42. get_topic_messages (#191): scoped read-only full topic message retrieval with seq pagination & byte cap.
+  register({
+    name: 'get_topic_messages',
+    description: '按顺序读取话题的完整原始消息（不做 300 字截断），支持 limit（默认 50、上限 200）与 before_seq / after_seq / cursor 翻页。hasMore 为 true 时传 nextBeforeSeq（或 cursor=nextCursor）读取更早消息。总管可读全部话题（不含执行者私聊）；任务卡构建/审查会话仅可读本卡所属话题及本卡绑定项目的非执行者消息，执行会话仅可读本话题下自身执行记录，范围外或未识别身份按不存在处理。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id'],
+      properties: {
+        topic_id: { type: 'string', description: '话题 ID' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_TOPIC_MESSAGES_LIMIT, default: DEFAULT_TOPIC_MESSAGES_LIMIT, description: '单次最多返回条数（默认 50，上限 200）' },
+        before_seq: { type: 'integer', minimum: 1, description: '翻页参数：仅返回 seq 小于该值的更早消息（可传上次返回的 nextBeforeSeq）' },
+        after_seq: { type: 'integer', minimum: 1, description: '翻页参数：仅返回 seq 大于该值的较新消息（与 before_seq 互斥）' },
+        cursor: { type: 'string', description: '上一页返回的 nextCursor（before:<seq> / after:<seq> 或纯数字 seq；与 before_seq / after_seq 互斥）' },
+      },
+    },
+    execute: async (args, run) => {
+      const topicId = String(args.topic_id || '').trim()
+      if (!topicId) return fail('get_topic_messages 需要非空 topic_id')
+      const limit = args.limit ?? DEFAULT_TOPIC_MESSAGES_LIMIT
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TOPIC_MESSAGES_LIMIT) {
+        return fail(`limit 必须是 1 至 ${MAX_TOPIC_MESSAGES_LIMIT} 的整数`)
+      }
+      const hasBefore = args.before_seq !== undefined && args.before_seq !== null
+      const hasAfter = args.after_seq !== undefined && args.after_seq !== null
+      const hasCursor = args.cursor !== undefined && args.cursor !== null && String(args.cursor).trim() !== ''
+      if (hasBefore && hasAfter) return fail('before_seq 与 after_seq 不能同时传入')
+      if (hasCursor && (hasBefore || hasAfter)) return fail('cursor 不能与 before_seq / after_seq 同时传入')
+      let beforeSeq = 0
+      let afterSeq = 0
+      if (hasBefore) {
+        if (!Number.isInteger(args.before_seq) || args.before_seq < 1) return fail('before_seq 必须是大于等于 1 的整数')
+        beforeSeq = args.before_seq
+      } else if (hasAfter) {
+        if (!Number.isInteger(args.after_seq) || args.after_seq < 1) return fail('after_seq 必须是大于等于 1 的整数')
+        afterSeq = args.after_seq
+      } else if (hasCursor) {
+        const parsedCursor = parseTopicMessagesCursor(args.cursor)
+        if (parsedCursor?.error) return fail(parsedCursor.error)
+        if (parsedCursor?.direction === 'after') afterSeq = parsedCursor.seq
+        else if (parsedCursor) beforeSeq = parsedCursor.seq
+      }
+      const topic = orchestrator.db.getTopic(topicId)
+      const readScope = topicReadScope(run)
+      // Out of scope answers identically to a missing topic so topic IDs cannot be probed across projects.
+      if (!topic || (readScope && !topicInReadScope(topic, readScope))) {
+        return fail(`Topic not found: ${topicId}`)
+      }
+      const forward = afterSeq > 0
+      const page = orchestrator.db.listTopicMessagesPage(topic.id, {
+        limit,
+        beforeSeq,
+        afterSeq,
+        executorAgentId: readScope?.role === 'executor' ? readScope.agentId : '',
+      })
+      let items = page.messages.map(m => ({
+        seq: m.seq,
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+        ...(m.runId ? { runId: m.runId } : {}),
+        meta: sanitizeTopicMessageMeta(m.meta),
+      }))
+      let hasMore = Boolean(page.hasMore)
+      const buildPayload = list => {
+        const firstSeq = list.length ? list[0].seq : null
+        const lastSeq = list.length ? list[list.length - 1].seq : null
+        const nextBeforeSeq = !forward && hasMore && firstSeq !== null ? firstSeq : null
+        const nextAfterSeq = forward && hasMore && lastSeq !== null ? lastSeq : null
+        const nextCursor = nextBeforeSeq !== null
+          ? `before:${nextBeforeSeq}`
+          : (nextAfterSeq !== null ? `after:${nextAfterSeq}` : '')
+        return {
+          topicId: topic.id,
+          topicTitle: topic.title,
+          projectId: topic.projectId,
+          messages: list,
+          total: page.total,
+          hasMore,
+          nextBeforeSeq,
+          nextAfterSeq,
+          nextCursor,
+        }
+      }
+      for (;;) {
+        const data = buildPayload(items)
+        const content = JSON.stringify(data)
+        if (Buffer.byteLength(content) <= TOPIC_MESSAGES_BUDGET || items.length <= 1) {
+          return ok(data, content)
+        }
+        const keep = Math.max(1, Math.floor(items.length / 2))
+        items = forward ? items.slice(0, keep) : items.slice(items.length - keep)
+        hasMore = true
+      }
+    },
+  })
+
+  // 43. delete_todo (#192): Chief-only safe card deletion reusing orchestrator.deleteTodoSafely.
+  register({
+    name: 'delete_todo',
+    description: '仅总管。安全删除指定任务卡（与看板删除共用同一安全链路）：若卡正在运行或排队会先安全停止（无需先调 cancel_build），再清理本内核 worktreesRoot 下的隔离工作树（外部工作树原样保留；分支仅在已合入时删除，未合入分支保留），并单事务级联清理队列、订阅、定时、唤醒日志、待审记忆与孤立附件，同时保留已存文档、已审记忆、用量与完工流水（解除卡片关联）并从下游卡 depends_on 移除以解锁队列。正在合入主分支的卡或引擎未确认停止时会拒绝删除并保留卡片与工作树。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: {
+        todo_id: { type: 'string', description: '待删除的任务卡 ID（如 td-xxxx，勿传 #编号）' },
+        reason: { type: 'string', description: '可选，删除原因说明（用于返回记录及运行中卡的停止说明）' },
+      },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) {
+        return fail('权限不足：仅总管会话可调用 delete_todo')
+      }
+      if (typeof args.todo_id !== 'string' || !args.todo_id.trim()) {
+        return fail('delete_todo 需要非空 todo_id')
+      }
+      if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') {
+        return fail('reason 必须是字符串')
+      }
+      const todoId = args.todo_id.trim()
+      const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+      const existing = orchestrator.db?.getTodo?.(todoId) || null
+      const res = await orchestrator.deleteTodoSafely({ todoId, ...(reason ? { reason } : {}) })
+      const wt = res?.worktrees || {}
+      return ok({
+        id: res?.todoId || existing?.id || todoId,
+        todoId: res?.todoId || existing?.id || todoId,
+        number: res?.number ?? existing?.number ?? null,
+        title: res?.title ?? existing?.title ?? '',
+        deleted: Boolean(res?.deleted),
+        ...(reason ? { reason } : {}),
+        cascade: res?.cascade || {},
+        detached: res?.detached || {},
+        attachments: res?.attachments || { removed: [], kept: [], failed: [] },
+        stopped: Array.isArray(res?.stopped) ? res.stopped : [],
+        worktrees: {
+          removed: Array.isArray(wt.removed)
+            ? wt.removed.map(({ todoId: id, branch, branchDeleted }) => ({
+              todoId: id,
+              branch: branch || '',
+              branchDeleted: Boolean(branchDeleted),
+            }))
+            : [],
+          skipped: Array.isArray(wt.skipped)
+            ? wt.skipped.map(({ todoId: id, reason: skipReason }) => ({
+              todoId: id,
+              reason: skipReason || '',
+            }))
+            : [],
+          keptBranches: Array.isArray(wt.keptBranches) ? wt.keptBranches : [],
+          failed: Array.isArray(wt.failed)
+            ? wt.failed.map(({ todoId: id, error }) => ({
+              todoId: id,
+              error: error || '',
+            }))
+            : [],
+        },
+        ...(res?.workspaceDir ? { workspaceRetained: true } : {}),
+      })
+    },
+  })
+
   return tools
+}
+
+// create_schedule / update_schedule `target` argument: '' when omitted, otherwise only card | topic.
+function scheduleTargetArg(value) {
+  if (value === undefined || value === null || value === '') return ''
+  const v = String(value).trim()
+  if (v !== 'card' && v !== 'topic') throw new Error(`target 只能是 card（任务卡）或 topic（话题），收到：${v.slice(0, 40)}`)
+  return v
 }

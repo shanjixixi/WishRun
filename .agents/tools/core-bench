@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+// 在临时目录按生产规模合成内核库（710 张卡、行均约 55 KB、94 个话题、8500 条消息），测 get-state 快照、卡片读写、运行日志落库、空转 tick、冷开库、40 卡调度链路的耗时/WAL 字节/语句数，以及运行日志迁移（#187，710 卡全部顶到上限）的耗时；--repo 指向另一棵源码树即可做改前改后对比。
+// usage: .agents/tools/core-bench [--repo <srcTree>] [--label <name>] [--iters 300] [--layouts 5] [--out <file.json>]
+//        .agents/tools/core-bench --compare <before.json> <after.json>
+//   before/after: mkdir <tmp>/base && git archive main | tar -x -C <tmp>/base
+//                 .agents/tools/core-bench --repo <tmp>/base --label before --out <tmp>/before.json
+//                 .agents/tools/core-bench --label after --out <tmp>/after.json
+//                 .agents/tools/core-bench --compare <tmp>/before.json <tmp>/after.json
+//   The bench code is the same for both trees; only the imported src/ differs. Data lives in registered temp dirs
+//   (makeRegisteredTemp, #150) that are removed on exit; nothing reads or writes the real data dir (INFINITE_CODE_* is
+//   dropped from the environment).
+//   Process layout: the size of argv + environment moves the stack, and the row-rewrite timings (memcpy-heavy
+//   native code) come out bimodal with it, e.g. 0.75 ms or 1.05 ms for the same code. So the whole bench runs once
+//   per layout (--layouts, default 5, each child with a different environment padding) and every timing is reported
+//   as the median across layouts plus the [min, max] of the per-layout p50. Compare medians, not single runs.
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { performance } from 'node:perf_hooks'
+import { makeRegisteredTemp } from '../../src/shared/temp-registry.mjs'
+
+for (const key of ['INFINITE_CODE_DATA_DIR', 'INFINITE_CODE_HOME', 'INFINITE_CODE_WORKSPACE']) delete process.env[key]
+const scriptPath = fileURLToPath(import.meta.url)
+const self = resolve(dirname(scriptPath), '../..')
+const argv = process.argv.slice(2)
+const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : fallback }
+const median = xs => { const v = [...xs].sort((a, b) => a - b); return v[Math.floor((v.length - 1) / 2)] }
+
+if (argv[0] === '--compare') {
+  const [a, b] = [argv[1], argv[2]].map(f => JSON.parse(readFileSync(resolve(f), 'utf8')))
+  const fmt = v => (v === undefined ? '—' : String(v))
+  const ratio = (x, y) => (typeof x === 'number' && typeof y === 'number' && y > 0 ? `${(x / y).toFixed(2)}×` : '')
+  console.log(`# ${a.label} (${a.repo}) → ${b.label} (${b.repo}), ${b.node}, iters ${b.iters}, layouts ${a.layouts}/${b.layouts} (timings: median across layouts)`)
+  console.log(`${'metric'.padEnd(36)} ${'before p50'.padStart(11)} ${'after p50'.padStart(11)} ${'p50'.padStart(7)}   ${'before p95'.padStart(11)} ${'after p95'.padStart(11)} ${'p95'.padStart(7)}`)
+  for (const k of Object.keys(b.results)) {
+    const x = a.results[k]; const y = b.results[k]
+    if (y && typeof y === 'object' && 'p50' in y) {
+      const range = v => (v?.p50Range ? `[${v.p50Range.join('–')}]` : '')
+      console.log(`${k.padEnd(36)} ${fmt(x?.p50).padStart(11)} ${fmt(y.p50).padStart(11)} ${ratio(x?.p50, y.p50).padStart(7)}   ${fmt(x?.p95).padStart(11)} ${fmt(y.p95).padStart(11)} ${ratio(x?.p95, y.p95).padStart(7)}   p50 over layouts ${range(x)} → ${range(y)}`)
+    } else {
+      console.log(`${k.padEnd(36)} ${JSON.stringify(x)} → ${JSON.stringify(y)}`)
+    }
+  }
+  process.exit(0)
+}
+
+const repo = resolve(opt('repo', self))
+const label = opt('label', 'bench')
+const ITERS = Math.max(20, Number(opt('iters', 300)) || 300)
+const outFile = opt('out', '')
+
+const print = out => {
+  console.log(`# ${out.label} @ ${out.repo} (${out.node}, iters ${out.iters}${out.layouts ? `, layouts ${out.layouts}` : ''})`)
+  console.log(`seed ${JSON.stringify(out.seed)}`)
+  for (const [k, v] of Object.entries(out.results)) {
+    console.log(v && typeof v === 'object' && 'p50' in v
+      ? `${k.padEnd(28)} p50 ${String(v.p50).padStart(8)} ms  p95 ${String(v.p95).padStart(8)} ms  max ${String(v.max).padStart(8)} ms${v.p50Range ? `  p50 over layouts [${v.p50Range.join('–')}]` : ''}`
+      : `${k.padEnd(28)} ${JSON.stringify(v)}`)
+  }
+}
+
+if (!process.env.IC_BENCH_CHILD) {
+  // Parent: one full run per process layout (see the header), then the median of each timing.
+  const layouts = Math.max(1, Math.min(15, Number(opt('layouts', 5)) || 5))
+  const dir = makeRegisteredTemp('ic-core-bench-runs-', { worktree: self })
+  const runs = []
+  try {
+    for (let i = 0; i < layouts; i += 1) {
+      const file = join(dir, `layout-${i}.json`)
+      const res = spawnSync(process.execPath, ['--no-warnings', scriptPath, ...argv], {
+        env: { ...process.env, IC_BENCH_CHILD: file, IC_BENCH_PAD: 'x'.repeat(i * 13) }, stdio: ['ignore', 'ignore', 'inherit'],
+      })
+      if (res.status !== 0) { console.error(`core-bench: layout ${i} exited ${res.status}`); process.exit(res.status || 1) }
+      runs.push(JSON.parse(readFileSync(file, 'utf8')))
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const out = { ...runs[0], layouts, results: {} }
+  for (const [k, v] of Object.entries(runs[0].results)) {
+    const all = runs.map(r => r.results[k])
+    if (v && typeof v === 'object' && 'p50' in v) {
+      const p50s = all.map(x => x.p50)
+      out.results[k] = { p50: median(p50s), p95: median(all.map(x => x.p95)), max: Math.max(...all.map(x => x.max)), p50Range: [Math.min(...p50s), Math.max(...p50s)] }
+    } else if (k === 'dispatch40') {
+      out.results[k] = { ...v, totalMs: median(all.map(x => x.totalMs)), msPerCard: median(all.map(x => x.msPerCard)) }
+    } else if (k.startsWith('runLogMigration')) {
+      out.results[k] = { ...v, ms: median(all.map(x => x.ms)), openMs: median(all.map(x => x.openMs)), openMsRange: [Math.min(...all.map(x => x.openMs)), Math.max(...all.map(x => x.openMs))] }
+    } else {
+      // Counts, bytes and plans do not depend on the layout; a run that disagrees is listed instead of hidden
+      // (WAL bytes move with the shape of the b-trees, i.e. with the random card ids of each run: median + all).
+      const distinct = [...new Set(all.map(x => JSON.stringify(x)))]
+      out.results[k] = distinct.length === 1 ? v : (all.every(x => typeof x === 'number') ? { median: median(all), perLayout: all } : { perLayout: all })
+    }
+  }
+  if (outFile) writeFileSync(resolve(outFile), JSON.stringify(out, null, 2))
+  print(out)
+  process.exit(0)
+}
+const load = rel => import(pathToFileURL(join(repo, rel)).href)
+const { createCoreEngine } = await load('src/core/index.mjs')
+const { createRunLogTap } = await load('src/core/run-log-tap.mjs')
+
+const quiet = { info() {}, warn() {}, error() {}, debug() {} }
+// Seeded PRNG: both trees get byte-identical data.
+let seedState = 185
+const rnd = () => { seedState |= 0; seedState = seedState + 0x6D2B79F5 | 0; let t = Math.imul(seedState ^ seedState >>> 15, 1 | seedState); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+const WORDS = 'alpha beta gamma delta 调度 队列 看门狗 审查 合入 worktree session adapter 事件 快照 索引 timeline diff hunk review gate'.split(' ')
+const text = n => { let s = ''; while (s.length < n) s += WORDS[Math.floor(rnd() * WORDS.length)] + ' '; return s.slice(0, n) }
+
+function fakeRuntime() {
+  const sessions = new Map()
+  const runs = []
+  let seq = 0
+  const ensure = id => { if (!sessions.has(id)) sessions.set(id, { id, agent: 'hermes', running: false, messages: [] }); return sessions.get(id) }
+  return {
+    sessions, runs,
+    createSession() { seq += 1; const id = `sess-new-${seq}`; ensure(id); return { id } },
+    getSession: id => sessions.get(id) || null,
+    setSessionModelConfig() {},
+    run(id, prompt) { ensure(id).running = true; seq += 1; const r = { sessionId: id, promptChars: String(prompt).length, run_id: `run-${seq}` }; runs.push(r); return { run_id: r.run_id } },
+    isRunning: id => Boolean(sessions.get(id)?.running),
+    async stop(id) { const s = sessions.get(id); if (s) s.running = false; return { ok: true } },
+    messages: id => ({ messages: sessions.get(id)?.messages || [] }),
+    listSessions: () => [...sessions.values()].map(s => ({ ...s, is_running: s.running })),
+  }
+}
+
+const stats = xs => {
+  const s = [...xs].sort((a, b) => a - b)
+  const q = p => s[Math.min(s.length - 1, Math.floor(p * s.length))]
+  return { n: s.length, p50: +q(0.5).toFixed(3), p95: +q(0.95).toFixed(3), max: +s[s.length - 1].toFixed(3), mean: +(s.reduce((a, b) => a + b, 0) / s.length).toFixed(3) }
+}
+const time = (fn, iters = ITERS, warm = 20) => {
+  for (let i = 0; i < warm; i += 1) fn(i)
+  const xs = []
+  for (let i = 0; i < iters; i += 1) { const t = performance.now(); fn(i); xs.push(performance.now() - t) }
+  return stats(xs)
+}
+const timeAsync = async (fn, iters = ITERS, warm = 5) => {
+  for (let i = 0; i < warm; i += 1) await fn(i)
+  const xs = []
+  for (let i = 0; i < iters; i += 1) { const t = performance.now(); await fn(i); xs.push(performance.now() - t) }
+  return stats(xs)
+}
+
+const root = makeRegisteredTemp('ic-core-bench-', { worktree: self })
+const dataDir = join(root, 'data')
+const walPath = join(dataDir, 'infinite-code.sqlite-wal')
+const out = { label, repo, node: process.version, iters: ITERS, seed: {}, results: {} }
+let engine = null
+try {
+  const runtime = fakeRuntime()
+  const events = {}
+  engine = createCoreEngine({ dataDir, workspaceDir: join(root, 'ws'), runtime, adapters: new Map(), log: quiet, emitEvent: type => { events[type] = (events[type] || 0) + 1 } })
+  await engine.startupRecovery
+  const { db, orchestrator: o } = engine
+  const sql = db.db
+  const R = out.results
+  // Statements prepared / UPDATEs of the todos table, counted on the raw handle.
+  const rawPrepare = sql.prepare.bind(sql)
+  let prepares = 0
+  let todoUpdates = 0
+  sql.prepare = q => { prepares += 1; if (/^\s*UPDATE todos\b/.test(q)) todoUpdates += 1; return rawPrepare(q) }
+  const counted = fn => { prepares = 0; todoUpdates = 0; fn(); return { prepares, todoUpdates } }
+  // WAL bytes written by fn: auto-checkpoint off so the log only grows while measured.
+  const walBytes = fn => {
+    sql.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0')
+    fn()
+    const size = statSync(walPath).size
+    sql.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 1000')
+    return size
+  }
+
+  // ── seed at the scale read (counts and byte sizes only) from a production data dir on 2026-12-17
+  const projects = []
+  for (let i = 0; i < 10; i += 1) projects.push(db.createProject({ name: `bench-${i}`, autoDispatch: false }))
+  const topics = []
+  for (let i = 0; i < 94; i += 1) topics.push(db.createTopic({ title: `话题 ${i}`, projectId: projects[i % 10].id }))
+  for (let i = 0; i < 8500; i += 1) {
+    const t = topics[Math.floor(rnd() * rnd() * topics.length)]
+    // Explicit ids: 8500 random 8-hex ids collide in about 1 run in 120, which failed the whole layout.
+    db.appendTopicMessage(t.id, { id: `tmsg-bench-${i}`, role: i % 2 ? 'assistant' : 'user', content: text(rnd() < 0.02 ? 12000 : 400) })
+  }
+  const mkDiffs = bytes => { const files = []; let left = bytes; let k = 0; while (left > 0) { const n = Math.min(left, 6000); files.push({ path: `src/file-${k += 1}.mjs`, status: 'M', additions: 40, deletions: 12, hunk: text(n).replace(/ /g, '\n+') }); left -= n } return files }
+  const mkChat = bytes => { const rows = []; let left = bytes; while (left > 0) { const n = Math.min(left, 1400); rows.push({ at: Date.now(), role: rows.length % 5 ? 'run' : 'agent', text: text(n) }); left -= n } return rows }
+  const mkTimeline = n => Array.from({ length: n }, (_, i) => ({ at: Date.now() - (n - i) * 1000, event: text(90) }))
+  const todoIds = []
+  for (let i = 0; i < 710; i += 1) {
+    const big = i === 0 ? 5.6 : (0.3 + rnd() * 1.4)
+    const { id } = db.createTodo({ projectId: projects[i % 10].id, topicId: topics[i % 94].id, title: `卡片 ${i} ${text(30)}`, spec: text(2500), kind: 'research' })
+    db.updateTodo(id, {
+      diffs: mkDiffs(Math.floor(33000 * big)), buildChat: mkChat(Math.floor(33000 * big)), timeline: mkTimeline(12),
+      diffStat: { files: 6, additions: 240, deletions: 72 }, phase: i < 706 ? 'done' : (i < 708 ? 'review' : 'todo'), sessionId: `sess-seed-${i}`,
+    })
+    todoIds.push(id)
+  }
+  out.seed = {
+    todos: sql.prepare('SELECT COUNT(*) n, CAST(AVG(LENGTH(build_chat_json)) AS INT) avgChatBytes, CAST(AVG(LENGTH(diffs_json)) AS INT) avgDiffBytes, MAX(LENGTH(build_chat_json)+LENGTH(diffs_json)) maxRowBytes FROM todos').get(),
+    topics: topics.length,
+    topicMessages: sql.prepare('SELECT COUNT(*) n FROM topic_messages').get().n,
+    cacheSize: sql.prepare('PRAGMA cache_size').get().cache_size,
+    synchronous: sql.prepare('PRAGMA synchronous').get().synchronous,
+  }
+  // #187: the run rows of a card live in todo_run_log (when the tree has it); avgChatBytes above is then the conversation rows only.
+  const hasRunLogTable = Boolean(sql.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'todo_run_log'").get())
+  if (hasRunLogTable) out.seed.runLogTable = sql.prepare('SELECT COUNT(entry_json) AS n, CAST(SUM(LENGTH(entry_json)) / 710 AS INT) AS avgBytesPerCard FROM todo_run_log').get()
+  sql.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  out.seed.dbBytes = statSync(join(dataDir, 'infinite-code.sqlite')).size
+  const avgIds = todoIds.slice(1, 201)
+  const bigId = todoIds[0]
+  const liveId = todoIds[709]
+  const few = Math.min(ITERS, 100)
+
+  // ── read model: the snapshot every board refresh fetches (the web UI refetches it at most once per 180 ms of events)
+  let bytes = 0
+  R.getState = time(() => { bytes = JSON.stringify(o.getStateSnapshot({ activeTopicId: topics[0].id })).length }, few, 5)
+  R.getState_jsonBytes = bytes
+  R.getState_statements = counted(() => o.getStateSnapshot({ activeTopicId: topics[0].id })).prepares
+  R.boardPagePlan = sql.prepare("EXPLAIN QUERY PLAN SELECT id FROM todos WHERE phase IN ('done','closed') AND archived = 0 ORDER BY updated_at DESC, id DESC LIMIT 201").all().map(r => r.detail).join(' | ')
+  R.getTodoDetail_rpc = await timeAsync(i => engine.dispatchRpc('get-todo-detail', { todoId: avgIds[i % avgIds.length] }), few)
+
+  // ── card row reads / writes (node:sqlite is synchronous: each op blocks the event loop for its full duration)
+  R.getTodo_avgRow = time(i => db.getTodo(avgIds[i % avgIds.length]))
+  R.getTodo_maxRow = time(() => db.getTodo(bigId), few)
+  R.updateTodo_avgRow = time(i => db.updateTodo(avgIds[i % avgIds.length], { lastError: `e${i}` }))
+  R.appendTimeline_avgRow = time(i => db.appendTodoTimeline(avgIds[i % avgIds.length], `事件 ${i}`))
+  R.appendTimeline_maxRow = time(i => db.appendTodoTimeline(bigId, `事件 ${i}`), few)
+  R.appendTimeline_statements = counted(() => db.appendTodoTimeline(liveId, 'x')).prepares
+  R.appendTimeline_walBytes = Math.round(walBytes(() => { for (let i = 0; i < 100; i += 1) db.appendTodoTimeline(avgIds[i], `wal ${i}`) }) / 100)
+
+  // ── run log: the real tap, 6 rows per flush (3 × text + tool call) onto one running card
+  const listeners = new Map()
+  const tap = createRunLogTap({
+    db, emit: () => {}, log: quiet, flushMs: 24 * 60 * 60 * 1000, owner: () => ({ todoId: liveId, src: 'build' }),
+    runtime: { connect(sid, fn) { listeners.set(sid, fn); return { close() {} } } },
+  })
+  tap.observe('chat.run.started', 'sess-runlog')
+  let call = 0
+  const feed = () => {
+    const fn = listeners.get('sess-runlog')
+    for (let k = 0; k < 3; k += 1) {
+      call += 1
+      fn({ event: 'message.delta', run_id: 'run-1', text: `第 ${call} 步：${text(180)}` })
+      fn({ event: 'tool.started', run_id: 'run-1', call_id: `c${call}`, name: 'terminal', input: { command: `rg -n ${call} src` } })
+      fn({ event: 'tool.completed', run_id: 'run-1', call_id: `c${call}`, result: text(240) })
+    }
+  }
+  R.runLogFlush_6rows = time(() => { feed(); tap.flushAll() }, ITERS, 10)
+  feed()
+  R.runLogFlush_rowWrites = counted(() => tap.flushAll()).todoUpdates
+  R.runLogFlush_walBytes = Math.round(walBytes(() => { for (let i = 0; i < 50; i += 1) { feed(); tap.flushAll() } }) / 50)
+  R.runLogFlush_cardRunRows = db.getTodo(liveId).buildChat.filter(e => e.role === 'run').length
+  sql.prepare = rawPrepare
+
+  // ── idle scheduler ticks (the 15 s poll loop with nothing to do)
+  R.tickWatchdog_idle = await timeAsync(() => o.tickWatchdog(), few)
+  R.tickQuotaGate_idle = await timeAsync(() => o.tickQuotaGate(), few)
+  R.tickAutonomy_idle = await timeAsync(() => o.tickAutonomy(), few)
+  R.tickSchedules_idle = await timeAsync(() => o.tickSchedules(), few)
+
+  // ── dispatch path: 40 research cards, 2 build slots, every run completes at once (pure orchestration cost)
+  db.updateSettings({ maxConcurrentBuilds: 2 })
+  const project = db.createProject({ name: 'sched-bench', ownerAgentId: 'agent-builder', autoDispatch: false })
+  const cards = []
+  for (let i = 0; i < 40; i += 1) cards.push(db.createTodo({ projectId: project.id, title: `调研 ${i}`, kind: 'research', spec: `调研任务 ${i}：梳理 src/core 的调度路径并给出结论。` }).id)
+  const reply = '## 结论\n调度路径已梳理：`src/core/orchestrator.mjs` 的 startBuild → drainTodoQueue。\n\n## 证据\n- 命令 `rg -n drainTodoQueue src/core/orchestrator.mjs`，退出码 0\n- 文件 src/core/db.mjs listTodoRunStates\n\n## 未验证\n无。' + '\n详述 '.repeat(60)
+  const t0 = performance.now()
+  for (const id of cards) await o.startBuild({ todoId: id })
+  let finished = 0
+  for (let guard = 0; finished < cards.length && guard < 2000; guard += 1) {
+    const live = runtime.runs.filter(r => runtime.sessions.get(r.sessionId)?.running)
+    if (!live.length) { await new Promise(r => setImmediate(r)); continue }
+    for (const r of live) {
+      const s = runtime.sessions.get(r.sessionId)
+      s.messages = [{ role: 'user', content: 'q' }, { role: 'assistant', content: reply }]
+      s.running = false
+      await engine.handleRuntimeEvent({ type: 'run.completed', data: { sessionId: r.sessionId, runId: r.run_id } })
+      finished += 1
+    }
+  }
+  const totalMs = performance.now() - t0
+  const phases = {}
+  for (const id of cards) { const p = db.getTodo(id).phase; phases[p] = (phases[p] || 0) + 1 }
+  R.dispatch40 = { totalMs: +totalMs.toFixed(1), msPerCard: +(totalMs / cards.length).toFixed(2), phases, runs: runtime.runs.length }
+
+  // ── cold open of the seeded data dir (schema ensure + startup reconciliation)
+  await engine.dispose()
+  engine = null
+  const cold = []
+  for (let i = 0; i < 7; i += 1) {
+    const t = performance.now()
+    const e = createCoreEngine({ dataDir, workspaceDir: join(root, 'ws'), runtime: fakeRuntime(), adapters: new Map(), log: quiet })
+    await e.startupRecovery
+    cold.push(performance.now() - t)
+    await e.dispose()
+  }
+  R.coldOpen = stats(cold)
+
+  // ── #187 run-log migration at this scale: the data dir is put into the layout from before #187, then opened once
+  // (the open migrates). _seed: the seeded cards as they are (sizes calibrated on production, ≈ 35 KB of buildChat per
+  // card). _cap: the upper bound, all 710 seeded cards at both caps (240 run rows shaped like the tap's + 24
+  // conversation rows, ≈ 90 KB).
+  if (existsSync(join(repo, 'src/core/run-log-store.mjs'))) {
+    const { DatabaseSync } = await import('node:sqlite')
+    const { openCoreDb } = await load('src/core/index.mjs')
+    const { restoreRunLogRows } = await load('src/core/run-log-store.mjs')
+    const migrateOnce = () => {
+      const t = performance.now()
+      const opened = openCoreDb({ dataDir, workspaceDir: join(root, 'ws') })
+      const openMs = +(performance.now() - t).toFixed(1)
+      const left = opened.db.prepare(`SELECT COUNT(*) AS n FROM todos WHERE instr(build_chat_json, '"role":"run"') > 0`).get().n
+      const res = { ...opened.runLogMigration, openMs, cardsLeftUnsplit: left }
+      opened.db.close()
+      return res
+    }
+    {
+      const raw = new DatabaseSync(join(dataDir, 'infinite-code.sqlite'))
+      raw.exec('PRAGMA foreign_keys = ON')
+      restoreRunLogRows(raw)
+      raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      raw.close()
+      R.runLogMigration_seed = migrateOnce()
+    }
+    const legacy = () => JSON.stringify(Array.from({ length: 264 }, (_, i) => (i % 11 === 0
+      ? { at: 1, role: i % 22 ? 'assistant' : 'user', text: text(300) }
+      : (i % 2
+        ? { at: 1, role: 'run', seq: i, type: 'text', src: 'build', runId: 'run-1', text: text(180), chars: 180 }
+        : { at: 1, role: 'run', seq: i, type: 'tool', src: 'build', runId: 'run-1', callId: `c${i}`, name: 'terminal', args: `rg -n ${i} src`, sig: 'terminal#1', status: 'done', ms: 12, out: text(240) }))))
+    const raw = new DatabaseSync(join(dataDir, 'infinite-code.sqlite'))
+    raw.exec('BEGIN; DELETE FROM todo_run_log')
+    const set = raw.prepare('UPDATE todos SET build_chat_json = ? WHERE id = ?')
+    let columnBytes = 0
+    for (const id of todoIds) { const json = legacy(); columnBytes += json.length; set.run(json, id) }
+    raw.exec('COMMIT; PRAGMA wal_checkpoint(TRUNCATE)')
+    raw.close()
+    R.runLogMigration_cap = { ...migrateOnce(), avgColumnBytesBefore: Math.round(columnBytes / todoIds.length) }
+    R.runLogMigration_cap.secondOpenCards = migrateOnce().cards
+  }
+} finally {
+  try { await engine?.dispose() } catch {}
+  rmSync(root, { recursive: true, force: true })
+}
+writeFileSync(process.env.IC_BENCH_CHILD, JSON.stringify(out))

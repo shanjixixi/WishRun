@@ -601,11 +601,15 @@ export async function launchChromium({ binary, debugPort, userDataDir, extraArgs
   return { proc, stderrTail: tail }
 }
 
-/** Minimal CDP client over the initial about:blank page target. Every call is bounded. */
-export async function openPage(debugPort) {
-  const list = await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/list`)).json()
-  const target = list.find(t => t.type === 'page')
-  if (!target) throw new Error('no page target in Chromium')
+/**
+ * Minimal CDP client over the initial about:blank page target, or over a second tab of the same browser
+ * (`newTab`: its own page, script realm and connections, shared storage). Every call is bounded.
+ */
+export async function openPage(debugPort, { newTab = false } = {}) {
+  const target = newTab
+    ? await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: 'PUT' })).json()
+    : (await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/list`)).json()).find(t => t.type === 'page')
+  if (!target?.webSocketDebuggerUrl) throw new Error('no page target in Chromium')
   const ws = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('CDP WebSocket open timed out')), 10000)

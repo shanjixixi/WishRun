@@ -6,6 +6,7 @@ import { OrbitSearchIcon, OrbitThinkingIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { imeGuardProps } from '../lib/ime.js'
 import {
   KANBAN_COLUMNS,
@@ -41,6 +42,7 @@ import {
   FADE_MS, FLIP_MS, advanceSeen, completionKey, detectCompletions, pickFxCards, planLaneMove,
 } from '../lib/card-motion.js'
 import { CONFETTI_MAX_PARTICLES, burstAt, prefersReducedMotion, shouldCelebrate } from '../lib/confetti.js'
+import { buildTodoScheduledView, formatScheduleCompact, readScheduledCollapsed, scheduledEntryTooltip, writeScheduledCollapsed } from '../lib/board-scheduled.js'
 
 const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
 
@@ -95,7 +97,9 @@ function makeGhost(el, to) {
     left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px`, padding, gap,
   })
   for (const [selector, prop] of [['.ic-todo-card-title', 'fontSize'], ['.ic-todo-card-phase', 'padding']]) {
-    ghost.querySelector(selector).style[prop] = getComputedStyle(el.querySelector(selector))[prop]
+    const src = el.querySelector(selector)
+    const dst = ghost.querySelector(selector)
+    if (src && dst) dst.style[prop] = getComputedStyle(src)[prop]
   }
   return ghost
 }
@@ -137,7 +141,7 @@ class LaneMotion extends React.Component {
         const ghost = this.flights.get(id)?.ghost
         let from = (ghost || el)?.getBoundingClientRect()
         let laneRect
-        if (!ghost && (!from || !visiblePart(from, grid, el.parentElement))) {
+        if (!ghost && (!from || !visiblePart(from, grid, el.closest('.ic-kanban-col-body') || el.parentElement))) {
           from = null
           const anchor = grid.querySelector(`[data-testid="lane-rail-${lane}"], [data-testid="lane-${lane}"] .ic-kanban-col-head`)
           if (anchor) laneRect = visiblePart(anchor.getBoundingClientRect(), grid)
@@ -158,7 +162,7 @@ class LaneMotion extends React.Component {
       const el = grid.querySelector(selector)
       if (!el) continue
       const to = el.getBoundingClientRect()
-      if (!visiblePart(to, grid, el.parentElement)) continue
+      if (!visiblePart(to, grid, el.closest('.ic-kanban-col-body') || el.parentElement)) continue
       const plan = planLaneMove(from, to, { laneRect, viewport })
       if (plan.mode === 'none' && !reduced) continue
       const ghost = !reduced && plan.mode === 'flip' ? makeGhost(el, to) : null
@@ -192,7 +196,7 @@ class LaneMotion extends React.Component {
       if (!el.isConnected) { updates.push(cancel); continue }
       if (!ghost) continue
       const rect = el.getBoundingClientRect()
-      if (!visiblePart(rect, this.props.gridRef.current, el.parentElement)) updates.push(cancel)
+      if (!visiblePart(rect, this.props.gridRef.current, el.closest('.ic-kanban-col-body') || el.parentElement)) updates.push(cancel)
       else updates.push(() => { ghost.style.translate = `${rect.left - to.left}px ${rect.top - to.top}px` })
     }
     for (const update of updates) update()
@@ -555,6 +559,8 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
         <span className="ic-badge ic-todo-card-project" title={projectLabel} data-testid="card-project">
           <ProjectAvatar project={project} size={15} />
           <span>{projectLabel}</span>
+          {/* the card is a <button>: tooltip-only badge, never a link */}
+          <ProjectGithubBadge project={project} interactive={false} />
         </span>
       )}
       {liveTelemetry && (
@@ -630,6 +636,141 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
   )
 }
 
+// "To do" lane: compact two-row entries for active schedules (cards + topics), in a section pinned atop the lane.
+// A card entry keeps the board card contract (detail drawer on click, drag into the composer, data-flip-id /
+// data-lane for FLIP, .ic-todo-card-title for the drag ghost).
+const NO_SCHEDULES = Object.freeze([])
+// A cross-year time (`2027/03/09 09:00`) is the longest second row; narrow lanes drop the project tag / +N for it.
+const WHEN_YEAR_RE = /\d{4}\//
+
+function ScheduledProjectTag({ project, fallback = '' }) {
+  const label = project?.displayName || project?.name || fallback
+  if (!label) return null
+  return (
+    <span className="ic-todo-sched-project" title={label} data-testid="todo-sched-project">
+      <ProjectAvatar project={project} size={14} />
+      <span className="ic-todo-sched-project-name">{label}</span>
+    </span>
+  )
+}
+
+function ScheduledTodoCard({ entry, projectsById, laneId = '', nowMs = 0, onSelectTodo }) {
+  const { card, schedule, scheduleCount } = entry
+  const draggingSelfRef = useRef(false)
+  useEffect(() => () => {
+    if (draggingSelfRef.current && typeof document !== 'undefined') delete document.documentElement.dataset.cardDragging
+    draggingSelfRef.current = false
+  }, [])
+  const handleDragStart = e => {
+    const serialized = serializeDraggedCard(card)
+    if (!serialized || !e.dataTransfer) return
+    e.dataTransfer.setData(CARD_DRAG_MIME, serialized)
+    e.dataTransfer.effectAllowed = 'copy'
+    draggingSelfRef.current = true
+    if (typeof document !== 'undefined') document.documentElement.dataset.cardDragging = 'true'
+  }
+  const handleDragEnd = () => {
+    draggingSelfRef.current = false
+    if (typeof document !== 'undefined') delete document.documentElement.dataset.cardDragging
+  }
+  const project = projectsById?.get(card.projectId)
+  const when = formatScheduleCompact(schedule, { nowMs })
+  return (
+    <button
+      type="button"
+      draggable
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      className="ic-todo-card is-scheduled-compact"
+      onClick={() => onSelectTodo?.(card.id)}
+      title={scheduledEntryTooltip(entry, { nowMs })}
+      data-testid={`todo-card-${card.id}`}
+      data-flip-id={card.id}
+      data-lane={laneId}
+      data-scheduled-compact="true"
+      data-scheduled-kind="card"
+      data-schedule-id={schedule?.id || ''}
+      data-when-year={WHEN_YEAR_RE.test(when) ? 'true' : undefined}
+    >
+      <span className="ic-todo-sched-row">
+        <span className="ic-todo-card-num">#{card.number}</span>
+        <span className="ic-todo-card-title">{card.title}</span>
+      </span>
+      <span className="ic-todo-sched-row is-meta">
+        <Clock size={12} aria-hidden="true" className="ic-todo-sched-clock" />
+        <span className="ic-todo-sched-when" data-testid={`todo-sched-when-${card.id}`}>{when}</span>
+        {scheduleCount > 1 && (
+          <span className="ic-todo-sched-more" title={translate('boardScheduledSection.moreRules', { count: scheduleCount - 1 })} data-testid={`todo-sched-more-${card.id}`}>+{scheduleCount - 1}</span>
+        )}
+        {projectsById && <ScheduledProjectTag project={project} fallback={card.projectName || card.projectId || ''} />}
+      </span>
+    </button>
+  )
+}
+
+function ScheduledTopicItem({ entry, projectsById, activeTopicId = '', nowMs = 0, onSelectTopic }) {
+  const { schedule, topicTitle } = entry
+  const project = projectsById?.get(entry.projectId)
+  const when = formatScheduleCompact(schedule, { nowMs })
+  return (
+    <button
+      type="button"
+      className={`ic-todo-card is-scheduled-compact is-scheduled-topic ${schedule.topicId === activeTopicId ? 'is-current' : ''}`}
+      onClick={() => onSelectTopic?.(schedule.topicId)}
+      title={scheduledEntryTooltip(entry, { nowMs })}
+      aria-label={translate('boardScheduledSection.openTopic', { title: entry.title })}
+      data-testid={`todo-schedule-topic-${schedule.id}`}
+      data-topic-id={schedule.topicId}
+      data-scheduled-compact="true"
+      data-scheduled-kind="topic"
+      data-when-year={WHEN_YEAR_RE.test(when) ? 'true' : undefined}
+    >
+      <span className="ic-todo-sched-row">
+        <span className="ic-todo-sched-topic-badge">{translate('boardScheduledSection.topicBadge')}</span>
+        <span className="ic-todo-card-title">{entry.title}</span>
+      </span>
+      <span className="ic-todo-sched-row is-meta">
+        <Clock size={12} aria-hidden="true" className="ic-todo-sched-clock" />
+        <span className="ic-todo-sched-when">{when}</span>
+        <span className="ic-todo-sched-topic-name" data-testid={`todo-schedule-topic-name-${schedule.id}`}>
+          <MessageSquare size={12} strokeWidth={1.8} aria-hidden="true" />
+          <span>{topicTitle}</span>
+        </span>
+        {projectsById && project && <ScheduledProjectTag project={project} />}
+      </span>
+    </button>
+  )
+}
+
+function TodoScheduledSection({ items, expanded, onToggle, projectsById, laneId, nowMs, activeTopicId, onSelectTodo, onSelectTopic, hasRegularBelow = false }) {
+  const count = items.length
+  return (
+    <section className={`ic-todo-sched ${expanded ? 'is-open' : 'is-folded'}${hasRegularBelow ? ' has-regular-below' : ''}`} data-testid="todo-scheduled-section" data-regular-below={hasRegularBelow ? 'true' : 'false'}>
+      <button
+        type="button"
+        className="ic-todo-sched-toggle"
+        aria-expanded={expanded}
+        onClick={onToggle}
+        title={translate('boardScheduledSection.hint')}
+        aria-label={translate(expanded ? 'boardScheduledSection.collapse' : 'boardScheduledSection.expand', { count })}
+        data-testid="todo-scheduled-toggle"
+      >
+        <Clock size={13} aria-hidden="true" />
+        <span className="ic-todo-sched-toggle-title">{translate('boardScheduledSection.title')}</span>
+        <span className="ic-count-pill" data-testid="todo-scheduled-count">{count}</span>
+        <ChevronDown size={13} aria-hidden="true" className="ic-todo-sched-chevron" />
+      </button>
+      {expanded && (
+        <div className="ic-todo-sched-list">
+          {items.map(entry => (entry.kind === 'card'
+            ? <ScheduledTodoCard key={entry.key} entry={entry} projectsById={projectsById} laneId={laneId} nowMs={nowMs} onSelectTodo={onSelectTodo} />
+            : <ScheduledTopicItem key={entry.key} entry={entry} projectsById={projectsById} activeTopicId={activeTopicId} nowMs={nowMs} onSelectTopic={onSelectTopic} />))}
+        </div>
+      )}
+    </section>
+  )
+}
+
 /**
  * Four-lane board: each lane folds into a 44px rail (persisted), empty lanes fold automatically when the
  * pane is too narrow, and the done lane shows the last 7 days by default with a 「全部」 switch.
@@ -654,6 +795,7 @@ const KanbanBoard = memo(function KanbanBoard({
   onSelectTopic,
   doneMore = null,
   onLoadMoreDone,
+  schedules = NO_SCHEDULES,
 }) {
   useI18n()
   const [userFolds, setUserFolds] = useState(() => readLaneFolds(LANE_IDS))
@@ -681,12 +823,34 @@ const KanbanBoard = memo(function KanbanBoard({
     const win = doneLaneWindow(all, now, doneWindow)
     return { col, cards: win.shown, total: all.length, olderCount: win.older.length }
   }), [todos, now, doneWindow])
+  // "Scheduled" section of the todo lane: card entries come out of the lane's cards, topic entries are extra lane
+  // items (counted in the lane / rail pills, never in FLIP measurements).
+  const todoSched = useMemo(() => buildTodoScheduledView({
+    cards: windows.find(w => w.col.id === 'todo')?.cards || [], schedules, topicsById, boardScope, activeProjectId, filters,
+  }), [windows, schedules, topicsById, boardScope, activeProjectId, filters])
+  const [schedCollapsed, setSchedCollapsed] = useState(() => readScheduledCollapsed())
+  const schedFilterView = JSON.stringify(filters)
+  const [schedFilterFold, setSchedFilterFold] = useState(null)
+  // A search / filter that hits the section opens it (no write); folding it by hand holds for that filter only.
+  const schedExpanded = filtered && todoSched.items.length > 0
+    ? (schedFilterFold?.view === schedFilterView ? schedFilterFold.open : true)
+    : !schedCollapsed
+  const toggleSched = () => {
+    if (filtered && todoSched.items.length > 0) setSchedFilterFold({ view: schedFilterView, open: !schedExpanded })
+    else setSchedCollapsed(writeScheduledCollapsed(!schedCollapsed))
+  }
 
   // Keep the full window for counts and lane membership. Only visible cards enter JSX and FLIP measurements.
   const lanes = useMemo(() => windows.map(lane => ({
     ...lane,
     visible: lane.col.id === 'done' ? lane.cards.slice(0, doneLimit) : lane.cards,
-  })), [windows, doneLimit])
+    ...(lane.col.id === 'todo' && todoSched.topicEntries.length > 0 ? { cards: [...lane.cards, ...todoSched.topicEntries] } : {}),
+  })), [windows, doneLimit, todoSched])
+  // Regular todo cards rendered below the pinned "Scheduled" section (scheduled cards excluded).
+  const todoRegular = useMemo(() => {
+    const v = lanes.find(l => l.col.id === 'todo')?.visible || []
+    return todoSched.items.length > 0 ? v.filter(c => !todoSched.scheduledIds.has(c.id)) : v
+  }, [lanes, todoSched])
 
   const hasRunningCards = useMemo(() => (lanes.find(l => l.col.id === 'active')?.cards?.length || 0) > 0, [lanes])
   useEffect(() => {
@@ -893,7 +1057,22 @@ const KanbanBoard = memo(function KanbanBoard({
                   ) : null}
                 </div>
               ) : (
-                visible.map(card => (
+                <>
+                {col.id === 'todo' && todoSched.items.length > 0 && (
+                  <TodoScheduledSection
+                    items={todoSched.items}
+                    expanded={schedExpanded}
+                    onToggle={toggleSched}
+                    projectsById={projectsById}
+                    laneId={col.id}
+                    nowMs={now}
+                    activeTopicId={activeTopicId}
+                    onSelectTodo={onSelectTodo}
+                    onSelectTopic={onSelectTopic}
+                    hasRegularBelow={todoRegular.length > 0}
+                  />
+                )}
+                {(col.id === 'todo' ? todoRegular : visible).map(card => (
                   <TodoCard
                     key={card.id}
                     card={card}
@@ -910,7 +1089,8 @@ const KanbanBoard = memo(function KanbanBoard({
                     activeTopicId={activeTopicId}
                     onSelectTopic={onSelectTopic}
                   />
-                ))
+                ))}
+                </>
               )}
               {col.id === 'done' && localRemaining > 0 && (
                 <button

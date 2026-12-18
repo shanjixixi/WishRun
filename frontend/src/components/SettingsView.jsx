@@ -35,7 +35,9 @@ import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
+import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
+import { MAX_CHIEF_REPLY_MAX_CHARS, MIN_CHIEF_REPLY_MAX_CHARS } from '../../../src/shared/reply-length.mjs'
 import {
   SETTINGS_ADV_SECTIONS,
   SETTINGS_ADVANCED_TAB,
@@ -1181,6 +1183,7 @@ function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEd
                 <div className="ic-project-row-text">
                   <div className="ic-project-row-title">
                     <span className="ic-project-row-name">{p.displayName || p.name}</span>
+                    <ProjectGithubBadge project={p} interactive />
                     {p.mode === 'workspace'
                       ? <span className="ic-badge info">{translate('settings.folder')}</span>
                       : (p.defaultBranch && <span className="ic-badge ic-mono">{p.defaultBranch}</span>)}
@@ -1953,7 +1956,7 @@ export default function SettingsView({
                       <NumberField value={drafts.contextWarnPercent} onChange={v => setDraft('contextWarnPercent', v)} min={10} max={99} unit="%" label={translate('settings.contextWarning')} testId="input-context-warn-percent" />
                     </Row>
                     <Row title={translate('settings.leadReplyCharacterLimit')} desc={translate('settings.suggestMovingDetailsToADocument')}>
-                      <NumberField value={drafts.chiefReplyMaxChars} onChange={v => setDraft('chiefReplyMaxChars', v)} min={400} max={4000} unit={translate('chat.chars')} label={translate('settings.leadReplyCharacterLimit')} testId="input-chief-reply-max-chars" />
+                      <NumberField value={drafts.chiefReplyMaxChars} onChange={v => setDraft('chiefReplyMaxChars', v)} min={MIN_CHIEF_REPLY_MAX_CHARS} max={MAX_CHIEF_REPLY_MAX_CHARS} unit={translate('chat.chars')} label={translate('settings.leadReplyCharacterLimit')} testId="input-chief-reply-max-chars" />
                     </Row>
                     <Row title={translate('settings.defaultTestTimeout')} desc={translate('settings.timeLimitPerTestRunProjects')}>
                       <NumberField value={drafts.testGateTimeoutSec} onChange={v => setDraft('testGateTimeoutSec', v)} min={30} max={3600} unit={translate('settings.sec')} label={translate('settings.defaultTestTimeout')} testId="input-test-gate-timeout-sec" />

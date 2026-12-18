@@ -1505,6 +1505,7 @@ export function createHarnessDiscoveryService({
     let dshLocalIds = dsh && Array.isArray(prev?.localIds) ? [...prev.localIds] : []
     let dshLocalProviders = dsh && Array.isArray(prev?.localProviders) ? [...prev.localProviders] : []
     let merged
+    let staleDshProcess = false
     if (!hermes && report.authoritative === true && normalized.length) {
       const prevById = new Map(previous.map(m => [m.id, m]))
       const enriched = normalized.map(m => {
@@ -1521,28 +1522,34 @@ export function createHarnessDiscoveryService({
           ...(!m.defaultEffort && old.defaultEffort ? { defaultEffort: old.defaultEffort } : {}),
         }
       })
-      const staleDshProcess = Boolean(
-        dsh && report.authFingerprint && prev?.authFingerprint && report.authFingerprint !== prev.authFingerprint
-        && (dshLocalIds.length || dshLocalProviders.length)
+      const dshLocal = dsh ? readDshLocalConfig({ env, home, meta: { harness: id, engine: engine || 'dsh' } }) : null
+      const managedSet = new Set(dshLocal?.hasConfig && !dshLocal.configFailed ? dshLocal.managedProviders : [])
+      const localIdSet = new Set(dshLocal?.hasConfig && !dshLocal.configFailed ? (dshLocal.models || []).map(m => m.id) : [])
+      const hasRemovedLocalModel = Boolean(
+        dsh && managedSet.size
+        && enriched.some(m => m.provider && managedSet.has(m.provider) && !localIdSet.has(m.id)),
+      )
+      staleDshProcess = Boolean(
+        dsh && (
+          (report.authFingerprint && prev?.authFingerprint && report.authFingerprint !== prev.authFingerprint
+            && (dshLocalIds.length || dshLocalProviders.length))
+          || hasRemovedLocalModel
+        ),
       )
       if (staleDshProcess) {
         // An older dsh process started before the current disk config: learn non-local rows
         // without resurrecting removed local models or dropping newly added ones.
         const ownedIds = new Set(dshLocalIds)
-        const ownedProviders = new Set(dshLocalProviders)
+        const ownedProviders = new Set([...dshLocalProviders, ...managedSet])
         const currentLocal = previous.filter(m => ownedIds.has(m.id) || (m.provider && ownedProviders.has(m.provider)))
         const nonLocalReported = enriched.filter(m => !ownedIds.has(m.id) && !(m.provider && ownedProviders.has(m.provider)))
         merged = dedupeModels([...nonLocalReported, ...currentLocal], { preferFirstEfforts: true })
       } else {
         let nextModels = enriched
-        if (dsh) {
-          const local = readDshLocalConfig({ env, home, meta: { harness: id, engine: engine || 'dsh' } })
-          if (!local.configFailed) {
-            nextModels = enrichDshModels(enriched, local)
-            const localSet = new Set((local.models || []).map(m => m.id))
-            dshLocalIds = nextModels.map(m => m.id).filter(mid => localSet.has(mid))
-            if (local.hasConfig) dshLocalProviders = [...new Set(local.managedProviders)]
-          }
+        if (dsh && dshLocal && !dshLocal.configFailed) {
+          nextModels = enrichDshModels(enriched, dshLocal)
+          dshLocalIds = nextModels.map(m => m.id).filter(mid => localIdSet.has(mid))
+          if (dshLocal.hasConfig) dshLocalProviders = [...new Set(dshLocal.managedProviders)]
         }
         merged = dedupeModels(nextModels, { preferFirstEfforts: true })
       }
@@ -1574,12 +1581,13 @@ export function createHarnessDiscoveryService({
       && JSON.stringify(prev.inheritedIds) === JSON.stringify(next.inheritedIds)
       && JSON.stringify(prev.runtimeIds) === JSON.stringify(next.runtimeIds)
       && (!dsh || (JSON.stringify(prev.localIds) === JSON.stringify(next.localIds)
-        && JSON.stringify(prev.localProviders) === JSON.stringify(next.localProviders)))) return
+        && JSON.stringify(prev.localProviders) === JSON.stringify(next.localProviders)))) return { stale: staleDshProcess }
     entries.set(id, next)
     persist()
     if (report.emitChange === true && sigChanged) {
       try { onChange({ harnessId: id, entry: next, source: 'runtime' }) } catch {}
     }
+    return { stale: staleDshProcess }
   }
 
   function dispose() {

@@ -159,3 +159,50 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel" | grep maxfiles
    ```
 
    期望 47100 与 47101 均仅绑定 `127.0.0.1`，且 `/api/system/info` 返回包含 `"ok":true` 的 JSON。
+
+## 5. 核心库存储布局与持久性档位（#187）：升级、备份与回滚
+
+### 5.1 改了什么
+
+- **运行日志独立成表**：卡片 `buildChat` 里 `role: "run"` 的运行日志行存进 `todo_run_log` 表（一行一条，按卡内追加顺序编号），`todos.build_chat_json` 只留对话行。读出来的 `buildChat`（内容、顺序、对话 24 条 / 运行日志 240 条两类上限）与之前相同；运行日志冲刷只往新表追加，不再重写整张卡片行，卡片的 `updated_at` 也不再因冲刷而变化。
+- **持久性档位**：核心库连接使用 `PRAGMA synchronous = NORMAL`（`src/core/db.mjs` 的 `CORE_DB_SYNCHRONOUS`，用户已拍板）。WAL 模式下，进程崩溃或被杀不丢已提交的数据，库文件不会损坏；整机断电或操作系统崩溃时，最后几次尚未落盘的提交可能丢失，库回到稍早的一致状态（每个事务要么全有要么全无）。
+
+### 5.2 升级：启动时自动迁移
+
+带 #187 的版本每次打开核心库都会检查是否还有卡片行里留着运行日志行，有就在**一个事务**里搬进 `todo_run_log`：
+
+- 只改存放位置，不裁剪内容、不改 `updated_at`；搬完后检查用的部分索引为空，之后每次启动的检查不读任何卡片行。
+- 可重复执行：已搬的卡不会再搬；新库、空库无事可做。
+- 失败不动旧数据：事务整体回滚，内核照常启动，日志里出现 `[core] run-log rows not moved to todo_run_log, retried at the next start`，下次启动重试。期间未搬的卡读写照常，对它的第一次追加写入会顺带把这张卡搬完。
+- 成功时日志里有一行 `[core] run-log rows moved to todo_run_log`，带卡数、行数与耗时。
+- 耗时（`.agents/tools/core-bench` 在合成库上实测，Apple Silicon 本机）：710 张卡、每卡约 35 KB 对话（共约 1.4 万条运行日志行）约 0.4 秒；710 张卡全部顶到 240 条上限（17 万行）约 1.2 秒。迁移期间内核尚未开始服务。
+
+### 5.3 备份
+
+迁移本身不自动备份，沿用部署前的人工快照（先停服，避免拷到撕裂的 WAL）：
+
+```bash
+launchctl bootout "gui/$(id -u)/ai.infinite-code.kernel"
+mkdir -p "$HOME/.infinite-code/backups"
+sqlite3 "$HOME/.infinite-code/data/infinite-code.sqlite" \
+  ".backup '$HOME/.infinite-code/backups/infinite-code-pre187-$(date +%Y%m%d-%H%M%S).sqlite'"
+```
+
+### 5.4 回滚
+
+**回到 #187 之前的版本**有两条路，都要先停服：
+
+1. **保留升级后的数据（推荐）**：把运行日志行并回卡片行，再启动旧版本。
+
+   ```bash
+   node scripts/run-log-restore.mjs            # 预览：只读，报告有多少张卡、多少行
+   node scripts/run-log-restore.mjs --apply    # 并回；内核仍在运行时会拒绝执行
+   ```
+
+   并回在一个事务里完成，只改存放位置（`buildChat` 读出不变、`updated_at` 不变）；留下的空表和索引旧版本不会用到，可以不管。之后再次升级到带 #187 的版本，启动时会重新迁移，结果相同。
+
+2. **恢复 5.3 的快照**：用快照文件替换 `infinite-code.sqlite`（同时删掉旁边的 `-wal`、`-shm`）。快照之后产生的数据会丢失。
+
+如果没有并回就直接启动了旧版本：数据不丢，但旧版本看不到表里的运行日志（卡片详情的运行日志区为空，对话行都在），它新写的运行日志行序号会从 1 重新开始。此时停服后执行一次 `--apply`，或者直接升回带 #187 的版本（启动时会把旧版本新写的行接在原有行之后）。
+
+**只把持久性档位改回 FULL**：把 `CORE_DB_SYNCHRONOUS` 改为 `'FULL'` 后重启即可。该设置按连接生效、不写进库文件，不涉及任何数据变更。
