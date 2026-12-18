@@ -2,8 +2,8 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "12a3ddfe32ae7bdb1ef78365f4039b84befaea8b",
-    "tree": "465cdb56fdf7df862b320502fcb1f95f4386242a"
+    "commit": "453f70bcee12aa5cc570b9c8dd0ead7f1314b393",
+    "tree": "0d02a53dec5f468f29516b1eac00c40e1c59d00f"
   },
   "counts": {
     "sourceBlobs": 4655,
@@ -11,7 +11,7 @@
     "excludedBlobs": 4065,
     "transformedFiles": 6
   },
-  "filesSha256": "9304fa7b7d6a4380f64f7b6786e278ee127b9c72157a40bba90b7ab12f420f19",
+  "filesSha256": "e84bc1d3921038fba2f54c9335a26486199ee9aaf9d881c5ea903a6f64a85ac6",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
@@ -2508,7 +2508,7 @@
     {
       "path": "test/k187-run-log-table.test.mjs",
       "mode": "100644",
-      "blob": "90929fb73a33480e08cb146f273b067b8d41ac10"
+      "blob": "ba09acca4a074cbfc6f8191b8e55fa753e8dc0f4"
     },
     {
       "path": "test/k188-state-sync-render.test.mjs",

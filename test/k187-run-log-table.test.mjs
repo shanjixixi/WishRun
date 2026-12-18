@@ -893,10 +893,20 @@ test('#187 容量统计与归档裁剪：buildChat 字节按整份列表计、�
   assert.equal(stats.todoColumns.maxBuildChatBytes, Math.max(...ids.map(bytes)))
   assert.equal(stats.tables.some(table => table.name === RUN_LOG_TABLE), false, 'no new row in the capacity table: the pages count as card bytes')
   assert.equal(stats.tables.find(table => table.name === 'todos').rows, 4)
-  const cardPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name IN ('todos', '${RUN_LOG_TABLE}'))`).get().b)
-  const runLogPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name = '${RUN_LOG_TABLE}')`).get().b)
-  assert.ok(runLogPages >= 2 * 4096, 'the table and its index have pages')
-  assert.equal(stats.tables.find(table => table.name === 'todos').bytes, cardPages, 'run-log table + index pages are card bytes')
+  // bytes comes from the dbstat virtual table, which only some node:sqlite builds compile in (Node 22.13's
+  // bundled SQLite 3.47.2 lacks ENABLE_DBSTAT_VTAB; 22.23 has it). Probe it independently (same as k59):
+  // with dbstat verify run-log pages roll into todos.bytes; without it every table reports null (never 0).
+  let hasDbstat = true
+  try { db.db.prepare('SELECT 1 FROM dbstat LIMIT 1').all() } catch { hasDbstat = false }
+  if (hasDbstat) {
+    const cardPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name IN ('todos', '${RUN_LOG_TABLE}'))`).get().b)
+    const runLogPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name = '${RUN_LOG_TABLE}')`).get().b)
+    assert.ok(runLogPages >= 2 * 4096, 'the table and its index have pages')
+    assert.equal(stats.tables.find(table => table.name === 'todos').bytes, cardPages, 'run-log table + index pages are card bytes')
+  } else {
+    assert.ok(stats.tables.length > 0)
+    for (const table of stats.tables) assert.equal(table.bytes, null, `no dbstat: ${table.name}.bytes is null, not 0`)
+  }
 
   for (const id of [mixed, runOnly, convOnly]) db.updateTodo(id, { phase: 'done', archived: true })
   const before = Object.fromEntries(ids.map(id => [id, db.getTodo(id).buildChat]))
