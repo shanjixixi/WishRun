@@ -26,6 +26,7 @@ import {
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import { usePresence } from '../lib/motion.js'
+import { topicDisplayTitle } from '../lib/topic-locator.js'
 
 const FREQ_LABELS = {
   get hourly() { return translate('schedules.hourly') },
@@ -478,7 +479,7 @@ export default function SchedulesView({ state, notify }) {
                       {topicSel.placeholder && <option value="" disabled data-testid="schedule-topic-placeholder">{translate('schedules.pickTopicAgain')}</option>}
                       {topicSel.options.length === 0 && !topicSel.placeholder && <option value="">{translate('schedules.noUnarchivedTopics')}</option>}
                       {topicSel.options.map(t => (
-                        <option key={t.id} value={t.id}>{t.optionLabel || t.title}{t.autopilot ? translate('schedules.auto') : ''}</option>
+                        <option key={t.id} value={t.id}>{t.optionLabel || topicDisplayTitle(t)}{t.autopilot ? translate('schedules.auto') : ''}</option>
                       ))}
                     </select>
                     {targetEdit?.stale?.topic && <div className="ic-sched-warn" data-testid="schedule-stale-target-hint">{translate('schedules.previousTargetGone', { name: targetEdit.previousName || '—' })}</div>}

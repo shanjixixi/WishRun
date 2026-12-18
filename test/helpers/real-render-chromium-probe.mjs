@@ -46,6 +46,24 @@ export async function runLaunchChromiumHookProbe() {
   }
 }
 
+/** launchChromium starts the browser muted: page audio (e.g. the notification chime that a simulated click unlocks)
+ *  must never reach the host's speakers. The fake records the switches it was started with. */
+export async function runLaunchChromiumMuteAudioProbe() {
+  const root = makeTempRoot('ic-launch-chromium-args-probe-')
+  const argvFile = join(root, 'argv.json')
+  const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_ARGV: argvFile })
+  let browser
+  try {
+    browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile') })
+    const argv = JSON.parse(readFileSync(argvFile, 'utf8'))
+    assert.ok(argv.includes('--headless=new'), `not a headless launch: ${argv.join(' ')}`)
+    assert.ok(argv.includes('--mute-audio'), `headless Chromium must be started with --mute-audio: ${argv.join(' ')}`)
+  } finally {
+    if (browser) await stop(browser.proc)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 /** #150: launchChromium registers the browser's own process-singleton dir (found through <profile>/SingletonSocket)
  *  under the browser pid; the hygiene sweep keeps it while the browser runs, and stop() removes the leftover once the
  *  browser has exited (the fake, like a killed Chromium, never removes it itself). */

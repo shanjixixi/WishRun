@@ -669,27 +669,183 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     const fbTopbarAfter = await evaluate("(() => { const r = document.querySelector('.ic-topbar').getBoundingClientRect(); return { top: r.top, height: r.height, width: r.width } })()")
     assert.deepEqual(fbTopbarAfter, fbTopbarBefore)
 
-    // 4b. Fallback pointerdown skip cancels veil & transition immediately (<400ms)
-    const fbSkipStart = Date.now()
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=theme-transition-veil]')) && window.__icThemeTransition?.active === true", 'fallback active before skip')
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 500, y: 12, button: 'left', clickCount: 1 })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 500, y: 12, button: 'left', clickCount: 1 })
-    await wait("window.__icThemeTransition?.active === false && !document.querySelector('[data-testid=theme-transition-veil]') && !document.documentElement.dataset.themeTransition", 'fallback skipped on pointerdown')
-    const fbSkipElapsedMs = Date.now() - fbSkipStart
-    assert.ok(fbSkipElapsedMs < 500, `fallback pointerdown skip took ${fbSkipElapsedMs}ms`)
-    report.checks.desktopFallback = { ...fbStyle, skipElapsedMs: fbSkipElapsedMs }
+    // Helper: measure pointerdown skip inside the page so CDP round-trips & 100ms waitFor polling
+    // never inflate skip latency, while strictly proving pointerdown interrupts the active transition
+    // immediately rather than letting it run to full duration.
+    async function measurePointerdownSkip({ mode, expectedTheme, fullDurationMs }) {
+      const isFallback = mode === 'fallback'
+      const expectedAttr = isFallback ? 'fallback' : `to-${expectedTheme}`
+      const maxSkipLatencyMs = isFallback ? 250 : 300
+      const armed = await evaluate(`(async () => {
+        const isFallback = ${JSON.stringify(isFallback)}
+        const isCleaned = () =>
+          window.__icThemeTransition?.active === false
+          && !document.documentElement.dataset.themeTransition
+          && !document.querySelector('[data-testid=theme-transition-veil]')
+        const findRevealAnim = () => document.getAnimations().find(
+          a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal'
+        )
+
+        const state = {
+          startedAt: 0,
+          animStartAt: null,
+          pointerdownAt: null,
+          cleanedAt: null,
+          activeBeforeSkip: false,
+          attrBeforeSkip: '',
+          veilBeforeSkip: false,
+          animTimeBeforeSkip: null,
+          afterRan: false,
+          cleanedDuringPointerdown: false,
+        }
+
+        let resolveDone
+        const done = new Promise(r => { resolveDone = r })
+        let settled = false
+        let obs = null
+        let poll = 0
+        let guardTimer = 0
+        const finish = () => {
+          if (settled) return
+          settled = true
+          obs?.disconnect()
+          clearInterval(poll)
+          clearTimeout(guardTimer)
+          window.removeEventListener('pointerdown', onBefore, true)
+          window.removeEventListener('pointerdown', onAfter, true)
+          const baseStart = state.animStartAt ?? state.startedAt
+          resolveDone({
+            ...state,
+            finalTheme: document.documentElement.dataset.theme,
+            finalActive: window.__icThemeTransition?.active,
+            finalAttr: document.documentElement.dataset.themeTransition || '',
+            finalVeil: Boolean(document.querySelector('[data-testid=theme-transition-veil]')),
+            skipLatencyMs: (state.cleanedAt != null && state.pointerdownAt != null)
+              ? Number((state.cleanedAt - state.pointerdownAt).toFixed(2))
+              : null,
+            activeDurationMs: (state.cleanedAt != null)
+              ? Number((state.cleanedAt - baseStart).toFixed(2))
+              : null,
+            pointerdownDelayMs: (state.pointerdownAt != null)
+              ? Number((state.pointerdownAt - baseStart).toFixed(2))
+              : null,
+          })
+        }
+        const checkClean = () => {
+          if (state.cleanedAt == null && isCleaned()) {
+            state.cleanedAt = performance.now()
+            if (state.afterRan) finish()
+          }
+        }
+        // Registered BEFORE click() so capture phase runs strictly BEFORE theme-transition.js's skip listener.
+        const onBefore = () => {
+          state.pointerdownAt = performance.now()
+          state.activeBeforeSkip = window.__icThemeTransition?.active === true
+          state.attrBeforeSkip = document.documentElement.dataset.themeTransition || ''
+          state.veilBeforeSkip = Boolean(document.querySelector('[data-testid=theme-transition-veil]'))
+          const anim = findRevealAnim()
+          const ct = anim?.currentTime
+          state.animTimeBeforeSkip = typeof ct === 'number' ? Number(ct.toFixed(2)) : null
+        }
+        // Registered AFTER click() so capture phase runs strictly AFTER theme-transition.js's skip listener.
+        // checkClean waits for afterRan so the per-listener microtask checkpoint cannot finish before onAfter runs.
+        const onAfter = () => {
+          state.afterRan = true
+          if (isCleaned()) {
+            state.cleanedDuringPointerdown = true
+            if (state.cleanedAt == null) state.cleanedAt = performance.now()
+          }
+          if (state.cleanedAt != null) finish()
+        }
+
+        window.addEventListener('pointerdown', onBefore, { capture: true, once: true })
+        obs = new MutationObserver(checkClean)
+        obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme-transition'] })
+        obs.observe(document.body, { childList: true })
+
+        state.startedAt = performance.now()
+        document.querySelector('[data-testid=topbar-theme]').click()
+        const activeAfterClick = window.__icThemeTransition?.active === true
+        const attrAfterClick = document.documentElement.dataset.themeTransition || ''
+        const veilAfterClick = Boolean(document.querySelector('[data-testid=theme-transition-veil]'))
+
+        window.addEventListener('pointerdown', onAfter, { capture: true, once: true })
+        poll = setInterval(checkClean, 10)
+        window.__icSkipProbe = { done, finish }
+
+        if (!isFallback) {
+          // Wait in-page for ::view-transition-new(root) ic-theme-reveal to have a resolved timeline
+          // so snapshot capture overhead is excluded and pointerdown interrupts the live 850ms animation mid-flight.
+          const hasStartedAnim = () => {
+            const anim = findRevealAnim()
+            return Boolean(anim && typeof anim.currentTime === 'number')
+          }
+          const animWaitDeadline = performance.now() + 5000
+          while (!hasStartedAnim() && window.__icThemeTransition?.active === true && performance.now() < animWaitDeadline) {
+            await new Promise(r => requestAnimationFrame(r))
+          }
+          const anim = findRevealAnim()
+          if (anim && typeof anim.currentTime === 'number') {
+            state.animStartAt = performance.now() - anim.currentTime
+          }
+        }
+
+        guardTimer = setTimeout(finish, ${fullDurationMs + 3000})
+        return {
+          activeAfterClick,
+          attrAfterClick,
+          veilAfterClick,
+          animReady: state.animStartAt != null,
+        }
+      })()`)
+
+      assert.equal(armed.activeAfterClick, true, `${mode} transition must start on click`)
+      assert.equal(armed.attrAfterClick, expectedAttr, `${mode} dataset.themeTransition after click`)
+      if (isFallback) assert.equal(armed.veilAfterClick, true, 'fallback veil must mount on click')
+      else assert.equal(armed.animReady, true, 'VT ic-theme-reveal animation must mount before pointerdown skip')
+
+      let probe
+      try {
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 500, y: 12, button: 'left', clickCount: 1 })
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 500, y: 12, button: 'left', clickCount: 1 })
+        probe = await evaluate('window.__icSkipProbe.done')
+      } finally {
+        await evaluate('window.__icSkipProbe?.finish?.(); delete window.__icSkipProbe').catch(() => {})
+      }
+
+      assert.equal(probe.activeBeforeSkip, true, `${mode} transition must still be active when pointerdown arrives (delay=${probe.pointerdownDelayMs}ms)`)
+      assert.equal(probe.attrBeforeSkip, expectedAttr, `${mode} dataset.themeTransition before pointerdown`)
+      if (isFallback) {
+        assert.equal(probe.veilBeforeSkip, true, `fallback veil must still be mounted when pointerdown arrives (${JSON.stringify(probe)})`)
+        assert.equal(probe.cleanedDuringPointerdown, true, `fallback pointerdown must cancel veil and active state immediately during pointerdown (${JSON.stringify(probe)})`)
+      } else {
+        assert.ok(probe.animTimeBeforeSkip != null && probe.animTimeBeforeSkip < fullDurationMs, `VT ic-theme-reveal must be mid-flight at pointerdown (animTime=${probe.animTimeBeforeSkip}ms)`)
+      }
+      assert.equal(probe.finalTheme, expectedTheme, `${mode} theme must stay committed after pointerdown skip`)
+      assert.equal(probe.finalActive, false, `${mode} transition must be inactive after pointerdown skip`)
+      assert.equal(probe.finalAttr, '', `${mode} dataset.themeTransition must be cleared after pointerdown skip`)
+      assert.equal(probe.finalVeil, false, `${mode} veil must be absent after pointerdown skip`)
+      assert.ok(
+        probe.skipLatencyMs != null && probe.skipLatencyMs >= 0 && probe.skipLatencyMs < maxSkipLatencyMs,
+        `${mode} pointerdown skip latency ${probe.skipLatencyMs}ms must be < ${maxSkipLatencyMs}ms (activeDuration=${probe.activeDurationMs}ms, pointerdownDelay=${probe.pointerdownDelayMs}ms)`,
+      )
+      const maxActiveDurationMs = fullDurationMs - 100
+      assert.ok(
+        probe.activeDurationMs != null && probe.activeDurationMs < maxActiveDurationMs,
+        `${mode} pointerdown skip must finish strictly before full ${fullDurationMs}ms transition (activeDuration=${probe.activeDurationMs}ms, limit=${maxActiveDurationMs}ms, skipLatency=${probe.skipLatencyMs}ms)`,
+      )
+      t.diagnostic(`${mode} pointerdown skip: latency=${probe.skipLatencyMs}ms activeDuration=${probe.activeDurationMs}ms pointerdownDelay=${probe.pointerdownDelayMs}ms syncDuringPointerdown=${probe.cleanedDuringPointerdown}`)
+      return probe
+    }
+
+    // 4b. Fallback pointerdown skip cancels veil & transition immediately (in-page timing & capture-order assertion)
+    const fbSkip = await measurePointerdownSkip({ mode: 'fallback', expectedTheme: 'light', fullDurationMs: THEME_FALLBACK_MS })
+    report.checks.desktopFallback = { ...fbStyle, skipElapsedMs: fbSkip.skipLatencyMs, skipProbe: fbSkip }
 
     // 5. Restore VT -> test pointerdown skip & mid-flight re-entrancy
     await evaluate('document.startViewTransition = window.__origStartVT')
-    const vtSkipStart = Date.now()
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
-    await wait("window.__icThemeTransition?.active === true", 'vt active before skip')
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 500, y: 12, button: 'left', clickCount: 1 })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 500, y: 12, button: 'left', clickCount: 1 })
-    await wait("document.documentElement.dataset.theme === 'dark' && window.__icThemeTransition?.active === false && !document.documentElement.dataset.themeTransition", 'vt skipped on pointerdown')
-    const vtSkipElapsedMs = Date.now() - vtSkipStart
-    assert.ok(vtSkipElapsedMs < 500, `VT pointerdown skip took ${vtSkipElapsedMs}ms`)
+    const vtSkip = await measurePointerdownSkip({ mode: 'view-transition', expectedTheme: 'dark', fullDurationMs: THEME_TRANSITION_MS })
+    const vtSkipElapsedMs = vtSkip.skipLatencyMs
 
     // Re-entrancy: trigger dark -> light, then 160ms later trigger light -> dark before first finishes.
     await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
@@ -701,7 +857,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     assert.equal(reentryFinal.theme, 'dark')
     assert.equal(reentryFinal.telemetry.lastTo, 'dark')
     assert.equal(reentryFinal.telemetry.active, false)
-    report.checks.interactive = { vtSkipElapsedMs, reentryFinal }
+    report.checks.interactive = { vtSkipElapsedMs, vtSkipProbe: vtSkip, reentryFinal }
 
     // 6. Reduced-motion: instant switch (0ms, zero veil, theme still commits & persists)
     await send('Emulation.setEmulatedMedia', {

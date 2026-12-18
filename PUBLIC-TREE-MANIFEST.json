@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "453f70bcee12aa5cc570b9c8dd0ead7f1314b393",
-    "tree": "0d02a53dec5f468f29516b1eac00c40e1c59d00f"
+    "commit": "8f8cc13ac3933e390e6643cac2f25aedf0bf947e",
+    "tree": "087aaad269e2d8f98d561f77086de22c87c3a6ec"
   },
   "counts": {
-    "sourceBlobs": 4655,
-    "exportedBlobs": 590,
-    "excludedBlobs": 4065,
+    "sourceBlobs": 4674,
+    "exportedBlobs": 597,
+    "excludedBlobs": 4077,
     "transformedFiles": 6
   },
-  "filesSha256": "e84bc1d3921038fba2f54c9335a26486199ee9aaf9d881c5ea903a6f64a85ac6",
+  "filesSha256": "f7b7fca0a5cef05be358ca7ecc1cb8e0fcea5abe9397610936d426f5b06684fb",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 4017,
-      "pathsSha256": "8e4dcd4405f02a6a5841d5a8e9bc461487d3fe9e0564549c8444691079516c53"
+      "count": 4029,
+      "pathsSha256": "87a426a0dfcca77457cf9edd2beabc42582145fa076eb1de6c700584b14cf18a"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -533,7 +533,7 @@
     {
       "path": "docs/local-launchd-ops.md",
       "mode": "100644",
-      "blob": "dcde881ac466f1d452a4f31c948f58793fb08632"
+      "blob": "82f3e30db43ce4088441de5170f11a5e247bf5c5"
     },
     {
       "path": "docs/notifications-serverchan.md",
@@ -568,7 +568,7 @@
     {
       "path": "frontend/src/App.jsx",
       "mode": "100644",
-      "blob": "7336c8ce16b5535ff98aebbb1701914e798e0d44"
+      "blob": "86bcfc46d6048380ea703bad496ae9b2ef4e7f25"
     },
     {
       "path": "frontend/src/components/AchievementCelebration.jsx",
@@ -613,7 +613,7 @@
     {
       "path": "frontend/src/components/CommandPalette.jsx",
       "mode": "100644",
-      "blob": "dc1f25e8e47457a67afd1af4c609934c609bfeb0"
+      "blob": "d2a5b18595bb2013ff78472ed289e2fd8b57339f"
     },
     {
       "path": "frontend/src/components/ConfirmDialog.jsx",
@@ -778,7 +778,7 @@
     {
       "path": "frontend/src/components/SchedulesView.jsx",
       "mode": "100644",
-      "blob": "21f75a4a42d1cb5f0c94d60811d7a00611315d7d"
+      "blob": "7508c496d090e2f757e7950bfd78244122670066"
     },
     {
       "path": "frontend/src/components/SettingsView.jsx",
@@ -793,7 +793,7 @@
     {
       "path": "frontend/src/components/Sidebar.jsx",
       "mode": "100644",
-      "blob": "468876cf16805d5adae7d93b8e5cbc6b8d2eb754"
+      "blob": "2d9f50abd8d97ef57c4c46e586011a9a0fe55df1"
     },
     {
       "path": "frontend/src/components/TodoDetailDrawer.jsx",
@@ -813,7 +813,7 @@
     {
       "path": "frontend/src/components/WorkbenchView.jsx",
       "mode": "100644",
-      "blob": "eac78f876405c8b8c98b32276a34c38090b2b0d5"
+      "blob": "e9445e2d5136027e735a3fda27ab7e7111383254"
     },
     {
       "path": "frontend/src/components/useDialogFocus.js",
@@ -843,7 +843,7 @@
     {
       "path": "frontend/src/lib/approvals.js",
       "mode": "100644",
-      "blob": "3dd87ea961b21ad04995cc0f10e95ec8a0ef5883"
+      "blob": "4b273b01f84f44df965291290a47f303fe6456c2"
     },
     {
       "path": "frontend/src/lib/attachments.js",
@@ -888,7 +888,7 @@
     {
       "path": "frontend/src/lib/command-palette.js",
       "mode": "100644",
-      "blob": "a45e1e24e93e339438d376fc9c1dab67f293e2b5"
+      "blob": "46d8ba14c016d5a2a52fdb57be893961b570705a"
     },
     {
       "path": "frontend/src/lib/composer-draft.js",
@@ -943,7 +943,7 @@
     {
       "path": "frontend/src/lib/i18n/en.js",
       "mode": "100644",
-      "blob": "c6525f19af58715c8275019200e0f63b5de33aff"
+      "blob": "e65b8f562527f865a3feb6bb5237169d3b45fe7c"
     },
     {
       "path": "frontend/src/lib/i18n/index.js",
@@ -958,7 +958,7 @@
     {
       "path": "frontend/src/lib/i18n/zh.js",
       "mode": "100644",
-      "blob": "318b525ebd2a4e685ad12ba84b3632bed8c6e697"
+      "blob": "f8903e5af3714a706007744382dd103c731af66b"
     },
     {
       "path": "frontend/src/lib/ime.js",
@@ -1003,7 +1003,7 @@
     {
       "path": "frontend/src/lib/notifications.js",
       "mode": "100644",
-      "blob": "e1037d9aabe657594350a56c622f4656af762888"
+      "blob": "838b85014c1e50e3ad93b609d1de41aa92aa0021"
     },
     {
       "path": "frontend/src/lib/onboarding.js",
@@ -1048,7 +1048,7 @@
     {
       "path": "frontend/src/lib/schedule-view.js",
       "mode": "100644",
-      "blob": "08e8e9f4ee39fa1a1777426f3d1ffb4ca7fcdecc"
+      "blob": "5b5fb5871fa25c4d8e4c21e92e5e26859ff2cad8"
     },
     {
       "path": "frontend/src/lib/settings-view.js",
@@ -1106,6 +1106,11 @@
       "blob": "b1fd2dc5194e17d5db42376311da45d8d2511ef4"
     },
     {
+      "path": "frontend/src/lib/topic-locator.js",
+      "mode": "100644",
+      "blob": "aa4ea753b97b5f66da8187f14e9782929ff5d98f"
+    },
+    {
       "path": "frontend/src/lib/topic-scope.js",
       "mode": "100644",
       "blob": "ff167fad91e332f8c8004bc2076b1ede8826662a"
@@ -1138,7 +1143,7 @@
     {
       "path": "frontend/src/styles/app.css",
       "mode": "100644",
-      "blob": "f3a6e1e3e24b9b21dba3b857c7d963ad41932331"
+      "blob": "c5ce8a4de18cb3b2caee1814d356b38901d8e492"
     },
     {
       "path": "frontend/src/styles/tokens.css",
@@ -1238,7 +1243,7 @@
     {
       "path": "scripts/a3-screenshot.py",
       "mode": "100644",
-      "blob": "2e5f6bb0eebaca618e687c078c6655be926afc84"
+      "blob": "1274573fbeb6db9834f608b43d0ab7d5ccac3afd"
     },
     {
       "path": "scripts/acp-schema-kinds.mjs",
@@ -1299,6 +1304,11 @@
       "path": "scripts/k6-whoami-mcp.mjs",
       "mode": "100644",
       "blob": "0e5ad7d73a6b75ea395503023dd45c229adcd5b4"
+    },
+    {
+      "path": "scripts/kernel-restart-delayed.mjs",
+      "mode": "100644",
+      "blob": "4bd0fe4c17f6eea6da1f0750fdd32617672af543"
     },
     {
       "path": "scripts/migrate-from-legacy.mjs",
@@ -1901,6 +1911,11 @@
       "blob": "df6c8fb967cb687ebe23c9ef47edc9cfe492cdeb"
     },
     {
+      "path": "test/browser-launch-mute-audio.test.mjs",
+      "mode": "100644",
+      "blob": "6410ef330d04c724818ad62e1916cc8d2268fb50"
+    },
+    {
       "path": "test/chat-stream.test.mjs",
       "mode": "100644",
       "blob": "43007ddd685cbf4b4629a7c2bcaeeda029635689"
@@ -1913,7 +1928,7 @@
     {
       "path": "test/chief-session-ui.test.mjs",
       "mode": "100644",
-      "blob": "751b24328320a30a328c2f5098c4bc0da28444bc"
+      "blob": "ba584dda19bfe8075c8e02323c4726a33b788212"
     },
     {
       "path": "test/chief-workbench.test.mjs",
@@ -1999,6 +2014,11 @@
       "path": "test/cross-net-local-files.test.mjs",
       "mode": "100644",
       "blob": "0b258c1b6a552e6aec721c1b7431322cde033ec0"
+    },
+    {
+      "path": "test/dbstat-fallback.test.mjs",
+      "mode": "100644",
+      "blob": "1cb0fcecbdca35e72e5a5d477f7d0d6f9f7d7da0"
     },
     {
       "path": "test/default-agents.test.mjs",
@@ -2216,6 +2236,11 @@
       "blob": "c157f3c1fb61ab11a549309b11f58ea1f06e3c33"
     },
     {
+      "path": "test/helpers/dbstat.mjs",
+      "mode": "100644",
+      "blob": "5725840191f245dd1c10c21649ba02a317151424"
+    },
+    {
       "path": "test/helpers/evidence-out.mjs",
       "mode": "100644",
       "blob": "2af485c89dfbba5690e1abc63716ba9f827c2dea"
@@ -2223,7 +2248,7 @@
     {
       "path": "test/helpers/fake-chromium.cjs",
       "mode": "100644",
-      "blob": "d3591d24d8b1b888a5174f9e35ea34998a5e7abe"
+      "blob": "e170c2b3ba55a9adae939ce4921b87d7bcd32f28"
     },
     {
       "path": "test/helpers/fake-hermes-runtime.mjs",
@@ -2278,12 +2303,12 @@
     {
       "path": "test/helpers/real-render-chromium-probe.mjs",
       "mode": "100644",
-      "blob": "6e8e9b9eec717295aeb1632a757871450600319a"
+      "blob": "b6a7ef534e9dcf4e02a6a9a5a4b41f451a544b31"
     },
     {
       "path": "test/helpers/real-render.mjs",
       "mode": "100644",
-      "blob": "a8b3a6296bd5e15cf6af1c5d0b23452d06a33034"
+      "blob": "6a2531c383728e1eaa54ca6051c40de2e19c85d0"
     },
     {
       "path": "test/helpers/runtime-event-forwarder.mjs",
@@ -2488,7 +2513,7 @@
     {
       "path": "test/k181-theme-transition.test.mjs",
       "mode": "100644",
-      "blob": "25d1f5078f16c28ab56b4a4d487b54246851f1ff"
+      "blob": "4fabbc4dffccf0d1c2f4b51ef5a92a9a39552eee"
     },
     {
       "path": "test/k185-core-perf.test.mjs",
@@ -2508,7 +2533,7 @@
     {
       "path": "test/k187-run-log-table.test.mjs",
       "mode": "100644",
-      "blob": "ba09acca4a074cbfc6f8191b8e55fa753e8dc0f4"
+      "blob": "8d16eab0d98d2ea3a979ffd5814c0dd0f2cda04e"
     },
     {
       "path": "test/k188-state-sync-render.test.mjs",
@@ -2693,7 +2718,7 @@
     {
       "path": "test/k59-scale-lifecycle.test.mjs",
       "mode": "100644",
-      "blob": "f9fa0e65181842cd9bce1562dfbe1eda75ddc1fd"
+      "blob": "a6ed12f500be5e9a1ea1af662a7133339a784a72"
     },
     {
       "path": "test/k60-workspace-github.test.mjs",
@@ -2871,6 +2896,11 @@
       "blob": "af00f9f0b489526cba4cd08995e2abecf0ab4c57"
     },
     {
+      "path": "test/kernel-restart-delayed.test.mjs",
+      "mode": "100644",
+      "blob": "20442e83ff6c146866f614c9e8a11cbc8c559730"
+    },
+    {
       "path": "test/kernel.test.mjs",
       "mode": "100644",
       "blob": "b8d539734678e60ab49f48628e1ef9afbd68725b"
@@ -3018,7 +3048,7 @@
     {
       "path": "test/real-render-stop.test.mjs",
       "mode": "100644",
-      "blob": "9690e4613cc5bfb12e1f6c141b3aa6671aefd098"
+      "blob": "9dfc451993209016d1216aa97dc47557500ef82e"
     },
     {
       "path": "test/render-lock.test.mjs",
@@ -3094,6 +3124,11 @@
       "path": "test/topic-number-and-error-snapshot.test.mjs",
       "mode": "100644",
       "blob": "95cc1f09019455a6c7dc6486885616e98b84fd84"
+    },
+    {
+      "path": "test/topic-number-locator-ui.test.mjs",
+      "mode": "100644",
+      "blob": "12e486b69edafea90cc6fafd39ad97822672fb14"
     },
     {
       "path": "test/update-check-render.test.mjs",

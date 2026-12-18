@@ -866,14 +866,53 @@ browserTest('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内�
   }
   await read("draft('首次建立会话')")
   await wait("byId('btn-send-chat')?.disabled === false")
-  const started = performance.now()
-  await read("byId('btn-send-chat').click()")
-  await f.ready()
-  f.write('首发送即时正文')
-  await wait("streams.some(s => s.url.endsWith('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat')", 500)
-  const elapsed = Math.round(performance.now() - started)
+  // Observe inside the page before click and feed the first delta as soon as the server turn opens,
+  // so CDP round-trips & 100ms waitFor polling cannot push real DOM visibility past 500ms.
+  let observed
+  try {
+    await Promise.all([
+      f.ready().then(() => f.write('首发送即时正文')),
+      read(`(() => {
+        const ready = () => streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)
+          && byId('live-run-block')?.textContent.includes('首发送即时正文')
+          && !!byId('btn-stop-chat')
+        let done = false
+        let obs = null
+        let poll = 0
+        let timer = 0
+        let started = 0
+        window.__firstSendObserved = new Promise(resolve => {
+          const finish = () => {
+            if (done) return
+            done = true
+            obs?.disconnect()
+            clearInterval(poll)
+            clearTimeout(timer)
+            resolve({
+              visible: ready(),
+              elapsedMs: performance.now() - started,
+              userMsgVisible: Boolean(chat()?.textContent.includes('首次建立会话')),
+            })
+          }
+          obs = new MutationObserver(() => { if (ready()) finish() })
+          obs.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true })
+          poll = setInterval(() => { if (ready()) finish() }, 10)
+          timer = setTimeout(finish, 2000)
+        })
+        started = performance.now()
+        byId('btn-send-chat').click()
+      })()`),
+    ])
+    observed = await read('window.__firstSendObserved')
+  } finally {
+    await read('delete window.__firstSendObserved').catch(() => {})
+  }
+  await waitFor(() => checks > 0, { timeoutMs: 2000, label: 'delayed get-state started' })
+  const elapsed = Math.round(observed.elapsedMs)
   console.log('首发送至会话建连且正文可见', elapsed, 'ms，延迟的全局请求数', checks)
-  assert.ok(elapsed < 500 && checks > 0)
+  assert.equal(observed.visible, true, '首发送后会话流建连且正文与停止按钮可见')
+  assert.equal(observed.userMsgVisible, false, '会话流和正文可见不得等待延迟 980ms 的首个 get-state')
+  assert.ok(elapsed < 500, `in-page first-send visible took ${elapsed}ms`)
   await wait("chat().textContent.includes('首次建立会话')")
   assert.ok(checks >= 2, '超时后通过全局补查拿到用户消息')
   assert.equal(await read("streams.filter(s => s.url.endsWith('/stream')).length"), 1, '全局补查不重复建连')

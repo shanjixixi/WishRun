@@ -25,6 +25,7 @@ import {
 import { createRunLogTap } from '../src/core/run-log-tap.mjs'
 import { RUN_LOG_EVENT, RUN_LOG_ROLE } from '../src/shared/run-log.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { dbstatTableBytes, hasDbstat } from './helpers/dbstat.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const LEGACY = JSON.parse(readFileSync(new URL('./fixtures/recorded/k187-legacy-build-chat.json', import.meta.url), 'utf8'))
@@ -894,13 +895,11 @@ test('#187 容量统计与归档裁剪：buildChat 字节按整份列表计、�
   assert.equal(stats.tables.some(table => table.name === RUN_LOG_TABLE), false, 'no new row in the capacity table: the pages count as card bytes')
   assert.equal(stats.tables.find(table => table.name === 'todos').rows, 4)
   // bytes comes from the dbstat virtual table, which only some node:sqlite builds compile in (Node 22.13's
-  // bundled SQLite 3.47.2 lacks ENABLE_DBSTAT_VTAB; 22.23 has it). Probe it independently (same as k59):
+  // bundled SQLite 3.47.2 lacks ENABLE_DBSTAT_VTAB; 22.23 has it). Probe it via the shared helper (same as k59):
   // with dbstat verify run-log pages roll into todos.bytes; without it every table reports null (never 0).
-  let hasDbstat = true
-  try { db.db.prepare('SELECT 1 FROM dbstat LIMIT 1').all() } catch { hasDbstat = false }
-  if (hasDbstat) {
-    const cardPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name IN ('todos', '${RUN_LOG_TABLE}'))`).get().b)
-    const runLogPages = Number(db.db.prepare(`SELECT SUM(pgsize) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name = '${RUN_LOG_TABLE}')`).get().b)
+  if (hasDbstat(db)) {
+    const cardPages = dbstatTableBytes(db, ['todos', RUN_LOG_TABLE])
+    const runLogPages = dbstatTableBytes(db, RUN_LOG_TABLE)
     assert.ok(runLogPages >= 2 * 4096, 'the table and its index have pages')
     assert.equal(stats.tables.find(table => table.name === 'todos').bytes, cardPages, 'run-log table + index pages are card bytes')
   } else {

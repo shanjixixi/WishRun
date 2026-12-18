@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 const fs = require('node:fs')
 const args = process.argv.slice(2)
+// Record the switches launchChromium passed, for tests that assert on them.
+if (process.env.IC_FAKE_CHROMIUM_ARGV) fs.writeFileSync(process.env.IC_FAKE_CHROMIUM_ARGV, JSON.stringify(args))
 const portArg = args.find(arg => arg.startsWith('--remote-debugging-port='))
 if (!portArg) process.exit(2)
 const port = Number(portArg.slice(portArg.indexOf('=') + 1))

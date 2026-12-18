@@ -23,6 +23,7 @@ import { usePresence } from '../lib/motion.js'
 import { PHASE_META, rpc } from '../lib/api.js'
 import { buildPaletteCommands, filterPaletteCommands, groupPaletteCommands } from '../lib/command-palette.js'
 import { imeGuardProps } from '../lib/ime.js'
+import { topicCode } from '../lib/topic-locator.js'
 import { LoadingSproutIllustration, NoSearchIllustration } from './BrandIllustrations.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
 
@@ -347,11 +348,14 @@ export default function CommandPalette({
                         className={`ic-nav-item ic-cmd-item${i === cursor ? ' is-selected' : ''}`}
                         onMouseEnter={() => setCursor(i)}
                         onClick={() => runAction({ kind: 'select-topic', topicId: tp.id })}
+                        data-testid={`cmd-topic-hit-${tp.id}`}
                       >
                         <span className="ic-nav-item-left">
                           <OrbitTopicIcon size={14} />
+                          {topicCode(tp) && <span className="ic-topic-code">{topicCode(tp)}</span>}
                           <span className="ic-nav-item-label">{tp.title}</span>
                         </span>
+                        {tp.archived && <span className="ic-badge">{translate('topicLocator.paletteArchived')}</span>}
                       </button>
                     )
                   })}

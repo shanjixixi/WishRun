@@ -1,4 +1,5 @@
 import { t as translate } from './i18n/index.js'
+import { topicDisplayTitle } from './topic-locator.js'
 // Pure selector aggregating human-in-the-loop items waiting for approval across topics and todos.
 
 const PRIORITY = Object.freeze({
@@ -25,7 +26,7 @@ export function collectPendingApprovals(state = {}) {
       kind: 'topic-waiting',
       badge: translate('board.awaitingReply'),
       tone: 'warn',
-      title: topic.title || translate('app.untitledTopic'),
+      title: topicDisplayTitle(topic, translate('app.untitledTopic')),
       subtitle: detail || (proj ? translate('approvals.leadNeedsYourDecision', { proj }) : translate('approvals.leadNeedsYourDecision2')),
       topicId: topic.id,
       todoId: '',

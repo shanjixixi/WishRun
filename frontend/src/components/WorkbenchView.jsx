@@ -17,6 +17,7 @@ import {
   FolderGit2,
   ImagePlus,
   Layers,
+  LifeBuoy,
   ListPlus,
   LoaderCircle,
   Maximize2,
@@ -64,6 +65,7 @@ import { BrandHeroIllustration, NoCardsIllustration, NoTopicsIllustration } from
 import RepoBrowser from './RepoBrowser.jsx'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import MessageAttachments, { AttachmentTypeIcon } from './MessageAttachments.jsx'
+import { buildTopicDiagnostic, topicCode, topicLocatorText } from '../lib/topic-locator.js'
 import {
   ATTACHMENT_ACCEPT,
   attachmentCopyLine,
@@ -1892,6 +1894,23 @@ export default function WorkbenchView({
           >
             {copiedMsgId === msg.id ? <Check size={11} /> : <Copy size={11} />}
           </button>
+          {/* One-click diagnostics: [T-xx] title | topicId | errorCode | runId | sessionId | time | summary. */}
+          {isErrorMsg && msg.role === 'system' && (
+            <button
+              type="button"
+              className="ic-btn sm ghost ic-copy-diagnostic"
+              title={translate('topicLocator.workbenchCopyDiagnosticHint')}
+              data-testid="topic-error-copy-diagnostic"
+              onClick={async () => {
+                const text = buildTopicDiagnostic({ topic: activeTopic, message: msg, timeText: formatShanghaiTime(msg.createdAt) })
+                const ok = await copyText(text)
+                notify?.(ok ? translate('topicLocator.workbenchDiagnosticCopied') : translate('workbench.copyFailedSelectAndCopyManually'), ok ? 'success' : 'error')
+              }}
+            >
+              <LifeBuoy size={11} aria-hidden="true" />
+              <span>{translate('topicLocator.workbenchCopyDiagnostic')}</span>
+            </button>
+          )}
         </div>
         <div className="ic-msg-bubble">
           {displayContent && (
@@ -1971,6 +1990,23 @@ export default function WorkbenchView({
                 className="ic-chat-chief-avatar"
                 testId="chat-header-chief-avatar"
               />
+              {/* Topic number: click copies 「T-70 (topic-id)」, the tooltip shows the full id; absent without a number. */}
+              {activeTopic && topicCode(activeTopic) && !editingTitle && (
+                <button
+                  type="button"
+                  className="ic-topic-code-badge"
+                  title={translate('topicLocator.workbenchBadgeTitle', { id: activeTopic.id })}
+                  aria-label={translate('topicLocator.workbenchBadgeAria', { code: topicCode(activeTopic) })}
+                  data-testid="chat-topic-code"
+                  onClick={async () => {
+                    const text = topicLocatorText(activeTopic)
+                    const ok = await copyText(text)
+                    notify?.(ok ? translate('topicLocator.workbenchBadgeCopied', { text }) : translate('workbench.copyFailedSelectAndCopyManually'), ok ? 'success' : 'error')
+                  }}
+                >
+                  {topicCode(activeTopic)}
+                </button>
+              )}
 
               {editingTitle ? (
                 <input

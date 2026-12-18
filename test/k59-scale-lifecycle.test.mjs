@@ -19,6 +19,7 @@ import {
 import { formatBytes, logFileRows, storageRows } from '../frontend/src/lib/storage-view.js'
 import { collectCompletionEvents } from '../frontend/src/lib/notifications.js'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { hasDbstat } from './helpers/dbstat.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const tmp = () => makeTempRoot('ic-k59-')
@@ -416,11 +417,9 @@ test('#59 storageStats rows/bytes; trimStorage dry-run changes nothing, real run
     const row = name => st.tables.find(x => x.name === name)
     assert.equal(row('topic_messages').rows, 16)
     // bytes comes from the dbstat virtual table, which only some node:sqlite builds compile in (Node 22.13's
-    // bundled SQLite 3.47.2 lacks ENABLE_DBSTAT_VTAB; 22.23 has it). Probe it independently: with dbstat every
-    // table reports real page bytes; without it every table reports null (never a made-up 0).
-    let hasDbstat = true
-    try { db.db.prepare('SELECT 1 FROM dbstat LIMIT 1').all() } catch { hasDbstat = false }
-    if (hasDbstat) {
+    // bundled SQLite 3.47.2 lacks ENABLE_DBSTAT_VTAB; 22.23 has it). Probe it via the shared helper: with dbstat
+    // every table reports real page bytes; without it every table reports null (never a made-up 0).
+    if (hasDbstat(db)) {
       assert.ok(row('todos').bytes > 0, 'dbstat available: todos page bytes > 0')
       for (const r of st.tables) assert.equal(typeof r.bytes, 'number', `${r.name}.bytes is a number`)
     } else {

@@ -281,7 +281,7 @@ def main(argv=None):
 
         exe = chromium_executable()
         with sync_playwright() as p:
-            launch_kwargs = {"headless": True}
+            launch_kwargs = {"headless": True, "args": ["--mute-audio"]}
             if exe:
                 launch_kwargs["executable_path"] = exe
             browser = p.chromium.launch(**launch_kwargs)

@@ -46,6 +46,23 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel"
 - **勿用裸 `kill` 停机**：未启用停机逃生口时，直接杀死进程会被 `KeepAlive` 在 `ThrottleInterval`（2 秒）后自动重新拉起。
 - **变更切换前先卸载**：重构 SQLite schema、修改入口接线或执行人工维护前，先运行 `launchctl bootout` 停止常驻实例，确认端口与 `kernel.lock` 释放后再操作。
 
+### 2.1 重启时避免截断在飞回复
+
+在 WishRun 自身的部署任务卡或运行中的会话内触发常驻内核重启时，直接执行 `launchctl kickstart -k` 或延迟过短会在流式回复尚未结束时关闭内核，导致回复被截断、任务进入失败状态并依赖自动续跑兜底。建议统一按以下口径操作：
+
+1. **先落盘交付报告，再安排延迟重启**：先在任务卡完成交付报告与变更核验落盘，再调度重启，避免在重启倒计时内持续输出长正文。
+2. **延迟窗口默认/建议 45 秒（不低于 35 秒），最终回复尽量简短**：为当前回合预留足够时间完成流式输出与终态写库；调度完成后只输出简短收尾说明。
+3. **恢复后只核验、不二次重启**：内核拉起或任务续跑恢复后，仅执行只读健康核验（PID、版本、端口监听、日志与 SQLite 完整性），不要再次触发 `kickstart -k` 或重复调度重启。
+4. **推荐使用内置延迟重启脚本**：仓库提供 `scripts/kernel-restart-delayed.mjs`（默认 `45` 秒、硬下限 `30` 秒、以 `detached` + `stdio: ignore` + `unref` 非阻塞返回，仅传入最小系统环境变量而不透传凭据；`--dry-run` 可在非 macOS 环境校验参数与命令）：
+
+```bash
+# 仅校验参数并打印调度时间与命令，不启动后台进程（跨平台可运行）
+node scripts/kernel-restart-delayed.mjs --delay 45 --dry-run
+
+# 在 macOS 上后台分离调度 45 秒后重启（立即返回）
+node scripts/kernel-restart-delayed.mjs --delay 45
+```
+
 ## 3. 显式停机逃生口（`autostart.disabled`）
 
 plist 通过 `KeepAlive.PathState` 绑定逃生口文件 `~/.infinite-code/autostart.disabled`（XML 中使用展开后的绝对路径）：

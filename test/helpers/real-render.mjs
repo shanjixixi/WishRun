@@ -573,6 +573,8 @@ export function startKernel({ repo, root, port, mcpPort }) {
 export async function launchChromium({ binary, debugPort, userDataDir, extraArgs = [], tempRoots = systemTempRoots() }) {
   const proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`,
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
+    // --headless=new still plays page audio (e.g. Web Audio notification chimes) through the host's speakers.
+    '--mute-audio',
     // Without these, macOS Chrome blocks the first HTTP request on a Keychain prompt nobody sees.
     '--use-mock-keychain', '--password-store=basic', '--hide-scrollbars', ...extraArgs, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' })
   proc.gracefulStop = true
