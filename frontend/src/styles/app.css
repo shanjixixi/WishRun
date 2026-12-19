@@ -17564,6 +17564,32 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Project row context mark (global pages)
+ * Off the workbench the selected project is context, not "the current page" (the copy helpers live in
+ * lib/ui-copy.js). Override-only and top level (new class name); token colours only. Kept before #81,
+ * which must stay the last block.
+ * ========================================================================== */
+
+/* On global pages the selected project gets no fill and no accent bar (topic rows already drop their
+   highlight off the workbench), only a 4px neutral dot and a heavier label. The workbench keeps the
+   strong .active state. */
+.ic-nav-item.is-context .ic-nav-item-label {
+  font-weight: 600;
+}
+
+.ic-nav-item.is-context::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: var(--radius-full);
+  background: var(--text-secondary);
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

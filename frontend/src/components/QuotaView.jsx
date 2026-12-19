@@ -1,4 +1,5 @@
 import { kernelText, quotaName } from '../lib/i18n/kernel.js'
+import { pageEyebrow } from '../lib/ui-copy.js'
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -832,7 +833,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
       <div className="ic-page-inner">
         <div className="ic-between ic-quota-page-head">
           <div>
-            <div className="ic-eyebrow">QUOTA &amp; USAGE</div>
+            <div className="ic-eyebrow">{pageEyebrow('quota')}</div>
             <h1 className="ic-page-title">{translate('nav.quota')}</h1>
             <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
             <label className="ic-row" style={{ gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>

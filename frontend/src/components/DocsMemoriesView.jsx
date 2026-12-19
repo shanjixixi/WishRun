@@ -1,4 +1,5 @@
 import { kernelText } from '../lib/i18n/kernel.js'
+import { memoryCountSummary, memoryTotalsTitle, pageEyebrow } from '../lib/ui-copy.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
@@ -657,7 +658,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
       <div className="ic-page-inner">
         <header className="ic-kb-header" data-testid="kb-header">
           <div className="ic-kb-title-block">
-            <div className="ic-eyebrow">KNOWLEDGE BASE</div>
+            <div className="ic-eyebrow">{pageEyebrow('knowledge')}</div>
             <h1 className="ic-page-title">{translate('nav.knowledge')}</h1>
           </div>
 
@@ -912,7 +913,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
 
         {tab === 'memories' && memories.length > 0 && (
           <div className="ic-kb-overview" data-testid="kb-memory-overview">
-            <span className="ic-kb-overview-item"><strong>{overview.total}</strong> {translate('knowledge.memories3')}</span>
+            <span className="ic-kb-overview-item" data-testid="kb-memory-overview-visible" title={memoryTotalsTitle(overview)}><strong>{memoryCountSummary(overview).visible}</strong> {translate('knowledge.memories3')}</span>
             <span className="ic-kb-overview-item">{translate('common.global')} {overview.byScope.global}</span>
             <span className="ic-kb-overview-item">{translate('common.project')} {overview.byScope.project}</span>
             <span className="ic-kb-overview-item">Agent {overview.byScope.agent}</span>
@@ -992,11 +993,11 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                       </label>
                       <button type="button" className="ic-kb-row" onClick={() => openDetail('memory', m.id)}>
                         <span className="ic-kb-row-head">
-                          <span className="ic-kb-row-title">{m.title}</span>
+                          <span className="ic-kb-row-title" title={m.title}>{m.title}</span>
                           <OwnerBadge owner={owner} />
                           {isArchived(m)
                             ? <span className="ic-badge" data-testid="kb-archived-badge">{translate('common.archived')}</span>
-                            : <span className={`ic-badge ${st.tone}`}>{st.label}</span>}
+                            : m.status !== 'approved' && <span className={`ic-badge ${st.tone}`} data-testid="kb-status-badge">{st.label}</span>}
                         </span>
                         <span className="ic-kb-row-summary">{summarize(m.content, 200, { title: m.title }) || translate('knowledge.noContent')}</span>
                         <span className="ic-kb-row-meta">
@@ -1038,7 +1039,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               {docPaged.items.map(doc => (
                 <button key={doc.id} type="button" className="ic-kb-row" onClick={() => openDetail('document', doc.id)}>
                   <span className="ic-kb-row-head">
-                    <span className="ic-kb-row-title">{doc.title}</span>
+                    <span className="ic-kb-row-title" title={doc.title}>{doc.title}</span>
                     <span className="ic-badge">{DOC_KIND_LABEL[doc.kind] || doc.kind || translate('knowledge.document')}</span>
                   </span>
                   <span className="ic-kb-row-summary">{summarize(doc.content, 200, { title: doc.title }) || translate('knowledge.emptyDocument')}</span>

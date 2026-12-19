@@ -1,4 +1,5 @@
 import { formatEffortLabel } from '../lib/agent-avatar.js'
+import { friendlyEffortLabel } from '../lib/ui-copy.js'
 import { cardErrorText, gateSummary, kernelText, reviewQuestion } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
@@ -836,7 +837,7 @@ export default function TodoDetailDrawer({
                         {modelInfo?.fullModel || translate('models.engineDefaultModel')}
                       </span>
                       <span className="ic-hint">
-                        {translate('card.reasoning')}{modelInfo?.effortLabel || formatEffortLabel('')}
+                        {translate('card.reasoning')}{friendlyEffortLabel(modelInfo?.effortLabel)}
                         {todoContextStatus.known && (
                           <>
                             {translate('card.contextWindow')}

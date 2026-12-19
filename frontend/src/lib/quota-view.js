@@ -240,7 +240,8 @@ export function describeQuotaProvider(provider, probe = null, rpcError = '') {
   return {
     id: String(p.id || p.provider || ''),
     name: String(quotaName(p) || p.provider || p.id || 'Provider'),
-    meta: [p.provider, p.authMode || 'native', p.harness].filter(Boolean).join(' · '),
+    // `native` (the default sign-in) is implied, so the meta line only names a non-default auth mode.
+    meta: [p.provider, p.authMode && p.authMode !== 'native' ? p.authMode : '', p.harness].filter(Boolean).join(' · '),
     statusLabel: rpcError ? translate('quota.refreshFailed2') : (paceBadge ? translate('quota.paceAheadBadge', { metric: summary.metric }) : summary.metric),
     tone: rpcError ? 'danger' : (paceBadge ? 'warn' : summary.tone),
     remainingText: hasStatus ? quotaRemainingText(status) : '—',

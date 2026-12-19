@@ -1,4 +1,5 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
+import { projectRowClass } from '../lib/ui-copy.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -377,7 +378,7 @@ export default function Sidebar({
         key={p.id}
         role="button"
         tabIndex={0}
-        className={`ic-nav-item ${isSel ? 'active' : ''}`}
+        className={`ic-nav-item ${projectRowClass(view, isSel)}`}
         title={translate('sidebar.selectAsTheDefaultProjectFor', { label })}
         onClick={() => onSelectProject(p.id)}
         onKeyDown={e => {

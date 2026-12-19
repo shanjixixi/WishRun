@@ -1,4 +1,5 @@
 import { decisionTitle, kernelText } from './i18n/kernel.js'
+import { cleanPreviewText, clipText } from './ui-copy.js'
 import { t as translate } from './i18n/index.js'
 import { getTopicErrorState, summarizeTopicError, topicCode, topicErrorDetail } from './topic-locator.js'
 // #67 Notification engine: Web Audio chime (zero audio files) + browser desktop notification + snapshot diff
@@ -278,7 +279,8 @@ export function gateLabel(td, kind = todoGateKind(td)) {
 }
 
 const ts = x => Number(x?.updatedAt || 0)
-const plain = (text, max) => String(text || '').replace(/[#*`>_~\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+// Previews drop decorative kaomoji and mark a cut with「…」 (grapheme-safe; message bodies are untouched).
+const plain = (text, max) => cleanPreviewText(text, max)
 
 function shortHash(text) {
   let h = 2166136261
@@ -443,7 +445,7 @@ export function createNotificationCenter({ limit = MAX_EVENTS_PER_DIFF } = {}) {
 
 export function toastMessage(ev) {
   const body = String(ev?.body || '').trim()
-  return body ? `${ev.title} · ${body.slice(0, 90)}` : String(ev?.title || '')
+  return body ? `${ev.title} · ${clipText(body, 90)}` : String(ev?.title || '')
 }
 
 /** Run a plan from createNotificationCenter().ingest against injected channels (App passes the real ones). */

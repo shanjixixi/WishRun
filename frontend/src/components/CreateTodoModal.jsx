@@ -1,4 +1,5 @@
 import { t as translate } from '../lib/i18n/index.js'
+import { agentOptionLabel } from '../lib/ui-copy.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { ListChecks, Trash2, X } from 'lucide-react'
 import { OrbitPlusIcon } from './Icons.jsx'
@@ -212,7 +213,7 @@ export default function CreateTodoModal({
                 <select className="ic-select" value={agentId} onChange={e => setAgentId(e.target.value)}>
                   <option value="">{translate('newCard.matchByProjectOrRole')}</option>
                   {agents.map(a => (
-                    <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                    <option key={a.id} value={a.id}>{agentOptionLabel(a, agents)}</option>
                   ))}
                 </select>
               </div>
@@ -221,7 +222,7 @@ export default function CreateTodoModal({
                 <select className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
                   <option value="">{translate('newCard.matchByProjectOrRole')}</option>
                   {agents.map(a => (
-                    <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                    <option key={a.id} value={a.id}>{agentOptionLabel(a, agents)}</option>
                   ))}
                 </select>
               </div>

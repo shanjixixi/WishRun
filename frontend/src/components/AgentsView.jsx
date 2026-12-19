@@ -1,4 +1,5 @@
 import { roleName } from '../lib/i18n/kernel.js'
+import { agentTileRoleLabel, friendlyEffortLabel, pageEyebrow } from '../lib/ui-copy.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -563,7 +564,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
           <div className="ic-agents-overview" data-testid="agents-overview">
             <div className="ic-agents-topbar">
               <div className="ic-agents-topbar-title">
-                <div className="ic-eyebrow">AGENT TEAM</div>
+                <div className="ic-eyebrow">{pageEyebrow('agents')}</div>
                 <h1 className="ic-page-title">{translate('nav.agents')}</h1>
                 <div className="ic-hint">{translate('agents.chooseTheLeadOrACollaborator')}</div>
               </div>
@@ -642,7 +643,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                   <div className="ic-agents-tile-grid">
                     {teamMembers.map(ag => {
                       const agCooling = (ag.cooldowns || []).filter(c => Number(c.untilMs || 0) > now)
-                      const roleLabel = roleName(ag) || ROLE_LABELS[ag.role] || ag.role
+                      const roleLabel = agentTileRoleLabel(ag)
                       return (
                         <button
                           key={ag.id}
@@ -772,7 +773,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                         {formatSandboxLabel(primaryCfg?.sandbox)}
                       </span>
                       {primaryCfg && (
-                        <span className="ic-badge" title={translate('agents.primaryReasoningEffort')}>{formatEffortLabel(primaryCfg.effort)}</span>
+                        <span className="ic-badge" title={translate('agents.primaryReasoningEffort')}>{friendlyEffortLabel(primaryCfg.effort)}</span>
                       )}
                       {primaryWindow != null && (
                         <span
@@ -1016,7 +1017,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                               <span className="ic-chain-route-title" title={cfg.model || translate('agents.defaultModel', { value: formatHarnessLabel(cfg.harness || defaultHarness, harnessOptions) })}>
                                 {formatModelDisplayName(cfg.model) || translate('agents.defaultModel', { value: formatHarnessLabel(cfg.harness || defaultHarness, harnessOptions) })}
                               </span>
-                              <span className="ic-badge">{formatEffortLabel(cfg.effort)}</span>
+                              <span className="ic-badge">{friendlyEffortLabel(cfg.effort)}</span>
                               {cfgWin != null && (
                                 <span
                                   className="ic-badge info ic-mono"

@@ -1,4 +1,5 @@
 import { kernelText } from '../lib/i18n/kernel.js'
+import { agentOptionLabel } from '../lib/ui-copy.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, RefreshCw, X } from 'lucide-react'
@@ -582,7 +583,7 @@ export default function ProjectModal({
                   <select className="ic-select" value={ownerAgentId} onChange={e => setOwnerAgentId(e.target.value)}>
                     <option value="">{translate('project.chooseByRole')}</option>
                     {agents.map(a => (
-                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                      <option key={a.id} value={a.id}>{agentOptionLabel(a, agents)}</option>
                     ))}
                   </select>
                 </div>
@@ -591,7 +592,7 @@ export default function ProjectModal({
                   <select className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
                     <option value="">{translate('project.chooseByRole')}</option>
                     {agents.map(a => (
-                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
+                      <option key={a.id} value={a.id}>{agentOptionLabel(a, agents)}</option>
                     ))}
                   </select>
                 </div>
