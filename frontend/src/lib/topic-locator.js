@@ -186,6 +186,25 @@ export function topicErrorDetail(state) {
   return [state.errorCode, state.summary].filter(Boolean).join(' · ')
 }
 
+/**
+ * The sidebar's needs-a-look count folds in faulted topics: attention = unread ∪ pending ∪ faulted. `base` is
+ * topicAttentionCounts' { unread, waiting, attention }; `faulted(topic)` is the red-mark test (default
+ * showsTopicErrorMark on topic.running) and `attended(topic)` the unread-or-pending test, whose topics base.attention
+ * already counts. Archived topics never count. Returns a new object with `error` (faulted topics) and the grown
+ * `attention`; base is left as it is.
+ */
+export function foldTopicErrorsIntoAttention(base, topics, { faulted = tp => showsTopicErrorMark(tp), attended = () => false } = {}) {
+  const b = base && typeof base === 'object' ? base : {}
+  let error = 0
+  let extra = 0
+  for (const tp of topics || []) {
+    if (!tp || tp.archived || !faulted(tp)) continue
+    error++
+    if (!attended(tp)) extra++
+  }
+  return { ...b, error, attention: (Number(b.attention) || 0) + extra }
+}
+
 // ---------------------------------------------------------------- diagnostics copy
 
 /**

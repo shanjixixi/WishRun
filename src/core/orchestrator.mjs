@@ -181,6 +181,7 @@ const TOPIC_FAULT_EVENTS = new Set([
   'core.topic.stall.warn',
   'core.topic.stall.healed',
   'core.topic.compact.failed',
+  'core.topic.auto_compact.failed',
 ])
 // Opt-in automatic compaction of a Chief topic: one attempt per engine session per window, whatever the outcome.
 const AUTO_COMPACT_COOLDOWN_MS = 10 * 60 * 1000
@@ -1144,7 +1145,7 @@ export function createOrchestrator({
       out = { ...payload, ...topicLocatorFields(db.getTopic(payload.topicId)) }
       log?.warn?.(`[core] ${type.slice('core.'.length)}`, {
         topicId: out.topicId, topicNumber: out.topicNumber, topicCode: out.topicCode,
-        sessionId: out.sessionId || '', runId: out.runId || '', errorCode: out.errorCode || out.stopReason || '',
+        sessionId: out.sessionId || '', runId: out.runId || '', errorCode: out.errorCode || out.code || out.stopReason || '', // auto_compact.failed calls it `code`
         ...(out.silentMs !== undefined ? { silentMs: out.silentMs } : {}),
       })
     } catch {}

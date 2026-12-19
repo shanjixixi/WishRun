@@ -13,6 +13,7 @@ import {
 } from './skill-ledger.mjs'
 import { isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, isTextDeliverableKind } from './text-deliverable.mjs'
 import { normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
+import { formatTopicCode } from '../shared/topic-code.mjs'
 import { buildDocumentDeltaNotice, buildDocumentIndex } from './document-index.mjs'
 import { buildMemoryHome } from './memory-home.mjs'
 import { sanitizeTurnText, sha256Hex } from './memory-ops.mjs'
@@ -393,7 +394,11 @@ export function buildChiefInstructions({
     )
   }
   if (topic) {
-    parts.push('', `## 当前话题: ${topic.title} (${topic.id})${topic.autopilot ? ' [AUTO 自动唤醒=开]' : ' [AUTO 自动唤醒=关]'}`)
+    // 「## 当前话题: T-07 标题 (topic-…)」 gives the Chief the same short code the user sees in the sidebar; without a
+    // number the line is unchanged. The number stays out of computeChiefInstructionsKey, so numbering never pushes a
+    // rules update to every topic.
+    const code = formatTopicCode(topic.number)
+    parts.push('', `## 当前话题: ${code ? `${code} ` : ''}${topic.title} (${topic.id})${topic.autopilot ? ' [AUTO 自动唤醒=开]' : ' [AUTO 自动唤醒=关]'}`)
   }
   if (agentList.length) {
     const ownerId = project?.ownerAgentId || ''

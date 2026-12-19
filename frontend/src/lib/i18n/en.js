@@ -3151,6 +3151,8 @@ export const en = {
   'topicUnread.filterTitleNone': "Nothing needs a look: no unread replies and nothing pending.",
   'topicUnread.filterTitleOff': "{attention} need a look ({unread} unread · {waiting} pending). Click to show only these.",
   'topicUnread.filterTitleOn': "Showing only topics that need a look ({unread} unread · {waiting} pending). Click to show all.",
+  'topicUnread.filterTitleOffWithErrors': "{attention} need a look ({unread} unread · {waiting} pending · {error} failed). Click to show only these.",
+  'topicUnread.filterTitleOnWithErrors': "Showing only topics that need a look ({unread} unread · {waiting} pending · {error} failed). Click to show all.",
   'topicUnread.railTip': "{base} · {unread} with unread replies",
   'topicUnread.srSuffix': ", new reply unread",
   'topicUnread.unreadReply': "New reply unread",

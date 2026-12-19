@@ -23,7 +23,7 @@ import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitSche
 import { usePresence } from '../lib/motion.js'
 import { copyText } from '../lib/api.js'
 import { railFlyoutPosition } from '../lib/sidebar.js'
-import { getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
+import { foldTopicErrorsIntoAttention, getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectGithubBadge from './ProjectGithubBadge.jsx'
@@ -359,14 +359,23 @@ export default function Sidebar({
     return ids
   }, [liveTopics, readCursors, topicReplies, statsByTopic])
   const unreadOf = tp => unreadIds.has(tp.id)
-  const attention = topicAttentionCounts(liveTopics, unreadOf)
+  // A topic showing the red fault mark (idle, not archived, a fault on record) needs a look too: it joins the
+  // needs-a-look filter and count, and the chip title names the faults. A running topic keeps its pulse dot and stays
+  // out, exactly like the mark.
+  const faultedOf = tp => showsTopicErrorMark(tp, { running: isTopicRunning(tp, statsByTopic.get(tp.id)) })
+  const attention = foldTopicErrorsIntoAttention(topicAttentionCounts(liveTopics, unreadOf), liveTopics, {
+    faulted: faultedOf,
+    attended: tp => unreadOf(tp) || isTopicWaiting(tp),
+  })
   // The topic open on the workbench stays listed while the filter is on: it has just become read by being looked at.
   const listRows = attentionOnly
-    ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || unreadOf(r.topic) || isTopicWaiting(r.topic))
+    ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || unreadOf(r.topic) || isTopicWaiting(r.topic) || faultedOf(r.topic))
     : topicRows
   const attentionTitle = attentionOnly
-    ? translate('topicUnread.filterTitleOn', attention)
-    : attention.attention > 0 ? translate('topicUnread.filterTitleOff', attention) : translate('topicUnread.filterTitleNone')
+    ? translate(attention.error > 0 ? 'topicUnread.filterTitleOnWithErrors' : 'topicUnread.filterTitleOn', attention)
+    : attention.attention > 0
+      ? translate(attention.error > 0 ? 'topicUnread.filterTitleOffWithErrors' : 'topicUnread.filterTitleOff', attention)
+      : translate('topicUnread.filterTitleNone')
 
   const renderProjectRow = p => {
     const activeCount = todos.filter(t => t.projectId === p.id && !['done', 'closed'].includes(t.phase)).length
