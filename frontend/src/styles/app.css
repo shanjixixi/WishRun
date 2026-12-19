@@ -17564,6 +17564,55 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Narrow desktop board: one lane + a lane switch
+ * KanbanBoard switches to it while the desktop board pane is narrower than SPLIT_BOARD_MIN (420px): one whole lane
+ * instead of one lane and a sliver of the next. Phones keep their own board. New class names only, top level,
+ * type tokens and token colours only; #81 stays the last block.
+ * ========================================================================== */
+
+/* The four lanes as a 2 x 2 switch with their counts; the shown lane is the accented one. */
+.ic-lane-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 8px 0;
+}
+
+.ic-lane-switch-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.ic-lane-switch-btn:hover {
+  background: var(--surface-control-hover);
+}
+
+.ic-lane-switch-btn.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-weight: 600;
+}
+
+.ic-lane-switch-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

@@ -525,6 +525,8 @@ export const zh = {
   'boardScheduledSection.title': "定时调度",
   'boardScheduledSection.topicBadge': "话题",
 
+  'boardSingleLane.switchLabel': "看板列切换",
+
   'brand.name': "WishRun",
   'brand.personaDev': "个人开发者：许下需求卡片，DeepSeek、Qoder、Claude、Codex 后台并行干活，醒来直接验收。",
   'brand.personaFounder': "AI 创业者：想做什么直接许愿，不用懂技术黑话，总管先追问补齐边界，再自动跑出完整项目。",

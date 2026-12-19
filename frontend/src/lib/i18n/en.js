@@ -525,6 +525,8 @@ export const en = {
   'boardScheduledSection.title': "Scheduled",
   'boardScheduledSection.topicBadge': "Topic",
 
+  'boardSingleLane.switchLabel': "Board lanes",
+
   'brand.name': "WishRun",
   'brand.personaDev': "Solo developers: drop wish cards, let DeepSeek, Qoder, Claude and Codex work in parallel, and wake up to review.",
   'brand.personaFounder': "AI founders: just wish for what you want, no tech jargon. The chief asks to fill in the edges, then runs the whole project.",

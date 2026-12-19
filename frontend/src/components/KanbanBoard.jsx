@@ -43,6 +43,7 @@ import {
 } from '../lib/card-motion.js'
 import { CONFETTI_MAX_PARTICLES, burstAt, prefersReducedMotion, shouldCelebrate } from '../lib/confetti.js'
 import { buildTodoScheduledView, formatScheduleCompact, readScheduledCollapsed, scheduledEntryTooltip, writeScheduledCollapsed } from '../lib/board-scheduled.js'
+import { boardSingleLane, resolveSingleLane } from '../lib/board-single-lane.js'
 
 const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
 
@@ -808,6 +809,7 @@ const KanbanBoard = memo(function KanbanBoard({
   const [now, setNow] = useState(() => Date.now())
   const [liveNow, setLiveNow] = useState(() => Date.now())
   const prevModesRef = useRef(null)
+  const [pickedLane, setPickedLane] = useState('') // lane chosen in the narrow-board lane switch
   const gridRef = useRef(null)
   const [edges, setEdges] = useState({ left: false, right: false })
 
@@ -875,15 +877,21 @@ const KanbanBoard = memo(function KanbanBoard({
   const fxIds = pickFxCards(lanes.find(l => l.col.id === 'active')?.cards) // #55 ≤6 animated run effects
 
   const counts = Object.fromEntries(lanes.map(l => [l.col.id, l.cards.length]))
-  const modes = resolveLaneModes({ laneIds: LANE_IDS, counts, userFolds, boardWidth, phone, prevModes: prevModesRef.current })
-  prevModesRef.current = modes
+  // A desktop board pane narrower than SPLIT_BOARD_MIN shows one whole lane + a lane switch instead of
+  // "one lane and a sliver". Lane folds and the auto-rail memory are left as they were for the wide board.
+  const singleLane = boardSingleLane(boardWidth, phone)
+  const shownLane = singleLane ? resolveSingleLane(pickedLane, counts, LANE_IDS) : ''
+  const modes = singleLane
+    ? Object.fromEntries(LANE_IDS.map(id => [id, 'open']))
+    : resolveLaneModes({ laneIds: LANE_IDS, counts, userFolds, boardWidth, phone, prevModes: prevModesRef.current })
+  if (!singleLane) prevModesRef.current = modes
 
   // Deterministic structural key so FLIP layout measurements NEVER fire on unrelated parent renders or 1s ticks.
   const lanesSignature = useMemo(() => {
-    const modeSig = LANE_IDS.map(id => `${id}:${modes[id]}`).join(',')
+    const modeSig = singleLane ? `single:${shownLane}` : LANE_IDS.map(id => `${id}:${modes[id]}`).join(',')
     const cardSig = lanes.map(l => `${l.col.id}[${l.visible.map(c => `${c.id}@${c.phase}:${c.updatedAt || 0}`).join('|')}]`).join(';')
     return `${modeSig}::${cardSig}`
-  }, [lanes, modes])
+  }, [lanes, modes, singleLane, shownLane])
 
   // #55 Burst once per observed completion, after its cross-lane flight.
   const motionRef = useRef(null)
@@ -947,18 +955,42 @@ const KanbanBoard = memo(function KanbanBoard({
   const setDoneWindow = mode => setDoneWindowState(writeDoneWindow(mode))
 
   return (
-    <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}`}>
+    <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}${singleLane ? ' is-single-lane' : ''}`}>
+    {singleLane && (
+      // all four lanes with their counts, one shown at a time
+      <div className="ic-lane-switch" role="tablist" aria-label={translate('boardSingleLane.switchLabel')} data-testid="lane-switch">
+        {lanes.map(({ col, cards }) => (
+          <button
+            key={col.id}
+            type="button"
+            role="tab"
+            aria-selected={col.id === shownLane}
+            className={`ic-lane-switch-btn ${col.id === shownLane ? 'is-active' : ''}`}
+            onClick={() => setPickedLane(col.id)}
+            title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}
+            data-testid={`lane-switch-${col.id}`}
+          >
+            <span className={`ic-lane-dot lane-${col.id}`} aria-hidden="true" />
+            <span className="ic-lane-switch-title">{col.title}</span>
+            <span className="ic-count-pill">{cards.length}</span>
+          </button>
+        ))}
+      </div>
+    )}
     <div
       ref={gridRef}
       className="ic-kanban-grid"
-      style={!phone && LANE_IDS.some(id => modes[id] === 'rail')
-        ? { gridTemplateColumns: laneGridTemplate(LANE_IDS, modes) }
-        : undefined}
+      style={singleLane
+        ? { gridTemplateColumns: 'minmax(0, 1fr)' }
+        : !phone && LANE_IDS.some(id => modes[id] === 'rail')
+          ? { gridTemplateColumns: laneGridTemplate(LANE_IDS, modes) }
+          : undefined}
       onScroll={updateEdges}
       data-testid="kanban-grid"
     >
       <LaneMotion ref={motionRef} gridRef={gridRef} signature={lanesSignature} todos={todos} lanes={lanes} />
       {lanes.map(({ col, cards, visible, total, olderCount }) => {
+        if (singleLane && col.id !== shownLane) return null
         const localRemaining = cards.length - visible.length
         const isActiveCol = col.id === 'active'
         const hasRunning = isActiveCol && cards.length > 0
@@ -1006,7 +1038,7 @@ const KanbanBoard = memo(function KanbanBoard({
                     {doneWindow === 'all' ? translate('common.all') : translate('board.lastWeek')}
                   </button>
                 )}
-                {!phone && (
+                {!phone && !singleLane && (
                   <button
                     type="button"
                     className="ic-lane-fold-btn"
