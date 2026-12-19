@@ -15,7 +15,7 @@
 // never fetched tools/list is reopened once in a fresh process, then refused — never run silently without tools.
 import { isAbsolute, join } from 'node:path'
 import { execCli, findExecutable } from '../cli-process.mjs'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
@@ -113,6 +113,10 @@ export function resolveAcpManifest(manifest) {
   if (meta.mode !== undefined && meta.mode !== null && (typeof meta.mode !== 'string' || !meta.mode)) throw manifestError(id, 'mode must be a non-empty string or null')
   if (!PERMISSION_POLICIES.includes(meta.permission)) throw manifestError(id, `permission must be one of ${PERMISSION_POLICIES.join('|')}`)
   if (meta.envAllowlist !== undefined && !(Array.isArray(meta.envAllowlist) && meta.envAllowlist.every(k => typeof k === 'string'))) throw manifestError(id, 'envAllowlist must be string[]')
+  // Read-only lock keys (src/harness/manifest.mjs has the full check, including placeholders).
+  if (meta.readOnlyMode !== undefined && meta.readOnlyMode !== null && (typeof meta.readOnlyMode !== 'string' || !meta.readOnlyMode)) throw manifestError(id, 'readOnlyMode must be a non-empty string or null')
+  if (meta.readOnlyWorkerTools !== undefined && typeof meta.readOnlyWorkerTools !== 'boolean') throw manifestError(id, 'readOnlyWorkerTools must be boolean')
+  if (meta.readOnlySessionMeta !== undefined && meta.readOnlySessionMeta !== null && !plainObject(meta.readOnlySessionMeta)) throw manifestError(id, 'readOnlySessionMeta must be an object or null')
   const timeouts = { ...DEFAULT_TIMEOUTS }
   if (meta.timeouts !== undefined) {
     if (!meta.timeouts || typeof meta.timeouts !== 'object' || Array.isArray(meta.timeouts)) {
@@ -156,6 +160,12 @@ export function resolveAcpManifest(manifest) {
     mcp: Object.freeze({ transport: mcp.transport, ignoreAdvertisedCapability: mcp.ignoreAdvertisedCapability === true, verifyListed: mcp.verifyListed !== false }),
     permission: meta.permission,
     mode: meta.mode || null, // ACP session/set_mode modeId applied to every opened session; null = leave the agent's default
+    // Read-only lock, applied to sessions opened with `readOnly` only. A manifest that declares none of the three keys
+    // ignores the flag (readOnlyLock false): its sessions open exactly as before.
+    readOnlyMode: meta.readOnlyMode || null, // set_mode for read-only sessions; a failure fails the open (fail-closed)
+    readOnlyWorkerTools: meta.readOnlyWorkerTools === true, // read-only sessions may call READONLY_WORKER_MCP_TOOLS
+    readOnlySessionMeta: plainObject(meta.readOnlySessionMeta) ? deepFreezeJson(structuredClone(meta.readOnlySessionMeta)) : null,
+    readOnlyLock: Boolean(meta.readOnlyMode) || meta.readOnlyWorkerTools !== undefined || plainObject(meta.readOnlySessionMeta),
     timeouts: Object.freeze(timeouts),
     capabilities: Object.freeze({
       loadSession: caps.loadSession === true,
@@ -232,12 +242,53 @@ const KERNEL_MCP_QUALIFIED_RE = new RegExp(`^mcp__${KERNEL_MCP_SERVER_NAME}__([a
 const KERNEL_MCP_IDENTITY_FIELDS = Object.freeze([
   c => c?.name, c => c?.toolName, c => c?.tool, c => c?.rawInput?.tool, c => c?.title,
 ])
-function kernelReadOnlyMcpTool(toolCall) {
+function kernelReadOnlyMcpTool(toolCall, allowed = KERNEL_MCP_READ_TOOL_SET) {
   const ids = KERNEL_MCP_IDENTITY_FIELDS.map(read => read(toolCall)).filter(v => v !== undefined && v !== null)
   if (!ids.length || ids.some(v => typeof v !== 'string' || v !== ids[0])) return ''
   const tool = KERNEL_MCP_QUALIFIED_RE.exec(ids[0])?.[1] || ''
-  return KERNEL_MCP_READ_TOOL_SET.has(tool) ? tool : ''
+  return allowed.has(tool) ? tool : ''
 }
+
+// claude-agent-acp (manifest engine `claude-code`) names a kernel MCP call
+// `mcp__infinite-code__<tool>` and titles it `infinite-code: <tool>` (kind other; tool-calls/reporters/interaction.js,
+// GenericReporter), so the all-fields-equal rule above never matches it. Read for that engine only: the exact name, the
+// exact title, any other identity field absent or equal to the name, and no command field.
+export const CLAUDE_CODE_ENGINE = 'claude-code'
+function claudeCodeKernelMcpTool(toolCall, allowed = KERNEL_MCP_READ_TOOL_SET) {
+  const name = toolCall?.name
+  if (typeof name !== 'string') return ''
+  const tool = KERNEL_MCP_QUALIFIED_RE.exec(name)?.[1] || ''
+  if (!tool || !allowed.has(tool)) return ''
+  if (toolCall.title !== `${KERNEL_MCP_SERVER_NAME}: ${tool}`) return ''
+  for (const v of [toolCall.toolName, toolCall.tool, toolCall.rawInput?.tool]) if (v !== undefined && v !== null && v !== name) return ''
+  if ([toolCall.command, toolCall.input?.command, toolCall.rawInput?.command].some(v => v !== undefined && v !== null)) return ''
+  return tool
+}
+
+// Kernel write tools a read-only session may still call when its harness sets `readOnlyWorkerTools`: a review or
+// research session records what it learned, asks the user and saves its report. Everything else of the kernel's write
+// side stays rejected.
+export const READONLY_WORKER_MCP_TOOLS = Object.freeze(['propose_memory', 'ask_user', 'save_document'])
+const READONLY_WORKER_MCP_TOOL_SET = new Set(READONLY_WORKER_MCP_TOOLS)
+
+// Strict write rules for the commands of a read-only session that still reach the gate. With the OS sandbox on,
+// sandboxed Bash never asks (autoAllowBashIfSandboxed); what asks is a command that runs outside the sandbox (for
+// example one a manifest lists in sandbox.excludedCommands), or a call outside Bash. Path-blind and quote-blind by
+// design: it is a backstop for those few requests, never the lock itself (as the lock it would also reject many
+// harmless read-only commands).
+export const READONLY_EXEC_WRITE_RE = new RegExp([
+  String.raw`(?:^|[^<>&|0-9])\d*>>?(?!&)\s*(?!/dev/(?:null|stdout|stderr)(?![\w./-]))[^\s&|;<>()]`,
+  String.raw`(?:^|[;&|({\s])(?:sudo\s+)?(?:rm|rmdir|mv|cp|touch|mkdir|ln|chmod|chown|chgrp|truncate|dd|install|unlink|shred|rsync|patch|tee)(?=\s|$)`,
+  String.raw`\bsed\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*i`,
+  String.raw`\bgit\s+(?:-[Cc]\s+\S+\s+|--[\w-]+(?:=\S+)?\s+)*(?:commit|add|push|reset|clean|rebase|cherry-pick|merge(?!-base(?![\w-]))|stash(?!\s+(?:list|show)\b)|restore|switch|apply|am|checkout|revert|init|clone|fetch|pull|gc|prune|rm|mv|update-ref|update-index|tag|branch|config|notes|worktree|submodule|replace|filter-branch|filter-repo)\b`,
+  String.raw`\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add|remove|uninstall|un|update|up|upgrade|publish|link|unlink|version|pkg|dedupe|prune|init|create)\b`,
+  String.raw`\b(?:pip3?|pipx|uv|poetry|brew|cargo|gem)\s+(?:install|uninstall|add|remove|update|upgrade|sync)\b`,
+  String.raw`\b(?:perl|ruby)\s+-[a-zA-Z]*i`,
+  String.raw`\b(?:python3?|node|ruby|perl|deno|bun)\b[^\n]*\s-(?:c|e|-eval)\b[^\n]*(?:open\([^)]*['"][wax+]|write_text|write_bytes|writeFile|appendFile|createWriteStream|unlink|rmSync|rmdirSync|mkdirSync|renameSync|copyFile|rmtree|os\.remove|os\.rename|os\.unlink|os\.mkdir|os\.makedirs|shutil\.)`,
+  String.raw`\bcurl\b[^\n]*\s-(?:o|O|-output)\b`, String.raw`\bwget\b`,
+].join('|'), 'i')
+// Claude Code's sandbox asks for every outbound host as this permission-only tool.
+const SANDBOX_NETWORK_TOOL = 'SandboxNetworkAccess'
 
 // #190 antigravity (`agy acp`, manifest engine `antigravity`) shapes, read for that engine only. Recorded requests:
 //  - `run_command` (kind execute) carries its command as rawInput.CommandLine, never `command`.
@@ -251,6 +302,42 @@ const ANTIGRAVITY_MCP_CALL = 'call_mcp_tool'
 const ANTIGRAVITY_KERNEL_SERVER_RE = new RegExp(`^${KERNEL_MCP_SERVER_NAME}(?:_[0-9a-f]{8})?$`)
 const ANTIGRAVITY_MCP_INPUT_KEYS = Object.freeze(['Arguments', 'ServerName', 'ToolName'])
 const plainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+function deepFreezeJson(v) {
+  if (v && typeof v === 'object') { for (const x of Object.values(v)) deepFreezeJson(x); Object.freeze(v) }
+  return v
+}
+
+// The `_meta` of a read-only session: readOnlySessionMeta with `{cwd}` / `{tmpdir}`
+// substituted. Each placeholder has the path as given and its realpath (macOS: /var → /private/var, /tmp →
+// /private/tmp); inside an array a string becomes one entry per distinct variant, elsewhere the first variant is used.
+// `{tmpdir}` is the agent process's TMPDIR (the kernel's, passed through envAllowlist), else os.tmpdir().
+function pathVariants(p) {
+  const raw = String(p || '').replace(/(.)\/+$/, '$1')
+  if (!raw) return []
+  let real = raw
+  try { real = realpathSync(raw) } catch {}
+  return [...new Set([raw, real])]
+}
+export function expandReadOnlySessionMeta(meta, { cwd = '', tmpdir: tmp = '' } = {}) {
+  if (!plainObject(meta)) return null
+  const vars = { cwd: pathVariants(cwd), tmpdir: pathVariants(tmp) }
+  const variants = str => {
+    let out = [str]
+    for (const [k, list] of Object.entries(vars)) {
+      if (!str.includes(`{${k}}`)) continue
+      if (!list.length) throw new Error(`readOnlySessionMeta: {${k}} has no value for this session`)
+      out = out.flatMap(s => list.map(v => s.split(`{${k}}`).join(v)))
+    }
+    return [...new Set(out)]
+  }
+  const walk = v => {
+    if (typeof v === 'string') return variants(v)[0]
+    if (Array.isArray(v)) return [...new Set(v.flatMap(x => (typeof x === 'string' ? variants(x) : [walk(x)])))]
+    if (plainObject(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]))
+    return v
+  }
+  return walk(meta)
+}
 
 // The read-only kernel tool an antigravity `call_mcp_tool` names, or ''. Everything must match the recorded shape: the
 // exact name, no other identity or command field, rawInput with exactly the three keys, a kernel bridge server, a
@@ -277,8 +364,14 @@ function antigravityReadOnlyMcpTool(toolCall) {
  * alone (#190 shapes above): any other tool, or a `command` the call also declares that differs from it, leaves the
  * command unknown. Its `call_mcp_tool` passes for the kernel's read-only tools. Other engines ignore both shapes.
  */
-export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {}, engine = '' } = {}) {
+export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {}, engine = '', readOnly = false, allowWorkerTools = false } = {}) {
   const role = String(sessionRole || 'chief').trim().toLowerCase()
+  // `readOnly`: a session the kernel opened read-only on a harness with the read-only lock
+  // (any role: reviewer, or a builder / executor of a read-only agent). It gets the reviewer guards plus the strict
+  // command backstop, a default-deny network policy and, with `allowWorkerTools`, READONLY_WORKER_MCP_TOOLS.
+  const locked = readOnly === true
+  const ro = role === 'reviewer' || locked
+  const claudeCode = engine === CLAUDE_CODE_ENGINE
   const toolName = String(toolCall?.name || toolCall?.toolName || toolCall?.tool || toolCall?.rawInput?.tool || '').trim()
   const title = String(toolCall?.title || '').trim()
   const kind = typeof toolCall?.kind === 'string' ? toolCall.kind.trim().toLowerCase() : ''
@@ -290,7 +383,7 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
     : !antigravity ? own
       : own === undefined || own === null || own === line ? line : undefined
   const cmd = typeof command === 'string' ? command.trim() : ''
-  if (role === 'builder' || role === 'reviewer') {
+  if (role === 'builder' || ro) {
     const checkTitleForSubagent = !FILE_OR_EXEC_KINDS.has(kind)
     if (
       kind === 'subagent'
@@ -301,18 +394,27 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
       return { effectivePolicy: 'reject', reason: '任务卡执行/审查会话禁止再自主派生子 Agent' }
     }
   }
-  if (role === 'reviewer' && !READ_ONLY_KINDS.has(kind)) {
-    const pass = basis => ({ effectivePolicy: policy, reason: policy === 'allow' ? `独立审查只读放行：${basis}` : '' })
+  if (ro && !READ_ONLY_KINDS.has(kind)) {
+    const who = role === 'reviewer' ? '独立审查' : '只读'
+    const pass = basis => ({ effectivePolicy: policy, reason: policy === 'allow' ? `${who}只读放行：${basis}` : '' })
     const hay = [toolName, title, cmd].filter(Boolean).join(' ')
-    if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay)) {
-      return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，禁止修改文件或执行写命令' }
+    if (locked && toolName === SANDBOX_NETWORK_TOOL) {
+      return { effectivePolicy: 'reject', reason: '只读会话网络访问默认全部拒绝' }
     }
-    const mcpTool = (kind === '' || kind === 'other') ? kernelReadOnlyMcpTool(toolCall)
+    if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay) || (locked && kind === 'execute' && READONLY_EXEC_WRITE_RE.test(cmd))) {
+      return { effectivePolicy: 'reject', reason: `${who}会话处于只读模式，禁止修改文件或执行写命令` }
+    }
+    const other = kind === '' || kind === 'other'
+    const mcpTool = other ? (kernelReadOnlyMcpTool(toolCall) || (claudeCode ? claudeCodeKernelMcpTool(toolCall) : ''))
       : (antigravity && kind === 'execute') ? antigravityReadOnlyMcpTool(toolCall) : ''
     if (mcpTool) return pass(`内核只读 MCP 工具 ${mcpTool}`)
+    const workerTool = locked && allowWorkerTools === true && other
+      ? (kernelReadOnlyMcpTool(toolCall, READONLY_WORKER_MCP_TOOL_SET) || (claudeCode ? claudeCodeKernelMcpTool(toolCall, READONLY_WORKER_MCP_TOOL_SET) : ''))
+      : ''
+    if (workerTool) return pass(`只读会话允许的内核 MCP 工具 ${workerTool}`)
     // A benign display title cannot establish the tool kind or the command to be executed.
     if (kind !== 'execute' || !cmd) {
-      return { effectivePolicy: 'reject', reason: '独立审查会话处于只读模式，无法确认工具类型或执行命令' }
+      return { effectivePolicy: 'reject', reason: `${who}会话处于只读模式，无法确认工具类型或执行命令` }
     }
     return pass('命令未命中写操作规则')
   }
@@ -552,6 +654,7 @@ function createSingleAcpAdapter({
         sessionRole: entry.sessionRole || 'chief',
         prompting: entry.prompting > 0,
         ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+        ...(entry.readOnly ? { readOnly: true } : {}),
       })
     }
     const n = sessions.size
@@ -592,7 +695,10 @@ function createSingleAcpAdapter({
       if (!option) return { outcome: { outcome: 'cancelled' } }
       return { outcome: { outcome: 'selected', optionId: option.optionId ?? option.id ?? option.kind } }
     }
-    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({ sessionRole, policy, toolCall, engine: m.engine })
+    const { effectivePolicy, reason: guardReason } = evaluatePermissionPolicy({
+      sessionRole, policy, toolCall, engine: m.engine,
+      ...(sess.readOnly ? { readOnly: true, allowWorkerTools: m.readOnlyWorkerTools } : {}),
+    })
     const option = selectPermissionOption(params?.options, effectivePolicy)
     const decision = option
       ? `${effectivePolicy === 'allow' ? 'allowed' : 'rejected'} (${option.kind})${guardReason ? ` — ${guardReason}` : ''}`
@@ -640,7 +746,7 @@ function createSingleAcpAdapter({
         const kid = byAcpId.get(acpSessionId)
         const sess = kid ? sessions.get(kid) : null
         if (sess && gen === generation && (kind === 'tool_call' || kind === 'tool_call_update')) {
-          const reviewer = String(sess.sessionRole || '').trim().toLowerCase() === 'reviewer'
+          const reviewer = String(sess.sessionRole || '').trim().toLowerCase() === 'reviewer' || sess.readOnly === true
           mergePermissionToolCall(sess.toolCalls, update, kind === 'tool_call', streamedArgs && reviewer)
         }
         const early = () => {
@@ -854,7 +960,7 @@ function createSingleAcpAdapter({
   }
 
   // G13: bring back a session whose process died: resume first, then load; any history either replays is muted. Both re-send mcpServers (docs/02 §1). null → caller opens a new session.
-  async function reattach(kernelId, prev, sessionCwd, mcpServers) {
+  async function reattach(kernelId, prev, sessionCwd, mcpServers, readOnly = false) {
     // A turn that was running when the process died may live on in the agent's backend. A generic agent answers
     // resume with `session_busy` until it settles (evidence/k6/20261209-k6-1-g13); cancel it first, so the dead run
     // cannot keep working next to the next one. A gateway (Hermes) is never sent this cancel: the new process owns
@@ -876,7 +982,7 @@ function createSingleAcpAdapter({
       // None of it belongs to the run being started.
       muted.add(prev.acpSessionId)
       try {
-        const params = { sessionId: prev.acpSessionId, cwd: sessionCwd, mcpServers }
+        const params = withReadOnlyMeta({ sessionId: prev.acpSessionId, cwd: sessionCwd, mcpServers }, readOnly)
         const result = await restoreRpc(method, params, prev.prompting)
         log.info?.(`[acp] ${m.id}: ${method} restored session ${kernelId} after process restart`)
         return { method, result: result || {} }
@@ -1084,11 +1190,21 @@ function createSingleAcpAdapter({
     await restartClient(reason)
   }
 
-  async function newSession(workdir, servers) {
+  // A read-only session carries the manifest's readOnlySessionMeta (engine permission
+  // rules, OS sandbox, read-only notice) on session/new, session/resume and session/load alike. Keys the request
+  // already has in `_meta` win; a non-read-only request is returned untouched.
+  function withReadOnlyMeta(params, readOnly) {
+    if (!readOnly || !m.readOnlySessionMeta) return params
+    const tmp = childEnv(null).TMPDIR || tmpdir()
+    const meta = expandReadOnlySessionMeta(m.readOnlySessionMeta, { cwd: params.cwd, tmpdir: tmp })
+    return { ...params, _meta: plainObject(params._meta) ? { ...meta, ...params._meta } : meta }
+  }
+
+  async function newSession(workdir, servers, readOnly = false) {
     const since = Date.now()
     let result
     try {
-      result = await requestRpc('session/new', { cwd: workdir, mcpServers: servers }, { timeoutMs: m.timeouts.sessionNewMs })
+      result = await requestRpc('session/new', withReadOnlyMeta({ cwd: workdir, mcpServers: servers }, readOnly), { timeoutMs: m.timeouts.sessionNewMs })
     } catch (err) {
       failHealth(err, 'session/new')
       if (err?.code === 'ACP_TIMEOUT') {
@@ -1104,22 +1220,28 @@ function createSingleAcpAdapter({
   }
 
   // Second control plane for permissions (G14): the agent's session mode. Applied only when the agent offers it.
-  async function applyMode(acpSessionId, result, notes) {
-    if (!modeId) return
+  // A read-only session uses the manifest's readOnlyMode, and a mode that is not offered or cannot be set fails the
+  // open (fail-closed) instead of the warn-and-continue that every other session gets.
+  async function applyMode(acpSessionId, result, notes, readOnly = false) {
+    const id = readOnly ? (m.readOnlyMode || modeId) : modeId
+    if (!id) return
+    const lockFailed = why => Object.assign(new Error(`${m.id}: 只读会话无法切换到 ${id} 模式（${why}），已拒绝打开会话（只读锁 fail-closed）`), { readOnlyLock: true })
     const offered = result?.modes?.availableModes
-    if (Array.isArray(offered) && !offered.some(md => md?.id === modeId)) {
+    if (Array.isArray(offered) && !offered.some(md => md?.id === id)) {
       const ids = offered.map(md => md?.id).filter(Boolean).join(', ')
-      log.warn?.(`[acp] ${m.id}: mode ${modeId} not offered (available: ${ids}); permission policy ${policy} still answers requests`)
-      notes.push(`mode ${modeId} not offered by the agent (available: ${ids})`)
+      if (readOnly) throw lockFailed(`agent offers ${ids || 'no modes'}`)
+      log.warn?.(`[acp] ${m.id}: mode ${id} not offered (available: ${ids}); permission policy ${policy} still answers requests`)
+      notes.push(`mode ${id} not offered by the agent (available: ${ids})`)
       return
     }
     try {
-      await requestRpc('session/set_mode', { sessionId: acpSessionId, modeId }, { timeoutMs: m.timeouts.sessionNewMs })
-      log.info?.(`[acp] ${m.id}: session mode set to ${modeId}`, { sessionId: acpSessionId })
-      notes.push(`mode set: ${modeId}`)
+      await requestRpc('session/set_mode', { sessionId: acpSessionId, modeId: id }, { timeoutMs: m.timeouts.sessionNewMs })
+      log.info?.(`[acp] ${m.id}: session mode set to ${id}`, { sessionId: acpSessionId })
+      notes.push(`mode set: ${id}`)
     } catch (err) {
-      log.warn?.(`[acp] ${m.id}: session/set_mode ${modeId} failed; permission policy ${policy} still answers requests`, { error: String(err?.message || err) })
-      notes.push(`mode ${modeId} could not be set: ${String(err?.message || err).slice(0, 120)}`)
+      if (readOnly) throw lockFailed(String(err?.message || err).slice(0, 120))
+      log.warn?.(`[acp] ${m.id}: session/set_mode ${id} failed; permission policy ${policy} still answers requests`, { error: String(err?.message || err) })
+      notes.push(`mode ${id} could not be set: ${String(err?.message || err).slice(0, 120)}`)
     }
   }
 
@@ -1149,7 +1271,7 @@ function createSingleAcpAdapter({
     for (const id of ids) abandonAcpSession(id)
   }
 
-  async function createSession({ sessionId, cwd: sessionCwd, mcpServers = [], sessionRole = '', modelConfig = null }) {
+  async function createSession({ sessionId, cwd: sessionCwd, mcpServers = [], sessionRole = '', modelConfig = null, readOnly = false }) {
     const kernelId = String(sessionId)
     // A locally abandoned turn can still be running at the gateway. Keep the same
     // kernel session serial through the observation window, without blocking others.
@@ -1168,6 +1290,11 @@ function createSingleAcpAdapter({
     // with the ACP id. The runtime does not read either.
     if (existing) {
       if (sessionRole) existing.sessionRole = String(sessionRole)
+      // A live session never gains the lock after it opened: refuse instead of running
+      // a read-only request in an unlocked session. A locked session stays locked.
+      if (readOnly === true && m.readOnlyLock && !existing.readOnly) {
+        throw Object.assign(new Error(`${m.id}: 会话 ${kernelId} 已按非只读打开，不能在原会话切换为只读（只读锁 fail-closed）`), { readOnlyLock: true })
+      }
       return {
         sessionId: kernelId,
         acpSessionId: existing.acpSessionId,
@@ -1183,16 +1310,19 @@ function createSingleAcpAdapter({
       const servers = mcpServersForAgent(mcpServers)
       const workdir = sessionCwd || cwd || process.cwd()
       const prev = detached.get(kernelId)
+      // Read-only when asked, or when the detached session was (sticky); only on a
+      // harness that declares the read-only lock.
+      const ro = m.readOnlyLock && (readOnly === true || prev?.readOnly === true)
       const notes = []
       let opened = null
       if (prev) {
         detached.delete(kernelId)
-        const back = await reattach(kernelId, prev, workdir, servers)
+        const back = await reattach(kernelId, prev, workdir, servers, ro)
         if (back) opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
         // This process sent nothing into a session it could not restore; a gateway gets no cancel for it.
         else await retireAcpSession(prev.acpSessionId, false, gateway)
       }
-      if (!opened) opened = await newSession(workdir, servers)
+      if (!opened) opened = await newSession(workdir, servers, ro)
       // Tool-list self-check. session/new must be followed by a fresh tools/list; after resume/load an earlier
       // listing counts, because Hermes' gateway keeps the session's MCP client across `hermes acp` restarts and
       // does not list again, yet the tools work (measured: resume → no tools/list, then tools/call succeeds).
@@ -1210,7 +1340,7 @@ function createSingleAcpAdapter({
           await start()
           let restored = false
           if (prev) {
-            const back = await reattach(kernelId, { ...prev, prompting: false }, workdir, servers)
+            const back = await reattach(kernelId, { ...prev, prompting: false }, workdir, servers, ro)
             if (back && await waitListed(kernelId, 0)) {
               opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
               notes.push('MCP tools were not listed; agent restarted and session restored')
@@ -1220,7 +1350,7 @@ function createSingleAcpAdapter({
             }
           }
           if (!restored) {
-            opened = await newSession(workdir, servers)
+            opened = await newSession(workdir, servers, ro)
             if (!(await waitListed(kernelId, opened.since))) {
               await retireAcpSession(opened.acpSessionId)
               failNotListed()
@@ -1231,7 +1361,7 @@ function createSingleAcpAdapter({
           }
         } else {
           if (opened.how !== 'new') await retireAcpSession(opened.acpSessionId, false, gateway)
-          opened = await newSession(workdir, servers)
+          opened = await newSession(workdir, servers, ro)
           if (!(await waitListed(kernelId, opened.since))) {
             await retireAcpSession(opened.acpSessionId)
             failNotListed()
@@ -1243,7 +1373,13 @@ function createSingleAcpAdapter({
       }
       const { acpSessionId, result } = opened
       const ownerClient = client
-      await applyMode(acpSessionId, result, notes)
+      try {
+        await applyMode(acpSessionId, result, notes, ro)
+      } catch (err) {
+        // Never leave an unlocked read-only session open in the agent.
+        if (err?.readOnlyLock && client === ownerClient) await retireAcpSession(acpSessionId).catch(() => {})
+        throw err
+      }
       if (!ownerClient || client !== ownerClient) {
         throw Object.assign(new Error(`${m.id}: ACP process exited while opening session ${kernelId}`), { code: 'ACP_EXIT' })
       }
@@ -1266,6 +1402,7 @@ function createSingleAcpAdapter({
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         openedHow: opened.how,
         acpSessionId,
+        ...(ro ? { readOnly: true } : {}),
       }
       if (gateway) reportCatalog(modelMeta.catalogModels || modelMeta.models, modelMeta.configOptions, entry.catalogOwner)
       if (early?.configOptions) applyConfigOptions(entry, early.configOptions, { publish: false })
@@ -1372,6 +1509,7 @@ function createSingleAcpAdapter({
         mcpServers: det.mcpServers || [],
         sessionRole: det.sessionRole || 'chief',
         ...(modelConfig ? { modelConfig } : {}),
+        ...(det.readOnly ? { readOnly: true } : {}),
       })
       entry = sessions.get(kernelId)
       if (!entry) throw new Error(`ACP session not created: ${sessionId}`)
@@ -1488,7 +1626,7 @@ function createSingleAcpAdapter({
       const entry = resumable.entry || {}
       detached.set(kernelId, prev?.acpSessionId === resumable.acpId
         ? { ...prev, prompting: false }
-        : { acpSessionId: resumable.acpId, cwd: entry.cwd, mcpServers: entry.mcpServers || [], sessionRole: entry.sessionRole || 'chief', prompting: false })
+        : { acpSessionId: resumable.acpId, cwd: entry.cwd, mcpServers: entry.mcpServers || [], sessionRole: entry.sessionRole || 'chief', prompting: false, ...(entry.readOnly ? { readOnly: true } : {}) })
     }
     return { acknowledged: held.length, pending: sessionStops(kernelId).length }
   }
@@ -2771,6 +2909,7 @@ function createSingleAcpAdapter({
           acpSessionId: entry.acpSessionId, cwd: entry.cwd, mcpServers: entry.mcpServers,
           sessionRole: entry.sessionRole || 'chief', prompting: false,
           ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+          ...(entry.readOnly ? { readOnly: true } : {}), // the #229 handover keeps the lock
         }])
       }
       for (const [sid, record] of detached) {

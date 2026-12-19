@@ -50,6 +50,31 @@
       ],
       "permission": "allow",
       "mode": null,
+      "readOnlyMode": "default",
+      "readOnlyWorkerTools": true,
+      "readOnlySessionMeta": {
+        "claudeCode": {
+          "options": {
+            "settings": {
+              "permissions": {
+                "allow": ["Edit(//tmp/**)", "Edit(//private/tmp/**)", "Edit(/{tmpdir}/**)"],
+                "deny": ["Edit(/{cwd}/**)"]
+              }
+            },
+            "sandbox": {
+              "enabled": true,
+              "failIfUnavailable": true,
+              "allowUnsandboxedCommands": false,
+              "autoAllowBashIfSandboxed": true,
+              "filesystem": {
+                "denyWrite": ["{cwd}"],
+                "allowWrite": ["/tmp", "/private/tmp", "{tmpdir}"]
+              }
+            }
+          }
+        },
+        "systemPrompt": { "append": "【只读会话】本会话为只读审查/调研会话：当前工作目录（含项目仓库与工作树）对你只读，Write/Edit 与 Bash 写入会被引擎或操作系统沙箱直接拒绝，沙箱内命令的出网访问也默认拒绝，这是预期行为而非配置错误，无需排查权限设置，也不要换工具或命令绕行。需要草稿、探针脚本或临时克隆时写到 $TMPDIR 或 /tmp 下的临时目录（跑测试请在那里的临时克隆中进行，避免往仓库写缓存）。若任务要求修改工作目录内的文件，直接在回复中说明本会话只读、无法执行，并给出建议改动。" }
+      },
       "timeouts": {
         "initializeMs": 60000,
         "sessionNewMs": 60000,

@@ -165,6 +165,19 @@ import { isInsideStudioPlugins } from '../config.mjs'
 
 export { applyModelConfig }
 export const MCP_SERVER_NAME = 'infinite-code'
+
+// Read-only lock. A reviewer session is always read-only. A builder or executor session is read-only when its agent
+// has the reviewer role or its model config runs with sandbox `read-only` (`sandbox` or `sandboxMode`). Chief and tidy
+// sessions never are: they coordinate and write the board, so a reviewer agent acting as chief keeps its normal tools.
+// The flag is decided when the session is created and kept in sessions.read_only; a reuse whose flag differs opens a
+// new session instead. Only a harness that declares the read-only lock (claude-acp) acts on it.
+export function isReadOnlyAgent(agent, config, sessionRole) {
+  const role = String(sessionRole || '').trim().toLowerCase()
+  if (role === 'reviewer') return true
+  if (role !== 'builder' && role !== 'executor') return false
+  return agent?.role === 'reviewer' || String(config?.sandbox ?? config?.sandboxMode ?? '').trim() === 'read-only'
+}
+const sessionReadOnly = (rt, sessionId) => Boolean(rt.getSessionContext?.(sessionId)?.readOnly)
 export const STALL_HEARTBEAT_EVENTS = Object.freeze([
   'status.update',
   'thinking.delta',
@@ -1684,6 +1697,7 @@ export function createOrchestrator({
     })
     const engine = resolveRuntimeEngine(config.harness)
     const cwd = ensureTopicWorkspace(workspaceDir, topic.id)
+    const readOnly = isReadOnlyAgent(agent, config, 'executor')
     let sessionId = Object.hasOwn(topic.executorSessions, agent.id) ? topic.executorSessions[agent.id] : ''
     const existing = sessionId && rt.getSession?.(sessionId)
     const context = existing && rt.getSessionContext?.(sessionId)
@@ -1691,10 +1705,11 @@ export function createOrchestrator({
       && existing.agent === engine && existing.cwd === cwd && sessionId !== topic.sessionId
       && sameSessionProfile(rt, sessionId, engine, config)
       && (!context || (context.role === 'executor' && context.agentId === agent.id && !context.projectId))
+      && Boolean(context?.readOnly) === readOnly
     if (!reuse) {
       sessionId = rt.createSession({
         title: `Executor: ${agent.name} · ${topic.id}`, agent: engine, cwd, modelConfig: config,
-        role: 'executor', agentId: agent.id, projectId: '',
+        role: 'executor', agentId: agent.id, projectId: '', ...(readOnly ? { readOnly: true } : {}),
       }).id
     }
     const turnBody = [text, formatAttachmentsForAgent(meta.attachments)].filter(Boolean).join('\n\n')
@@ -2688,11 +2703,13 @@ export function createOrchestrator({
     todo = db.getTodo(todo.id)
     assertStopConfirmed(todo)
     const prevSessionId = todo.sessionId
+    const readOnly = isReadOnlyAgent(builder, pick.config, 'builder')
     let sessionId = fresh ? '' : todo.sessionId
     if (sessionId) {
       const existing = rt.getSession?.(sessionId)
       if (!existing || existing.agent !== engine
         || !sameSessionProfile(rt, sessionId, engine, pick.config)
+        || sessionReadOnly(rt, sessionId) !== readOnly
         || (project.systemKey === 'adhoc' && existing.cwd !== project.repoPath)) sessionId = ''
     }
     if (!sessionId) {
@@ -2702,6 +2719,7 @@ export function createOrchestrator({
         cwd: worktreePath || project.repoPath || workspaceDir,
         modelConfig: pick.config,
         role: 'builder',
+        ...(readOnly ? { readOnly: true } : {}),
       })
       sessionId = created.id
     } else {
@@ -3620,6 +3638,7 @@ export function createOrchestrator({
       cwd: todo.worktreePath || project.repoPath || workspaceDir,
       modelConfig: pick.config,
       role: 'reviewer',
+      readOnly: isReadOnlyAgent(reviewer, pick.config, 'reviewer'), // always true for a review session
     })
 
     const staleReviewSids = new Set([

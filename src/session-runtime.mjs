@@ -351,6 +351,9 @@ function openStore(dataDir) {
   ensureSessionColumn(db, 'inflight_acp_prompt', 'TEXT')
   // #134: persisted per-session cumulative usage cycle baseline (e.g. Hermes gateway session counters).
   ensureSessionColumn(db, 'usage_state_json', 'TEXT')
+  // Read-only lock: decided when the session is created (orchestrator) and never changed afterwards.
+  // Old databases get 0 for every existing row; older kernels ignore the column.
+  ensureSessionColumn(db, 'read_only', 'INTEGER NOT NULL DEFAULT 0')
   return db
 }
 
@@ -591,15 +594,16 @@ export function createSessionRuntime({
   let coldPromptProvider = null
   function getSessionContext(sid) {
     const row = getSessionRow(sid)
-    return row && { sessionId: row.id, role: row.session_role, projectId: row.project_id, agentId: row.agent_id }
+    // `readOnly` appears only on a read-only session; every other context keeps its shape.
+    return row && { sessionId: row.id, role: row.session_role, projectId: row.project_id, agentId: row.agent_id, ...(row.read_only ? { readOnly: true } : {}) }
   }
 
-  function createSession({ title = 'Session', agent, projectId = '', agentId = '', cwd = defaultCwd, categoryId = null, modelConfig = null, role = '' } = {}) {
+  function createSession({ title = 'Session', agent, projectId = '', agentId = '', cwd = defaultCwd, categoryId = null, modelConfig = null, role = '', readOnly = false } = {}) {
     const id = `kernel-${randomUUID().slice(0, 12)}`
     const serialized = modelConfig && typeof modelConfig === 'object' ? JSON.stringify(modelConfig) : null
     const cleanRole = String(role || '').trim()
-    db.prepare('INSERT INTO sessions (id, title, agent, cwd, category_id, created_at, model_config_json, session_role, project_id, agent_id) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(id, String(title).slice(0, 500), String(agent || defaultEngine), String(cwd), categoryId, now(), serialized, cleanRole, String(projectId), String(agentId))
+    db.prepare('INSERT INTO sessions (id, title, agent, cwd, category_id, created_at, model_config_json, session_role, project_id, agent_id, read_only) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, String(title).slice(0, 500), String(agent || defaultEngine), String(cwd), categoryId, now(), serialized, cleanRole, String(projectId), String(agentId), readOnly === true ? 1 : 0)
     if (modelConfig && typeof modelConfig === 'object') {
       sessionModelConfigs.set(id, { ...modelConfig })
     }
@@ -759,7 +763,7 @@ export function createSessionRuntime({
     if (restoredStops.has(row.id) && !(await waitForStop(row.id))) throw new Error('上一回合尚未确认停止')
     const mcpServers = mcpServersFor(row.id, cfgForRun)
     const sessionRole = String(row?.session_role || '').trim() || 'chief'
-    const created = await target.createSession({ sessionId: row.id, cwd: row.cwd, mcpServers, sessionRole, modelConfig: cfgForRun })
+    const created = await target.createSession({ sessionId: row.id, cwd: row.cwd, mcpServers, sessionRole, modelConfig: cfgForRun, ...(row?.read_only ? { readOnly: true } : {}) })
     if (shuttingDown) discardAdapterSession(target, row.id)
     else ownedSessions.set(row.id, target)
     return { row, created: created && typeof created === 'object' ? created : null }
