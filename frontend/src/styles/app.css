@@ -17564,6 +17564,133 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Decision card fold, bubble inline-code wrap and repo diff tools
+ * Top-level block before the #81 block (#81 stays last); token colours and type tokens only.
+ * ========================================================================== */
+
+/* Decision card: collapse + clear share one right-hand group inside .ic-between (the why text stays the
+ * next sibling of .ic-between); folded, the card is one ~40px bar that keeps the amber dot, the title, the
+ * option count and both buttons, and gives the rest of the pane back to the messages. */
+.ic-waiting-actions {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.ic-waiting-actions > .ic-btn {
+  white-space: nowrap;
+}
+
+.ic-waiting-actions > .ic-waiting-fold {
+  color: var(--status-warn);
+}
+
+.ic-waiting-card.is-folded {
+  padding: 4px 8px 4px 12px;
+  gap: 0;
+  overflow: hidden;
+}
+
+.ic-waiting-fold-bar {
+  container: ic-waiting-fold / inline-size;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* The whole bar body is the expand button (the title is the biggest target, not the small chevron). */
+.ic-waiting-fold-main {
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ic-waiting-fold-main:focus-visible {
+  outline: 2px solid var(--status-warn-border);
+  outline-offset: 1px;
+}
+
+.ic-waiting-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--status-warn);
+  box-shadow: 0 0 0 3px var(--status-warn-border);
+}
+
+.ic-waiting-fold-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--status-warn);
+}
+
+.ic-waiting-fold-count {
+  flex-shrink: 0;
+  padding: 0 8px;
+  border: 1px solid var(--status-warn-border);
+  border-radius: var(--radius-full);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  white-space: nowrap;
+  color: var(--status-warn);
+}
+
+/* Phones: the #81 40px tap floor covers the two buttons; the bar body gets the same floor. */
+@media (max-width: 860px) {
+  .ic-waiting-card.is-folded {
+    padding: 1px 10px;
+  }
+
+  .ic-waiting-fold-main {
+    min-height: 40px;
+  }
+}
+
+/* The option count is a bonus: only when the bar itself has room (the desktop chat pane is often ~400px). */
+@container ic-waiting-fold (max-width: 479px) {
+  .ic-waiting-fold-count {
+    display: none;
+  }
+}
+
+/* Inline code in chat bubbles: short spans never break and fragments are cloned per line (rules above).
+ * Paragraphs are pre-wrap, so the spaces at a wrap point hang past the line end, and a cloned fragment ending in
+ * two spaces painted its padding / border / background up to ~7px past the bubble edge (37 of 381 widths between
+ * 140 and 520px). break-spaces wraps those spaces instead of hanging them. Only inside pre-wrap paragraphs, so no
+ * other container changes how it collapses spaces, and :where() keeps it below every more specific rule. */
+:where(.ic-msg-bubble .ic-md-p) .ic-md-inline-code:not(.is-short) {
+  white-space: break-spaces;
+}
+
+/* RepoBrowser commit diff: the long-line wrap toggle (shared with the task drawer) above the file list. */
+.ic-repo-diff-tools {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

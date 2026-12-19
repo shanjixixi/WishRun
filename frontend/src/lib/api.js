@@ -348,15 +348,32 @@ export function applyThemePref(pref) {
   return { pref: safePref, resolved }
 }
 
+// The Asia/Shanghai calendar year of a timestamp (NaN when unknown).
+export function shanghaiYear(ms) {
+  try {
+    const part = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric' })
+      .formatToParts(new Date(Number(ms))).find(p => p.type === 'year')
+    return Number(part?.value)
+  } catch {
+    return NaN
+  }
+}
+
 // Explicit Asia/Shanghai 24-hour formatting (host macOS timezone may differ)
-export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false } = {}) {
+// `year` = 'never' (default, output unchanged) | 'auto' (a four-digit year only when the date is not in the current
+// Shanghai year, so "03/09 09:00" of next year no longer reads as this year) | 'always'. 'auto' is opt-in (the
+// schedules page) rather than the default: other views show recent times whose "MM/DD HH:mm" form is asserted by
+// existing tests (e.g. done cards from the last few days), which a global 'auto' would change every early January.
+export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false, year = 'never', nowMs = Date.now() } = {}) {
   const n = Number(ms)
   if (!Number.isFinite(n) || n <= 0) return '—'
   try {
+    const withYear = year === 'always' || (year !== 'never' && shanghaiYear(n) !== shanghaiYear(nowMs))
     const opts = dateOnly
       ? { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }
       : {
           timeZone: 'Asia/Shanghai',
+          ...(withYear ? { year: 'numeric' } : {}),
           month: '2-digit',
           day: '2-digit',
           hour: '2-digit',

@@ -89,6 +89,7 @@ import ModelPicker from './ModelPicker.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
 import { formatDuration, resolveReplyDuration } from '../lib/chat-stream.js'
+import { isWaitingFolded, waitingInstanceKey, writeWaitingFolded } from '../lib/waiting-card.js'
 import { formatComposerContextLabel, groupTopicMessages, isAutomatedWakeMessage, summarizeAutomatedWake } from '../lib/workbench-ui.js'
 import {
   buildComposedPrompt,
@@ -1436,6 +1437,15 @@ export default function WorkbenchView({
   }, [localeTag(), allTodos, activeTopic?.id, activeTopic?.queuePaused, liveRunning])
   const briefSummary = pickBriefSummary(brief)
   const waiting = activeTopic?.waiting || null
+  // Fold the decision card per topic + decision instance. View-only: the waiting state, the inbox and the
+  // markers are untouched. A new decision gets a new key, so it always arrives expanded.
+  const waitingKey = waitingInstanceKey(activeTopic?.id, waiting)
+  const [waitingFoldTick, setWaitingFoldTick] = useState(0)
+  const waitingFolded = useMemo(() => isWaitingFolded(waitingKey), [waitingKey, waitingFoldTick])
+  const toggleWaitingFold = useCallback(() => {
+    writeWaitingFolded(waitingKey, !isWaitingFolded(waitingKey))
+    setWaitingFoldTick(n => n + 1)
+  }, [waitingKey])
   const senderOf = meta => meta?.role === 'executor'
     ? { ...agents.find(a => a.id === meta.agentId), id: meta.agentId, name: meta.agentName }
     : chiefAgent
@@ -2233,15 +2243,71 @@ export default function WorkbenchView({
           )}
 
           {/* Waiting Decision Card */}
-          {activeTopic && waiting && (
-            <div className="ic-waiting-card">
+          {activeTopic && waiting && waitingFolded && (
+            // Folded into one compact bar; the whole bar body expands it again.
+            <div className="ic-waiting-card is-folded" data-testid="waiting-card" data-folded="1">
+              <div className="ic-waiting-fold-bar">
+                <button
+                  type="button"
+                  className="ic-waiting-fold-main"
+                  onClick={toggleWaitingFold}
+                  aria-expanded="false"
+                  title={translate('workbench.decisionNeeded') + (decisionTitle(waiting.title || waiting.waitingTitle) || translate('workbench.leadIsWaitingForInstructions'))}
+                  data-testid="waiting-fold-main"
+                >
+                  {/* The amber dot stands in for the "decision needed" prefix so the narrow bar keeps more of the title. */}
+                  <span className="ic-waiting-dot" aria-hidden="true" />
+                  <span className="ic-waiting-fold-title">
+                    {decisionTitle(waiting.title || waiting.waitingTitle) || translate('workbench.leadIsWaitingForInstructions')}
+                  </span>
+                  {Array.isArray(waiting.options) && waiting.options.length > 0 && (
+                    <span className="ic-waiting-fold-count" data-testid="waiting-fold-count">
+                      {translate('workbench.waitingOptionsCount', { count: waiting.options.length })}
+                    </span>
+                  )}
+                </button>
+                <span className="ic-waiting-actions">
+                  <button
+                    type="button"
+                    className="ic-btn sm ghost ic-waiting-fold"
+                    onClick={toggleWaitingFold}
+                    aria-expanded="false"
+                    title={translate('workbench.waitingExpandHint')}
+                    data-testid="waiting-fold-toggle"
+                  >
+                    <ChevronDown size={13} />
+                    {translate('workbench.waitingExpand')}
+                  </button>
+                  <button type="button" className="ic-btn sm" onClick={() => handleClearWaiting('')}>
+                    {translate('workbench.clearWait')}
+                  </button>
+                </span>
+              </div>
+            </div>
+          )}
+          {activeTopic && waiting && !waitingFolded && (
+            <div className="ic-waiting-card" data-testid="waiting-card" data-folded="0">
               <div className="ic-between">
                 <strong style={{ color: 'var(--ic-warn)' }}>
                   {translate('workbench.decisionNeeded')}{decisionTitle(waiting.title || waiting.waitingTitle) || translate('workbench.leadIsWaitingForInstructions')}
                 </strong>
-                <button type="button" className="ic-btn sm" onClick={() => handleClearWaiting('')}>
-                  {translate('workbench.clearWait')}
-                </button>
+                {/* Fold + clear share one right-hand group inside .ic-between. */}
+                <span className="ic-waiting-actions">
+                  <button
+                    type="button"
+                    className="ic-btn sm ghost ic-waiting-fold"
+                    onClick={toggleWaitingFold}
+                    aria-expanded="true"
+                    title={translate('workbench.waitingCollapseHint')}
+                    data-testid="waiting-fold-toggle"
+                  >
+                    <ChevronUp size={13} />
+                    {translate('workbench.waitingCollapse')}
+                  </button>
+                  <button type="button" className="ic-btn sm" onClick={() => handleClearWaiting('')}>
+                    {translate('workbench.clearWait')}
+                  </button>
+                </span>
               </div>
               {(waiting.summary || waiting.why || waiting.waitingOnYou) && (
                 <div style={{ fontSize: '12.5px' }}>{waiting.summary || waiting.why || waiting.waitingOnYou}</div>

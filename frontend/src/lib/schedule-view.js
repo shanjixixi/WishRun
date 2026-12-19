@@ -1,5 +1,7 @@
 import { t as translate } from './i18n/index.js'
 import { topicCode } from './topic-locator.js'
+import { formatShanghaiTime } from './api.js'
+import { parseScheduleRunAt } from './board-scheduled.js'
 // #61 Pure view helpers for the schedules page (target names, retry policy, last result, audit trail).
 // No React here so `node --test` can exercise them directly.
 
@@ -100,6 +102,42 @@ export function runKindLabel(kind) {
   return KIND_LABELS[kind] || kind || '—'
 }
 
+// schedules.lastStatus (schedule-engine) is a raw enum or "error: …" / "disabled: …"; show it in words instead of
+// leaking `triggered` / `quota-wait` into the table. The tone is still decided on the raw value.
+const STATUS_LABELS = {
+  get triggered() { return translate('schedule.statusTriggered') },
+}
+
+export function scheduleStatusLabel(status) {
+  const v = String(status || '').trim()
+  if (!v) return '—'
+  if (Object.hasOwn(STATUS_LABELS, v)) return STATUS_LABELS[v]
+  if (Object.hasOwn(RESULT_LABELS, v)) return RESULT_LABELS[v]
+  const m = /^(error|disabled)\s*:\s*([\s\S]*)$/.exec(v)
+  if (m) {
+    const detail = m[2].trim()
+    if (m[1] === 'disabled') return detail ? translate('schedule.statusDisabledWithReason', { detail }) : RESULT_LABELS.disabled
+    return detail ? translate('schedule.statusFailedWithReason', { detail }) : RESULT_LABELS.failed
+  }
+  return v
+}
+
+// Every time on the schedules page (next / last run, retry, recent runs) carries its four-digit year when it is not
+// in the current Shanghai year; the current year reads as before.
+export function formatScheduleTime(ms, opts = {}) {
+  return formatShanghaiTime(ms, { year: 'auto', ...opts })
+}
+
+// A once rule's runAtIso ("2026-12-16T09:16", Beijing wall time) in the same
+// 24-hour style as every other time on the page: no ISO "T", a four-digit year only when not this year. Parsing is
+// the board's parseScheduleRunAt (Z / ±HH:mm = absolute instant, otherwise Beijing wall clock, like the kernel).
+export function formatScheduleRunAt(runAtIso, opts = {}) {
+  const v = String(runAtIso || '').trim()
+  if (!v) return '—'
+  const ms = parseScheduleRunAt(v)
+  return ms ? formatScheduleTime(ms, opts) : v.replace(/(\d)T(\d)/, '$1 $2') // unparsable: still no ISO "T"
+}
+
 /** Last result line for the table: tone + text + failure reason + remedy (all optional). */
 export function scheduleResultView(s) {
   const status = String(s?.lastStatus || '')
@@ -112,8 +150,8 @@ export function scheduleResultView(s) {
     else if (/quota|queued|wait/.test(last.result)) tone = 'warn'
     else tone = 'ok'
   } else if (status) {
-    text = status
-    tone = status.startsWith('error') ? 'danger' : 'ok'
+    text = scheduleStatusLabel(status)
+    tone = /^(error|disabled)/.test(status) ? 'danger' : /quota|queued|wait/.test(status) ? 'warn' : 'ok'
   }
   return {
     tone,

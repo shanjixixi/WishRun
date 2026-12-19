@@ -3,13 +3,15 @@ import { kernelText, scheduleDetail } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useState } from 'react'
 import { CalendarClock, Check, Pencil, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react'
-import { formatShanghaiTime, rpc } from '../lib/api.js'
+import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { SCHEDULE_PRESETS, activePresetId } from '../lib/schedule-presets.js'
 import {
   RETRY_MODES,
   SCHEDULE_TARGET_OPTIONS,
   collectRecentRuns,
+  formatScheduleRunAt,
+  formatScheduleTime,
   normalizeScheduleTargetIds,
   resolveScheduleEditSelection,
   retryAfterFromForm,
@@ -307,7 +309,7 @@ export default function SchedulesView({ state, notify }) {
                   const tv = scheduleTargetView(s, ctx)
                   const rv = scheduleResultView(s)
                   const freqDesc = s.frequency === 'once'
-                    ? translate('schedules.once2', { runAtIso: s.runAtIso })
+                    ? translate('schedules.once2', { runAtIso: formatScheduleRunAt(s.runAtIso) })
                     : s.frequency === 'hourly'
                       ? translate('schedules.hourly2', { value: String(s.minute).padStart(2, '0') })
                       : s.frequency === 'weekly'
@@ -332,11 +334,11 @@ export default function SchedulesView({ state, notify }) {
                         {s.retryAfter && <div className="ic-hint">{retryPolicyLabel(s.retryAfter)}</div>}
                       </td>
                       <td className="ic-mono" data-label={translate('schedules.nextRun')}>
-                        <div>{formatShanghaiTime(s.nextRunAt)}</div>
-                        {s.enabled && s.retryAt > 0 && <div className="ic-sched-retry">{translate('preview.retry')} {formatShanghaiTime(s.retryAt)}</div>}
+                        <div>{formatScheduleTime(s.nextRunAt)}</div>
+                        {s.enabled && s.retryAt > 0 && <div className="ic-sched-retry">{translate('preview.retry')} {formatScheduleTime(s.retryAt)}</div>}
                       </td>
                       <td data-label={translate('schedules.lastRun')}>
-                        <div className="ic-mono">{formatShanghaiTime(s.lastRunAt)}</div>
+                        <div className="ic-mono">{formatScheduleTime(s.lastRunAt)}</div>
                         <div className={`ic-sched-result tone-${rv.tone}`}>{kernelText(rv.text)}</div>
                         {rv.error && <div className="ic-sched-error" title={kernelText(rv.error)}>{rv.code && !rv.error.includes(rv.code) ? `[${rv.code}] ` : ''}{kernelText(rv.error)}</div>}
                         {rv.remedy && <div className="ic-hint ic-sched-remedy" title={kernelText(rv.remedy)}>{translate('common.suggestedAction')}{kernelText(rv.remedy)}</div>}
@@ -390,7 +392,7 @@ export default function SchedulesView({ state, notify }) {
                 <tbody>
                   {recentRuns.map(r => (
                     <tr key={r.id}>
-                      <td className="ic-mono" data-label={translate('schedules.time')}>{formatShanghaiTime(r.at, { includeSeconds: true })}</td>
+                      <td className="ic-mono" data-label={translate('schedules.time')}>{formatScheduleTime(r.at, { includeSeconds: true })}</td>
                       <td data-label={translate('schedules.target')}>{r.targetKind} · {r.targetName}</td>
                       <td data-label={translate('board.type')}>{runKindLabel(r.kind)}</td>
                       <td data-label={translate('schedules.result')}>{runResultLabel(r.result)}{r.errorCode ? ` [${r.errorCode}]` : ''}</td>
