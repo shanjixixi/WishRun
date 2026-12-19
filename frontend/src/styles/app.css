@@ -17564,6 +17564,82 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Chat header title fit
+ * In the default split the chat pane is clamp(360px, 34%, 410px) wide; next to the avatar, the T-xx chip, the
+ * ownership pill (flex: 0 0 auto, up to 42%) and the header actions, the topic title could be left one glyph wide.
+ * The title area becomes a size container: it has no position: fixed descendant (the ownership menu is portaled to
+ * <body> and placed from the pill's own rect), so the menu keeps its viewport coordinates; nothing here touches
+ * .ic-chat-pane or .ic-chat-header themselves. While that area is narrow the title keeps the room and the pill gives
+ * way first: its label ellipsizes down to the project mark (the label stays in the DOM; title and aria-label keep
+ * the full name, a click still opens the menu). Wide chat panes (wide split, chat only) keep the pill as it is.
+ * It overrides same-specificity rules of the ownership pill block, so it must come after that block. Top level,
+ * type tokens and token colours only; #81 stays the last block.
+ * ========================================================================== */
+
+.ic-chat-header .ic-chat-title-wrap {
+  container: ic-chat-title / inline-size;
+}
+
+/* Narrow title area: the title only shrinks once the pill is down to its mark and caret (48px = 1px borders + 3/7px
+   padding + 16px mark + two 4px gaps + 12px caret). Flex shrink is shared out by shrink x basis, so the pill's weight
+   is a million: the title's share stays below a 1/64px layout unit and a title that fits keeps its natural width (with
+   a weight of 100 it lost 0.1-0.9px and its ellipsis took two glyphs). A short title leaves the label room, so the
+   label still shows in full. The 12px icon of an unassigned / missing pill gets 2px so its floor is 48px as well. */
+@container ic-chat-title (max-width: 399px) {
+  .ic-chat-header .ic-topic-owner-pill {
+    flex: 0 1000000 auto;
+    min-width: 48px;
+  }
+
+  .ic-chat-header .ic-topic-owner-pill:not([data-kind="project"]) > svg:first-child {
+    margin-inline-end: 2px;
+  }
+}
+
+/* Default split and phones: the caret goes (phones already drop it), the chips and the title button get tighter. */
+@container ic-chat-title (max-width: 300px) {
+  /* Down to a 22px mark: 1px borders + 2px padding + 16px mark; the emptied label and its gap overflow unseen. */
+  .ic-chat-header .ic-topic-owner-pill,
+  .ic-chat-header .ic-topic-owner-pill[data-kind="project"] {
+    min-width: 22px;
+    gap: 2px;
+    padding-inline: 2px;
+  }
+
+  .ic-chat-header .ic-topic-owner-pill > .ic-topic-owner-caret {
+    display: none;
+  }
+
+  /* The 12px icon is centred in the 22px floor (16px like the project mark), so no sliver of the label shows. */
+  .ic-chat-header .ic-topic-owner-pill:not([data-kind="project"]) > svg:first-child {
+    margin-inline: 2px;
+  }
+
+  .ic-chat-header .ic-topic-code-badge {
+    padding-inline: 4px;
+  }
+
+  .ic-chat-header .ic-btn.ic-chat-title-btn {
+    padding-inline: 2px;
+  }
+
+  /* The container cannot restyle its own 6px gap; its items pull in by 3px instead. */
+  .ic-chat-header .ic-chat-title-wrap > * + * {
+    margin-inline-start: -3px;
+  }
+}
+
+/* Phones: a pill that gave way to the title can be narrower than 40px; its transparent hit area keeps 40 x 40. */
+@media (max-width: 860px) {
+  .ic-chat-header .ic-topic-owner-pill::after {
+    left: 50%;
+    right: auto;
+    width: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls
