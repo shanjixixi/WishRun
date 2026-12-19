@@ -734,7 +734,8 @@ function ScheduledTopicItem({ entry, projectsById, activeTopicId = '', nowMs = 0
         <span className="ic-todo-sched-when">{when}</span>
         <span className="ic-todo-sched-topic-name" data-testid={`todo-schedule-topic-name-${schedule.id}`}>
           <MessageSquare size={12} strokeWidth={1.8} aria-hidden="true" />
-          <span>{topicTitle}</span>
+          {/* Topic code first ("T-05 Title"), as in the sidebar and on the schedules page. */}
+          <span>{[entry.topicCode, topicTitle].filter(Boolean).join(' ')}</span>
         </span>
         {projectsById && project && <ScheduledProjectTag project={project} />}
       </span>
