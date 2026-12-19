@@ -94,16 +94,16 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（43 个）
+## 原生 MCP 工具（50 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 43。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 50。其中 7 个是总管专用的救卡 / 排障工具（`confirm_todo_stopped` `confirm_topic_stopped` `confirm_maintenance_stopped` `resume_topic_queue` `clear_topic_queue` `reopen_todo` `close_todo`，均只接受总管会话，三个确认停止工具必须附 `verification_note`；部署放行、强制合入与未审合入仍只在界面由用户操作）。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
-| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
-| 系统 | `get_system_config` `configure_chief` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` `confirm_todo_stopped` `reopen_todo` `close_todo` |
+| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` `confirm_topic_stopped` `resume_topic_queue` `clear_topic_queue` |
+| 系统 | `get_system_config` `configure_chief` `confirm_maintenance_stopped` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |

@@ -1,4 +1,4 @@
-// Registers all 43 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 50 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { documentIndexHash, documentInInjectionScope, summarizeDocumentContent } from './document-index.mjs'
@@ -73,6 +73,16 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'get_document',
   'get_topic_messages',
   'delete_todo',
+  // 44–50: chief-only stop confirmation, topic queue and card lifecycle tools that reuse the UI RPC paths
+  // (confirm_stopped / confirm-topic-stopped / confirm-maintenance-stopped / resume- and clear-topic-queue /
+  // reopen / close). Deploy approval, forced merge and unreviewed merge stay human-only.
+  'confirm_todo_stopped',
+  'confirm_topic_stopped',
+  'confirm_maintenance_stopped',
+  'resume_topic_queue',
+  'clear_topic_queue',
+  'reopen_todo',
+  'close_todo',
 ])
 
 function ok(data, content = '') {
@@ -2067,7 +2077,220 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     },
   })
 
+  registerChiefSafeOpsTools({ orchestrator, register, isChiefCaller, callerSessionId })
+
   return tools
+}
+
+// 44–50: chief-only rescue / troubleshooting tools. Each one calls the same orchestrator
+// function as the matching UI RPC, so every native fail-closed check (no unconfirmed stop, a session still running, a
+// cancel inside its graces, a session ID that does not match the maintenance record, a topic still running, live work
+// on a card) refuses exactly as it does for the user. On top of the generic write guard in register() each tool
+// accepts only a chief session (isChiefCaller): card builder / reviewer, executor, retired, unbound, custom and
+// anonymous callers are refused. The three confirm_*_stopped tools also need a non-empty verification_note (what the
+// chief checked on the engine side), which is written to the card timeline / topic / audit record and returned.
+// Nothing here approves a deploy, forces a merge past its gate or review, merges unreviewed work or force-closes a card.
+const CHIEF_SAFE_OPS_AUDIT_KV = 'chief_safe_ops_audit'
+const CHIEF_SAFE_OPS_AUDIT_MAX = 50
+const MAX_VERIFICATION_NOTE_CHARS = 1000
+
+function registerChiefSafeOpsTools({ orchestrator, register, isChiefCaller, callerSessionId }) {
+  const db = orchestrator.db
+  const denied = name => fail(`权限不足：仅总管会话可调用 ${name}（任务卡构建 / 审查、话题执行、已退役或匿名会话一律拒绝）`)
+  const idArg = (args, key, name) => {
+    const value = args[key]
+    if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} 需要非空 ${key}`)
+    return value.trim()
+  }
+  const noteArg = (args, name) => {
+    const value = args.verification_note
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error(`${name} 需要非空 verification_note：写明已在引擎侧核实该会话零在途、零排队回合的依据`)
+    }
+    return clampText(value.trim(), MAX_VERIFICATION_NOTE_CHARS)
+  }
+  const emit = (type, payload) => {
+    try { orchestrator.emit?.(type, payload) } catch {}
+  }
+  // Durable audit ring (kv_state), newest last. A failed write never undoes the operation that already happened.
+  const audit = (run, entry) => {
+    const record = { at: Date.now(), actor: 'chief', callerSessionId: callerSessionId(run), ...entry }
+    try {
+      const prev = db.getKv(CHIEF_SAFE_OPS_AUDIT_KV, [])
+      db.setKv(CHIEF_SAFE_OPS_AUDIT_KV, [...(Array.isArray(prev) ? prev : []), record].slice(-CHIEF_SAFE_OPS_AUDIT_MAX))
+    } catch {}
+    return record
+  }
+  const noteSchema = {
+    type: 'string',
+    description: '必填：已在引擎侧核实该会话没有运行中或排队回合的依据（查看了什么、看到了什么），写入时间线与审计记录',
+  }
+
+  // 44. confirm_todo_stopped
+  register({
+    name: 'confirm_todo_stopped',
+    description: '仅总管。代用户确认任务卡（构建 / 审查会话）未确认的停止已在引擎侧结束，解除停止占位（等同任务卡上的「确认已停止」）。只在卡片确有未确认停止（get_todo_detail 的 stopUnconfirmed）且可确认时生效；没有待确认停止、会话仍在本地运行或取消仍在宽限期内一律拒绝。必须先在引擎侧核实零在途 / 排队回合，并在 verification_note 写明依据。不向引擎发送任何请求。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id', 'verification_note'],
+      properties: {
+        todo_id: { type: 'string', description: '任务卡 ID（如 td-xxxx）' },
+        verification_note: noteSchema,
+      },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('confirm_todo_stopped')
+      const todoId = idArg(args, 'todo_id', 'confirm_todo_stopped')
+      const note = noteArg(args, 'confirm_todo_stopped')
+      const res = await orchestrator.confirmStopped({ todoId })
+      db.appendTodoTimeline(todoId, `总管经 MCP 工具 confirm_todo_stopped 代为确认停止（本次「用户确认原回合已在引擎侧结束」的人工确认由总管发起，不是引擎回报）；核实依据：${note}`)
+      emit('core.todo.updated', { todoId })
+      const record = audit(run, { tool: 'confirm_todo_stopped', todoId, released: res?.released || [], verificationNote: note })
+      return ok({ ok: true, todoId, released: res?.released || [], phase: res?.todo?.phase || '', audit: record })
+    },
+  })
+
+  // 45. confirm_topic_stopped
+  register({
+    name: 'confirm_topic_stopped',
+    description: '仅总管。代用户确认话题（总管 / 执行会话）未确认的停止已在引擎侧结束，解除停止占位并照常发送排队消息（等同话题里的「确认已停止」）。没有待确认停止、会话仍在本地运行或取消仍在宽限期内一律拒绝。必须先在引擎侧核实零在途 / 排队回合，并在 verification_note 写明依据。不向引擎发送任何请求。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id', 'verification_note'],
+      properties: {
+        topic_id: { type: 'string', description: '话题 ID（如 topic-xxxx）' },
+        verification_note: noteSchema,
+      },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('confirm_topic_stopped')
+      const topicId = idArg(args, 'topic_id', 'confirm_topic_stopped')
+      const note = noteArg(args, 'confirm_topic_stopped')
+      const res = await orchestrator.confirmTopicStopped({ topicId })
+      const message = db.appendTopicMessage(topicId, {
+        role: 'system',
+        content: `总管经 MCP 工具 confirm_topic_stopped 代为确认停止（本次「用户确认原回合已在引擎侧结束」的人工确认由总管发起，不是引擎回报）；核实依据：${note}`,
+        meta: { kind: 'stop_confirmed_by_chief' },
+      })
+      emit('core.topic.message', { topicId, message })
+      emit('core.topic.updated', { topicId })
+      const record = audit(run, { tool: 'confirm_topic_stopped', topicId, released: res?.released || [], verificationNote: note })
+      return ok({ ok: true, topicId, released: res?.released || [], audit: record })
+    },
+  })
+
+  // 46. confirm_maintenance_stopped
+  register({
+    name: 'confirm_maintenance_stopped',
+    description: '仅总管。代用户确认维护会话（记忆整理 tidy、连接检测）未确认的停止已在引擎侧结束，清除该类维护台账后才允许下一次同类维护（等同「确认已停止」）。kind 与 session_id 必须与台账精确一致；没有台账、会话 ID 不一致、检测仍在运行或取消仍在宽限期内一律拒绝（拒绝时附当前待确认的维护会话清单）。必须先在引擎侧核实零在途 / 排队回合，并在 verification_note 写明依据。',
+    inputSchema: {
+      type: 'object',
+      required: ['kind', 'session_id', 'verification_note'],
+      properties: {
+        kind: { type: 'string', description: '维护类别，与待确认清单中的 kind 完全一致（如 tidy）' },
+        session_id: { type: 'string', description: '待确认维护会话的内核会话 ID，必须与台账精确一致' },
+        verification_note: noteSchema,
+      },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('confirm_maintenance_stopped')
+      const kind = idArg(args, 'kind', 'confirm_maintenance_stopped')
+      const sessionId = idArg(args, 'session_id', 'confirm_maintenance_stopped')
+      const note = noteArg(args, 'confirm_maintenance_stopped')
+      let res
+      try {
+        res = orchestrator.confirmMaintenanceStopped({ kind, sessionId })
+      } catch (err) {
+        let pending = []
+        try {
+          pending = (orchestrator.getStateSnapshot?.({})?.maintenanceStopUnconfirmed || [])
+            .map(v => ({ kind: v.kind, sessionId: v.sessionId, engine: v.engine, acknowledgeable: Boolean(v.acknowledgeable), reason: v.reason || '' }))
+        } catch {}
+        return fail(err?.message || String(err), { maintenanceStopUnconfirmed: pending })
+      }
+      const record = audit(run, { tool: 'confirm_maintenance_stopped', kind: res.kind, sessionId: res.sessionId, verificationNote: note })
+      emit('core.chief.maintenance.stop.confirmed', { kind: res.kind, sessionId: res.sessionId, verificationNote: note })
+      return ok({ ok: true, kind: res.kind, sessionId: res.sessionId, audit: record })
+    },
+  })
+
+  // 47. resume_topic_queue
+  register({
+    name: 'resume_topic_queue',
+    description: '仅总管。恢复已暂停的话题消息队列并按顺序发送（等同话题里的「继续发送」）。话题仍在运行、正在停止、已归档或仍有未确认停止时一律拒绝（先 confirm_topic_stopped）。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id'],
+      properties: { topic_id: { type: 'string', description: '话题 ID（如 topic-xxxx）' } },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('resume_topic_queue')
+      const topicId = idArg(args, 'topic_id', 'resume_topic_queue')
+      const res = await orchestrator.resumeTopicQueue(topicId)
+      const record = audit(run, { tool: 'resume_topic_queue', topicId, launched: Boolean(res?.launched) })
+      return ok({ ok: true, topicId, launched: Boolean(res?.launched), queuePaused: Boolean(res?.topic?.queuePaused), audit: record })
+    },
+  })
+
+  // 48. clear_topic_queue
+  register({
+    name: 'clear_topic_queue',
+    description: '仅总管。清空话题中全部排队消息并解除队列暂停（等同话题里的「清空队列」），不影响正在运行的回合。被清掉的消息不会再发送，请先用 get_topic_messages 核对。',
+    inputSchema: {
+      type: 'object',
+      required: ['topic_id'],
+      properties: { topic_id: { type: 'string', description: '话题 ID（如 topic-xxxx）' } },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('clear_topic_queue')
+      const topicId = idArg(args, 'topic_id', 'clear_topic_queue')
+      const res = await orchestrator.clearTopicQueue(topicId)
+      const removed = (res?.cleared?.removed || []).map(item => ({ id: item.id, text: clampText(item.text || '', 200) }))
+      const record = audit(run, { tool: 'clear_topic_queue', topicId, removedCount: removed.length })
+      return ok({ ok: true, topicId, removedCount: removed.length, removed, audit: record })
+    },
+  })
+
+  // 49. reopen_todo
+  register({
+    name: 'reopen_todo',
+    description: '仅总管。重新打开已完成、已关闭或失败的任务卡，回到 todo 并清除待答问题与最近错误（等同看板「重新打开」）。其他阶段按状态机拒绝。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: { todo_id: { type: 'string', description: '任务卡 ID（如 td-xxxx）' } },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('reopen_todo')
+      const todoId = idArg(args, 'todo_id', 'reopen_todo')
+      const from = db.getTodo(todoId)?.phase || ''
+      const res = await orchestrator.reopenTodo({ todoId })
+      emit('core.todo.updated', { todoId })
+      const record = audit(run, { tool: 'reopen_todo', todoId, from, to: res?.todo?.phase || '' })
+      return ok({ ok: true, todoId, from, phase: res?.todo?.phase || '', audit: record })
+    },
+  })
+
+  // 50. close_todo
+  register({
+    name: 'close_todo',
+    description: '仅总管。关闭任务卡（等同看板「关闭」）。构建 / 门禁 / 审查仍在运行、正在合入或关联会话尚未确认退出时拒绝（ITEM_HAS_OPEN_WORK，先 cancel_build 并等会话退出）；不提供强制关闭（force 为人工专属）。',
+    inputSchema: {
+      type: 'object',
+      required: ['todo_id'],
+      properties: { todo_id: { type: 'string', description: '任务卡 ID（如 td-xxxx）' } },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return denied('close_todo')
+      if (args.force !== undefined) return fail('close_todo 不支持 force：强制关闭仅限用户在看板操作')
+      const todoId = idArg(args, 'todo_id', 'close_todo')
+      const from = db.getTodo(todoId)?.phase || ''
+      const res = await orchestrator.closeTodo({ todoId, caller: 'chief' })
+      emit('core.todo.updated', { todoId })
+      const record = audit(run, { tool: 'close_todo', todoId, from, to: res?.todo?.phase || '' })
+      return ok({ ok: true, todoId, from, phase: res?.todo?.phase || '', audit: record })
+    },
+  })
 }
 
 // create_schedule / update_schedule `target` argument: '' when omitted, otherwise only card | topic.

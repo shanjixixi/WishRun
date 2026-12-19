@@ -5,7 +5,7 @@
 //   B. lead instructions and the rules hot-update notice (src/core/prompts.mjs); the rules version and the numbered
 //      rules stay as they are, #186 omitted-project rows stay attached to the map, and no MCP tool is added
 //   C. wiring guards: pill in the chat header only, ProjectAvatar, fixed-position menu, CSS placement, paired i18n
-//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (43 native MCP tools)
+//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (50 native MCP tools)
 //   E. real Chromium: create independent → lead set_topic_project (#193 push + #188 delta, no manual refresh) → board
 //      follows → change / un-assign from the pill, keyboard (↑↓/Home/End/Esc/Tab) + outside click, focused chat full
 //      label, missing project, no-project hidden state, zh/en + light/dark, 1440 / 390 / 360px phones (with #210 T-xx)
@@ -222,7 +222,7 @@ function recordingAdapter(prompts) {
   }
 }
 
-test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 43 个', async t => {
+test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 50 个', async t => {
   const { root, defer } = tempDir(t, 'ic-topic-triage-')
   const prompts = []
   let core
@@ -233,7 +233,7 @@ test('D 真内核：新建话题（create-topic 只传空 projectId）独立，�
   core = createOrchestrator({ dataDir: root, workspaceDir: root, runtime, log: {} })
   defer(() => { core.dispose(); runtime.close() })
   await core.startupRecovery
-  assert.equal(core.tools.size, 43, 'no MCP tool added (local main has 43 native tools)')
+  assert.equal(core.tools.size, 50, 'no MCP tool added (main has 50 native tools)')
   const p = core.db.createProject({ name: '北辰台', autoDispatch: false })
   const { topic } = await core.dispatchRpc('create-topic', O.newTopicPayload())
   assert.equal(topic.projectId, '', 'independent')
