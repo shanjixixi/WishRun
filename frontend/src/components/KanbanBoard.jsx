@@ -26,6 +26,7 @@ import {
   formatCardLiveActivity,
   formatDoneAge,
   formatCardModelName,
+  isLanePhaseRedundant,
   kindFilterOptions,
   laneEmptyText,
   laneGridTemplate,
@@ -433,6 +434,8 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
     .join(' · ')
   const running = ['building', 'reviewing', 'merging'].includes(card.phase)
   const liveTelemetry = running ? formatCardLiveActivity(card, liveNow) : null
+  // The lane title already says todo / in progress / done; a badge repeating it is dropped, other phases keep theirs.
+  const phaseRedundant = isLanePhaseRedundant(card.phase, laneId)
   // #80 Which topic the card came from (todoCardStub carries topicId). Own line at the bottom of the card so it
   // never takes width from avatar > owner > model (#54 order); a missing / archived topic says so instead of
   // rendering blank.
@@ -551,7 +554,7 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
             {km.label}
           </span>
         )}
-        <span className={`ic-badge ${pm.tone} ic-todo-card-phase`}>{pm.label}</span>
+        {!phaseRedundant && <span className={`ic-badge ${pm.tone} ic-todo-card-phase`}>{pm.label}</span>}
         {running && fx && <ProgressOrb />}
       </div>
       <div className="ic-todo-card-title" title={card.title}>{card.title}</div>

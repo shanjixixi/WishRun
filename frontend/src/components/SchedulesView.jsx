@@ -291,7 +291,9 @@ export default function SchedulesView({ state, notify }) {
         ) : (
         <>
         <div className="ic-card">
-          <table className="ic-table ic-sched-table">
+          {/* The fixed-layout rules table scrolls inside its card; the action column stays pinned. */}
+          <div className="ic-sched-table-scroll" data-testid="schedule-table-scroll">
+          <table className="ic-table ic-sched-table ic-sched-rules">
               <thead>
                 <tr>
                   <th>{translate('schedules.target')}</th>
@@ -324,20 +326,20 @@ export default function SchedulesView({ state, notify }) {
                         {(tv.warning || rv.disabledReason) && (
                           <div className="ic-sched-warn" data-testid="schedule-target-warning">{kernelText(rv.disabledReason) || translate('schedules.scheduleDisabledAutomatically', { warning: tv.warning })}</div>
                         )}
-                        {s.note && <div className="ic-hint">{s.note}</div>}
+                        {s.note && <div className="ic-hint ic-sched-note" title={s.note}>{s.note}</div>}
                       </td>
                       <td data-label={translate('schedules.frequency')}>
                         <span className="ic-badge">{FREQ_LABELS[s.frequency] || s.frequency}</span>
-                        <div className="ic-hint ic-mono">{freqDesc}</div>
+                        <div className="ic-hint ic-mono" title={freqDesc}>{freqDesc}</div>
                         {s.retryAfter && <div className="ic-hint">{retryPolicyLabel(s.retryAfter)}</div>}
                       </td>
                       <td className="ic-mono" data-label={translate('schedules.nextRun')}>
                         <div>{formatShanghaiTime(s.nextRunAt)}</div>
-                        {s.enabled && s.retryAt > 0 && <div className="ic-sched-retry">{translate('preview.retry')} {formatShanghaiTime(s.retryAt)}</div>}
+                        {s.enabled && s.retryAt > 0 && <div className="ic-sched-retry" title={`${translate('preview.retry')} ${formatShanghaiTime(s.retryAt)}`}>{translate('preview.retry')} {formatShanghaiTime(s.retryAt)}</div>}
                       </td>
                       <td data-label={translate('schedules.lastRun')}>
                         <div className="ic-mono">{formatShanghaiTime(s.lastRunAt)}</div>
-                        <div className={`ic-sched-result tone-${rv.tone}`}>{kernelText(rv.text)}</div>
+                        <div className={`ic-sched-result tone-${rv.tone}`} title={kernelText(rv.text)}>{kernelText(rv.text)}</div>
                         {rv.error && <div className="ic-sched-error" title={kernelText(rv.error)}>{rv.code && !rv.error.includes(rv.code) ? `[${rv.code}] ` : ''}{kernelText(rv.error)}</div>}
                         {rv.remedy && <div className="ic-hint ic-sched-remedy" title={kernelText(rv.remedy)}>{translate('common.suggestedAction')}{kernelText(rv.remedy)}</div>}
                       </td>
@@ -367,6 +369,7 @@ export default function SchedulesView({ state, notify }) {
               </tbody>
             </table>
           </div>
+          </div>
 
           <div className="ic-card ic-sched-runs" data-testid="schedule-runs">
             <div className="ic-sched-runs-head">
@@ -376,6 +379,7 @@ export default function SchedulesView({ state, notify }) {
             {recentRuns.length === 0 ? (
               <div className="ic-hint">{translate('schedules.noTriggersYet')}</div>
             ) : (
+              <div className="ic-sched-table-scroll">
               <table className="ic-table ic-sched-table">
                 <thead>
                   <tr>
@@ -400,6 +404,7 @@ export default function SchedulesView({ state, notify }) {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </>

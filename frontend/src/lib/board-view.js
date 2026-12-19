@@ -570,3 +570,11 @@ export function computeProgressRingSegments({ counts = null, done = 0, total = 0
   const state = denom > 0 ? 'active' : (raw.done > 0 ? 'all-done' : 'empty')
   return { total: denom, done: raw.done, state, counts: raw, segments }
 }
+
+// Inside its lane a card's canonical phase badge only repeats the lane title (todo in "To do", building in "In progress", done in "Done"). Every other phase (queued /
+// confirm / reviewing / merging / review / failed / closed) still says something the lane title does not, so it stays.
+export const LANE_CANONICAL_PHASE = Object.freeze({ todo: 'todo', active: 'building', done: 'done' })
+
+export function isLanePhaseRedundant(phase, laneId) {
+  return Boolean(laneId) && Object.hasOwn(LANE_CANONICAL_PHASE, laneId) && LANE_CANONICAL_PHASE[laneId] === phase
+}

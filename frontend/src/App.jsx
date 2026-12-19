@@ -1448,7 +1448,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         <div className="ic-toasts" role="status" aria-live="polite">
           {toasts.map(t => (
             <div key={t.id} className={`ic-toast ${t.tone}`}>
-              <span>{t.message}</span>
+              {/* Long text clamps to four lines with an ellipsis; the full text stays in the title. */}
+              <span className="ic-toast-text" title={typeof t.message === 'string' ? t.message : undefined}>{t.message}</span>
               {t.openEvent && (
                 <button
                   type="button"
