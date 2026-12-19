@@ -299,7 +299,7 @@ export const BRIEF_DISCIPLINE_RULE = `话题简报要短：调用 \`update_topic
 // #139: card sessions cannot call Chief-only write tools (update_topic_brief has no workerAllowed), so workers get this instead.
 export const WORKER_BRIEF_RULE = '话题简报由总管维护：执行者无需也无权调用 `update_topic_brief`；进展与结论写在本轮最终回复中，长内容用 `save_document` 另存并在回复中引用。'
 
-/** #73: the Chief's reply-length section. `limit` is the current settings value (400–4000, default 1200). */
+/** #73: the Chief's reply-length section. `limit` is the current settings value (400–10000, default 1200). */
 export function buildReplyDisciplineSection(limit) {
   const n = normalizeChiefReplyMaxChars(limit)
   return [

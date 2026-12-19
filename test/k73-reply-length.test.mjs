@@ -101,28 +101,45 @@ test('#73 prompt: Chief instructions carry the hard length section right after t
   assert.match(text, /不得把长文直接铺在会话里/)
   for (const s of ['多个文件的逐行证据', '完整测试输出', '长表格', '逐步推理', '可复用的方案说明']) assert.ok(text.includes(s), `进文档: ${s}`)
   for (const s of ['结论', '需要用户拍板的选项', '失败项', '卡片编号与阶段']) assert.ok(text.includes(s), `留会话: ${s}`)
-  // configurable + clamped to [400, 4000]; missing settings → default 1200
+  // configurable + clamped to [400, 10000]; missing settings → default 1200
   assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 2500 } }), /≤ 2500 字/)
   assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 50 } }), /≤ 400 字/)
-  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 99999 } }), /≤ 4000 字/)
+  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 5000 } }), /≤ 5000 字/)
+  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 99999 } }), /≤ 10000 字/)
   assert.match(buildChiefInstructions({}), /≤ 1200 字/)
   assert.match(buildReplyDisciplineReminder(1800), /≤ 1800 字.*save_document/)
+  assert.match(buildReplyDisciplineReminder(5000), /≤ 5000 字/)
 })
 
-test('#73 settings: chiefReplyMaxChars defaults to 1200, persists, clamps to 400–4000; settings page drafts round-trip it', () => {
+test('#73 settings: chiefReplyMaxChars defaults to 1200, persists, clamps to 400–10000; settings page drafts round-trip it', () => {
   const { root, db, engine } = setup()
   try {
     assert.equal(db.getSettings().chiefReplyMaxChars, DEFAULT_CHIEF_REPLY_MAX_CHARS)
     assert.equal(db.updateSettings({ chiefReplyMaxChars: 2000 }).chiefReplyMaxChars, 2000)
     assert.equal(db.updateSettings({ chiefReplyMaxChars: 10 }).chiefReplyMaxChars, 400)
-    assert.equal(db.updateSettings({ chiefReplyMaxChars: 1e9 }).chiefReplyMaxChars, 4000)
-    assert.equal(db.updateSettings({ chiefReplyMaxChars: 'abc' }).chiefReplyMaxChars, 4000, 'garbage keeps the current value')
-    assert.equal(db.updateSettings({ maxConcurrentBuilds: 3 }).chiefReplyMaxChars, 4000, 'unrelated patch keeps it')
+    // A value above the old 4000 ceiling (e.g. 5000) is written, read back and kept by an unrelated save; the ceiling is 10000.
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 5000 }).chiefReplyMaxChars, 5000)
+    assert.equal(db.getSettings().chiefReplyMaxChars, 5000)
+    assert.equal(db.updateSettings({ maxConcurrentBuilds: 3 }).chiefReplyMaxChars, 5000, 'unrelated patch keeps 5000')
+    assert.equal(normalizeChiefReplyMaxChars(5000), 5000)
+    assert.equal(normalizeChiefReplyMaxChars(99999), 10000)
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 99999 }).chiefReplyMaxChars, 10000)
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 1e9 }).chiefReplyMaxChars, 10000)
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 'abc' }).chiefReplyMaxChars, 10000, 'garbage keeps the current value')
+    assert.equal(db.updateSettings({ maxConcurrentBuilds: 3 }).chiefReplyMaxChars, 10000, 'unrelated patch keeps it')
+    // A stored row above the old ceiling (e.g. 5000) reads back unchanged, and saving another setting never rewrites
+    // the column to 4000.
+    db.db.prepare('UPDATE settings SET chief_reply_max_chars = 5000 WHERE id = 1').run()
+    assert.equal(db.getSettings().chiefReplyMaxChars, 5000)
+    assert.equal(db.updateSettings({ contextWarnPercent: 85 }).chiefReplyMaxChars, 5000)
+    assert.equal(db.db.prepare('SELECT chief_reply_max_chars AS n FROM settings WHERE id = 1').get().n, 5000, 'stored value kept')
     assert.equal(normalizeChiefReplyMaxChars(undefined), 1200)
     assert.ok(DRAFT_SAVE_KEYS.includes('chiefReplyMaxChars'))
     const drafts = { ...draftsFromSettings(db.getSettings()), chiefReplyMaxChars: '900' }
     assert.deepEqual(buildSettingsPatch(drafts, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 900 })
     assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '9' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 400 })
+    assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '5000' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 5000 })
+    assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '99999' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 10000 })
   } finally {
     engine.dispose?.()
     rmSync(root, { recursive: true, force: true })

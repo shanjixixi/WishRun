@@ -181,7 +181,7 @@
 
 ### 总管回复长度纪律与 `save_document`（#73）
 
-- **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–4000，设置页「会话」分区可改）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
+- **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–10000，设置页「会话」分区可改）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
 - **`save_document`** 只要求 `title` 和 `content`（Markdown，正文上限 200000 字符，超限拒绝）。总管和任务卡会话新建文档默认 `kind=report`，传 `document_id` 更新时保留原类型。可选 `tags` 存入 `meta.tags`。显式传入的 `project_id`、`topic_id` 优先，省略时按 `todo_id` 指定的卡片确定归属。未传 `todo_id` 时，更新沿用原文档归属，新建沿用调用会话归属。
 - **引用语法**：`reference` 是普通 Markdown 链接 `[标题](/api/documents/<id> "N 字")`，源码可读、复制到外部不失真；`GET /api/documents/<id>` 返回 `text/markdown` 原文（`?download=1` 带下载头，不存在返回 404 `DOCUMENT_NOT_FOUND`）。前端 `RichContent` 把指向该路径的链接渲染成文档卡片（标题 + 字数 + 打开），点开为抽屉预览，可复制正文与下载 `.md`。
 - **度量**：每条总管回复落库时写 `topic_messages.meta = { charCount, replyLimit, overLength, docRefs }`（软提醒，不截断、不拦截）；`get-diagnostics.chiefReplies` 汇总近 50 条（超限次数、引用文档条数、最长/平均字数），在会话气泡操作栏与「诊断与额度」页可见。

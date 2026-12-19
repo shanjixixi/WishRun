@@ -4,9 +4,10 @@
 
 export const DEFAULT_CHIEF_REPLY_MAX_CHARS = 1200
 export const MIN_CHIEF_REPLY_MAX_CHARS = 400
-export const MAX_CHIEF_REPLY_MAX_CHARS = 4000
+// The ceiling leaves room for teams that want longer Chief replies (e.g. 5000); the default stays short.
+export const MAX_CHIEF_REPLY_MAX_CHARS = 10000
 
-/** Clamp the configurable per-reply character ceiling to [400, 4000]; bad input → fallback. */
+/** Clamp the configurable per-reply character ceiling to [400, 10000]; bad input → fallback. */
 export function normalizeChiefReplyMaxChars(raw, fallback = DEFAULT_CHIEF_REPLY_MAX_CHARS) {
   const fbNum = Math.floor(Number(fallback))
   const fb = Number.isFinite(fbNum)
