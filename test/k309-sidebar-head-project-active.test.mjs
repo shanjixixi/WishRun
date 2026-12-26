@@ -57,7 +57,8 @@ test('#309 static contract: 「话题」 copy, short scope label, one-row head, 
   assert.match(sb, /className=\{`ic-topic-scope-btn ic-topic-scope-fit \$\{effectiveScope === 'project' \? 'active' : ''\}`\}/)
   assert.doesNotMatch(sb, /translate\('board\.scope\.project'\)/)
   // Project rows keep their DOM: role=button div with the `active` class (sidebar) / button (rail flyout).
-  assert.match(sb, /className=\{`ic-nav-item \$\{isSel \? 'active' : ''\}`\}/)
+  // The sidebar row is `active` on the workbench and `is-context` on global pages.
+  assert.match(sb, /className=\{`ic-nav-item \$\{projectRowClass\(view, isSel\)\}`\}/)
   assert.match(sb, /className=\{`ic-nav-item \$\{activeProjectId === p\.id \? 'active' : ''\}`\}/)
 
   const css = read('frontend/src/styles/app.css')

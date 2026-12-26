@@ -21515,6 +21515,29 @@ button.ic-sb-update {
 }
 
 /* ==========================================================================
+ * Sidebar project row as context: on global pages the selected project is not "the current page". Token colours only.
+ * Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+
+/* No fill and no accent bar (topic rows already drop their highlight off the workbench), only a 4px neutral dot and a
+   heavier label. The workbench keeps the strong .active state. */
+.ic-nav-item.is-context .ic-nav-item-label {
+  font-weight: 600;
+}
+
+.ic-nav-item.is-context::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: var(--radius-full);
+  background: var(--text-secondary);
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

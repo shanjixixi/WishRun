@@ -1,4 +1,5 @@
 import { decisionTitle, kernelText } from './i18n/kernel.js'
+import { cleanPreviewText, clipText } from './ui-copy.js'
 import { t as translate } from './i18n/index.js'
 import { getTopicErrorState, summarizeTopicError, topicCode, topicErrorDetail } from './topic-locator.js'
 // #67 Notification engine: Web Audio chime (zero audio files) + browser desktop notification + snapshot diff
@@ -278,8 +279,9 @@ export function gateLabel(td, kind = todoGateKind(td)) {
 }
 
 const ts = x => Number(x?.updatedAt || 0)
-// A highlight (`==text==`) keeps its text; a comparison such as `rc==0` is left alone.
-const plain = (text, max) => String(text || '').replace(/(^|[^\w=])==(?=\S)([^=\n]*?[^\s=])==(?![\w=])/g, '$1$2').replace(/[#*`>_~\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+// A highlight (`==text==`) keeps its text; a comparison such as `rc==0` is left alone. Then the preview drops markdown
+// marks and decorative kaomoji, and marks a cut with「…」. The message body itself is never touched.
+const plain = (text, max) => cleanPreviewText(String(text || '').replace(/(^|[^\w=])==(?=\S)([^=\n]*?[^\s=])==(?![\w=])/g, '$1$2'), max)
 
 function lastAssistant(topic) {
   const list = Array.isArray(topic?.messages) ? topic.messages : []
@@ -429,7 +431,7 @@ export function createNotificationCenter({ limit = MAX_EVENTS_PER_DIFF } = {}) {
 
 export function toastMessage(ev) {
   const body = String(ev?.body || '').trim()
-  return body ? `${ev.title} · ${body.slice(0, 90)}` : String(ev?.title || '')
+  return body ? `${ev.title} · ${clipText(body, 90)}` : String(ev?.title || '')
 }
 
 /** Run a plan from createNotificationCenter().ingest against injected channels (App passes the real ones). */
