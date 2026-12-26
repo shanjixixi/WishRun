@@ -21515,6 +21515,16 @@ button.ic-sb-update {
 }
 
 /* ==========================================================================
+ * Kanban card head without a phase badge: the badge is not rendered when it only repeats the lane title.
+ * Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+
+/* The badge used to push the run orb to the right edge; without it the orb goes there on its own. */
+.ic-todo-card-head:not(:has(> .ic-todo-card-phase)) > .ic-card-orb {
+  margin-left: auto;
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

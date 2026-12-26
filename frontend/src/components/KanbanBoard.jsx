@@ -30,6 +30,7 @@ import {
   formatCardProgressSummary,
   formatDoneAge,
   formatCardModelName,
+  isLanePhaseRedundant,
   kindFilterOptions,
   laneEmptyText,
   laneGridTemplate,
@@ -424,6 +425,7 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
   const projectLabel = project?.displayName || project?.name || card.projectName || card.projectId || translate('board.noProject')
   const pm = PHASE_META[card.phase] || { label: card.phase, tone: 'neutral' }
   const km = TODO_KIND_META[card.kind] || null
+  const phaseRedundant = isLanePhaseRedundant(card.phase, laneId)
   const isReviewing = card.phase === 'reviewing'
   const builderAg = agents.find(a => a.id === card.agentId)
   const reviewerAg = agents.find(a => a.id === card.reviewerAgentId)
@@ -567,7 +569,7 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
             {km.label}
           </span>
         )}
-        <span className={`ic-badge ${pm.tone} ic-todo-card-phase`}>{pm.label}</span>
+        {!phaseRedundant && <span className={`ic-badge ${pm.tone} ic-todo-card-phase`}>{pm.label}</span>}
         {running && fx && <ProgressOrb />}
       </div>
       <div className="ic-todo-card-title" title={card.title}>{card.title}</div>

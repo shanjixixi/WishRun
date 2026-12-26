@@ -217,8 +217,10 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
         orbGap: orb && Math.round(head.getBoundingClientRect().right - orb.getBoundingClientRect().right) }
     })`)
     await shot('board', '.ic-board-pane', 660)
+    // A badge that only repeats its lane title is not rendered.
+    const laneTwins = before ? [] : ['todo', 'building', 'done']
     for (const { id, badge, orbGap } of scene.board) {
-      assert.equal(badge, dict[id === 'done' ? 'phase.completed' : 'phase.' + id], id)
+      assert.equal(badge, laneTwins.includes(id) ? null : dict[id === 'done' ? 'phase.completed' : 'phase.' + id], id)
       if (['building', 'reviewing', 'merging'].includes(id)) assert.equal(orbGap, 0, id)
     }
 
