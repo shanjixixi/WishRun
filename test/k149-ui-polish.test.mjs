@@ -1173,28 +1173,28 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.kbDetailDrawer?.inert, true)
     assert.equal(closingProbes.kbDetailDrawer?.retainedText, '视觉规范核对文档', 'Knowledge detail drawer retains title while closing')
 
-    // 6j. ModelCombobox portal menu (AgentsView: select agent -> enter + rapid toggle + Esc close)
+    // 6j. ModelCombobox dialog, with the shared modal motion (AgentsView: select agent -> enter + rapid toggle + Esc close)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"Agent 团队\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=agents-list-pane] button'))")
     await evaluate("document.querySelector('[data-testid=agents-list-pane] button').click()")
     await wait("Boolean(document.querySelector('.ic-combobox-caret'))")
     await evaluate("document.querySelector('.ic-combobox-caret').click()")
-    await wait("Boolean(document.querySelector('.ic-combobox-menu'))")
-    const comboboxEnter = await evaluate("getComputedStyle(document.querySelector('.ic-combobox-menu')).animationName")
-    assert.equal(comboboxEnter, 'ic-pop-enter')
+    await wait("Boolean(document.querySelector('.ic-model-select'))")
+    const comboboxEnter = await evaluate("getComputedStyle(document.querySelector('.ic-model-select')).animationName")
+    assert.equal(comboboxEnter, 'ic-modal-enter')
     const comboMidReopen = await reopenMidExit(evaluate, {
-      selector: '.ic-combobox-menu',
+      selector: '.ic-model-select',
       closeExpr: "document.querySelector('.ic-combobox-caret').click()",
       reopenExpr: "document.querySelector('.ic-combobox-caret').click()",
     })
     assert.equal(comboMidReopen.sawClosing, true, 'ModelCombobox reopen must intercept closing phase')
-    await wait("document.querySelector('.ic-combobox-menu')?.dataset?.presence === 'open'")
-    await armClosingProbe('.ic-combobox-menu')
+    await wait("document.querySelector('.ic-model-select')?.dataset?.presence === 'open'")
+    await armClosingProbe('.ic-model-select')
     await key('Escape')
-    await wait("!document.querySelector('.ic-combobox-menu')")
+    await wait("!document.querySelector('.ic-model-select')")
     closingProbes.modelCombobox = { enterAnimation: comboboxEnter, ...(await evaluate('window.__closingProbe')) }
     assert.equal(closingProbes.modelCombobox?.presence, 'closing')
-    assert.equal(closingProbes.modelCombobox?.animationName, 'ic-pop-exit')
+    assert.equal(closingProbes.modelCombobox?.animationName, 'ic-modal-exit')
     assert.equal(closingProbes.modelCombobox?.inert, true)
 
     // Return to workbench before continuing

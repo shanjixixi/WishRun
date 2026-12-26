@@ -87,12 +87,16 @@ test('#68 source: the model capsule is a button opening the picker (testid and c
   assert.match(wb.slice(open, i), /onClick=\{toggleModelPicker\}/)
   assert.match(wb, /rpc\('set-topic-model', \{ topicId: modelTopicId, configId: item\.id \}\)/)
   assert.match(wb, /rpc\('get-model-catalog', \{\}\)/)
+  // ModelPicker renders the shared centred dialog, which owns the keyboard and the list; useDialogFocus traps Tab.
   const picker = read('frontend/src/components/ModelPicker.jsx')
-  assert.match(picker, /e\.key === 'Escape'/)
-  assert.match(picker, /e\.key === 'ArrowDown' \|\| e\.key === 'ArrowUp'/)
-  assert.match(picker, /e\.key === 'Tab'/)
-  assert.match(picker, /role="listbox"/)
+  assert.match(picker, /<ModelSelectModal\s+testId="model-picker"/)
   assert.match(picker, /data-testid="model-picker-running-hint"/)
+  const dialog = read('frontend/src/components/ModelSelectModal.jsx')
+  assert.match(dialog, /e\.key === 'Escape'/)
+  assert.match(dialog, /e\.key === 'ArrowDown' \|\| e\.key === 'ArrowUp'/)
+  assert.match(dialog, /useDialogFocus\(dialogRef, \{ open: !closing, onEscape: onDismiss \}\)/)
+  assert.match(read('frontend/src/components/useDialogFocus.js'), /e\.key !== 'Tab'/)
+  assert.match(dialog, /role=\{managing \? 'group' : 'listbox'\}/)
 })
 
 const agent = {

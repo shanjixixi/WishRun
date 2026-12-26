@@ -1195,6 +1195,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                   <ModelCombobox
                                     key={rowHarness}
                                     value={cfg.model || ''}
+                                    harness={rowHarness}
                                     models={rowModels}
                                     refreshing={isRefreshing}
                                     refreshDisabled={Boolean(refreshingHarness)}

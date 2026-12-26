@@ -1,5 +1,5 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Code2,
   Cpu,
@@ -24,6 +24,7 @@ import { usePresence } from '../lib/motion.js'
 import { PHASE_META, rpc } from '../lib/api.js'
 import { buildPaletteCommands, filterPaletteCommands, groupPaletteCommands } from '../lib/command-palette.js'
 import { imeGuardProps } from '../lib/ime.js'
+import { hiddenModels } from '../lib/model-visibility.js'
 import { topicCode } from '../lib/topic-locator.js'
 import { LoadingSproutIllustration, NoSearchIllustration } from './BrandIllustrations.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
@@ -88,6 +89,7 @@ export default function CommandPalette({
   const [results, setResults] = useState(null)
   const [loading, setLoading] = useState(false)
   const [catalogModels, setCatalogModels] = useState([])
+  const hidden = useSyncExternalStore(hiddenModels.subscribe, hiddenModels.getSnapshot)
   const [cursor, setCursor] = useState(0)
   const inputRef = useRef(null)
   const itemRefs = useRef([])
@@ -142,11 +144,12 @@ export default function CommandPalette({
       chiefAgent,
       harnesses,
       catalogModels,
+      hiddenModels: hidden,
       resolvedTheme,
       palette,
     })
     return groupPaletteCommands(filterPaletteCommands(all, query, { limit: 14 }))
-  }, [localeTag(), projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, resolvedTheme, palette, query])
+  }, [localeTag(), projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
 
   const runAction = item => {
     if (!item) return

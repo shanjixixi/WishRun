@@ -46,7 +46,7 @@ export const allowedSharedKeys = {
   // 配置表单与对话框均标识推理深度
   'agents.reasoningEffort': ['components/AgentsView.jsx', 'components/WorkbenchView.jsx'],
   // 各页重新获取数据的刷新按钮
-  'agents.refresh': ['components/AgentsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ModelCombobox.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/RepoBrowser.jsx', 'components/SchedulesView.jsx', 'components/SettingsView.jsx'],
+  'agents.refresh': ['components/AgentsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/RepoBrowser.jsx', 'components/SchedulesView.jsx', 'components/SettingsView.jsx'],
   // 系统角色 specialist 与其默认岗位
   'agents.specialist': ['components/AgentsView.jsx', 'lib/agent-avatar.js'],
   // 总管默认岗位与种子岗位一致
@@ -150,7 +150,7 @@ export const allowedSharedKeys = {
   // 看板和知识库都清除当前筛选条件
   'common.clearFilters': ['components/DocsMemoriesView.jsx', 'components/KanbanBoard.jsx'],
   // 仅用于关闭弹窗或浮层，排除开关状态及关闭任务
-  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MobileMoreSheet.jsx', 'components/ModelPicker.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
+  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MobileMoreSheet.jsx', 'components/ModelSelectModal.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
   // 折叠详情、编辑区或展开文字的动作
   'common.collapse': ['components/ChatStream.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/WorkbenchView.jsx'],
   // 删除操作的最终确认标题或按钮
@@ -274,7 +274,7 @@ export const allowedSharedKeys = {
   // 模型选择弹窗与命令入口均为切换模型
   'models.changeModel': ['components/ModelPicker.jsx', 'lib/command-palette.js'],
   // Esc 关闭弹层的操作提示
-  'models.closeEsc': ['components/ModelPicker.jsx', 'components/WorkbenchView.jsx'],
+  'models.closeEsc': ['components/ModelSelectModal.jsx', 'components/WorkbenchView.jsx'],
   // 模型来源和筛选器中的引擎默认值
   'models.engineDefault': ['components/ModelCombobox.jsx', 'lib/model-providers.js'],
   // 任务或对话选择引擎默认模型

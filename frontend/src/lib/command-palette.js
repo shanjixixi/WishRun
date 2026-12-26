@@ -2,6 +2,7 @@ import { t as translate } from './i18n/index.js'
 // Pure action builder and multi-token filter for the upgraded ⌘K CommandPalette.
 import { formatEffortLabel, formatHarnessLabel } from './agent-avatar.js'
 import { isHarnessInstalled } from './harness-matrix.js'
+import { isModelHidden } from './model-visibility.js'
 import { PALETTES, normalizePalette } from './theme.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 import { topicCode, topicLocatorRank, topicSearchKeywords } from './topic-locator.js'
@@ -9,6 +10,7 @@ import { topicCode, topicLocatorRank, topicSearchKeywords } from './topic-locato
 /**
  * Build interactive command items alongside remote workspace search results.
  * Items with `searchOnly: true` stay hidden on empty query to keep the initial popover focused.
+ * `hiddenModels` (visibility keys, optional) leaves out catalog models the user hid; presets are always offered.
  */
 export function buildPaletteCommands({
   quickNav = [],
@@ -19,6 +21,7 @@ export function buildPaletteCommands({
   chiefAgent = null,
   harnesses = [],
   catalogModels = [],
+  hiddenModels = null,
   resolvedTheme = 'light',
   palette,
 } = {}) {
@@ -149,6 +152,7 @@ export function buildPaletteCommands({
     for (const m of Array.isArray(catalogModels) ? catalogModels : []) {
       if (!m?.id || !m?.harness) continue
       if (hasHarnessList && !installedIds.has(m.harness)) continue
+      if (isModelHidden(hiddenModels, m.harness, m.id)) continue
       const key = `${m.harness}\0${m.id}`
       if (seen.has(key)) continue
       seen.add(key)

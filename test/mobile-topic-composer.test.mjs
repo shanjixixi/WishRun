@@ -397,8 +397,16 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
         await until(`window.touchClickVisible && document.querySelector('[data-testid=${panel}]')?.offsetHeight > 0`,
           control + ' remains visible through touch click and opens ' + panel)
         if (control === model) {
-          await tap(model)
+          // The picker is a modal dialog, so its scrim covers the capsule: a real touch on the scrim dismisses it,
+          // and the options underneath stay open.
+          const scrim = await waitFor(() => page.evaluate(`(() => {
+            const x = innerWidth / 2, y = 4
+            return document.elementFromPoint(x, y)?.matches('[data-testid=model-picker-backdrop]') ? { x, y } : null
+          })()`), 'reachable model picker scrim')
+          await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [scrim] })
+          await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
           await until("!document.querySelector('[data-testid=model-picker]')", 'dismiss model picker')
+          await until(expanded, 'options stay open after the model picker is dismissed')
         }
       }
     } finally {

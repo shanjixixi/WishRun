@@ -21515,6 +21515,289 @@ button.ic-sb-update {
 }
 
 /* ==========================================================================
+ * Centred model dialog: provider chips and model visibility management
+ * Shared by the topic picker and the agent form (ModelSelectModal). Rows, notes and group labels reuse the
+ * .ic-model-* rules above; this block adds the dialog frame, the chips, the management rows and the type tokens.
+ * Token colours only. Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+
+/* The component writes how much of the page is covered above / below (on-screen keyboard); the scrim stays full size. */
+.ic-model-select-backdrop {
+  --ic-model-select-top: 0px;
+  --ic-model-select-below: 0px;
+  --ic-model-select-gap: var(--space-4);
+  padding: calc(var(--ic-model-select-top) + var(--ic-model-select-gap)) var(--ic-model-select-gap) calc(var(--ic-model-select-below) + var(--ic-model-select-gap));
+}
+
+/* A steady height: the search box must not move while the list gets shorter. */
+.ic-modal.ic-model-select {
+  width: min(600px, 100%);
+  height: min(640px, 100%);
+  max-height: 100%;
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+}
+
+.ic-model-select:focus {
+  outline: none;
+}
+
+.ic-model-select > .ic-modal-head {
+  padding: var(--space-3) var(--space-4);
+  gap: var(--space-1);
+}
+
+.ic-model-select > .ic-modal-body {
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4) 0;
+  overflow: hidden;
+}
+
+.ic-model-select .ic-model-picker-search {
+  height: 36px;
+}
+
+.ic-model-select .ic-model-picker-search input[type="search"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  appearance: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.ic-model-select .ic-chip-btn {
+  flex: none;
+  max-width: 100%;
+  font-size: var(--fs-xs);
+}
+
+.ic-model-select .ic-model-select-manage {
+  height: 36px;
+  border-radius: var(--radius-sm);
+}
+
+.ic-model-select-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  font-weight: 600;
+  text-align: center;
+}
+
+.ic-model-select-providers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 100px; /* three whole rows: 3 x 28px chips + 2 x 6px gaps + 2 x 2px padding; more rows scroll */
+  padding: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* An edge that cuts chips off fades out there. The other end of the gradient stays 0px wide, that is, solid.
+ * 24px reaches past the middle of the 28px chip at the edge, so its label fades and not just its border. At 26px that
+ * label would drop below 4.5:1. The scroll padding keeps a chip reached with Tab clear of the fade. */
+.ic-model-select-providers[class*="has-fade-"] {
+  --ic-model-select-fade: 24px;
+  --ic-model-select-fade-start: 0px;
+  --ic-model-select-fade-end: 0px;
+  scroll-padding: var(--ic-model-select-fade);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--ic-model-select-fade-start), currentColor calc(100% - var(--ic-model-select-fade-end)), transparent);
+  mask-image: linear-gradient(to bottom, transparent, currentColor var(--ic-model-select-fade-start), currentColor calc(100% - var(--ic-model-select-fade-end)), transparent);
+}
+
+.ic-model-select-providers.has-fade-top,
+.ic-model-select-providers.has-fade-left {
+  --ic-model-select-fade-start: var(--ic-model-select-fade);
+}
+
+.ic-model-select-providers.has-fade-bottom,
+.ic-model-select-providers.has-fade-right {
+  --ic-model-select-fade-end: var(--ic-model-select-fade);
+}
+
+/* How many providers are left below; 4px from the chips and from the list. Drawn unlike a selected chip or model. */
+.ic-model-select-more {
+  display: flex;
+  justify-content: center;
+  height: 24px;
+  margin: calc(-1 * var(--space-1)) 0;
+}
+
+.ic-model-select-more > button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-full);
+  background: var(--surface-raised);
+  color: var(--text-accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ic-model-select-more > button:hover {
+  border-color: var(--text-accent);
+}
+
+.ic-model-select-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-model-select-provider-count {
+  color: var(--text-muted);
+}
+
+.ic-model-select-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ic-model-select .ic-modal-body > .ic-model-picker-list {
+  flex: 1 1 0;
+  padding: 2px 2px var(--space-3);
+}
+
+.ic-model-select-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ic-model-select .ic-model-picker-group-label,
+.ic-model-select .ic-model-picker-group-count,
+.ic-model-select .ic-model-picker-missing,
+.ic-model-select .ic-model-option-sub,
+.ic-model-select .ic-model-option-ctx,
+.ic-model-select .ic-model-option-busy,
+.ic-model-select .ic-badge,
+.ic-model-select .ic-hint {
+  font-size: var(--fs-xs);
+}
+
+.ic-model-select-hidden {
+  flex: none;
+}
+
+.ic-model-select-eye {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-accent);
+}
+
+.ic-model-select-row.is-current:not(.is-hidden-model) {
+  border-color: transparent;
+}
+
+.ic-model-select-row.is-hidden-model {
+  border-color: var(--border-subtle);
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.ic-model-select-row.is-hidden-model .ic-model-option-name {
+  font-weight: 500;
+}
+
+.ic-model-select-row.is-hidden-model .ic-model-select-eye {
+  color: var(--text-muted);
+}
+
+.ic-model-select-omitted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+}
+
+.ic-model-select > .ic-model-picker-foot {
+  padding: var(--space-2) var(--space-4);
+}
+
+/* Little height left (keyboard up, landscape phone): the body scrolls as one instead of squeezing the list to nothing. */
+.ic-model-select.is-short > .ic-modal-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ic-model-select.is-short .ic-modal-body > .ic-model-picker-list {
+  flex: none;
+  overflow: visible;
+}
+
+.ic-model-select.is-short > .ic-model-picker-foot {
+  display: none;
+}
+
+/* Agent form: the model field is a button drawn as the text field it replaces. */
+.ic-model-field {
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ic-model-field.is-empty {
+  color: var(--text-muted);
+}
+
+/* Phones: one scrolling row of chips, 40px targets. */
+@media (max-width: 860px) {
+  .ic-model-select-backdrop {
+    --ic-model-select-gap: 10px;
+  }
+
+  .ic-model-select-providers {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  /* Sideways the fade runs along the label: less than half of a chip with a two-letter name. */
+  .ic-model-select-providers[class*="has-fade-"] {
+    --ic-model-select-fade: 20px;
+    -webkit-mask-image: linear-gradient(to right, transparent, currentColor var(--ic-model-select-fade-start), currentColor calc(100% - var(--ic-model-select-fade-end)), transparent);
+    mask-image: linear-gradient(to right, transparent, currentColor var(--ic-model-select-fade-start), currentColor calc(100% - var(--ic-model-select-fade-end)), transparent);
+  }
+
+  .ic-model-select .ic-model-picker-search,
+  .ic-model-select .ic-chip-btn {
+    height: 40px;
+  }
+}
+
+/* Very narrow: the manage button keeps its icon and count; its title and pressed state still name it. */
+@media (max-width: 420px) {
+  .ic-model-select .ic-model-select-manage:not(.active) > span:not(.ic-model-select-count) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

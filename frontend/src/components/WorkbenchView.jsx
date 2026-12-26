@@ -218,13 +218,12 @@ const CONTEXT_PANEL_WIDTH = 340
 
 // The mobile shell follows the visual viewport, which iOS can both pan and shrink.
 // Measure the fixed panels from its edges, leaving an inset even when the draft fills the screen.
-function composerPanelBounds(workbench, anchorTop, { minimum, gap = 8, keyboardMinimum = minimum }) {
+function composerPanelBounds(workbench, anchorTop, { minimum, gap = 8 }) {
   const shell = workbench?.closest('.ic-shell')?.getBoundingClientRect()
   const top = shell?.top ?? 0
   const bottom = shell?.bottom ?? window.innerHeight
   const height = bottom - top
-  const minHeight = height < window.innerHeight ? keyboardMinimum : minimum
-  const maxHeight = Math.min(560, Math.max(0, height - 16), Math.max(minHeight, anchorTop - top - gap - 8))
+  const maxHeight = Math.min(560, Math.max(0, height - 16), Math.max(minimum, anchorTop - top - gap - 8))
   return { maxHeight, bottom: Math.min(Math.max(8, bottom - anchorTop + gap), height - maxHeight - 8) }
 }
 
@@ -411,11 +410,8 @@ export default function WorkbenchView({
   const ctxButtonRef = useRef(null)
   const ctxPanelRef = useRef(null)
   // #68 composer model picker
-  const [modelPicker, setModelPicker] = useState(null) // null | { left, bottom, width, maxHeight }
-  const lastModelPickerRef = useRef(null)
-  if (modelPicker) lastModelPickerRef.current = modelPicker
-  const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 130, 'ic-pop-exit')
-  const shownModelPicker = modelPicker || lastModelPickerRef.current
+  const [modelPicker, setModelPicker] = useState(null) // null | true: a centred dialog, no anchor geometry
+  const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 150, 'ic-modal-exit')
   const [effortMenu, setEffortMenu] = useState(null) // null | { left, bottom }
   const lastEffortMenuRef = useRef(null)
   if (effortMenu) lastEffortMenuRef.current = effortMenu
@@ -1782,21 +1778,6 @@ export default function WorkbenchView({
       setModelSwitchBusy('')
     }
   }
-  const placeModelPicker = useCallback(() => {
-    const btn = modelButtonRef.current
-    if (!btn) return null
-    const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0
-    const width = Math.min(CONTEXT_PANEL_WIDTH, Math.max(240, vw - 16))
-    const pane = chatPaneRef.current?.getBoundingClientRect?.()
-    const lo = pane && pane.width >= width + 16 ? pane.left + 8 : 8
-    const hi = pane && pane.width >= width + 16 ? pane.right - width - 8 : vw - width - 8
-    const left = vw <= 520 ? Math.max(8, (vw - width) / 2) : Math.min(Math.max(lo, rect.left), Math.max(lo, hi))
-    // Open above the whole composer box, not just the capsule, so the draft in the text box stays visible.
-    const boxTop = btn.closest('[data-testid=chat-composer-box]')?.getBoundingClientRect?.().top ?? rect.top
-    // With the keyboard up, leave room for both the search field and scrollable results.
-    return { left, width, ...composerPanelBounds(workbenchRef.current, boxTop, { minimum: 140, keyboardMinimum: 300 }) }
-  }, [])
   const closeModelPicker = useCallback(refocus => {
     setModelPicker(null)
     if (refocus) modelButtonRef.current?.focus?.()
@@ -1805,7 +1786,7 @@ export default function WorkbenchView({
     if (modelPicker) { setModelPicker(null); return }
     setEffortMenu(null)
     setCtxPanel(null)
-    setModelPicker(placeModelPicker())
+    setModelPicker(true)
   }
   const handleSelectModel = async item => {
     if (!modelTopicId || !item || modelSwitchBusy) return
@@ -1832,22 +1813,6 @@ export default function WorkbenchView({
     }
   }
   useEffect(() => { setModelPicker(null) }, [modelTopicId])
-  useEffect(() => {
-    if (!modelPicker) return undefined
-    const onDown = e => {
-      if (modelPickerRef.current?.contains(e.target) || modelButtonRef.current?.contains(e.target)) return
-      setModelPicker(null)
-    }
-    const onResize = () => setModelPicker(prev => (prev ? placeModelPicker() || prev : prev))
-    document.addEventListener('mousedown', onDown)
-    window.addEventListener('resize', onResize)
-    window.visualViewport?.addEventListener('resize', onResize)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      window.removeEventListener('resize', onResize)
-      window.visualViewport?.removeEventListener('resize', onResize)
-    }
-  }, [Boolean(modelPicker), placeModelPicker])
 
   // ── #56 context ring panel + manual compaction ──────────────────────────────────────────────────────────────
   const ringModel = contextRingModel(topicContextStatus)
@@ -3310,10 +3275,9 @@ export default function WorkbenchView({
               })}
             </div>
           )}
-          {modelPickerPresence.mounted && shownModelPicker && activeTopic && chiefAgent && (
+          {modelPickerPresence.mounted && activeTopic && chiefAgent && (
             <ModelPicker
-              place={shownModelPicker}
-              panelRef={modelPickerRef}
+              overlayRef={modelPickerRef}
               agent={chiefAgent}
               activeConfigId={pickerCurrentConfigId}
               pendingConfigId={pendingSelection?.configId || ''}
