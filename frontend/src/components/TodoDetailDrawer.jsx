@@ -427,7 +427,7 @@ export default function TodoDetailDrawer({
 
   return (
     <div
-      className={`ic-drawer-backdrop${closing ? ' is-closing' : ''}`}
+      className={`ic-drawer-backdrop ic-todo-drawer-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
       onClick={onClose}
@@ -650,6 +650,10 @@ export default function TodoDetailDrawer({
                   data-drawer-pinned="true"
                   onOpenDeck={onOpenDeck}
                 />
+              )}
+              {/* An answer on the desk always counts as human approval, so it also releases a deployment that is still held. */}
+              {openQuestion && todo.gateOwner === 'human' && !todo.deployApprovedAt && (
+                <div className="ic-hint" data-testid="drawer-desk-deploy">{translate('card.deskDeployNote')}</div>
               )}
 
               {/* Plan confirmation Card */}

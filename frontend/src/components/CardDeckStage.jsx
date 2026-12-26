@@ -118,8 +118,10 @@ const AUDIT_EVENT_KEY = Object.freeze({
 
 function hasNestedOverlay() {
   if (typeof document === 'undefined') return false
+  // The task drawer only ever sits below the desk, which opens over it by shortcut or ⌘K. Counted as an overlay it took
+  // the keyboard away: Esc closed neither of the two and no desk shortcut worked.
   return Boolean(document.querySelector(
-    '.ic-lightbox-backdrop:not(.is-closing), .ic-file-preview-backdrop:not(.is-closing), .ic-drawer-backdrop:not(.is-closing), .ic-confirm-backdrop:not(.is-closing), [role="alertdialog"]',
+    '.ic-lightbox-backdrop:not(.is-closing), .ic-file-preview-backdrop:not(.is-closing), .ic-drawer-backdrop:not(.is-closing):not(.ic-todo-drawer-backdrop), .ic-confirm-backdrop:not(.is-closing), [role="alertdialog"]',
   ))
 }
 

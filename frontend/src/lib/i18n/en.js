@@ -4000,6 +4000,7 @@ export const en = {
   'deck.emptyOpenNotesDesc': "The notes that are left need no decision. Mark them as read when you are done.",
   'deck.confirmUnreviewedTitle': "Merge code that has not passed independent review?",
   'deck.confirmUnreviewedMessage': "“{title}” has no valid independent approval. The merge still requires all configured test gates to pass.",
+  'card.deskDeployNote': "This deployment is not approved yet. Answering in the Wish Desk also approves it.",
   'card.gateAtDesk': "Decide at the Wish Desk: {gate}",
   'card.gatePlan': "plan approval",
   'card.gateDeploy': "deployment release",

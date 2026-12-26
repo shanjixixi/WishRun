@@ -4000,6 +4000,7 @@ export const zh = {
   'deck.emptyOpenNotesDesc': "剩下的说明不算待拍板，看过后点「已读」就行。",
   'deck.confirmUnreviewedTitle': "合入没有通过独立审查的代码？",
   'deck.confirmUnreviewedMessage': "「{title}」尚未通过独立审查。确认后仍会检查测试门禁，通过后才会合入。",
+  'card.deskDeployNote': "这是部署任务，还没有放行。在许愿台提交答复会同时放行部署。",
   'card.gateAtDesk': "去许愿台处理：{gate}",
   'card.gatePlan': "方案确认",
   'card.gateDeploy': "部署放行",
