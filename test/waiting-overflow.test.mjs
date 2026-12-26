@@ -86,7 +86,8 @@ renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口
         for (const el of [card, title, brief, open, pane]) assert.ok(el.clientWidth > 0 && el.scrollWidth <= el.clientWidth, where)
         assert.ok(title.lines > 1 && title.text.includes('观测位置、历史记录和备注是否需要一起迁移'), where)
         assert.match(brief.text, /StarAtlasSavedObservationLocationsAndPersonalNotesFromDesktop/)
-        assert.equal(check.controls, 1, 'the chat offers no answer and no way to drop the question')
+        // Two buttons: the way to the desk, and the view-only fold.
+        assert.equal(check.controls, 2, 'the chat offers no answer and no way to drop the question')
         assert.ok(open.reachable && open.lines === 1, where)
         assert.ok(card.clientHeight <= height / 2 && card.scrollHeight <= card.clientHeight, where)
         assert.equal(check.aurora, 'waiting')

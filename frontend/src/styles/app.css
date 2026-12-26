@@ -21515,6 +21515,112 @@ button.ic-sb-update {
 }
 
 /* ==========================================================================
+ * Decision summary fold (DecisionNotice above the chat): folded, the card is one bar of about 40px that keeps the amber
+ * dot, the title and the way to the Wish Desk, and gives the rest back to the messages. Token colours only.
+ * Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+
+/* Expanded: the fold button closes the heading row. */
+.ic-decision-notice-head > .ic-decision-fold {
+  flex-shrink: 0;
+  margin-block: -4px;
+}
+
+.ic-decision-notice:not(.is-put-aside) .ic-decision-fold {
+  color: var(--status-warn);
+}
+
+.ic-decision-notice.is-folded {
+  container: ic-decision-fold / inline-size;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 12px;
+  overflow: hidden;
+}
+
+.ic-decision-notice.is-folded > .ic-btn {
+  align-self: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* The whole bar body is the expand button (the title is the biggest target, not the small chevron). */
+.ic-decision-fold-main {
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ic-decision-fold-main:focus-visible {
+  outline: 2px solid var(--status-warn-border);
+  outline-offset: 1px;
+}
+
+.ic-decision-fold-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--status-warn);
+  box-shadow: 0 0 0 3px var(--status-warn-border);
+}
+
+.ic-decision-fold-main > strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ic-decision-fold-main > .ic-badge {
+  flex-shrink: 0;
+}
+
+/* Set aside: the bar stops asking too. */
+.ic-decision-notice.is-put-aside .ic-decision-fold-main > strong {
+  color: var(--text-secondary);
+}
+
+.ic-decision-notice.is-put-aside .ic-decision-fold-dot {
+  background: var(--border-strong);
+  box-shadow: none;
+}
+
+/* Phones: the #81 40px tap floor covers the two buttons; the bar body gets the same floor. */
+@media (max-width: 860px) {
+  .ic-decision-notice.is-folded {
+    padding: 1px 10px;
+  }
+
+  .ic-decision-fold-main {
+    min-height: 40px;
+  }
+}
+
+/* The question count is a bonus: only when the bar itself has room (the desktop chat pane is often ~400px). */
+@container ic-decision-fold (max-width: 479px) {
+  .ic-decision-fold-main > .ic-badge {
+    display: none;
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls

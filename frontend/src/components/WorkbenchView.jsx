@@ -1,6 +1,7 @@
 import { kernelText, roleName } from '../lib/i18n/kernel.js'
 import { countPendingCardsByTopic, isDecisionPutAside } from '../lib/card-deck.js'
 import DecisionNotice from './DecisionNotice.jsx'
+import { isWaitingFolded, waitingInstanceKey, writeWaitingFolded } from '../lib/waiting-card.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
@@ -1599,6 +1600,15 @@ export default function WorkbenchView({
   const waiting = question && !question.answeredAt && (!question.cardId || deckCards.some(c =>
     c.id === question.cardId && (c.status === 'open' || c.status === 'put_aside')
   )) ? question : null
+  // The decision summary folds per topic + decision version. View only: the wait, the desk and the pending count are
+  // untouched. A new or revised decision has a new key, so it arrives expanded.
+  const waitingKey = waitingInstanceKey(activeTopic?.id, waiting)
+  const [waitingFoldTick, setWaitingFoldTick] = useState(0)
+  const waitingFolded = useMemo(() => isWaitingFolded(waitingKey), [waitingKey, waitingFoldTick])
+  const toggleWaitingFold = useCallback(() => {
+    writeWaitingFolded(waitingKey, !isWaitingFolded(waitingKey))
+    setWaitingFoldTick(n => n + 1)
+  }, [waitingKey])
   const senderOf = meta => meta?.role === 'executor'
     ? { ...agents.find(a => a.id === meta.agentId), id: meta.agentId, name: meta.agentName }
     : chiefAgent
@@ -2433,6 +2443,8 @@ export default function WorkbenchView({
               fallbackTitle={translate('workbench.leadIsWaitingForInstructions')}
               className="ic-waiting-card"
               onOpenDeck={onOpenDeck}
+              folded={waitingFolded}
+              onToggleFold={toggleWaitingFold}
             />
           )}
 
