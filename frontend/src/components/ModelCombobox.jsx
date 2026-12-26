@@ -5,6 +5,7 @@ import { Check, ChevronDown, RefreshCw, X } from 'lucide-react'
 import { formatContextWindowLabel, formatModelDisplayName } from '../lib/api.js'
 import { imeGuardProps, isImeComposing } from '../lib/ime.js'
 import ModelProviderSelect from './ModelProviderSelect.jsx'
+import { configIds, modelIdentity, uniqueModels } from '../lib/model-picker.js'
 import { modelProviderLabel, providerChoices } from '../lib/model-providers.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 
@@ -60,9 +61,15 @@ function normalizeOption(raw) {
  * Unlike native <datalist>, clicking or focusing always opens the full list of models for the active
  * engine (even when a model is already chosen), flips upward near the viewport bottom via fixed coords,
  * caps scroll area height cleanly, and still allows free-form custom model IDs.
+ *
+ * One row per model: the saved id may be the other spelling of a listed one, or leave the provider to its own field
+ * (`provider`, `harness`: the rest of the saved route). That row is then the current one, shown under the saved id, and
+ * choosing it changes nothing.
  */
 export default function ModelCombobox({
   value = '',
+  provider: savedProvider = '',
+  harness = '',
   models = [],
   placeholder = translate('models.selectOrEnterAModelBlank'),
   refreshing = false,
@@ -84,30 +91,35 @@ export default function ModelCombobox({
   const [coords, setCoords] = useState(null)
 
   const [provider, setProvider] = useState('')
-  const options = useMemo(() => (Array.isArray(models) ? models.map(normalizeOption).filter(Boolean) : []), [localeTag(), models])
+  const options = useMemo(() => uniqueModels(models).map(normalizeOption).filter(Boolean), [localeTag(), models])
   const choices = useMemo(() => providerChoices(options), [options])
   const selected = choices.length > 1 && choices.some(c => c.key === provider) ? provider : ''
-  const selectedOpt = useMemo(() => options.find(o => o.id === value) || null, [options, value])
+  const selectedOpt = useMemo(() => {
+    const { idOf } = modelIdentity(models)
+    return configIds({ harness, provider: savedProvider, model: value })
+      .map(id => options.find(o => idOf(harness, o.id) === idOf(harness, id))).find(Boolean) || null
+  }, [options, models, harness, savedProvider, value])
+  const shownId = useCallback(o => (o === selectedOpt ? value : o.id), [selectedOpt, value])
 
   const filtered = useMemo(() => {
     const q = filtering ? String(query || '').trim().toLowerCase() : ''
     const tokens = q.split(/\s+/).filter(Boolean)
     return options.filter(o => (!selected || o.providerLabel.toLowerCase() === selected)
-      && tokens.every(t => o.searchText.includes(t)))
-  }, [options, selected, filtering, query])
+      && tokens.every(t => `${o.searchText} ${shownId(o).toLowerCase()}`.includes(t)))
+  }, [options, shownId, selected, filtering, query])
 
   const trimmedQuery = filtering ? String(query || '').trim() : ''
   const entries = useMemo(() => {
     const list = []
     if (!trimmedQuery && !selected) {
-      list.push({ kind: 'default', id: '', title: translate('models.useEngineDefault'), subtitle: translate('models.followsTheCurrentEngineDefault') })
+      list.push({ kind: 'default', id: '', isCurrent: !value, title: translate('models.useEngineDefault'), subtitle: translate('models.followsTheCurrentEngineDefault') })
     }
-    for (const o of filtered) list.push({ kind: 'model', ...o })
-    if (!selected && trimmedQuery && !options.some(o => o.id === trimmedQuery)) {
+    for (const o of filtered) list.push({ kind: 'model', ...o, isCurrent: o === selectedOpt })
+    if (!selected && trimmedQuery && !options.some(o => shownId(o) === trimmedQuery)) {
       list.push({ kind: 'custom', id: trimmedQuery, title: translate('models.useCustomModel', { trimmedQuery }), subtitle: trimmedQuery })
     }
     return list
-  }, [filtered, options, trimmedQuery, selected])
+  }, [filtered, options, selectedOpt, shownId, value, trimmedQuery, selected])
 
   const computeCoords = useCallback(() => {
     const el = anchorRef.current?.querySelector('.ic-combobox-control')
@@ -134,9 +146,8 @@ export default function ModelCombobox({
     setQuery('')
     setCoords(computeCoords())
     setOpen(true)
-    const selectedIdx = !empty && value ? options.findIndex(o => o.id === value) + 1 : 0
-    setActiveIndex(selectedIdx >= 0 ? selectedIdx : 0)
-  }, [computeCoords, options, value, onOpen])
+    setActiveIndex(empty ? 0 : options.indexOf(selectedOpt) + 1) // 0 is "engine default", also for an id that is not listed
+  }, [computeCoords, options, selectedOpt, onOpen])
 
   const closeMenu = useCallback(() => {
     setOpen(false)
@@ -145,8 +156,8 @@ export default function ModelCombobox({
     setQuery('')
   }, [])
 
-  const commitValue = useCallback(nextId => {
-    onChange?.(nextId)
+  const commitEntry = useCallback(entry => {
+    if (!entry.isCurrent) onChange?.(entry.id)
     closeMenu()
   }, [onChange, closeMenu])
 
@@ -212,7 +223,7 @@ export default function ModelCombobox({
     if (e.key === 'Enter' && open) {
       e.preventDefault()
       const pick = entries[activeIndex]
-      if (pick) commitValue(pick.id)
+      if (pick) commitEntry(pick)
       return
     }
     if (e.key === 'Escape' && open) {
@@ -346,7 +357,7 @@ export default function ModelCombobox({
               <div className="ic-combobox-empty">{translate('models.noMatchingModels')}</div>
             )}
             {entries.map((entry, idx) => {
-              const selected = entry.kind !== 'custom' && value === entry.id
+              const selected = Boolean(entry.isCurrent)
               const highlighted = idx === activeIndex
               const ctxText = entry.contextWindow ? formatContextWindowLabel(entry.contextWindow) : ''
               return (
@@ -357,10 +368,10 @@ export default function ModelCombobox({
                   role="option"
                   aria-selected={selected}
                   className={`ic-combobox-option${selected ? ' is-selected' : ''}${highlighted ? ' is-active' : ''}`}
-                  title={[entry.id, entry.description].filter(Boolean).join(' · ') || entry.title}
+                  title={[entry.isCurrent ? value : entry.id, entry.description].filter(Boolean).join(' · ') || entry.title}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onMouseDown={e => e.preventDefault()}
-                  onClick={() => commitValue(entry.id)}
+                  onClick={() => commitEntry(entry)}
                   data-testid={`${testId}-option`}
                 >
                   <span className="ic-combobox-check" aria-hidden="true">

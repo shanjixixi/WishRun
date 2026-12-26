@@ -22,6 +22,13 @@ function stripHarnessSuffix(id) {
   return String(id || '').trim().replace(/-(?:acp|cli)$/, '')
 }
 
+/** `<engine>::<model id>`; `codex`, `codex-acp` and `codex-cli` are one engine. '' without a model. */
+function modelKey(harness, modelId) {
+  const engine = stripHarnessSuffix(harness)
+  const model = String(modelId || '').trim()
+  return engine && model ? `${engine}::${model}` : ''
+}
+
 function findHarnessEntry(harnesses, harnessId) {
   const list = Array.isArray(harnesses) ? harnesses : []
   const base = stripHarnessSuffix(harnessId)
@@ -61,6 +68,11 @@ export function catalogMissingHarnesses(harnesses = []) {
 /**
  * One group per engine, with the current model's group first. Within each group, current and pending
  * precede the remaining presets in config order and catalog models in discovery order.
+ *
+ * One row per model. A direct choice of a preset's model (another level, or the other spelling of a Hermes id) is shown
+ * on the preset's row: role and place stay the preset's; id, level and marks are those of the choice, so a click sends
+ * what the row says. The composer's level menu leads back to the preset's own level; if it does not offer that level,
+ * the preset keeps its row. Presets are routes: two of one model keep a row each.
  * @returns {{harness:string, label:string, state:string, items:Array<object>}[]}
  */
 export function buildModelPickerGroups({
@@ -105,7 +117,21 @@ export function buildModelPickerGroups({
     return groups.get(harnessId)
   }
 
-  const presetKeys = new Set()
+  const { keyOf } = modelIdentity(discovered)
+  const presetKeys = configs.map(c => configIds(c).map(id => keyOf(c.harness, id)))
+  const activeKey = activeDirect ? keyOf(activeDirect.harness, activeDirect.model) : ''
+  const pendingKey = pendingDirect ? keyOf(pendingDirect.harness, pendingDirect.model) : ''
+  // The preset row that shows a direct choice, -1 for none. Of several: the row in use, the one with that level, the first.
+  const presetOf = (direct, key, inUse = -1) => {
+    const rows = configs.flatMap((c, i) => (presetKeys[i].includes(key) ? [i] : []))
+    if (rows.includes(inUse)) return inUse
+    const offered = ['', 'default', ...modelEfforts(effortEntry(discovered, direct.harness, direct))]
+    const level = i => effortValue(configs[i].effort)
+    return rows.find(i => level(i) === direct.effort) ?? rows.find(i => offered.includes(level(i))) ?? -1
+  }
+  const currentRow = activeDirect ? presetOf(activeDirect, activeKey) : curIndex
+  const pendingRow = pendingDirect ? presetOf(pendingDirect, pendingKey, currentRow) : configs.findIndex(c => c.id === pendingConfigId)
+
   const catalogByKey = new Map()
   for (const m of discovered) {
     if (!m || typeof m !== 'object') continue
@@ -117,51 +143,70 @@ export function buildModelPickerGroups({
   configs.forEach((c, index) => {
     const harnessLabel = formatHarnessLabel(c.harness, harnesses)
     const short = formatModelDisplayName(c.model) || translate('agents.defaultModel', { value: harnessLabel })
-    const effortLabel = formatEffortLabel(c.effort)
+    const isCurrent = index === currentRow
+    const isNext = index === pendingRow
+    const direct = isCurrent ? activeDirect : isNext ? pendingDirect : null
+    const id = direct?.id || c.id
+    const fullModel = direct?.model || c.model || ''
+    const effort = direct ? direct.effort : c.effort || ''
+    const effortLabel = formatEffortLabel(effort)
     const role = configRoleLabel(index)
-    if (c.model) presetKeys.add(`${c.harness}\0${c.model}`)
-    const meta = c.model ? catalogByKey.get(`${c.harness}\0${c.model}`) : null
-    const provider = c.provider || meta?.provider || ''
-    const providerLabel = modelProviderLabel({ model: c.model || '', provider }, findHarnessEntry(harnesses, c.harness)?.vendor || harnessLabel)
-    if (!matchesQuery([c.model, short, c.label, c.harness, harnessLabel, c.effort, effortLabel, role, provider, providerLabel])) return
+    const meta = c.model ? catalogByKey.get(`${c.harness}\0${c.model}`) || modelEntry(discovered, c.harness, c) : null
+    // Sent back with a direct choice, so only the preset itself or the row of that very id may name the provider.
+    const provider = direct
+      ? (fullModel === c.model && c.provider) || catalogEntry(discovered, c.harness, fullModel)?.provider || ''
+      : c.provider || meta?.provider || ''
+    const providerLabel = modelProviderLabel({ model: fullModel, provider }, findHarnessEntry(harnesses, c.harness)?.vendor || harnessLabel)
+    if (!matchesQuery([c.model, fullModel, short, c.label, c.harness, harnessLabel, c.effort, effortLabel, role, provider, providerLabel])) return
     ensureGroup(c.harness).items.push({
-      id: c.id,
-      source: 'preset',
+      id,
+      source: direct ? 'catalog' : 'preset',
       index,
       role,
       short,
-      fullModel: c.model || '',
+      fullModel,
       label: c.label || '',
       provider,
       providerLabel,
       contextWindow: meta?.contextWindow ?? null,
       reasoningEfforts: Array.isArray(meta?.reasoningEfforts) ? meta.reasoningEfforts : [],
-      effort: c.effort || '',
+      effort,
       effortLabel,
+      configuredEffortLabel: effortLabel === formatEffortLabel(c.effort) ? '' : formatEffortLabel(c.effort),
       harness: c.harness,
-      isCurrent: !activeIsCatalog && index === curIndex,
-      isPending: Boolean(pendingConfigId) && !pendingIsCatalog && c.id === pendingConfigId && index !== curIndex,
+      pendingEffortLabel: isCurrent && isNext && pendingConfigId !== id ? formatEffortLabel((pendingDirect || c).effort) : '',
+      isCurrent,
+      isPending: isNext && !isCurrent,
       otherEngine: Boolean(curHarness) && c.harness !== curHarness,
     })
   })
 
-  if (discovered.length > 0) {
-    const seenCatalog = new Set()
-    for (const m of discovered) {
+  // A direct choice the catalog misses (left out by the last scan) keeps a row, so the check mark and the next-turn mark
+  // agree with the capsule.
+  const chosen = [activeDirect, pendingDirect].filter(Boolean).map(direct => ({ id: direct.model, harness: direct.harness }))
+  const listed = [...uniqueModels(discovered), ...chosen]
+  if (listed.length > 0) {
+    const seen = new Set(presetKeys.flat())
+    if (currentRow < 0) seen.delete(activeKey)
+    if (pendingRow < 0) seen.delete(pendingKey)
+    for (const m of listed) {
       if (!m || typeof m !== 'object') continue
-      const mid = String(m.id || m.model || '').trim()
+      const mid = rowId(m)
       if (!mid) continue
       const matchedHarness = findHarnessEntry(harnesses, m.harness || m.engine || '')
       if (matchedHarness && !isHarnessInstalled(matchedHarness)) continue
       const harnessId = matchedHarness?.id || String(m.harness || m.engine || '').trim()
       if (!harnessId) continue
-      const dedupeKey = `${harnessId}\0${mid}`
-      if (seenCatalog.has(dedupeKey)) continue
-      seenCatalog.add(dedupeKey)
-      const isCurrentCatalog = Boolean(activeDirect && activeDirect.harness === harnessId && activeDirect.model === mid)
-      const pendingHere = pendingDirect?.harness === harnessId && pendingDirect.model === mid
+      const key = keyOf(harnessId, mid)
+      if (seen.has(key)) continue
+      seen.add(key)
+      const isCurrentCatalog = key === activeKey
+      const pendingHere = pendingRow < 0 && key === pendingKey
       const isPendingCatalog = pendingHere && !isCurrentCatalog
-      if (presetKeys.has(dedupeKey) && !isCurrentCatalog && !isPendingCatalog) continue
+      // A choice keeps the id it was made with, whichever spelling the catalog lists.
+      const direct = isCurrentCatalog ? activeDirect : isPendingCatalog ? pendingDirect : null
+      const fullModel = direct?.model || mid
+      const provider = (fullModel === mid ? m : catalogEntry(discovered, harnessId, fullModel))?.provider || ''
 
       const harnessLabel = formatHarnessLabel(harnessId, harnesses)
       const parsedShort = formatModelDisplayName(mid) || m.name || mid
@@ -172,22 +217,22 @@ export function buildModelPickerGroups({
         ? friendlyName
         : (friendlyName && friendlyName.toLowerCase() === parsedShort.toLowerCase() ? friendlyName : parsedShort)
       const displayName = friendlyName && friendlyName !== mid && friendlyName.toLowerCase() !== short.toLowerCase() ? friendlyName : ''
-      const chosenEffort = isCurrentCatalog ? activeDirect.effort : (isPendingCatalog ? pendingDirect.effort : '')
+      const chosenEffort = direct?.effort || ''
       const effortLabel = formatEffortLabel(chosenEffort)
-      const role = isCurrentCatalog || isPendingCatalog ? translate('models.catalog') : (m.provider && m.provider !== stripHarnessSuffix(harnessId) ? m.provider : translate('models.allModels'))
+      const role = direct ? translate('models.catalog') : (m.provider && m.provider !== stripHarnessSuffix(harnessId) ? m.provider : translate('models.allModels'))
       const providerLabel = modelProviderLabel({ model: mid, provider: m.provider }, matchedHarness?.vendor || harnessLabel)
-      if (!matchesQuery([mid, short, displayName, m.description, m.provider, providerLabel, harnessId, harnessLabel, chosenEffort, effortLabel, role])) continue
+      if (!matchesQuery([fullModel, mid, short, displayName, m.description, m.provider, providerLabel, harnessId, harnessLabel, chosenEffort, effortLabel, role])) continue
 
       ensureGroup(harnessId).items.push({
-        id: chosenEffort ? `catalog:${harnessId}:${mid}:${chosenEffort}` : `catalog:${harnessId}:${mid}`,
+        id: chosenEffort ? `catalog:${harnessId}:${fullModel}:${chosenEffort}` : `catalog:${harnessId}:${fullModel}`,
         source: 'catalog',
         index: -1,
         role,
         short,
-        fullModel: mid,
+        fullModel,
         displayName,
         label: m.description || displayName || '',
-        provider: m.provider || '',
+        provider,
         providerLabel,
         contextWindow: m.contextWindow ?? null,
         reasoningEfforts: Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts : [],
@@ -221,11 +266,128 @@ export function movePickerIndex(current, delta, count) {
   return (((current + delta) % n) + n) % n
 }
 
+const rowId = m => String((typeof m === 'string' ? m : m?.id || m?.model) || '').trim()
+
 function catalogEntry(models, harness, target) {
   const base = stripHarnessSuffix(harness)
-  const matches = m => String(m?.id || m?.model || '').trim() === target
+  const matches = m => rowId(m) === target
   return models.find(m => matches(m) && m.harness === harness)
     || models.find(m => matches(m) && (m.engine === harness || stripHarnessSuffix(m.harness || m.engine) === base))
+}
+
+const isHermes = harness => stripHarnessSuffix(harness) === 'hermes'
+
+// A Hermes id read as provider and model: `custom:acme:x` names an endpoint of the config, `acme:x` either that endpoint
+// or a provider of Hermes' own. Tuples and bare ids give null.
+function providerOf(id) {
+  const match = /^(custom:)?(?!custom:)([^:/[]+):(.+)$/i.exec(id)
+  return match && { named: Boolean(match[1]), name: match[2].toLowerCase(), model: match[3] }
+}
+
+// The same for a catalog row; with `autoProvider` Hermes picks the provider at runtime and a colon is part of the name.
+const rowProvider = m => (isHermes(m?.harness || m?.engine) && !m.autoProvider ? providerOf(rowId(m)) : null)
+
+/**
+ * Hermes lists the models of a configured endpoint as `custom:<name>:<model>`, but the default model of its config the
+ * way the config spells it, `<name>:<model>`. So a `custom:` id also finds that default row, unless other plain rows
+ * show that the name is a provider of Hermes' own (`openrouter` is not `custom:openrouter`, #132). The other way round
+ * the catalog proves nothing, there the engine's report decides (effortEntry). `ollama` and `custom:ollama` are one.
+ */
+function otherSpelling(models, id) {
+  const want = providerOf(id)
+  const ollama = want?.name === 'ollama'
+  if (!want?.named && !ollama) return null
+  let hit = null
+  for (const m of models) {
+    const row = rowProvider(m)
+    if (row?.name !== want.name || row.named === want.named) continue
+    if (!m.isDefault && !ollama) return null
+    if (row.model === want.model) hit ||= m
+  }
+  return hit
+}
+
+const explicitId = ({ name, model }) => `custom:${name}:${model}`
+
+/**
+ * Which ids are one model, as far as this catalog tells. idOf(harness, id) is the id a model is known by: the two
+ * spellings of a Hermes model (see otherSpelling) both give the explicit `custom:` one, whichever of them is listed right
+ * now; any other id is a model of its own. keyOf() adds the engine (modelKey).
+ */
+export function modelIdentity(models) {
+  const list = Array.isArray(models) ? models : []
+  const same = new Map() // id of the default row → the explicit id of the same model
+  for (const m of list) {
+    const row = m?.isDefault ? rowProvider(m) : null
+    if (row && !row.named && otherSpelling(list, explicitId(row))) same.set(rowId(m), explicitId(row))
+  }
+  const idOf = (harness, model) => {
+    const id = String(model || '').trim()
+    const read = isHermes(harness) ? providerOf(id) : null
+    if (!read) return id
+    return read.named || read.name === 'ollama' ? explicitId(read) : same.get(id) || id
+  }
+  return {
+    idOf,
+    keyOf: (harness, model) => modelKey(harness, idOf(harness, model)),
+  }
+}
+
+/** The ids a configured route answers to: the full id Hermes reads from both fields, and the model as written. */
+export function configIds(config) {
+  if (!config?.model) return []
+  return [...new Set([isHermes(config.harness) ? fullModelId(config) : config.model, config.model])]
+}
+
+/** The catalog without second spellings: when both of a Hermes model are listed, the explicit one stays. */
+export function uniqueModels(models) {
+  const list = Array.isArray(models) ? models : []
+  const { idOf } = modelIdentity(list)
+  const explicit = new Set(list.filter(m => rowProvider(m)?.named).map(m => idOf('hermes', rowId(m))))
+  return list.filter(m => {
+    const row = rowProvider(m)
+    return !row || row.named || !explicit.has(idOf('hermes', rowId(m)))
+  })
+}
+
+// The full id a configured (provider, model) spells. `custom:` ids, tuples and ids that repeat the provider are whole.
+function fullModelId({ provider, model } = {}) {
+  const id = String(model || '').trim()
+  const prov = String(provider || '').trim()
+  return !id || !prov || /^(?:custom:|\[)/i.test(id) || id.toLowerCase().startsWith(`${prov.toLowerCase()}:`) ? id : `${prov}:${id}`
+}
+
+/**
+ * The catalog row of a configured model: its full id first. Hermes ids carry the provider, so there only the other
+ * spelling of the same endpoint may stand in; ids of other engines may leave the provider out.
+ */
+function modelEntry(models, harness, config) {
+  const full = fullModelId(config)
+  if (!full) return null
+  return catalogEntry(models, harness, full)
+    || (isHermes(harness) ? otherSpelling(models, full) : catalogEntry(models, harness, String(config.model).trim()))
+}
+
+/**
+ * Where the effort levels of a configured model come from; null leaves only `default`. What is sent back is always the
+ * exact id, never the row found here.
+ *
+ * The catalog can miss a configured Hermes model: rows that only sessions report go away with the next local scan.
+ * Hermes takes the same levels for every model, and the kernel already gives one session's list to all its rows, so
+ * such a model gets the levels all Hermes rows share. `persistent` is the exception, Hermes refuses it outside one
+ * model family. Other engines report levels per model, so nothing is assumed for them.
+ */
+export function effortEntry(models, harness, config, reportedModel = '') {
+  const list = Array.isArray(models) ? models : []
+  const full = fullModelId(config)
+  if (!full) return null
+  // `x` and `acme:x` are resolved by the engine, which reports the full id it runs (`custom:acme:x`).
+  const reported = String(reportedModel || '').trim()
+  const entry = modelEntry(list, harness, config)
+    || (reported.endsWith(`:${full}`) ? modelEntry(list, harness, { model: reported }) : null)
+  if (entry || !isHermes(harness)) return entry
+  const [first, ...rest] = list.filter(m => isHermes(m?.harness || m?.engine)).map(modelEfforts).filter(levels => levels.length)
+  return first ? { reasoningEfforts: first.filter(v => v !== 'persistent' && rest.every(levels => levels.includes(v))) } : null
 }
 
 export function effortOptionsForModel(entry) {
@@ -240,13 +402,14 @@ export function effortChoicesForSelection({ currentConfig = null, reportedModel 
   const harness = String(currentConfig?.harness || '').trim()
   const targetModel = String(currentConfig?.model || reportedModel || '').trim()
   if (!harness || !targetModel) return null
+  // Sent back with the model id, so only the row of that very id may name the provider.
   const entry = catalogEntry(Array.isArray(catalogModels) ? catalogModels : [], harness, targetModel)
   return {
     harness,
     targetModel,
     provider: currentConfig?.provider || entry?.provider || '',
     currentEffort: effortValue(currentConfig?.effort),
-    levels: effortOptionsForModel(entry),
+    levels: effortOptionsForModel(effortEntry(catalogModels, harness, { provider: currentConfig?.provider, model: targetModel }, reportedModel)),
   }
 }
 

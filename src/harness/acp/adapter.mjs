@@ -714,6 +714,19 @@ function createSingleAcpAdapter({
     if (effortOpt?.currentValue !== undefined) sess.currentEffort = String(effortOpt.currentValue || '')
   }
 
+  // A level set through setModel stays in the ACP session until it is handed back, also across a restart of the process
+  // (session/resume). `effortPinned`: true once a level was sent, false once the engine confirmed `default`, absent while
+  // the session was never touched.
+  const pinOf = entry => (entry.effortPinned === undefined ? {} : { effortPinned: entry.effortPinned })
+
+  // Whether an empty level has something to undo here and the engine can undo it. Hermes takes `default` at any time but
+  // lists it only while no level is set (acp_adapter/gateway_session_meta.py config_options), so its list says nothing
+  // about it; any other engine has to list it.
+  function effortResettable(entry) {
+    const opt = entry.effortPinned && (entry.configOptions || []).find(o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'))
+    return Boolean(opt && (gateway || flattenAcpConfigOptions(opt.options).some(o => o.value === 'default')))
+  }
+
   function childEnv(prepared) {
     const picked = {}
     if (m.envAllowlist) for (const k of m.envAllowlist) if (process.env[k] !== undefined) picked[k] = process.env[k]
@@ -728,6 +741,7 @@ function createSingleAcpAdapter({
     sessionRole: entry.sessionRole || 'chief',
     prompting: entry.prompting > 0,
     ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+    ...pinOf(entry),
     ...(entry.readOnly ? { readOnly: true } : {}), // the lock goes along
   })
 
@@ -1578,6 +1592,7 @@ function createSingleAcpAdapter({
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         openedHow: opened.how,
         acpSessionId,
+        ...(prev?.acpSessionId === acpSessionId ? pinOf(prev) : {}),
         usedAt: Date.now(), // #417 opened, or the end of its last prompt
         processesAtOpen, // #417 before it was opened, and before its first prompt: together they tell its commands apart
         processesAtPrompt: undefined, // null = it was prompted, but they could not be read
@@ -1807,7 +1822,7 @@ function createSingleAcpAdapter({
         ? { ...prev, prompting: false }
         : {
             acpSessionId: resumable.acpId, cwd: entry.cwd, mcpServers: entry.mcpServers || [],
-            sessionRole: entry.sessionRole || 'chief', prompting: false, ...(entry.readOnly ? { readOnly: true } : {}),
+            sessionRole: entry.sessionRole || 'chief', prompting: false, ...pinOf(entry), ...(entry.readOnly ? { readOnly: true } : {}),
           })
     }
     return { acknowledged: held.length, pending: sessionStops(kernelId).length }
@@ -2296,7 +2311,7 @@ function createSingleAcpAdapter({
       // #132 What the session advertises decides which colon is a provider delimiter (resolveModelTarget).
       const choices = [...(entry.models?.length ? entry.models : lastModels), ...flattenAcpConfigOptions(modelOpt?.options)]
       const target = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices })
-      const reqEffort = String(effort || '').trim() || variant?.effort || ''
+      let reqEffort = String(effort || '').trim() || variant?.effort || ''
       // Restrict slash `/model` strictly to Hermes ACP. Non-Hermes ACP engines (claude-acp, codex-acp, dsh-acp,
       // devin-acp) MUST use standard ACP `session/set_config_option` (or `session/set_model`), never `/model` chat!
       const useHermesSlashModel = Boolean(m.engine === 'hermes' || m.id === 'hermes-acp')
@@ -2802,6 +2817,9 @@ function createSingleAcpAdapter({
       value: entry.currentEffort || '',
     }
 
+    // An empty level is the engine default: take back the one set here earlier.
+    const resetEffort = !reqEffort && effortResettable(entry)
+    if (resetEffort) reqEffort = 'default'
     if (reqEffort && !modelResult.rejected) {
       if (cancelled()) return stopped
       const effortOpt = (entry.configOptions || []).find(
@@ -2824,6 +2842,8 @@ function createSingleAcpAdapter({
         // no model's level list is kept here. Hermes `default` hands the level back to the profile and reads back the
         // level then in force (acp_adapter/gateway_session_meta.py config_options), so any readback confirms it.
         const updates = entry.configUpdates || 0
+        const pinned = entry.effortPinned
+        if (reqEffort.toLowerCase() !== 'default') entry.effortPinned = true // before the reply: a lost one may have landed
         try {
           const cfgRes = await requestRpc(
             'session/set_config_option',
@@ -2863,6 +2883,7 @@ function createSingleAcpAdapter({
               value: readback,
             }
           } else {
+            if (reqEffort.toLowerCase() === 'default') entry.effortPinned = false
             effortResult = {
               ok: true,
               skipped: false,
@@ -2877,6 +2898,8 @@ function createSingleAcpAdapter({
             await cleanupTimedOutClient('setConfigOption timed out', entry.acpSessionId)
           }
           const isUnsupported = err?.code === -32601 || /unknown method|method not found|unsupported/i.test(String(err?.message || ''))
+          // Any other error may come after the level was stored, and one reset too many is harmless.
+          if (isUnsupported) entry.effortPinned = pinned
           effortResult = {
             ok: false,
             skipped: false,
@@ -2891,7 +2914,7 @@ function createSingleAcpAdapter({
     }
 
     // #132 No ACP engine reports the level its provider is actually sent; say so instead of implying the readback.
-    if (reqEffort && !effortResult.skipped) effortResult = { ...effortResult, requested: reqEffort, wireStatus: 'unknown' }
+    if (reqEffort && !effortResult.skipped) effortResult = { ...effortResult, requested: reqEffort, wireStatus: 'unknown', ...(resetEffort ? { reset: true } : {}) }
     if (!modelResult.rejected && cancelled()) return stopped
     const currentModelId = entry.currentModelId || modelResult.currentModelId || ''
     const currentEffort = entry.currentEffort || effortResult.value || ''
@@ -2916,7 +2939,7 @@ function createSingleAcpAdapter({
       if (target.model && modelResult.unsupported) {
         return { ok: false, unsupported: true, rejected: false, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
       }
-      if (!target.model && reqEffort && effortResult.unsupported) {
+      if (!target.model && reqEffort && !resetEffort && effortResult.unsupported) {
         return { ok: false, unsupported: true, rejected: false, reason: effortResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
       }
       return {
@@ -3014,6 +3037,8 @@ function createSingleAcpAdapter({
         currentEffort: entry.currentEffort || '',
         models: modelPool || [],
         contextWindow,
+        // 'set': an empty level still has to be sent as a reset; 'default': already done.
+        ...(effortResettable(entry) ? { effortPin: 'set' } : entry.effortPinned === false ? { effortPin: 'default' } : {}),
       }
     },
 

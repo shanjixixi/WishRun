@@ -46,7 +46,7 @@ import {
   roleSelectValue,
 } from '../lib/agent-avatar.js'
 import { AgentAvatar, AvatarPicker } from './AgentAvatar.jsx'
-import { effortOptionsForModel } from '../lib/model-picker.js'
+import { effortEntry, effortOptionsForModel, uniqueModels } from '../lib/model-picker.js'
 import ModelCombobox from './ModelCombobox.jsx'
 import useBackLayer from './useBackLayer.js'
 import { agentStatus } from '../lib/agent-status.js'
@@ -230,7 +230,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         models: full.models || [],
         modelWindows: full.modelWindows || {},
       })
-      const count = filterModelsForHarness(full.models || [], target).length
+      const count = uniqueModels(filterModelsForHarness(full.models || [], target)).length
       notify?.(translate('agents.foundModels', { first: formatHarnessLabel(target, full.harnesses || harnessOptions), count }), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -1163,7 +1163,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                           {(() => {
                             const rowHarness = cfg.harness || defaultHarness
                             const rowModels = filterModelsForHarness(catalog.models, rowHarness)
-                            const matchedModel = rowModels.find(m => typeof m === 'object' && (m.id === cfg.model || m.model === cfg.model)) || null
+                            const matchedModel = rowModels.find(m => typeof m === 'object' && (m.id === cfg.model || m.model === cfg.model)) || effortEntry(rowModels, rowHarness, cfg)
                             const effortOpts = effortOptionsForModel(matchedModel)
                             const currentEffort = cfg.effort ? formatEffortLabel(cfg.effort) : ''
                             const selected = effortOpts.find(opt => opt.value === currentEffort)
@@ -1178,7 +1178,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                 <div className="ic-field">
                                   <div className="ic-label-row">
                                     <label className="ic-label">
-                                      {translate('agents.model')}{rowModels.length > 0 ? translate('agents.discovered', { count: rowModels.length }) : ''}
+                                      {translate('agents.model')}{rowModels.length > 0 ? translate('agents.discovered', { count: uniqueModels(rowModels).length }) : ''}
                                     </label>
                                     <button
                                       type="button"
@@ -1195,13 +1195,15 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                   <ModelCombobox
                                     key={rowHarness}
                                     value={cfg.model || ''}
+                                    provider={cfg.provider || ''}
+                                    harness={rowHarness}
                                     models={rowModels}
                                     refreshing={isRefreshing}
                                     refreshDisabled={Boolean(refreshingHarness)}
                                     placeholder={rowModels.length ? translate('agents.showAllModelsOrTypeTo') : translate('agents.leaveBlankForTheEngineDefault')}
                                     onOpen={refreshEfforts}
                                     onChange={nextModel => {
-                                      const next = rowModels.find(m => m.id === nextModel)
+                                      const next = rowModels.find(m => m.id === nextModel) || effortEntry(rowModels, rowHarness, { model: nextModel })
                                       const keep = nextModel === cfg.model || effortOptionsForModel(next).some(opt => opt.value === currentEffort)
                                       const effort = keep ? cfg.effort : ''
                                       updateConfig(idx, { model: nextModel, effort, provider: '', label: '' })

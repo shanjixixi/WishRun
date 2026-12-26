@@ -2,6 +2,7 @@ import { t as translate } from './i18n/index.js'
 // Pure action builder and multi-token filter for the upgraded ⌘K CommandPalette.
 import { formatEffortLabel, formatHarnessLabel } from './agent-avatar.js'
 import { isHarnessInstalled } from './harness-matrix.js'
+import { configIds, modelIdentity, uniqueModels } from './model-picker.js'
 import { PALETTES, normalizePalette } from './theme.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 import { topicCode, topicLocatorRank, topicSearchKeywords } from './topic-locator.js'
@@ -122,12 +123,13 @@ export function buildPaletteCommands({
 
   if (activeTopic) {
     const seen = new Set()
+    const { keyOf } = modelIdentity(catalogModels) // one entry per model
     const configs = Array.isArray(chiefAgent?.modelConfigs) ? chiefAgent.modelConfigs : []
     for (const c of configs) {
       if (!c?.id) continue
       const hLabel = formatHarnessLabel(c.harness, harnesses)
       const short = formatModelDisplayName(c.model) || translate('agents.defaultModel', { value: hLabel })
-      if (c.model) seen.add(`${c.harness}\0${c.model}`)
+      for (const id of configIds(c)) seen.add(keyOf(c.harness, id))
       actions.push({
         id: `model:preset:${c.id}`,
         group: translate('models.changeModel'),
@@ -146,10 +148,10 @@ export function buildPaletteCommands({
     }
     const hasHarnessList = Array.isArray(harnesses) && harnesses.length > 0
     const installedIds = new Set(hasHarnessList ? harnesses.filter(isHarnessInstalled).map(h => h.id) : [])
-    for (const m of Array.isArray(catalogModels) ? catalogModels : []) {
+    for (const m of uniqueModels(catalogModels)) {
       if (!m?.id || !m?.harness) continue
       if (hasHarnessList && !installedIds.has(m.harness)) continue
-      const key = `${m.harness}\0${m.id}`
+      const key = keyOf(m.harness, m.id)
       if (seen.has(key)) continue
       seen.add(key)
       const hLabel = formatHarnessLabel(m.harness, harnesses)

@@ -186,7 +186,13 @@ export default function ModelPicker({
                   data-config-id={item.id}
                   data-source={item.source || 'preset'}
                   disabled={Boolean(busyId)}
-                  title={[item.fullModel || translate('models.engineDefaultModel'), item.label, item.otherEngine ? translate('models.changingEnginesStartsANewSession') : ''].filter(Boolean).join(' · ')}
+                  title={[
+                    item.fullModel || translate('models.engineDefaultModel'),
+                    item.label,
+                    // The row shows the level in use; the preset's own one stays readable here.
+                    item.configuredEffortLabel && `${item.role}${translate('common.detail', { detail: item.configuredEffortLabel })}`,
+                    item.otherEngine && translate('models.changingEnginesStartsANewSession'),
+                  ].filter(Boolean).join(' · ')}
                   onFocus={() => setActive(i)}
                   onClick={() => onSelect?.(item)}
                 >
@@ -194,7 +200,7 @@ export default function ModelPicker({
                   <span className="ic-model-option-main">
                     <span className="ic-model-option-name">{item.short}</span>
                     <span className="ic-model-option-sub">
-                      {item.effortLabel} · {item.source === 'catalog' && !item.effort ? item.providerLabel : item.role}
+                      {item.effortLabel} · {item.index < 0 && !item.effort ? item.providerLabel : item.role}
                       {item.pendingEffortLabel && ` → ${item.pendingEffortLabel}`}
                       {item.displayName ? ` · ${item.displayName}` : ''}
                       {item.isPending ? translate('models.nextTurn') : ''}

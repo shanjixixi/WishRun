@@ -118,6 +118,9 @@ interface HarnessAdapter {
   缺回包、缺档位选项或当前值为空记 `effortReadback: 'missing'`、状态 `failed`，不用请求值或旧值补；回读与请求不同记 `mismatch`。
   Hermes 的 `default` 把档位交回 profile，回读到任一值即确认。供应商实际收到的档位 ACP 看不到（Hermes 按路由映射，如 Kimi K3 的
   medium 发 high），`wireEffortStatus` 恒为 `unknown`，内核不另存档位白名单。模型切换先失败时，档位记 `failed`（未设置）。
+- **空档位即引擎默认**：档位设过之后留在引擎会话里，进程重启后 `session/resume` 也还在。适配器记住本会话有没有
+  发过档位（`getSessionModel().effortPin`：`set` / `default`）；之后配置里的档位为空时，发一次 `default` 交回，确认后不再重发。
+  Hermes 随时接受 `default`，但只在没设档位时才列出它，所以不看列表；其他引擎的选项里没有 `default` 就跳过，不报错。
 
 - **权限的第二条控制面（mode）**：manifest 的 `mode` 非空时，每次 new/resume/load 之后发 `session/set_mode`。agent 在
   `modes.availableModes` 里没给这个 id 就不发，记警告并发 `status`；`set_mode` 报错同样只记警告，不影响开会话。

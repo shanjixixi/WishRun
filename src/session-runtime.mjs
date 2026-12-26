@@ -130,7 +130,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
   const requestedModel = norm.displayId
   // #132 Requested vs session-confirmed vs sent effort. The level a provider is actually sent is not observable
   // through ACP (an engine may route it, e.g. Hermes maps Kimi K3 medium to high), so it is reported unknown.
-  const effortValues = confirmed => (effort ? { confirmedEffort: confirmed, wireEffortStatus: 'unknown' } : {})
+  const effortValues = (confirmed, asked = effort) => (asked ? { confirmedEffort: confirmed, wireEffortStatus: 'unknown' } : {})
   const windowForModel = (modelId, explicitWindow) => {
     const direct = parseContextWindow(explicitWindow)
     if (direct !== undefined) return direct
@@ -141,7 +141,11 @@ export async function applyModelConfig(adapter, sessionId, config) {
     return null
   }
 
-  if (!model && !effort) {
+  // An empty level means the engine default. That needs a call only while the session still carries a level set here and
+  // the engine can take it back; the adapter knows both (`effortPin`).
+  const resetEffort = !effort && existingMeta?.effortPin === 'set'
+
+  if (!model && !effort && !resetEffort) {
     const actualModelId = existingMeta?.currentModelId || ''
     return {
       ok: true,
@@ -166,7 +170,9 @@ export async function applyModelConfig(adapter, sessionId, config) {
   // Never skip when the adapter's live connection is marked catalog-stale (#199).
   const adapterStale = Boolean(adapter?.catalogStale || existingMeta?.stale)
   const alreadyModelOk = !model || Boolean(existingMeta?.currentModelId && modelMatchesTarget(existingMeta.currentModelId, { provider, model }, { choices: existingModels }))
-  const alreadyEffortOk = !effort || Boolean(existingMeta?.currentEffort && existingMeta.currentEffort.toLowerCase() === effort.toLowerCase())
+  // After a reset Hermes reads back the profile's level, not `default`, so the readback alone would ask again every turn.
+  const alreadyEffortOk = !effort ? !resetEffort : Boolean((existingMeta?.currentEffort && existingMeta.currentEffort.toLowerCase() === effort.toLowerCase())
+    || (existingMeta?.effortPin === 'default' && effort.toLowerCase() === 'default'))
   if (!adapterStale && existingMeta && (model || effort) && alreadyModelOk && alreadyEffortOk && (model ? Boolean(existingMeta.currentModelId) : true)) {
     const actualModelId = existingMeta.currentModelId || ''
     return {
@@ -211,8 +217,8 @@ export async function applyModelConfig(adapter, sessionId, config) {
   }
 
   const res = await adapter.setModel(sessionId, {
-    provider,
-    model,
+    // Only the level goes back: the session is on this model already, so it is not picked a second time.
+    ...(resetEffort && alreadyModelOk && !adapterStale ? { provider: '', model: '' } : { provider, model }),
     effort,
     baseUrl: String(cfg?.baseUrl || '').trim(),
     customModel: Boolean(cfg?.customModel),
@@ -222,7 +228,8 @@ export async function applyModelConfig(adapter, sessionId, config) {
   const actualModelId = String(res?.currentModelId || afterMeta?.currentModelId || existingMeta?.currentModelId || '')
   // #132 A requested level is current only as the adapter read it back after this call: an unconfirmed set leaves it
   // empty, and the level from before the call must not stand in for it.
-  const currentEffort = effort
+  const askedEffort = effort || (res?.effort?.reset ? 'default' : '')
+  const currentEffort = askedEffort
     ? String(res?.currentEffort ?? res?.effort?.value ?? '')
     : String(res?.currentEffort || res?.effort?.value || afterMeta?.currentEffort || existingMeta?.currentEffort || '')
   const contextWindow = actualModelId
@@ -233,13 +240,13 @@ export async function applyModelConfig(adapter, sessionId, config) {
   const effortRes = res?.effort || null
   // #132 A requested level the adapter never set (the model switch failed first) is not applied either.
   const effortUntried = Boolean(effort && effortRes?.skipped)
-  const effortStatus = !effort
+  const effortStatus = !askedEffort
     ? 'skipped'
     : (effortRes?.ok && !effortUntried ? 'applied' : (effortRes?.unsupported ? 'unsupported' : 'failed'))
   const effortReason = effortUntried ? effortFailure(effort, '模型切换未生效，未设置推理档位') : String(effortRes?.reason || '')
   const effortFields = {
-    ...effortValues(effortStatus === 'applied' ? currentEffort : ''),
-    ...(effort && effortRes?.readback ? { effortReadback: String(effortRes.readback) } : {}),
+    ...effortValues(effortStatus === 'applied' ? currentEffort : '', askedEffort),
+    ...(askedEffort && effortRes?.readback ? { effortReadback: String(effortRes.readback) } : {}),
   }
 
   if (res?.rejected) {
@@ -262,7 +269,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
     }
   }
   if (res?.unsupported) {
-    const status = effort ? (effortStatus === 'applied' ? 'applied' : (!effortRes || effortRes.unsupported ? 'unsupported' : 'failed')) : 'skipped'
+    const status = askedEffort ? (effortStatus === 'applied' ? 'applied' : (!effortRes || effortRes.unsupported ? 'unsupported' : 'failed')) : 'skipped'
     return {
       ok: false,
       applied: false,
