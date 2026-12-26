@@ -18,6 +18,7 @@ export const MEMORY_RELEVANCE_CODE_WEIGHT = 3
 const FTS_TABLE = 'memories_fts'
 const DOCS_TABLE = 'memories_fts_docs'
 const TERMS_TABLE = 'memories_fts_terms'
+const ROWID_TABLE = 'memories_fts_rowid' // TEMP, see settleRowid
 const TOUCH = 'memories_fts_touch'
 // What this module creates, to the letter: tables under these names are this index only if they match.
 const FTS_DDL = `CREATE VIRTUAL TABLE ${FTS_TABLE} USING fts5(title, content, content = '', contentless_delete = 1, tokenize = "ascii tokenchars '._/-'")`
@@ -256,6 +257,7 @@ export function createMemoryFts(db, { log } = {}) {
         addDoc: db.prepare(`INSERT INTO main.${DOCS_TABLE} (memory_id, digest, title_len, content_len) VALUES (?, ?, ?, ?)`),
         addText: db.prepare(`INSERT INTO main.${FTS_TABLE} (rowid, title, content) VALUES (?, ?, ?)`),
       }
+      for (const drop of [statements.dropText, statements.dropDoc]) drop.setReadBigInts?.(true) // see settleRowid
       schemaVersion = statements.schemaVersion.get().schema_version
       dataVersion = statements.dataVersion.get().data_version
       if (compare) atomically(reconcile)
@@ -264,6 +266,16 @@ export function createMemoryFts(db, { log } = {}) {
       fail(err)
     }
     return state === 'ready'
+  }
+
+  // FTS5 stores a contentless delete as a tombstone page whose rowid is 2^53 or more, and SQLite keeps
+  // that as the connection's last_insert_rowid. On Node 26 every later run() that inserts nothing then throws
+  // ERR_OUT_OF_RANGE, on any table, after the statement has executed. A row in a TEMP table puts a small rowid back.
+  // Inside a trigger SQLite restores the value itself; there only the index's own deletes have to read it as a BigInt.
+  function settleRowid() {
+    try {
+      db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${ROWID_TABLE} (id INTEGER PRIMARY KEY); INSERT OR REPLACE INTO temp.${ROWID_TABLE} (id) VALUES (1)`)
+    } catch {}
   }
 
   function atomically(fn) {
@@ -275,6 +287,8 @@ export function createMemoryFts(db, { log } = {}) {
     } catch (err) {
       try { db.exec('ROLLBACK TO memory_fts; RELEASE memory_fts') } catch {}
       throw err
+    } finally {
+      settleRowid()
     }
   }
 
