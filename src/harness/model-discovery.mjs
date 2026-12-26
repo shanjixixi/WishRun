@@ -464,9 +464,15 @@ async function discoverHermesLocal(meta, bin, base, { selectCustom, readDefault,
   // provider, including a canonical row of the same name and the current model.
   const empty = new Set([...named].filter(([, p]) => p.status === 'empty').map(([slug]) => slug))
   const emptied = provider => Boolean(provider) && (empty.has(provider.toLowerCase()) || empty.has('custom:' + provider.toLowerCase()))
+  const ordinaryProviders = new Set(ordinary.map(([source]) => source.toLowerCase()))
   if (fallback) {
     const [source, name] = fallback
-    const provider = source.toLowerCase() === 'auto' ? '' : source
+    const rawProvider = source.toLowerCase() === 'auto' ? '' : source
+    const lower = rawProvider.toLowerCase()
+    // Hermes config.yaml may name a custom provider in model.provider without `custom:`, but a session only accepts
+    // `custom:<name>:<model>`. Add the prefix when the name is a configured custom provider and no ordinary row has it.
+    const customSlug = lower && !lower.startsWith('custom:') ? `custom:${lower}` : ''
+    const provider = customSlug && named.has(customSlug) && !ordinaryProviders.has(lower) ? customSlug : rawProvider
     const id = provider ? `${provider}:${name}` : name
     if (!emptied(provider)) models.push(normalizeDiscoveredModel({ id, provider, name, autoProvider: !provider, isDefault: true }, meta))
   }
@@ -915,6 +921,13 @@ export function retainHermesRows({ prev, previous, listed, named, cacheRows = ne
       continue
     }
     const row = rowOf(model.id)
+    // Caches written before the default model got its `custom:` prefix still hold `<name>:<model>`. Drop that row once
+    // the same model is listed as `custom:<name>:<model>`, unless it belongs to an ordinary provider.
+    const colon = model.id.indexOf(':')
+    const prefix = colon > 0 ? model.id.slice(0, colon).toLowerCase() : ''
+    if (!row && prefix && prefix !== 'custom' && named.has(`custom:${prefix}`) && listed.has(`custom:${prefix}${model.id.slice(colon)}`)) {
+      continue
+    }
     const keep = !row ? general(model.id)
       : row.status === 'unknown' ? general(model.id) && Number.isFinite(row.at) && live(row.at * 1000)
         : runtimeIds.has(model.id) && general(model.id)
