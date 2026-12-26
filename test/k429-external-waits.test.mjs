@@ -665,7 +665,7 @@ test('#429 工具登记与权限：写工具，只有总管会话能用，未知
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet })
   defer(() => engine.dispose())
   const tool = engine.tools.get('wait_for_external')
-  assert.equal(NATIVE_MCP_TOOL_NAMES.at(-1), 'wait_for_external')
+  assert.equal(NATIVE_MCP_TOOL_NAMES[52], 'wait_for_external')
   assert.equal(tool.readOnly, false)
   assert.equal(tool.inputSchema.additionalProperties, false)
   assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(),

@@ -140,8 +140,8 @@ test('#77 RPC set-topic-pinned：写库后返回更新后的话题 + state；非
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('#77 不新增 pin 相关 MCP 工具（总计 53 个），且没有任何 MCP 工具名含 pin', () => {
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+test('#77 不新增 pin 相关 MCP 工具（总计 60 个），且没有任何 MCP 工具名含 pin', () => {
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 60)
   assert.equal(NATIVE_MCP_TOOL_NAMES.filter(n => /pin/i.test(n)).length, 0)
 })
 

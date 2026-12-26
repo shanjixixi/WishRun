@@ -426,16 +426,16 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（53 个）
+## 原生 MCP 工具（60 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 53。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 60。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `write_todos` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
-| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
-| 系统 | `get_system_config` `configure_chief` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `write_todos` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` `confirm_todo_stopped` `reopen_todo` `close_todo` |
+| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` `confirm_topic_stopped` `resume_topic_queue` `clear_topic_queue` |
+| 系统 | `get_system_config` `configure_chief` `confirm_maintenance_stopped` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时与外部等待（#429） | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` `wait_for_external` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |
@@ -443,6 +443,13 @@
 | 可交互产物（#359） | `publish_artifact` `list_artifacts` `read_artifact` |
 
 写工具发给模型的 `content` 是精简回执（#442）。卡片写工具保留标识、阶段、门禁与审查结论、`deliverable.text` 前 2000 字、timeline 末 8 条和同级字段，省略量写在 `omitted`，目标是每次不超过 8000 字符。`ask_user` 只回卡号、首题与选项，`rename_topic`、`update_topic_brief`、`set_topic_project` 的话题只回 `id`、`title`、`projectId`、`brief`、`running`。全文用 `get_todo_detail` 或 `get_card` 读取。工具在进程内返回的 `data` 和 RPC 仍是完整对象。错误文本超过 4000 字符时保留首尾并注明省略量。
+
+总管专用的 7 个救卡 / 排障工具调用与界面相同的编排函数，原有的拒绝条件全部生效，只接受总管会话：
+
+- **确认停止**：`confirm_todo_stopped`、`confirm_topic_stopped`、`confirm_maintenance_stopped` 必须附 `verification_note`，写明在引擎侧核实了什么。没有待确认的停止时一律拒绝。确认本身不向引擎发送请求，解除占位后，排队的消息和卡片照常继续。依据写入卡片时间线或话题系统消息，维护会话没有时间线，只写审计记录。
+- **队列与卡片**：`resume_topic_queue` 继续发送，`clear_topic_queue` 清空队列，`reopen_todo` 与 `close_todo` 重新打开和关闭卡片。排队消息不在话题记录里，清空后无法找回，回执列出前 20 条的开头，其余只报条数。`close_todo` 不接受 `force`。
+- **审计**：每次成功操作写入 `kv_state` 的 `chief_safe_ops_audit`，保留最近 50 条。
+- **仍只能由用户在界面操作**：部署放行、强制合入、未审合入和强制关闭。
 
 `list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞、排队与执行者进展信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
 
