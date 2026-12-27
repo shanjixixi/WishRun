@@ -78,7 +78,8 @@ renderTest('#372 bottom tab bar: size, labels, badges, page switching without a 
       assert.deepEqual(m.labels, [messages['mobile.topics'], messages['mobile.board'], messages['mobile.agentsShort'], messages['nav.quotaShort'], messages['mobile.more']], where)
       assert.deepEqual(m.current, ['mobile-tab-topics'], where)
       assert.deepEqual([m.problems, m.badges, m.overflow], [[], {}, false], where)
-      assert.ok(m.bar.h >= 48 && m.bar.h <= 56 && m.bar.w === width && m.bar.bottom === height, where)
+      // The capsule (#452) needs room for the drop, the label under it and the air below; landscape has none to spare.
+      assert.ok(m.bar.h >= 48 && m.bar.h <= (height > 480 ? 66 : 48) && m.bar.w === width && m.bar.bottom === height, where)
       assert.ok(m.body.bottom <= m.bar.top + 0.5, 'content ends above the bar ' + where)
       assert.ok(m.menuHit >= 40, 'page head hit area ' + where)
     }

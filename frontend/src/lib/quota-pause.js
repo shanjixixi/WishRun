@@ -4,14 +4,13 @@ import { localeTag, t as translate } from './i18n/index.js'
 
 const SHANGHAI = 'Asia/Shanghai'
 
-export function formatPauseEta(untilMs) {
+export function formatPauseEta(untilMs, { timeOnly = false } = {}) {
   const n = Number(untilMs)
   if (!Number.isFinite(n) || n <= 0) return ''
   try {
     return new Intl.DateTimeFormat(localeTag(), {
       timeZone: SHANGHAI,
-      month: '2-digit',
-      day: '2-digit',
+      ...(!timeOnly && { month: '2-digit', day: '2-digit' }),
       hour: '2-digit',
       minute: '2-digit',
       hourCycle: 'h23',
@@ -31,6 +30,8 @@ export function quotaPauseLines(pauses = []) {
       const eta = formatPauseEta(p.untilMs)
       return {
         agentId: p.agentId,
+        name,
+        untilMs: Number(p.untilMs),
         title: translate('quotaPause.outOfQuotaDispatchPaused', { name }),
         queuedText: translate('quotaPause.cardsQueued', { queued }),
         etaText: eta ? translate('quotaPause.expectedToResumeAt', { eta }) : '',

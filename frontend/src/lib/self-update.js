@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { rpc } from './api.js'
 import { t } from './i18n/index.js'
+import { pageLoadedItself } from './page-build.js'
 
 export const UPDATE_STEPS = Object.freeze(['downloading', 'verifying', 'installing', 'switching', 'restarting', 'verifying_health'])
 const FINAL = { succeeded: 'done', failed: 'failed', rolled_back: 'failed', idle: 'none', available: 'offer' }
@@ -20,7 +21,7 @@ const pageIsOlder = (status, loadedAt) => status.phase === 'succeeded' && loaded
  * What to show: kind 'none' | 'offer' | 'manual' | 'active' | 'done' | 'failed'. `step` is the number of steps that are
  * through, `fraction` the part of the current one, or null when it is not known.
  */
-export function selfUpdateView({ status, offlineSince = 0 }, { now = Date.now(), loadedAt = performance.timeOrigin } = {}) {
+export function selfUpdateView({ status, offlineSince = 0 }, { now = Date.now(), loadedAt = pageLoadedItself() ? Infinity : performance.timeOrigin } = {}) {
   if (!status) return { kind: 'none' }
   let kind = FINAL[status.phase] ?? 'active'
   if (kind === 'offer' && !status.support?.ok) kind = 'manual'

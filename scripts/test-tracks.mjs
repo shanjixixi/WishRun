@@ -15,6 +15,7 @@ import { resolveGlobalRenderSlots, resolveRenderSlots } from '../test/helpers/re
 import { TIERS, UNIT_FILE_BUDGET_MS } from './test-tiers.mjs'
 
 export const EVENTS_REPORTER_URL = new URL('./test-profile-reporter.mjs', import.meta.url).href
+export const PROGRESS_REPORTER_URL = new URL('./test-gate-progress-reporter.mjs', import.meta.url).href
 const GUARD_URL = new URL('../test/helpers/tier-guard.mjs', import.meta.url).href
 // One hanging unit test must not hold up the run. Far above anything a unit test may take, see UNIT_FILE_BUDGET_MS.
 const UNIT_TEST_TIMEOUT_MS = 20_000
@@ -38,13 +39,22 @@ export function flagValues(flags, name) {
  * Add the events reporter to a flag list. node --test pairs the n-th reporter with the n-th destination and drops its
  * default reporter as soon as one is named, so a human-readable one is spelled out as well.
  */
-export function withEvents(flags, path, { human = process.stdout.isTTY || Number(process.versions.node.split('.')[0]) >= 23 ? 'spec' : 'tap' } = {}) {
+export function withEvents(flags, path, options) {
+  return withReporter(flags, EVENTS_REPORTER_URL, path, options)
+}
+
+/** The same with the reporter that counts finished files for a waiting gate (#466). */
+export function withProgress(flags, path, options) {
+  return withReporter(flags, PROGRESS_REPORTER_URL, path, options)
+}
+
+function withReporter(flags, reporter, path, { human = process.stdout.isTTY || Number(process.versions.node.split('.')[0]) >= 23 ? 'spec' : 'tap' } = {}) {
   const reporters = flagValues(flags, '--test-reporter')
   const destinations = flagValues(flags, '--test-reporter-destination')
   const added = []
   if (!reporters.length) added.push(`--test-reporter=${human}`, '--test-reporter-destination=stdout')
   else if (!destinations.length) for (const _ of reporters) added.push('--test-reporter-destination=stdout')
-  return [...flags, ...added, `--test-reporter=${EVENTS_REPORTER_URL}`, `--test-reporter-destination=${path}`]
+  return [...flags, ...added, `--test-reporter=${reporter}`, `--test-reporter-destination=${path}`]
 }
 
 /**

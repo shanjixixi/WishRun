@@ -1,5 +1,5 @@
 import { localeTag, t as translate } from '../lib/i18n/index.js'
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Code2,
   Cpu,
@@ -24,9 +24,13 @@ import { usePresence } from '../lib/motion.js'
 import { PHASE_META, rpc } from '../lib/api.js'
 import { buildPaletteCommands, filterPaletteCommands, groupPaletteCommands } from '../lib/command-palette.js'
 import { imeGuardProps } from '../lib/ime.js'
+import { hiddenModels } from '../lib/model-visibility.js'
+import { paletteSearchView } from '../lib/palette-search.js'
 import { topicCode } from '../lib/topic-locator.js'
 import { LoadingSproutIllustration, NoSearchIllustration } from './BrandIllustrations.jsx'
+import { LoadFailed } from './LoadState.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import useDialogFocus from './useDialogFocus.js'
 
 const QUICK_NAV = [
   { id: 'workbench', view: 'workbench', get label() { return translate('commands.goToWorkbenchChatBoard') }, keywords: 'home chat board' },
@@ -62,6 +66,7 @@ function actionIcon(item, resolvedTheme, projectsById) {
 
 export default function CommandPalette({
   open,
+  phone = false,
   projectId = '',
   projects = [],
   topics = [],
@@ -85,18 +90,24 @@ export default function CommandPalette({
   onNavigate,
 }) {
   const [query, setQuery] = useState('')
-  const [results, setResults] = useState(null)
+  const [answer, setAnswer] = useState(null) // { q, projectId, data }: hits together with what they were asked for
   const [loading, setLoading] = useState(false)
+  const [searchError, setSearchError] = useState('')
+  const [attempt, setAttempt] = useState(0) // a retry searches for the same words again
   const [catalogModels, setCatalogModels] = useState([])
+  const hidden = useSyncExternalStore(hiddenModels.subscribe, hiddenModels.getSnapshot)
   const [cursor, setCursor] = useState(0)
   const inputRef = useRef(null)
   const itemRefs = useRef([])
+  const dialogRef = useRef(null)
+  useDialogFocus(dialogRef, { open: Boolean(open), bodySelector: '.ic-modal-head' })
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
   useEffect(() => {
     if (!open) return
     setQuery('')
-    setResults(null)
+    setAnswer(null)
+    setSearchError('')
     setCursor(0)
     setTimeout(() => inputRef.current?.focus(), 20)
     rpc('get-model-catalog', {})
@@ -104,22 +115,28 @@ export default function CommandPalette({
       .catch(() => {})
   }, [open])
 
+  const q = query.trim()
   useEffect(() => {
     if (!open) return undefined
-    const q = query.trim()
     if (!q) {
-      setResults(null)
+      setAnswer(null)
+      setSearchError('')
       setLoading(false)
       return undefined
     }
     let cancelled = false
+    setLoading(true)
     const timer = setTimeout(async () => {
-      setLoading(true)
       try {
-        const res = await rpc('search-workspace', { query: q, projectId, limit: 12 })
-        if (!cancelled) setResults(res)
-      } catch {
-        if (!cancelled) setResults({ todos: [], topics: [], memories: [], documents: [], code: [] })
+        const data = await rpc('search-workspace', { query: q, projectId, limit: 12 })
+        if (cancelled) return
+        setAnswer({ q, projectId, data })
+        setSearchError('')
+      } catch (err) {
+        if (cancelled) return
+        // Hits of an earlier search are no answer to these words.
+        setAnswer(null)
+        setSearchError(String(err?.message || err))
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -128,7 +145,8 @@ export default function CommandPalette({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [open, query, projectId])
+  }, [open, q, projectId, attempt])
+  const { results, searching, empty } = paletteSearchView({ answer, query, projectId, loading, error: searchError })
 
   const projectsById = useMemo(() => new Map(projects.map(p => [p.id, p])), [projects])
 
@@ -142,11 +160,12 @@ export default function CommandPalette({
       chiefAgent,
       harnesses,
       catalogModels,
+      hiddenModels: hidden,
       resolvedTheme,
       palette,
     })
     return groupPaletteCommands(filterPaletteCommands(all, query, { limit: 14 }))
-  }, [localeTag(), projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, resolvedTheme, palette, query])
+  }, [localeTag(), projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
 
   const runAction = item => {
     if (!item) return
@@ -170,14 +189,14 @@ export default function CommandPalette({
 
   const selectableItems = useMemo(() => {
     const flat = commandGroups.flatMap(g => g.items)
-    if (query.trim() && results) {
+    if (results) {
       for (const t of results.todos || []) flat.push({ id: `hit:todo:${t.id}`, kind: 'todo-hit', todoId: t.id })
       for (const tp of results.topics || []) flat.push({ id: `hit:topic:${tp.id}`, kind: 'select-topic', topicId: tp.id })
       for (const doc of results.documents || []) flat.push({ id: `hit:doc:${doc.id}`, kind: 'navigate', view: 'knowledge', opts: { tab: 'documents', id: doc.id } })
       for (const m of results.memories || []) flat.push({ id: `hit:mem:${m.id}`, kind: 'navigate', view: 'knowledge', opts: { tab: 'memories', id: m.id } })
     }
     return flat
-  }, [commandGroups, query, results])
+  }, [commandGroups, results])
 
   useEffect(() => {
     setCursor(0)
@@ -214,13 +233,6 @@ export default function CommandPalette({
     }
   }
 
-  const remoteHits = results
-    ? (results.todos?.length || 0)
-      + (results.topics?.length || 0)
-      + (results.documents?.length || 0)
-      + (results.memories?.length || 0)
-      + (results.code?.length || 0)
-    : 0
   const hasCommands = commandGroups.length > 0
   itemRefs.current = []
   let idxCounter = -1
@@ -234,6 +246,7 @@ export default function CommandPalette({
       data-testid="command-palette-backdrop"
     >
       <div
+        ref={dialogRef}
         className={`ic-modal ic-cmd-modal${closing ? ' is-closing' : ''}`}
         data-presence={closing ? 'closing' : 'open'}
         onAnimationEnd={onAnimationEnd}
@@ -253,7 +266,7 @@ export default function CommandPalette({
               style={{ border: 'none', boxShadow: 'none', padding: '4px 6px' }}
               value={query}
               onChange={e => setQuery(e.target.value)}
-              placeholder={translate('commands.searchTopicsCardsOrCodeRun')}
+              placeholder={phone ? translate('commands.searchShort') : translate('commands.searchTopicsCardsOrCodeRun')}
               data-testid="command-palette-input"
               {...imeGuardProps()}
             />
@@ -264,6 +277,13 @@ export default function CommandPalette({
         </div>
 
         <div className="ic-modal-body ic-cmd-body">
+          {query.trim() && searchError && (
+            // Enter on the button retries; everywhere else in the palette it runs the selected row.
+            <div onKeyDown={e => { if (e.key === 'Enter') e.stopPropagation() }}>
+              <LoadFailed title={translate('commands.searchFailed')} error={searchError} busy={loading} testId="command-palette-failed"
+                onRetry={() => { setAttempt(n => n + 1); inputRef.current?.focus() }} />
+            </div>
+          )}
           {commandGroups.map(g => (
             <div key={g.group} className="ic-nav-section">
               <div className="ic-section-head">{g.group}</div>
@@ -285,7 +305,7 @@ export default function CommandPalette({
                       <span className="ic-nav-item-label">{item.label}</span>
                     </span>
                     <span className="ic-cmd-item-right">
-                      {item.subtitle && <span className="ic-hint">{item.subtitle}</span>}
+                      {item.subtitle && !(phone && item.kind === 'open-deck') && <span className="ic-hint">{item.subtitle}</span>}
                       {active && <span className="ic-kbd">↵</span>}
                     </span>
                   </button>
@@ -294,21 +314,21 @@ export default function CommandPalette({
             </div>
           ))}
 
-          {query.trim() && loading && !hasCommands && (
+          {!hasCommands && searching && (
             <div className="ic-empty">
               <LoadingSproutIllustration size={52} />
               <div>{translate('commands.searchingWorkspace')}</div>
             </div>
           )}
 
-          {query.trim() && !loading && !hasCommands && remoteHits === 0 && (
+          {!hasCommands && empty && (
             <div className="ic-empty">
               <NoSearchIllustration size={54} />
               <div>{translate('commands.noResultsFor')}{query.trim()}{translate('search.noMatchesEnd')}</div>
             </div>
           )}
 
-          {query.trim() && results && (
+          {results && (
             <>
               {results.todos?.length > 0 && (
                 <div className="ic-nav-section">
@@ -424,7 +444,7 @@ export default function CommandPalette({
                     <div key={`${hit.path}:${hit.line}:${idx}`} className="ic-queue-item">
                       <span className="ic-row" style={{ minWidth: 0, flex: 1 }}>
                         <Code2 size={14} style={{ flexShrink: 0, color: 'var(--ic-accent)' }} />
-                        <span className="ic-mono" style={{ fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <span className="ic-mono" style={{ fontSize: 'var(--fs-xs)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {hit.path}:{hit.line} — {hit.text}
                         </span>
                       </span>

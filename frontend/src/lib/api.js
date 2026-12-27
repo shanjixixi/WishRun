@@ -13,6 +13,8 @@ import {
   resolveModelContextWindow as sharedResolveModelContextWindow,
 } from '../../../src/shared/context-window.mjs'
 import { formatEffortLabel } from './agent-avatar.js'
+import { CONNECT_TIMEOUT_MS, createLiveStream } from './live-stream.js'
+import { onPageWake } from './page-wake.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 
 export { formatModelDisplayName }
@@ -128,11 +130,18 @@ export function getRpcView() {
 // Retain the submission time across mergeTopicWindows without serializing it.
 export const snapshotSubmittedAt = Symbol('snapshotSubmittedAt')
 
+// #481 Requests on their way that change something. A page that reloads itself waits for them (lib/page-build.js).
+let writesInFlight = 0
+export const hasWritesInFlight = () => writesInFlight > 0
+const READS = /^(?:get|list|check)-/
+
 export async function rpc(name, input = {}, { signal } = {}) {
   const started = Date.now()
   const submittedAt = performance.now()
   let ok = false
   let status = 0
+  const writes = !READS.test(name)
+  if (writes) writesInFlight += 1
   try {
     const res = await fetch(`/api/rpc/${encodeURIComponent(name)}`, {
       method: 'POST', signal,
@@ -154,6 +163,7 @@ export async function rpc(name, input = {}, { signal } = {}) {
     ok = true
     return data.result
   } finally {
+    if (writes) writesInFlight -= 1
     rpcHistory.push({ name, ok, status, ms: Date.now() - started, at: Date.now() })
     if (rpcHistory.length > 200) rpcHistory.shift()
     if (typeof window !== 'undefined') {
@@ -184,16 +194,17 @@ export async function listLocalDirectory(targetPath = '') {
 }
 
 // Shared singleton SSE connection to `/api/messages`: App, TodoDetailDrawer and RunLogPanel all
-// subscribe without opening duplicate EventSource sockets. Ref-counted open/close.
+// subscribe without opening duplicate EventSource sockets. Ref-counted open/close. How a dead connection is noticed and
+// replaced: lib/live-stream.js (#481).
 const wbEventListeners = new Set()
 const wbStatusListeners = new Set()
-let wbSource = null
-let wbRetryTimer = null
+let wbStream = null
 let wbStatus = 'disconnected'
+let stopWbWake = null
 
 // A source can already be closed before the next status notification reaches React.
 export function workbenchStreamDisconnected() {
-  return !wbSource || wbSource.readyState === EventSource.CLOSED
+  return !wbStream?.alive()
 }
 
 function broadcastWbStatus(next) {
@@ -208,28 +219,33 @@ function broadcastWbStatus(next) {
 }
 
 function connectWorkbenchSingleton() {
-  if (wbSource || wbEventListeners.size === 0) return
+  if (wbStream || wbEventListeners.size === 0) return
+  let lost = false
   try {
-    wbSource = new EventSource('/api/messages')
-    wbSource.onopen = () => broadcastWbStatus('connected')
-    wbSource.onmessage = evt => {
-      try {
-        const parsed = JSON.parse(evt.data)
+    wbStream = createLiveStream({
+      url: '/api/messages',
+      onOpen() {
+        broadcastWbStatus('connected')
+        if (!lost) return
+        lost = false
+        // The kernel may have been away for all streams alike: those that wait for their next attempt go now.
+        for (const stream of sessionLiveStreams) stream.wake()
+        announceRefresh({ reason: 'reconnected', resync: true, covered: Date.now() - wokeAt < CONNECT_TIMEOUT_MS })
+      },
+      onDown({ error, woken }) {
+        lost = true
+        if (!woken) wokeAt = 0
+        broadcastWbStatus('reconnecting')
+        if (error) probeAuthAfterStreamError()
+      },
+      onHeartbeat: noteKernel,
+      onFrame(frame) {
         for (const fn of wbEventListeners) {
-          try { fn(parsed) } catch {}
+          try { fn(frame) } catch {}
         }
-      } catch {}
-    }
-    wbSource.onerror = () => {
-      broadcastWbStatus('reconnecting')
-      try { wbSource?.close() } catch {}
-      wbSource = null
-      probeAuthAfterStreamError()
-      if (wbEventListeners.size > 0) {
-        if (wbRetryTimer) clearTimeout(wbRetryTimer)
-        wbRetryTimer = setTimeout(connectWorkbenchSingleton, 2500)
-      }
-    }
+      },
+    })
+    stopWbWake = onPageWake(wbStream.wake)
   } catch {
     broadcastWbStatus('disconnected')
   }
@@ -237,12 +253,11 @@ function connectWorkbenchSingleton() {
 
 function maybeCloseWorkbenchSingleton() {
   if (wbEventListeners.size > 0 || wbStatusListeners.size > 0) return
-  if (wbRetryTimer) {
-    clearTimeout(wbRetryTimer)
-    wbRetryTimer = null
-  }
-  try { wbSource?.close() } catch {}
-  wbSource = null
+  stopWbWake?.()
+  stopWbWake = null
+  wbStream?.close()
+  wbStream = null
+  wbStatus = 'disconnected'
 }
 
 export function openWorkbenchStream(onEvent, onStatus) {
@@ -251,7 +266,7 @@ export function openWorkbenchStream(onEvent, onStatus) {
   if (evFn) wbEventListeners.add(evFn)
   if (stFn) {
     wbStatusListeners.add(stFn)
-    if (wbSource && wbSource.readyState === 1) {
+    if (wbStatus === 'connected' && wbStream?.alive()) {
       try { stFn('connected') } catch {}
     } else if (wbStatus === 'reconnecting') {
       try { stFn('reconnecting') } catch {}
@@ -265,61 +280,105 @@ export function openWorkbenchStream(onEvent, onStatus) {
   }
 }
 
+// #481 When what is on screen may be out of date although no event said so.
+/** Away for this long, everything is read again. After a shorter absence the next delta is enough. */
+export const WAKE_REFRESH_MS = 30_000
+const refreshListeners = new Set()
+let stopRefreshWake = null
+let wokeAt = 0 // the last 'wake', unless the stream went down since for another reason
+
+function announceRefresh(event) {
+  for (const fn of [...refreshListeners]) {
+    try { fn(event) } catch {}
+  }
+}
+
+/**
+ * `fn({ reason, resync, covered })` is called when
+ *   'reconnected'  the workbench stream is back after it was down (a restarted kernel, a lost connection). `covered`: at
+ *                  the first attempt after a 'wake', so all that can be missing is what happened in between
+ *   'wake'         the page came back after WAKE_REFRESH_MS or more, or the network did. It does not wait for the stream:
+ *                  a request opens its own connection, so the page is up to date before the stream is
+ *   'glance'       the page came back sooner than that
+ *   'restarted'    another kernel process answers now. Always follows a 'reconnected'
+ * `resync` is true for the first two: whatever a view read for itself has to be read again. Returns the unsubscribe
+ * function.
+ */
+export function subscribeWorkbenchRefresh(fn) {
+  refreshListeners.add(fn)
+  stopRefreshWake ??= onPageWake(({ awayMs, networkBack }) => {
+    if (networkBack || awayMs >= WAKE_REFRESH_MS) {
+      wokeAt = Date.now()
+      announceRefresh({ reason: 'wake', resync: true })
+    }
+    else if (awayMs > 0) announceRefresh({ reason: 'glance', resync: false })
+  })
+  return () => {
+    refreshListeners.delete(fn)
+    if (refreshListeners.size) return
+    stopRefreshWake?.()
+    stopRefreshWake = null
+  }
+}
+
+// The kernel at the other end of the workbench stream, from its last heartbeat: { instanceId, webBuild } or null.
+let kernel = null
+const kernelListeners = new Set()
+
+function noteKernel({ instanceId, webBuild }) {
+  const before = kernel
+  if (before?.instanceId === instanceId && before.webBuild === webBuild) return
+  kernel = { instanceId, webBuild }
+  for (const fn of [...kernelListeners]) {
+    try { fn(kernel) } catch {}
+  }
+  if (before && before.instanceId !== instanceId) announceRefresh({ reason: 'restarted', resync: false })
+}
+
+export const currentKernel = () => kernel
+
+/** `fn(kernel)` is called now, if the kernel is known, and whenever another one or another frontend build answers. */
+export function subscribeKernel(fn) {
+  kernelListeners.add(fn)
+  if (kernel) fn(kernel)
+  return () => kernelListeners.delete(fn)
+}
+
 export const fetchSession = (id, signal) => authFetch(`/api/sessions/${encodeURIComponent(id)}`, { signal })
 
 // #70: every (re)connect starts with the server's `resumed` frame, which carries the live snapshot of the run
 // in flight; the reducer (lib/chat-stream.js applyLiveSnapshot) rebuilds from it and dedupes later frames.
 // Reconnect is ours, not EventSource's built-in retry: on error the source is closed and a fresh one is
 // opened after a short backoff, so each attempt is a clean "snapshot + increments" connection.
+// #481: it does not wait out its backoff once the page or the workbench stream is back.
 export const SESSION_STREAM_RETRY_MS = [1000, 2000, 4000, 8000]
+const sessionLiveStreams = new Set()
 
 export function openSessionStream(sessionId, onEvent, { retryMs = SESSION_STREAM_RETRY_MS, EventSourceImpl, getRunId } = {}) {
   if (!sessionId) return () => {}
   const ES = EventSourceImpl || (typeof EventSource !== 'undefined' ? EventSource : null)
   if (!ES) return () => {}
-  let closed = false
-  let source = null
-  let retryTimer = null
-  let attempt = 0
-  const url = `/api/sessions/${encodeURIComponent(sessionId)}/stream`
-
-  const connect = () => {
-    if (closed || (source && source.readyState !== ES.CLOSED)) return
-    if (retryTimer) clearTimeout(retryTimer)
-    retryTimer = null
-    const request = { runId: getRunId?.() || '', submittedAt: performance.now() }
-    const connection = new ES(url)
-    source = connection
-    connection.onmessage = evt => {
-      if (closed || source !== connection) return
-      attempt = 0
-      try {
-        const parsed = JSON.parse(evt.data)
-        onEvent?.(parsed, request)
-      } catch {}
-    }
-    connection.onerror = () => {
-      if (closed || source !== connection) return
-      try { source?.close() } catch {}
-      source = null
-      probeAuthAfterStreamError()
+  const delays = Array.isArray(retryMs) && retryMs.length ? retryMs : SESSION_STREAM_RETRY_MS
+  const stream = createLiveStream({
+    url: `/api/sessions/${encodeURIComponent(sessionId)}/stream`,
+    EventSourceImpl: ES,
+    retryDelay: attempt => delays[Math.min(attempt, delays.length - 1)],
+    begin: () => ({ runId: getRunId?.() || '', submittedAt: performance.now() }),
+    onFrame: (frame, request) => onEvent?.(frame, request),
+    onDown({ error }) {
+      if (error) probeAuthAfterStreamError()
       onEvent?.({ event: 'stream.error', session_id: sessionId })
-      const delays = Array.isArray(retryMs) && retryMs.length ? retryMs : SESSION_STREAM_RETRY_MS
-      const delay = delays[Math.min(attempt, delays.length - 1)]
-      attempt += 1
-      if (retryTimer) clearTimeout(retryTimer)
-      retryTimer = setTimeout(connect, delay)
-    }
-  }
-
-  connect()
+    },
+  })
+  sessionLiveStreams.add(stream)
+  const stopWake = onPageWake(stream.wake)
   const close = () => {
-    closed = true
-    if (retryTimer) clearTimeout(retryTimer)
-    try { source?.close() } catch {}
+    stopWake()
+    sessionLiveStreams.delete(stream)
+    stream.close()
   }
   // A send may beat the reconnect timer. Keep the existing cleanup API.
-  close.ensureConnected = connect
+  close.ensureConnected = stream.connect
   return close
 }
 

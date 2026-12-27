@@ -714,13 +714,14 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       return {
         thinkingText: status?.textContent?.trim() || '',
         hasOrbit: Boolean(status?.querySelector('.ic-thinking-orbit')),
-        cadenceBars: status?.querySelectorAll('.ic-thinking-cadence span')?.length || 0,
+        // #462 The orbit ring is the one running mark of the row: dots after the text moved whenever the text changed.
+        endless: [...status?.querySelectorAll('*') || []].filter(el => getComputedStyle(el).animationIterationCount === 'infinite').map(el => el.className),
         hasBuildingCard: Boolean(card),
         cardFxData: card?.dataset?.lane || '',
       }
     })()`)
     assert.equal(thinkingAndBuild.hasOrbit, true)
-    assert.equal(thinkingAndBuild.cadenceBars, 3)
+    assert.deepEqual(thinkingAndBuild.endless, ['ic-thinking-orbit-ring'])
     assert.equal(thinkingAndBuild.hasBuildingCard, true)
     await snap('03b-thinking-building-light')
     sharedEvidenceReport.checks.thinkingAndBuild = thinkingAndBuild
@@ -961,12 +962,13 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.drawer?.animationName, 'ic-drawer-exit')
     assert.equal(closingProbes.drawer?.inert, true)
 
-    // 6e2. #328 App re-renders on its own (a toast expiring, a new snapshot). When that lands between two window
-    // keydown listeners, the drawer must still get this Esc. The listener below is registered before the drawer opens,
-    // so it runs first; collapsing the sidebar is App state, and React commits it in the microtask that follows.
+    // 6e2. #328 App re-renders on its own (a toast expiring, a new snapshot). When that lands between two keydown
+    // listeners on document, where useDialogFocus listens for the drawer since #457, the drawer must still get this Esc.
+    // The listener below is registered before the drawer opens, so it runs first; collapsing the sidebar is App state,
+    // and React commits it in the microtask that follows.
     await evaluate(`(() => {
       window.__midEsc = null
-      window.addEventListener('keydown', e => {
+      document.addEventListener('keydown', e => {
         const rail = () => document.querySelector('.ic-sidebar').dataset.rail
         const before = rail()
         document.querySelector('.ic-sb-toggle').click()
@@ -1173,28 +1175,28 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.kbDetailDrawer?.inert, true)
     assert.equal(closingProbes.kbDetailDrawer?.retainedText, '视觉规范核对文档', 'Knowledge detail drawer retains title while closing')
 
-    // 6j. ModelCombobox portal menu (AgentsView: select agent -> enter + rapid toggle + Esc close)
+    // 6j. ModelCombobox dialog, with the shared modal motion (AgentsView: select agent -> enter + rapid toggle + Esc close)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"Agent 团队\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=agents-list-pane] button'))")
     await evaluate("document.querySelector('[data-testid=agents-list-pane] button').click()")
     await wait("Boolean(document.querySelector('.ic-combobox-caret'))")
     await evaluate("document.querySelector('.ic-combobox-caret').click()")
-    await wait("Boolean(document.querySelector('.ic-combobox-menu'))")
-    const comboboxEnter = await evaluate("getComputedStyle(document.querySelector('.ic-combobox-menu')).animationName")
-    assert.equal(comboboxEnter, 'ic-pop-enter')
+    await wait("Boolean(document.querySelector('.ic-model-select'))")
+    const comboboxEnter = await evaluate("getComputedStyle(document.querySelector('.ic-model-select')).animationName")
+    assert.equal(comboboxEnter, 'ic-modal-enter')
     const comboMidReopen = await reopenMidExit(evaluate, {
-      selector: '.ic-combobox-menu',
+      selector: '.ic-model-select',
       closeExpr: "document.querySelector('.ic-combobox-caret').click()",
       reopenExpr: "document.querySelector('.ic-combobox-caret').click()",
     })
     assert.equal(comboMidReopen.sawClosing, true, 'ModelCombobox reopen must intercept closing phase')
-    await wait("document.querySelector('.ic-combobox-menu')?.dataset?.presence === 'open'")
-    await armClosingProbe('.ic-combobox-menu')
+    await wait("document.querySelector('.ic-model-select')?.dataset?.presence === 'open'")
+    await armClosingProbe('.ic-model-select')
     await key('Escape')
-    await wait("!document.querySelector('.ic-combobox-menu')")
+    await wait("!document.querySelector('.ic-model-select')")
     closingProbes.modelCombobox = { enterAnimation: comboboxEnter, ...(await evaluate('window.__closingProbe')) }
     assert.equal(closingProbes.modelCombobox?.presence, 'closing')
-    assert.equal(closingProbes.modelCombobox?.animationName, 'ic-pop-exit')
+    assert.equal(closingProbes.modelCombobox?.animationName, 'ic-modal-exit')
     assert.equal(closingProbes.modelCombobox?.inert, true)
 
     // Return to workbench before continuing

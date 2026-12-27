@@ -1,8 +1,10 @@
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useLayoutEffect, useRef } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, CheckCheck, ChevronLeft, ChevronRight } from 'lucide-react'
 import { formatShanghaiTime } from '../lib/api.js'
 import { DECK_ARCHIVE_FILTERS, DECK_PAGE_SIZES, cardReasonIds, deckPagerItems, groupDeckCards } from '../lib/card-deck.js'
+import { dropLeavingRow, leavingMs, leavingRows, nextDeckList } from '../lib/card-motion.js'
+import { isReducedMotion } from '../lib/motion.js'
 
 export const KIND_LABEL_KEY = Object.freeze({
   decision: 'deck.kindDecision',
@@ -92,15 +94,50 @@ function DeckPager({ page, onTurn }) {
 }
 
 /**
+ * #461 The sections to draw: the listed cards, and those that have just left the list until their row has closed. Each
+ * of these has its own timer, so handling two cards in a row closes two rows, each in its own time.
+ */
+function useLeavingRows({ tab, cards, place, receipts, listRef }) {
+  const [list, setList] = useState(null)
+  const timersRef = useRef(new Map())
+  let shown = list
+  if (list?.cards !== cards || list.place !== place || list.receipts !== receipts) {
+    // Worked out before anything is drawn, so a row is never missing for a frame. A list that a phone hides stays still.
+    const moves = !isReducedMotion() && listRef.current?.getClientRects().length > 0
+    shown = { ...nextDeckList(list, { place, groups: groupDeckCards(cards, tab), receipts, moves }), cards }
+    setList(shown)
+  }
+  useEffect(() => {
+    const timers = timersRef.current
+    const leaving = new Map(leavingRows(shown).map(row => [row.card.id, row.leaving]))
+    for (const [id, timer] of timers) {
+      if (leaving.has(id)) continue
+      clearTimeout(timer)
+      timers.delete(id)
+    }
+    for (const [id, how] of leaving) {
+      if (timers.has(id)) continue
+      // It stays in the map until the row is gone, or an effect that is still due would start it again.
+      timers.set(id, setTimeout(() => setList(prev => dropLeavingRow(prev, id)), leavingMs(how)))
+    }
+  }, [shown])
+  useEffect(() => () => {
+    for (const timer of timersRef.current.values()) clearTimeout(timer)
+    timersRef.current.clear()
+  }, [])
+  return shown.sections
+}
+
+/**
  * The left column of the wish desk: one page of the tab, with the pager under it. The open tab is grouped (redline,
  * decision, delivery, plan, then the notes); the closed tab puts the notes that were read last and can show archived
- * cards. The rows are one Tab stop: arrows move through them and select, Enter or a click opens.
+ * cards. The rows are one Tab stop: arrows move through them and select, Enter or a click opens. With `empty` there is
+ * nothing to list any more and the column goes away, after the last row has closed.
  */
 export default function CardDeckList({
-  tab, archive, cards, page, groupCounts, activeCardId, state, locked, onTurn, onSelect, onOpen, onRead, onReadAll,
+  tab, archive, cards, page, empty, groupCounts, activeCardId, state, locked, receipts, onTurn, onSelect, onOpen, onRead, onReadAll,
 }) {
   const listRef = useRef(null)
-  const groups = groupDeckCards(cards, tab)
   // Another page starts at its top, or at the card that was looked up on it.
   const place = page ? `${page.view.page}/${page.view.pageSize}` : ''
   useLayoutEffect(() => {
@@ -108,7 +145,10 @@ export default function CardDeckList({
     listRef.current.scrollTop = 0
     listRef.current.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
   }, [tab, archive, place])
-  const tabStop = cards.some(c => c.id === activeCardId) ? activeCardId : groups[0]?.cards[0]?.id
+  const sections = useLeavingRows({ tab, cards, place: `${tab}|${archive}|${place}`, receipts, listRef })
+  const listed = sections.flatMap(section => section.rows).filter(row => !row.leaving).map(row => row.card.id)
+  const tabStop = listed.includes(activeCardId) ? activeCardId : listed[0]
+  if (empty && sections.length === 0) return null
 
   const onKeyDown = e => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
@@ -147,74 +187,103 @@ export default function CardDeckList({
   const pinned = tab !== 'open' || page?.total > DECK_PAGE_SIZES[0]
   const list = (
     <nav className="ic-deck-list" aria-label={translate('deck.listAria')} ref={listRef} onKeyDown={onKeyDown} data-testid="deck-list">
-      {groups.map(group => (
-        <section
-          key={group.id || tab}
-          className={`ic-deck-group${group.id === 'redline' ? ' is-redline' : ''}${group.id === 'note' ? ' is-notes' : ''}`}
-          data-testid={group.id ? `deck-group-${group.id}` : undefined}
-        >
-          {group.id && (
-            <h3 className="ic-deck-group-head">
-              <span>{translate(GROUP_LABEL_KEY[group.id])}</span>
-              {tab === 'open' && <span className="ic-deck-group-count">{groupCounts[group.id] || group.cards.length}</span>}
-              {group.id === 'note' && (
-                <>
-                  <span className="ic-deck-group-hint">{translate('deck.notesNotPending')}</span>
-                  <button type="button" className="ic-deck-read-all" disabled={locked} onClick={onReadAll} data-testid="deck-read-all">
-                    <CheckCheck size={12} aria-hidden="true" />
-                    <span>{translate(page?.totalPages > 1 && group.cards.length < groupCounts.note ? 'deck.markPageRead' : 'deck.markAllRead')}</span>
-                  </button>
-                </>
-              )}
-            </h3>
-          )}
-          <ul className="ic-deck-rows">
-            {group.cards.map(card => {
-              const active = card.id === activeCardId
-              const oneLine = group.id === 'note'
-              const meta = metaOf(card)
-              return (
-                <li key={card.id} className={`ic-deck-row${oneLine ? ' is-note' : ''}${active ? ' is-active' : ''}`}>
-                  <button
-                    type="button"
-                    className="ic-deck-row-main"
-                    aria-current={active ? 'true' : undefined}
-                    tabIndex={card.id === tabStop ? 0 : -1}
-                    data-autofocus={active ? '' : undefined}
-                    data-row-id={card.id}
-                    data-testid={`deck-row-${card.id}`}
-                    title={oneLine ? `${card.title} · ${meta}` : card.title}
-                    onClick={() => onOpen(card.id)}
-                  >
+      {sections.map(section => {
+        const count = section.rows.filter(row => !row.leaving).length
+        const own = section.rows.some(row => row.leaving?.own)
+        // The last card of a section takes the heading along.
+        const closing = count === 0
+        return (
+          <section
+            key={section.id || tab}
+            className={`ic-deck-group${section.id === 'redline' ? ' is-redline' : ''}${section.id === 'note' ? ' is-notes' : ''}${closing ? ` is-leaving${own ? ' is-own' : ''}` : ''}`}
+            inert={closing}
+            aria-hidden={closing || undefined}
+            data-testid={section.id && !closing ? `deck-group-${section.id}` : undefined}
+          >
+            {section.id && (
+              <h3 className="ic-deck-group-head">
+                <span>{translate(GROUP_LABEL_KEY[section.id])}</span>
+                {tab === 'open' && !closing && <span className="ic-deck-group-count">{groupCounts[section.id] || count}</span>}
+                {section.id === 'note' && !closing && (
+                  <>
+                    <span className="ic-deck-group-hint">{translate('deck.notesNotPending')}</span>
+                    <button type="button" className="ic-deck-read-all" disabled={locked} onClick={onReadAll} data-testid="deck-read-all">
+                      <CheckCheck size={12} aria-hidden="true" />
+                      <span>{translate(page?.totalPages > 1 && count < groupCounts.note ? 'deck.markPageRead' : 'deck.markAllRead')}</span>
+                    </button>
+                  </>
+                )}
+              </h3>
+            )}
+            <ul className="ic-deck-rows">
+              {section.rows.map(({ card, leaving }) => {
+                const active = !leaving && card.id === activeCardId
+                const oneLine = section.id === 'note'
+                const meta = metaOf(card)
+                const look = `ic-deck-row${oneLine ? ' is-note' : ''}`
+                const text = (
+                  <>
                     <span className="ic-deck-row-title">{card.title}</span>
                     {!oneLine && <span className="ic-deck-row-meta">{meta}</span>}
-                  </button>
-                  {oneLine && (
+                  </>
+                )
+                // Handled and on its way out: a picture of the row, for nobody to press, reach or read out.
+                if (leaving) {
+                  return (
+                    <li
+                      key={card.id}
+                      className={`${look} is-leaving${leaving.own ? ' is-own' : ''}${leaving.done ? ' is-done' : ''}`}
+                      inert
+                      aria-hidden="true"
+                      data-leaving-id={card.id}
+                    >
+                      <div className="ic-deck-row-main">{text}</div>
+                      {leaving.done && <span className="ic-deck-row-tick"><Check size={12} strokeWidth={3} /></span>}
+                    </li>
+                  )
+                }
+                return (
+                  <li key={card.id} className={`${look}${active ? ' is-active' : ''}`}>
                     <button
                       type="button"
-                      className="ic-deck-row-read"
-                      disabled={locked}
+                      className="ic-deck-row-main"
+                      aria-current={active ? 'true' : undefined}
                       tabIndex={card.id === tabStop ? 0 : -1}
-                      aria-label={translate('deck.markReadTitle', { title: card.title })}
-                      onClick={() => onRead(card)}
-                      data-testid={`deck-row-read-${card.id}`}
+                      data-autofocus={active ? '' : undefined}
+                      data-row-id={card.id}
+                      data-testid={`deck-row-${card.id}`}
+                      title={oneLine ? `${card.title} · ${meta}` : card.title}
+                      onClick={() => onOpen(card.id)}
                     >
-                      <Check size={12} aria-hidden="true" />
-                      <span>{translate('deck.markRead')}</span>
+                      {text}
                     </button>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        </section>
-      ))}
+                    {oneLine && (
+                      <button
+                        type="button"
+                        className="ic-deck-row-read"
+                        aria-disabled={locked}
+                        tabIndex={card.id === tabStop ? 0 : -1}
+                        aria-label={translate('deck.markReadTitle', { title: card.title })}
+                        onClick={() => { if (!locked) onRead(card) }}
+                        data-testid={`deck-row-read-${card.id}`}
+                      >
+                        <Check size={12} aria-hidden="true" />
+                        <span>{translate('deck.markRead')}</span>
+                      </button>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+        )
+      })}
       {!pinned && pager}
     </nav>
   )
 
   return (
-    <div className={`ic-deck-side${cards.length > 0 ? '' : ' is-bare'}`} data-testid="deck-side">
+    <div className={`ic-deck-side${sections.length > 0 ? '' : ' is-bare'}${empty ? ' is-emptying' : ''}`} data-testid="deck-side">
       {tab === 'closed' && (
         <div className="ic-deck-filter" role="group" aria-label={translate('deck.archiveFilterAria')}>
           {DECK_ARCHIVE_FILTERS.map(id => (
@@ -231,7 +300,7 @@ export default function CardDeckList({
           ))}
         </div>
       )}
-      {cards.length > 0 && list}
+      {sections.length > 0 && list}
       {pinned && pager}
     </div>
   )

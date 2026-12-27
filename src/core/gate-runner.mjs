@@ -5,11 +5,15 @@
 // - Extracts bounded failing test case names across node:test, Jest/Vitest, pytest, and Go test
 import { execFile, spawn } from 'node:child_process'
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -271,12 +275,15 @@ export function applyTempEnv(targetEnv, tempDir, windows = process.platform === 
 // Written by scripts/run-tests.mjs while it queues for the full-run lock: the milliseconds waited so far.
 const GATE_QUEUED_FILE = 'gate-queued-ms'
 const MAX_QUEUED_MS = 60 * 60_000
+const QUEUED_REREAD_MS = 100
+const QUEUED_REREADS = 10
 
+/** 0 when nothing was reported, NaN when the file is there but holds no number. */
 function readQueuedMs(file) {
-  try {
-    const ms = Number(readFileSync(file, 'utf8'))
-    return ms > 0 ? Math.min(ms, MAX_QUEUED_MS) : 0
-  } catch { return 0 }
+  let text
+  try { text = readFileSync(file, 'utf8').trim() } catch { return 0 }
+  const ms = text ? Number(text) : NaN
+  return ms >= 0 ? Math.min(ms, MAX_QUEUED_MS) : NaN
 }
 
 // Written by scripts/run-tests.mjs at the end of a run (#367): how many test files really ran, how many took over an
@@ -291,6 +298,77 @@ function readCoverage(file) {
   } catch { return {} }
 }
 
+// #466 The live count of a running gate. scripts/run-tests.mjs writes `plan.json` (how many files the run has), and every
+// `node --test` it starts appends one line per finished file to an `*.ndjson` of its own. It is only shown on the card:
+// whatever goes wrong here is swallowed and never changes the result of a gate.
+const GATE_PROGRESS_DIR = 'test-progress'
+const GATE_PROGRESS_POLL_MS = 1000
+const GATE_PROGRESS_READ_BYTES = 1024 * 1024
+export const GATE_PROGRESS_FIELDS = Object.freeze(['gatePassed', 'gateFailed', 'gateDoneFiles', 'gateTotalFiles'])
+
+/**
+ * Reads what arrived in a progress directory since the last read(). A file counts once, with its latest line. Cancelled
+ * tests are failed ones, as in the totals of the run. `gateTotalFiles` is 0 while the number of files is not known.
+ */
+export function createGateProgressReader(dir) {
+  const offsets = new Map()
+  const files = new Map()
+  let plan = {}
+  const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0)
+
+  const readPlan = () => {
+    try {
+      const next = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'))
+      // The gate command started another test run, which is counted from the beginning.
+      if (plan.createdAt && next.createdAt !== plan.createdAt) {
+        offsets.clear()
+        files.clear()
+      }
+      plan = next
+    } catch {}
+  }
+
+  const newLines = name => {
+    let fd
+    try {
+      fd = openSync(join(dir, name), 'r')
+      const offset = offsets.get(name) ?? 0
+      const bytes = Buffer.alloc(Math.max(0, Math.min(fstatSync(fd).size - offset, GATE_PROGRESS_READ_BYTES)))
+      const got = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, offset))
+      // A last line without its end is read again when the rest has arrived.
+      const end = got.lastIndexOf('\n') + 1
+      offsets.set(name, offset + end)
+      return got.toString('utf8', 0, end).split('\n').filter(Boolean)
+    } catch {
+      return []
+    } finally {
+      if (fd !== undefined) try { closeSync(fd) } catch {}
+    }
+  }
+
+  return {
+    read() {
+      readPlan()
+      let names = []
+      try { names = readdirSync(dir).filter(name => name.endsWith('.ndjson')) } catch {}
+      for (const line of names.flatMap(newLines)) {
+        try {
+          const { type, file, passed, failed, cancelled } = JSON.parse(line)
+          if (type === 'file' && file) files.set(String(file), { passed: count(passed), failed: count(failed) + count(cancelled) })
+        } catch {}
+      }
+      const sum = key => [...files.values()].reduce((total, result) => total + result[key], 0)
+      const total = count(plan.totalFiles)
+      return {
+        gatePassed: sum('passed'),
+        gateFailed: sum('failed'),
+        gateDoneFiles: files.size,
+        gateTotalFiles: total >= files.size ? total : 0,
+      }
+    },
+  }
+}
+
 export async function runDeterministicTestGate({
   command,
   cwd,
@@ -302,6 +380,8 @@ export async function runDeterministicTestGate({
   tempBase = '',
   // Keep the whole stdout (up to this many bytes) on the result as `stdout`, for commands whose output is the answer.
   maxStdoutBytes = 0,
+  // #466 Called with GATE_PROGRESS_FIELDS when the live count changed, at most once a second and once more at the end.
+  onGateProgress = () => {},
 } = {}) {
   const cmd = String(command || '').trim()
   if (!cmd) {
@@ -367,6 +447,7 @@ export async function runDeterministicTestGate({
     applyTempEnv(childEnv, gateTempDir, windows)
     childEnv.IC_GATE_QUEUED_FILE = join(gateTempDir, GATE_QUEUED_FILE)
     childEnv.IC_GATE_COVERAGE_FILE = join(gateTempDir, GATE_COVERAGE_FILE)
+    childEnv.IC_GATE_PROGRESS_DIR = join(gateTempDir, GATE_PROGRESS_DIR)
   } catch (err) {
     if (shimDir) releaseGateShim(shimDir)
     if (gateTempDir) releaseGateTemp(gateTempDir)
@@ -416,10 +497,28 @@ export async function runDeterministicTestGate({
       if (buf.length > MAX_CAPTURE_BYTES) buf = buf.slice(-MAX_CAPTURE_BYTES)
     }
 
+    const progress = createGateProgressReader(childEnv.IC_GATE_PROGRESS_DIR)
+    let reported = ''
+    const reportProgress = () => {
+      if (aborted) return
+      try {
+        const counts = progress.read()
+        const now = JSON.stringify(counts)
+        if (now === reported || !(counts.gateDoneFiles || counts.gateTotalFiles)) return
+        reported = now
+        onGateProgress(counts)
+      } catch {}
+    }
+    const progressTimer = setInterval(reportProgress, GATE_PROGRESS_POLL_MS)
+    progressTimer.unref()
+
     const finish = result => {
       if (settled) return
       settled = true
       for (const t of timers) clearTimeout(t)
+      clearInterval(progressTimer)
+      // Before the directory is gone.
+      reportProgress()
       signal?.removeEventListener?.('abort', onAbort)
       try { child.stdout?.destroy() } catch {}
       try { child.stderr?.destroy() } catch {}
@@ -501,11 +600,20 @@ export async function runDeterministicTestGate({
     const effectiveTimeout = Math.max(200, Number(timeoutMs) || DEFAULT_TEST_GATE_TIMEOUT_MS)
     // #365: time the test runner spent queueing for another full run is not test time. The timeout is moved back by it.
     let credited = 0
+    let rereads = 0
     const onTimeout = () => {
       const queued = readQueuedMs(childEnv.IC_GATE_QUEUED_FILE)
       if (queued > credited) {
         timers.push(setTimeout(onTimeout, queued - credited))
         credited = queued
+        rereads = 0
+        return
+      }
+      // The waiting time never shrinks: no number, or less than before, is a bad read and not the end of the queue. The
+      // rereads are limited, so a hanging command still times out when the file stays like that.
+      if (queued !== credited && rereads < QUEUED_REREADS) {
+        rereads += 1
+        timers.push(setTimeout(onTimeout, QUEUED_REREAD_MS))
         return
       }
       timedOut = true

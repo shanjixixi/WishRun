@@ -3,7 +3,7 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, X } from 'lucide-react'
 import { formatShanghaiTime } from '../lib/api.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
-import { topicLocatorRank } from '../lib/topic-locator.js'
+import { showsTopicErrorMark, topicLocatorRank } from '../lib/topic-locator.js'
 import { EMPTY_TOPIC_STATS, isTopicRunning, isUnassignedTopic, scopeTopics, topicOwnership, topicStats } from '../lib/topic-scope.js'
 import { OrbitPinIcon, OrbitSearchIcon, OrbitTopicIcon } from './Icons.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
@@ -117,6 +117,7 @@ export default function MobileHome({
                     {[own.label, topicTime(tp.lastMessageAt || tp.updatedAt), activity].filter(Boolean).join(' · ')}
                   </span>
                 </span>
+                {showsTopicErrorMark(tp, { running }) && <span className="ic-phone-pill ic-badge danger" style={{ border: 0 }}>{translate('mobile.topicFault')}</span>}
                 {waiting && <span className="ic-phone-pill is-warn">{translate('sidebar.pending')}</span>}
                 {unread && <span className="ic-unread-dot" role="img" aria-label={translate('topicUnread.unreadReply')} />}
                 <ChevronRight className="ic-phone-row-go" size={16} strokeWidth={1.8} aria-hidden="true" />

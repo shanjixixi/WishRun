@@ -231,7 +231,8 @@ renderTest('#49 待开始 → 执行中连续跨列飞行与收尾', {
     await wait('sample().card[2] > 250')
     await pauseMove('building', 'active')
     const phone = await evaluate('sample()')
-    assert.ok(phone.ghost[1] < phone.card[1] && phone.ghost[0] === phone.card[0])
+    // The first active card now takes the place above the second to-do card in the same column.
+    assert.ok(phone.ghost[1] > phone.card[1] && phone.ghost[0] === phone.card[0])
     await evaluate('flight.finish()')
     await settle('active')
   } finally {

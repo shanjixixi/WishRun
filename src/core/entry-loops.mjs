@@ -16,7 +16,7 @@ import { isTerminalPhase } from './state-machine.mjs'
 
 export function createAutonomyLoops({
   db, clock, emit, log, drainOnStartup, isStopping, RESTART_INTERRUPTION,
-  activeTopicRuns, stoppingTopics, activeBuilds, activeReviews, inFlightMerges, settlingRuns, stallWatch,
+  activeTopicRuns, stoppingTopics, activeBuilds, activeReviews, inFlightMerges, mergeQueue, settlingRuns, stallWatch,
   topicStopPending, topicCompacting, hasPendingTopicOutbox, settleTopicModelSelection,
   sendTopicMessage, wakeCarrier, cancelQueuedWakeCopy, wakeManagingTopic,
   gateOwnerFor, readTodoBaseDrift, isSessionUnsettled, startBuild, runIndependentReview, drainTodoQueue,
@@ -323,7 +323,10 @@ export function createAutonomyLoops({
         }
         if (t.question && !t.question.answeredAt) continue // waiting for the user's answer, not for the Chief
         if (isReviewHeld(t.id)) continue // #426 its review starts by itself once the host has memory again
-        if (activeBuilds.has(t.id) || activeReviews.has(t.id) || inFlightMerges.has(t.id) || settlingRuns.has(t.id)) continue
+        // #492 Waiting tickets have no merge lock yet, but aren't stuck at a gate. The kernel advances
+        // the queue and either merges the card or wakes the Chief with the outcome.
+        if (activeBuilds.has(t.id) || activeReviews.has(t.id) || inFlightMerges.has(t.id)
+          || settlingRuns.has(t.id) || mergeQueue?.find?.(t.id)) continue
         const since = cardActivityAt(t)
         if (now - since < a.gateResweepMs) continue
         const detail = phase === 'failed'

@@ -7,12 +7,12 @@ import { SPLIT_BOARD_MIN } from '../frontend/src/lib/board-view.js'
 const lanes = () => import('../frontend/src/lib/board-single-lane.js')
 const ids = ['todo', 'active', 'review', 'done']
 
-test('单列只用于已测量、宽度小于分栏下限的桌面看板', async () => {
+test('手机固定单列，桌面看实测面板宽度', async () => {
   const { boardSingleLane } = await lanes()
   for (const width of [1, 243, '406', SPLIT_BOARD_MIN - 1]) {
     assert.equal(boardSingleLane(width), true)
-    assert.equal(boardSingleLane(width, true), false)
   }
+  for (const width of [undefined, 0, 320, SPLIT_BOARD_MIN, 860]) assert.equal(boardSingleLane(width, true), true)
   for (const width of [undefined, NaN, -5, 0, SPLIT_BOARD_MIN, 590, 820]) assert.equal(boardSingleLane(width), false)
 })
 

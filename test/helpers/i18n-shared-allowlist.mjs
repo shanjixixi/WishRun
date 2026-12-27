@@ -46,7 +46,7 @@ export const allowedSharedKeys = {
   // 配置表单与对话框均标识推理深度
   'agents.reasoningEffort': ['components/AgentsView.jsx', 'components/WorkbenchView.jsx'],
   // 各页重新获取数据的刷新按钮
-  'agents.refresh': ['components/AgentsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ModelCombobox.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/RepoBrowser.jsx', 'components/SchedulesView.jsx', 'components/SettingsView.jsx'],
+  'agents.refresh': ['components/AgentsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/RepoBrowser.jsx', 'components/SchedulesView.jsx', 'components/SettingsView.jsx'],
   // 系统角色 specialist 与其默认岗位
   'agents.specialist': ['components/AgentsView.jsx', 'lib/agent-avatar.js'],
   // 总管默认岗位与种子岗位一致
@@ -144,19 +144,19 @@ export const allowedSharedKeys = {
   // 引擎已可用的状态与计数
   'common.available': ['components/HarnessMatrix.jsx', 'components/SettingsView.jsx', 'lib/harness-matrix.js'],
   // 取消尚未提交的操作
-  'common.cancel': ['components/AgentsView.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
+  'common.cancel': ['components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
   // 调度对象和导出标题均指单张任务卡
   'common.card': ['lib/markdown-export.js', 'lib/schedule-view.js'],
   // 看板和知识库都清除当前筛选条件
   'common.clearFilters': ['components/DocsMemoriesView.jsx', 'components/KanbanBoard.jsx'],
   // 仅用于关闭弹窗或浮层，排除开关状态及关闭任务
-  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MobileMoreSheet.jsx', 'components/ModelPicker.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
+  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MobileMoreSheet.jsx', 'components/ModelSelectModal.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
   // 折叠详情、编辑区或展开文字的动作
-  'common.collapse': ['components/ChatStream.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/WorkbenchView.jsx'],
+  'common.collapse': ['components/ChatStream.jsx', 'components/QuotaView.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/WorkbenchView.jsx'],
   // 删除操作的最终确认标题或按钮
-  'common.confirmDelete': ['components/AgentsView.jsx', 'components/ConfirmDialog.jsx', 'components/DocsMemoriesView.jsx', 'components/QuotaView.jsx'],
+  'common.confirmDelete': ['components/ConfirmDialog.jsx', 'components/DocsMemoriesView.jsx', 'components/QuotaView.jsx'],
   // 复制成功状态
-  'common.copied': ['components/ChatStream.jsx', 'components/FilePreviewDrawer.jsx', 'components/RichContent.jsx', 'components/RunLogPanel.jsx'],
+  'common.copied': ['components/ChatStream.jsx', 'components/CopyMark.jsx'],
   // 复制当前内容的动作
   'common.copy': ['components/DocsMemoriesView.jsx', 'components/FilePreviewDrawer.jsx', 'components/RichContent.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/TodoDetailDrawer.jsx'],
   // 触发删除操作，确认步骤另有标签
@@ -169,6 +169,8 @@ export const allowedSharedKeys = {
   'common.done': ['components/ChatStream.jsx', 'components/RunLogPanel.jsx', 'lib/schedule-view.js'],
   // 进入已有对象的编辑表单
   'common.edit': ['components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
+  // 展开被折叠的文字：实时块与手机上的暂停原因（#472）
+  'common.expand': ['components/ChatStream.jsx', 'components/QuotaView.jsx'],
   // 工具、任务或调度执行失败状态
   'common.failed': ['components/ChatStream.jsx', 'components/KanbanBoard.jsx', 'components/RunLogPanel.jsx', 'lib/schedule-view.js'],
   // 全局记忆的范围名
@@ -274,7 +276,7 @@ export const allowedSharedKeys = {
   // 模型选择弹窗与命令入口均为切换模型
   'models.changeModel': ['components/ModelPicker.jsx', 'lib/command-palette.js'],
   // Esc 关闭弹层的操作提示
-  'models.closeEsc': ['components/ModelPicker.jsx', 'components/WorkbenchView.jsx'],
+  'models.closeEsc': ['components/ModelSelectModal.jsx', 'components/WorkbenchView.jsx'],
   // 模型来源和筛选器中的引擎默认值
   'models.engineDefault': ['components/ModelCombobox.jsx', 'lib/model-providers.js'],
   // 任务或对话选择引擎默认模型
@@ -288,6 +290,10 @@ export const allowedSharedKeys = {
   'mobile.tabWithBadge': ['components/MobileMoreSheet.jsx', 'components/MobileTabBar.jsx'],
   // 导航、设置入口和额度页标题对应
   'nav.quota': ['App.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
+  // 暂停提示条与手机额度页的暂停行是同一个「继续」动作：清冷却、解除暂停并派发排队卡（#472）
+  'quotaPauseBanner.clearThisAgentsQuotaCooldownAnd': ['components/QuotaPauseBanner.jsx', 'components/QuotaView.jsx'],
+  'quotaPauseBanner.resume': ['components/QuotaPauseBanner.jsx', 'components/QuotaView.jsx'],
+  'quotaPauseBanner.resuming': ['components/QuotaPauseBanner.jsx', 'components/QuotaView.jsx'],
   // 顶栏和额度条使用相同短名
   'nav.quotaShort': ['App.jsx', 'components/QuotaStrip.jsx'],
   // 主导航与调度页标题对应

@@ -156,8 +156,9 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
   const { send, evaluate } = page
   const wait = expr => waitFor(() => evaluate(`Boolean(${expr})`), 12000, expr)
   const click = selector => evaluate(`q('${selector}').click()`)
+  // By accessible name: on a phone the board's tabs show a short word and carry the full one in aria-label (#472).
   const tab = async label => {
-    const target = `[...document.querySelectorAll('button.ic-tab-btn')].find(el => el.textContent.startsWith(${JSON.stringify(label)}))`
+    const target = `[...document.querySelectorAll('button.ic-tab-btn')].find(el => (el.getAttribute('aria-label') || el.textContent).trim().startsWith(${JSON.stringify(label)}))`
     await wait(target)
     await evaluate(`${target}.click()`)
   }
@@ -209,13 +210,18 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
       await wait(`!!q('[data-testid="mobile-tab-board"]')`)
       await click('[data-testid="mobile-tab-board"]')
     }
-    await waitCssSettled(evaluate, '.ic-kanban-grid', { extraExpr: `document.querySelectorAll('.ic-todo-card[data-flip-id]').length === ${phases.length}` })
-    scene.board = await evaluate(`${JSON.stringify(phases)}.map(id => {
-      const head = q('[data-flip-id="' + id + '"] .ic-todo-card-head')
-      const orb = head.querySelector('.ic-card-orb')
-      return { id, badge: head.querySelector('.ic-todo-card-phase')?.textContent || null,
-        orbGap: orb && Math.round(head.getBoundingClientRect().right - orb.getBoundingClientRect().right) }
-    })`)
+    scene.board = []
+    for (const lane of mobile && !before ? ['review', 'todo', 'active', 'done'] : ['']) {
+      if (lane) await click(`[data-testid="lane-switch-${lane}"]`)
+      await waitCssSettled(evaluate, '.ic-kanban-grid', { extraExpr: lane ? `!!q('[data-testid="lane-${lane}"]')`
+        : `document.querySelectorAll('.ic-todo-card[data-flip-id]').length === ${phases.length}` })
+      scene.board.push(...await evaluate(`[...document.querySelectorAll('.ic-todo-card[data-flip-id]')].map(card => {
+        const head = card.querySelector('.ic-todo-card-head'), orb = head.querySelector('.ic-card-orb')
+        return { id: card.dataset.flipId, badge: head.querySelector('.ic-todo-card-phase')?.textContent || null,
+          orbGap: orb && Math.round(head.getBoundingClientRect().right - orb.getBoundingClientRect().right) }
+      })`))
+    }
+    assert.deepEqual(scene.board.map(row => row.id).sort(), [...phases].sort())
     await shot('board', '.ic-board-pane', 660)
     for (const { id, badge, orbGap } of scene.board) {
       assert.equal(badge, dict[id === 'done' ? 'phase.completed' : 'phase.' + id], id)
@@ -261,7 +267,7 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
       assert.equal(p.page, 0, at)
       assert.ok(p.controlsFit, at)
       assert.ok(p.titles, at)
-      assert.deepEqual(p.clamped, ['2', '2'])
+      assert.deepEqual(p.clamped, [mobile ? '1' : '2', '2'])
       assert.ok(p.once.includes(p.next) && p.next.includes(year + 2) && !p.once.includes('T'), at)
       assert.ok(p.last.includes(year - 2) && p.retry.includes(year + 2) && p.recent.includes('23:59:42') && p.recent.includes(year - 2), at)
       assert.equal(p.result, dict['schedule.statusTriggered'])

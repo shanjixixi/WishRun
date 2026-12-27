@@ -50,6 +50,15 @@
 //   FAKE_ACP_EFFORT_STALE "1" → a set effort is not applied (the readback keeps the old level)
 //   FAKE_ACP_EFFORT_PROFILE  level a Hermes `default` reset reads back (the profile's level in force; default "default")
 //
+//   FAKE_ACP_SPEED        "select" | "boolean" → Codex's speed options in that shape, by the rules recorded from codex-acp
+//                         2.14.1 (recorded/k482-codex-speed.json): a model of FAKE_ACP_MODELS lists the tiers in its
+//                         `speedTiers`, picking a model adds and removes the options, one tier turns the other off, and
+//                         a tier the model does not have is taken without an error. A resumed session answers with its
+//                         option list. FAKE_ACP_SERVICE_TIER is the tier of config.toml (priority, fast, ultrafast)
+//   FAKE_ACP_SPEED_REPLY  how setting a tier answers: "list" (default), "stale" the list with nothing changed, "empty"
+//                         `{}` with no update, "notify" `{}` after a config_option_update, "error" a JSON-RPC error,
+//                         "hang" no answer (FAKE_ACP_EFFORT_REPLY takes "hang" too)
+//
 //   FAKE_ACP_VERSION      agentInfo.version of initialize (default 1.2.3); when set, an echo answer carries `v=<version>`
 //   FAKE_ACP_VERSION_FILE  the version is read once at start from this file's `version: x.y.z` line (an ACP wrapper
 //                         that runs the CLI it was handed: #229 companion); FAKE_ACP_VERSION_ENV names the
@@ -156,8 +165,29 @@ function buildConfigOptions(st) {
       options: ['default', 'low', 'medium', 'high', 'xhigh'].map(v => ({ value: v, name: v })),
     })
   }
+  const speed = process.env.FAKE_ACP_SPEED
+  const tiers = st.availableModels.find(m => (m.modelId || m.id) === st.currentModelId)?.speedTiers || []
+  for (const tier of ['fast', 'ultrafast']) {
+    if (!speed || !tiers.includes(tier)) continue
+    const on = st.speedTier === tier
+    opts.push({
+      id: `${tier}-mode`,
+      name: tier === 'fast' ? 'Fast mode' : 'Ultrafast mode',
+      category: 'speed',
+      ...(speed === 'boolean'
+        ? { type: 'boolean', currentValue: on }
+        : { type: 'select', currentValue: on ? 'on' : 'off', options: [{ value: 'off', name: 'Off' }, { value: 'on', name: 'On' }] }),
+    })
+  }
   return opts
 }
+
+const newSessionState = parsedModels => ({
+  currentModelId: String(parsedModels.currentModelId || ''),
+  currentEffort: String(parsedModels.currentEffort || 'default'),
+  availableModels: Array.isArray(parsedModels.availableModels) ? parsedModels.availableModels : [],
+  speedTier: { priority: 'fast', fast: 'fast', ultrafast: 'ultrafast' }[process.env.FAKE_ACP_SERVICE_TIER] || null,
+})
 
 const rl = createInterface({ input: process.stdin })
 
@@ -214,14 +244,10 @@ rl.on('line', line => {
       let extra = {}
       if (process.env.FAKE_ACP_MODELS) {
         const parsedModels = JSON.parse(process.env.FAKE_ACP_MODELS)
-        const st = {
-          currentModelId: String(parsedModels.currentModelId || ''),
-          currentEffort: String(parsedModels.currentEffort || 'default'),
-          availableModels: Array.isArray(parsedModels.availableModels) ? parsedModels.availableModels : [],
-        }
+        const st = newSessionState(parsedModels)
         sessionModels.set(sessionId, st)
         extra = {
-          models: { currentModelId: st.currentModelId, availableModels: st.availableModels },
+          models: { currentModelId: st.currentModelId, availableModels: st.availableModels.map(({ speedTiers, ...model }) => model) },
           configOptions: buildConfigOptions(st),
         }
       }
@@ -262,7 +288,7 @@ rl.on('line', line => {
     case 'session/set_config_option': {
       const sid = f.params?.sessionId
       const st = sessionModels.get(sid)
-      if (!st || (process.env.FAKE_ACP_EFFORT !== '1' && process.env.FAKE_ACP_PICKER !== '1')) {
+      if (!st || (process.env.FAKE_ACP_EFFORT !== '1' && process.env.FAKE_ACP_PICKER !== '1' && !process.env.FAKE_ACP_SPEED)) {
         return send({ jsonrpc: '2.0', id: f.id, error: { code: -32601, message: 'set_config_option unsupported' } })
       }
       const rpcError = details => send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details } } })
@@ -290,12 +316,29 @@ rl.on('line', line => {
         st.currentModelId = value
         return answer()
       }
+      const tier = /^(fast|ultrafast)-mode$/.exec(f.params?.configId || '')?.[1]
+      if (tier && process.env.FAKE_ACP_SPEED) {
+        const { type, value } = f.params
+        if (type === 'boolean' ? typeof value !== 'boolean' : !['on', 'off'].includes(value)) {
+          return send({ jsonrpc: '2.0', id: f.id, error: { code: -32602, message: 'Invalid params' } })
+        }
+        const mode = process.env.FAKE_ACP_SPEED_REPLY || 'list'
+        if (mode === 'error') return rpcError('service tier rejected')
+        if (mode === 'hang') return
+        if (mode !== 'stale') st.speedTier = value === true || value === 'on' ? tier : (st.speedTier === tier ? null : st.speedTier)
+        if (mode === 'empty') return reply({})
+        if (mode === 'notify') {
+          update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
+          return reply({})
+        }
+      }
       if (f.params?.configId === 'reasoning_effort') {
         const value = String(f.params.value || 'default')
         if (process.env.FAKE_ACP_EFFORT_STALE !== '1') {
           st.currentEffort = value === 'default' ? (process.env.FAKE_ACP_EFFORT_PROFILE || 'default') : value
         }
         const mode = process.env.FAKE_ACP_EFFORT_REPLY || 'list'
+        if (mode === 'hang') return
         if (mode === 'empty') return reply({})
         if (mode === 'notify') {
           update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
@@ -319,6 +362,11 @@ rl.on('line', line => {
       }
       if (process.env.FAKE_ACP_RESUME_FAIL === '1') return fail('no such session')
       text(f.params.sessionId, 'HISTORY-REPLAY') // Hermes' resume replays history too (evidence/k6/20261209-k6-1-g13)
+      if (process.env.FAKE_ACP_SPEED) {
+        const st = newSessionState(JSON.parse(process.env.FAKE_ACP_MODELS))
+        sessionModels.set(f.params.sessionId, st)
+        return reply({ configOptions: buildConfigOptions(st) })
+      }
       return reply({})
     case 'session/load':
       if (isBusy(f.params.sessionId) && gatewayMode) mountedWhileBusy('session/load', f.params.sessionId)

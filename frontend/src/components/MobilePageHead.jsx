@@ -3,7 +3,7 @@ import React from 'react'
 import { ChevronDown } from 'lucide-react'
 
 /**
- * #372 Left side of the phone top bar on a root tab: the page name, then the live-stream dot and the current project.
+ * #372 Left side of the phone top bar on a root tab: the page name, then the live-stream dot and any page-specific context.
  * The project button opens the navigation drawer (projects, topics, new, settings); its hit area covers the title.
  */
 export default function MobilePageHead({ title, context, sseStatus, sseLabel, navOpen, onToggleNav }) {
@@ -23,7 +23,7 @@ export default function MobilePageHead({ title, context, sseStatus, sseLabel, na
           aria-expanded={navOpen}
           aria-label={navOpen ? translate('app.closeNavigation') : translate('app.openNavigation')}
         >
-          <span className="ic-phone-head-context">{context}</span>
+          {context && <span className="ic-phone-head-context">{context}</span>}
           <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>

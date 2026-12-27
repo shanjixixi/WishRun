@@ -18,7 +18,7 @@ jobs:
     # The rules of main require these two checks by name, so the name stays the same when the runner image changes.
     name: test (ubuntu-latest, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

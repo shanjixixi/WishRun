@@ -1,6 +1,7 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { ListChecks, Trash2, X } from 'lucide-react'
+import BusyButton from './BusyButton.jsx'
 import { OrbitPlusIcon } from './Icons.jsx'
 import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
@@ -8,9 +9,11 @@ import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useHoldPage from './useHoldPage.js'
 
 export default function CreateTodoModal({
   open,
+  phone = false,
   projects = [],
   agents = [],
   defaultProjectId = '',
@@ -29,6 +32,7 @@ export default function CreateTodoModal({
   const [tagsText, setTagsText] = useState('')
   const [acceptance, setAcceptance] = useState([''])
   const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false) // the same within the tick of the press, before it is rendered
   const wasOpenRef = useRef(false)
   const backdropArmedAtRef = useRef(0)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
@@ -63,9 +67,12 @@ export default function CreateTodoModal({
     setAcceptance([''])
   }, [open, defaultProjectId, projects, agents])
 
+  const isDirty = Boolean(title.trim() || spec.trim() || tagsText.trim() || acceptance.some(s => s.trim()))
+  // #481 Removing a criterion moves the ones below it into other fields, which the user never typed in.
+  useHoldPage('new-card', open && isDirty)
+
   if (!mounted) return null
 
-  const isDirty = Boolean(title.trim() || spec.trim() || tagsText.trim() || acceptance.some(s => s.trim()))
   const handleBackdropClose = () => {
     if (!isDirty) { onClose?.(); return }
     const now = Date.now()
@@ -88,8 +95,15 @@ export default function CreateTodoModal({
       return
     }
     backdropArmedAtRef.current = now
-    notify?.(translate('newCard.unsavedCardPressEscAgain'), 'info')
+    notify?.(phone ? translate('newCard.unsavedBack') : translate('newCard.unsavedCardPressEscAgain'), 'info')
   }
+
+  const types = [
+    ['code', translate('newCard.codeShort'), translate('newCard.codeIsolatedWorktreeChecksAndIndependent')],
+    ['question', translate('newCard.questionShort'), translate('newCard.researchQATextValidationNo')],
+    ['content', translate('newCard.contentShort'), translate('newCard.writingDocumentationTextValidationNoWorktree')],
+    ['deploy', translate('newCard.deployShort'), translate('newCard.deploymentReleaseManualApprovalByDefault')],
+  ]
 
   const updateCriterion = (idx, value) => {
     setAcceptance(prev => prev.map((item, i) => (i === idx ? value : item)))
@@ -101,6 +115,7 @@ export default function CreateTodoModal({
 
   const handleSubmit = async e => {
     e.preventDefault()
+    if (savingRef.current) return
     if (!projectId) {
       notify?.(translate('newCard.createAndSelectAProjectFirst'), 'error')
       return
@@ -109,6 +124,7 @@ export default function CreateTodoModal({
       notify?.(translate('newCard.enterATaskTitle'), 'error')
       return
     }
+    savingRef.current = true
     setSaving(true)
     try {
       const cleanedAcceptance = acceptance.map(s => s.trim()).filter(Boolean)
@@ -131,6 +147,7 @@ export default function CreateTodoModal({
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }
@@ -166,8 +183,8 @@ export default function CreateTodoModal({
           <div className="ic-modal-body">
             <div className="ic-grid-2">
               <div className="ic-field">
-                <label className="ic-label">{translate('common.projectOwner')}</label>
-                <select className="ic-select" value={projectId} onChange={e => setProjectId(e.target.value)} required>
+                <label className="ic-label" htmlFor="ic-card-project">{translate('common.projectOwner')}</label>
+                <select id="ic-card-project" className="ic-select" value={projectId} onChange={e => setProjectId(e.target.value)} required>
                   {projects.length === 0 && <option value="">{translate('newCard.noProjects')}</option>}
                   {projects.map(p => (
                     <option key={p.id} value={p.id}>{p.displayName || p.name}</option>
@@ -175,19 +192,19 @@ export default function CreateTodoModal({
                 </select>
               </div>
               <div className="ic-field">
-                <label className="ic-label">{translate('newCard.taskType')}</label>
-                <select className="ic-select" value={kind} onChange={e => setKind(e.target.value)}>
-                  <option value="code">{translate('newCard.codeIsolatedWorktreeChecksAndIndependent')}</option>
-                  <option value="question">{translate('newCard.researchQATextValidationNo')}</option>
-                  <option value="content">{translate('newCard.writingDocumentationTextValidationNoWorktree')}</option>
-                  <option value="deploy">{translate('newCard.deploymentReleaseManualApprovalByDefault')}</option>
+                <label className="ic-label" htmlFor="ic-card-kind">{translate('newCard.taskType')}</label>
+                <select id="ic-card-kind" className="ic-select" value={kind} onChange={e => setKind(e.target.value)}
+                  aria-describedby={phone ? 'ic-card-kind-hint' : undefined}>
+                  {types.map(([value, label, detail]) => <option key={value} value={value}>{phone ? label : detail}</option>)}
                 </select>
+                {phone && <span id="ic-card-kind-hint" className="ic-hint">{types.find(([value]) => value === kind)[2]}</span>}
               </div>
             </div>
 
             <div className="ic-field">
-              <label className="ic-label">{translate('newCard.taskTitle')}</label>
+              <label className="ic-label" htmlFor="ic-card-title">{translate('newCard.taskTitle')}</label>
               <input
+                id="ic-card-title"
                 className="ic-input"
                 value={title}
                 onChange={e => setTitle(e.target.value)}
@@ -198,8 +215,9 @@ export default function CreateTodoModal({
             </div>
 
             <div className="ic-field">
-              <label className="ic-label">{translate('newCard.specification')}</label>
+              <label className="ic-label" htmlFor="ic-card-spec">{translate('newCard.specification')}</label>
               <textarea
+                id="ic-card-spec"
                 className="ic-textarea"
                 rows={4}
                 value={spec}
@@ -211,8 +229,8 @@ export default function CreateTodoModal({
 
             <div className="ic-grid-2">
               <div className="ic-field">
-                <label className="ic-label">{translate('newCard.assignedAgent')}</label>
-                <select className="ic-select" value={agentId} onChange={e => setAgentId(e.target.value)}>
+                <label className="ic-label" htmlFor="ic-card-agent">{translate('newCard.assignedAgent')}</label>
+                <select id="ic-card-agent" className="ic-select" value={agentId} onChange={e => setAgentId(e.target.value)}>
                   <option value="">{translate('newCard.matchByProjectOrRole')}</option>
                   {agents.map(a => (
                     <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
@@ -220,8 +238,8 @@ export default function CreateTodoModal({
                 </select>
               </div>
               <div className="ic-field">
-                <label className="ic-label">{translate('agents.independentReviewer')}</label>
-                <select className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
+                <label className="ic-label" htmlFor="ic-card-reviewer">{translate('agents.independentReviewer')}</label>
+                <select id="ic-card-reviewer" className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
                   <option value="">{translate('newCard.matchByProjectOrRole')}</option>
                   {agents.map(a => (
                     <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
@@ -232,8 +250,9 @@ export default function CreateTodoModal({
 
             <div className="ic-grid-2">
               <div className="ic-field">
-                <label className="ic-label">{translate('newCard.tagsCommaSeparated')}</label>
+                <label className="ic-label" htmlFor="ic-card-tags">{translate('newCard.tagsCommaSeparated')}</label>
                 <input
+                  id="ic-card-tags"
                   className="ic-input"
                   value={tagsText}
                   onChange={e => setTagsText(e.target.value)}
@@ -272,6 +291,7 @@ export default function CreateTodoModal({
                       value={item}
                       onChange={e => updateCriterion(idx, e.target.value)}
                       placeholder={translate('newCard.enterAVerifiableCriterion')}
+                      aria-label={translate('newCard.criterionNumber', { number: idx + 1 })}
                     />
                     <button
                       type="button"
@@ -289,9 +309,7 @@ export default function CreateTodoModal({
 
           <div className="ic-modal-foot">
             <button type="button" className="ic-btn" onClick={onClose}>{translate('common.cancel')}</button>
-            <button type="submit" className="ic-btn primary" disabled={saving || projects.length === 0}>
-              {saving ? translate('newCard.creating') : translate('newCard.createCard')}
-            </button>
+            <BusyButton type="submit" className="primary" busy={saving} disabled={projects.length === 0} label={translate('newCard.createCard')} busyLabel={translate('newCard.creating')} />
           </div>
         </form>
       </div>

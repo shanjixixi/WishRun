@@ -428,7 +428,11 @@ export async function discoverHermesCustom(bin, base, selectCustom, { cwd, env, 
       // The selected profile's .env overrides values inherited by WishRun.
       apiKey = (discover ? text(await get(keyEnv)) : '') || text(env[keyEnv])
     }
-    const secrets = [apiKey, ...Object.values(entry.extra_headers || {})].filter(Boolean)
+    // A placeholder key (a local proxy often takes the provider's own name) or a header value such as 1 says nothing
+    // secret, yet would drop every slug and model ID containing it. Values of 8 characters and more stay filtered, also
+    // when YAML reads them as a number.
+    const secrets = [apiKey, ...Object.values(entry.extra_headers || {})]
+      .map(value => String(value ?? '').trim()).filter(value => value.length >= 8)
     const safe = id => !secrets.some(secret => id.includes(secret))
     if (!safe(slug)) return [slug, []]
 

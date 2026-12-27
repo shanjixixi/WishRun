@@ -3,10 +3,8 @@ import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Check,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Download,
   ExternalLink,
   FileCode2,
@@ -26,12 +24,14 @@ import { copyImage, copyImageLink, copyText } from '../lib/api.js'
 import { isShortInlineCode, parseBlocks, parseInlineTokens, resolveImageSrc, resolveLinkTarget } from '../lib/markdown.js'
 import { parseDocumentHref } from '../lib/doc-ref.js'
 import { fileBasename, normalizeKernelApiUrl } from '../../../src/shared/local-file-kinds.mjs'
+import CopyMark, { useCopied } from './CopyMark.jsx'
 import DocRefCard from './DocRefCard.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
 import VisualBlock from './VisualBlock.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
 
 function compactDisplayUrl(url, maxLen = 110) {
   const s = String(url || '')
@@ -67,9 +67,11 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 150, 'ic-modal-exit')
   const shown = useRetainedValue({ src, alt, metaText, downloadUrl, external, gallery }, isOpen)
   useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
+  const dialogRef = useRef(null)
+  useDialogFocus(dialogRef, { open: isOpen, bodySelector: '' })
   const [zoom, setZoom] = useState(1)
-  const [copyState, setCopyState] = useState('')
-  const [linkCopied, setLinkCopied] = useState(false)
+  const [imgCopied, markImgCopied] = useCopied()
+  const [linkCopied, markLinkCopied] = useCopied()
   const [failed, setFailed] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
 
@@ -116,9 +118,8 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
   const handleCopyImg = async () => {
     const res = await copyImage(activeSrc)
     if (res.ok) {
-      setCopyState(res.mode === 'image' ? translate('content.imageCopied') : translate('content.linkCopied'))
+      markImgCopied()
       notify?.(res.message, 'success')
-      setTimeout(() => setCopyState(''), 2200)
     } else {
       notify?.(res.message || translate('content.cannotCopyImage'), 'error')
     }
@@ -127,9 +128,8 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
   const handleCopyLink = async () => {
     const res = await copyImageLink(activeSrc)
     if (res.ok) {
-      setLinkCopied(true)
+      markLinkCopied()
       notify?.(res.message, 'success')
-      setTimeout(() => setLinkCopied(false), 1800)
     } else {
       notify?.(res.message || translate('content.cannotCopyLink'), 'error')
     }
@@ -137,6 +137,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
 
   const node = (
     <div
+      ref={dialogRef}
       className={`ic-lightbox-backdrop${closing ? ' is-closing' : ''}`}
       role="dialog"
       aria-modal="true"
@@ -192,8 +193,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
               <ZoomIn size={14} />
             </button>
             <button type="button" className="ic-btn sm" onClick={handleCopyLink} title={translate('content.copyImageLink')}>
-              {linkCopied ? <Check size={14} /> : <Link2 size={14} />}
-              {linkCopied ? translate('content.linkCopied') : translate('content.copyLink')}
+              <CopyMark copied={linkCopied} size={14} icon={Link2} label={translate('content.copyLink')} />
             </button>
             {dlUrl && (
               <a className="ic-btn sm" href={dlUrl} download={activeAlt || fileBasename(activeMeta || activeSrc)} title={translate('content.downloadOriginal')}>
@@ -202,8 +202,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
               </a>
             )}
             <button type="button" className="ic-btn sm primary" onClick={handleCopyImg}>
-              {copyState ? <Check size={14} /> : <Copy size={14} />}
-              {copyState || translate('content.copyImage')}
+              <CopyMark copied={imgCopied} size={14} label={translate('content.copyImage')} />
             </button>
             {activeExternal && (
               <a
@@ -217,7 +216,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
               </a>
             )}
             <span className="ic-lightbox-divider" aria-hidden="true" />
-            <button type="button" className="ic-btn icon sm" onClick={onClose} aria-label={translate('content.closeViewer')}>
+            <button type="button" className="ic-btn icon sm ic-lightbox-close" data-autofocus onClick={onClose} aria-label={translate('content.closeViewer')}>
               <X size={15} />
             </button>
           </div>
@@ -290,8 +289,8 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
   const [failDetail, setFailDetail] = useState({ message: '', reason: '' })
   const [retryKey, setRetryKey] = useState(0)
   const [lightbox, setLightbox] = useState(false)
-  const [copied, setCopied] = useState(false)
-  const [linkCopied, setLinkCopied] = useState(false)
+  const [copied, markCopied] = useCopied()
+  const [linkCopied, markLinkCopied] = useCopied()
   const diagCtrlRef = useRef(null)
 
   const resolved = useMemo(
@@ -354,9 +353,8 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
     e.stopPropagation()
     const res = await copyImage(resolved.src)
     if (res.ok) {
-      setCopied(true)
+      markCopied()
       notify?.(res.message, 'success')
-      setTimeout(() => setCopied(false), 1800)
     } else {
       notify?.(res.message || translate('content.copyFailed'), 'error')
     }
@@ -368,9 +366,8 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
       ? { ok: await copyText(resolved.localPath), message: translate('preview.pathCopied') }
       : await copyImageLink(resolved.src)
     if (res.ok) {
-      setLinkCopied(true)
+      markLinkCopied()
       notify?.(res.message, 'success')
-      setTimeout(() => setLinkCopied(false), 1800)
     } else {
       notify?.(res.message || translate('content.copyFailed'), 'error')
     }
@@ -397,8 +394,7 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
             </span>
             <span className="ic-row" style={{ gap: '6px' }}>
               <button type="button" className="ic-btn sm" onClick={handleCopyLink} title={resolved.localPath ? translate('content.copyFilePath') : translate('content.copyImageLink')}>
-                {linkCopied ? <Check size={13} /> : <Link2 size={13} />}
-                {linkCopied ? translate('common.copied') : (resolved.localPath ? translate('preview.copyPath2') : translate('content.copyLink'))}
+                <CopyMark copied={linkCopied} size={13} icon={Link2} label={resolved.localPath ? translate('preview.copyPath2') : translate('content.copyLink')} />
               </button>
               {canRetry && (
                 <button
@@ -434,12 +430,10 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
                 {translate('content.fullSize')}
               </button>
               <button type="button" className="ic-btn sm" onClick={handleCopy} title={translate('content.copyImageToClipboard')}>
-                {copied ? <Check size={13} /> : <Copy size={13} />}
-                {copied ? translate('common.copied') : translate('content.copyImage')}
+                <CopyMark copied={copied} size={13} label={translate('content.copyImage')} />
               </button>
               <button type="button" className="ic-btn sm" onClick={handleCopyLink} title={translate('content.copyImageLink')}>
-                {linkCopied ? <Check size={13} /> : <Link2 size={13} />}
-                {linkCopied ? translate('common.copied') : translate('content.copyLink')}
+                <CopyMark copied={linkCopied} size={13} icon={Link2} label={translate('content.copyLink')} />
               </button>
               {dlUrl && (
                 <a
@@ -489,15 +483,31 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
   )
 }
 
+// A CSS mask lets touches pass straight to the scrollport. Only change it at an edge.
+// Observe the contents too, since a streaming reply can grow without resizing the bubble.
+function watchRightEdge(el) {
+  const update = () => {
+    const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 1
+    if (more !== el.hasAttribute('data-more-right')) el.toggleAttribute('data-more-right', more)
+  }
+  const sizes = new ResizeObserver(update)
+  sizes.observe(el)
+  sizes.observe(el.firstElementChild)
+  el.addEventListener('scroll', update, { passive: true })
+  return () => {
+    sizes.disconnect()
+    el.removeEventListener('scroll', update)
+  }
+}
+
 function CodeBlock({ lang, code, notify }) {
-  const [copied, setCopied] = useState(false)
+  const [copied, markCopied] = useCopied()
 
   const handleCopy = async () => {
     const ok = await copyText(code)
     if (ok) {
-      setCopied(true)
+      markCopied()
       notify?.(translate('content.codeBlockCopied'), 'success')
-      setTimeout(() => setCopied(false), 1800)
     } else {
       notify?.(translate('docRefCard.copyFailedSelectTheTextAnd'), 'error')
     }
@@ -508,11 +518,10 @@ function CodeBlock({ lang, code, notify }) {
       <div className="ic-md-codeblock-head">
         <span className="ic-mono">{lang || 'code'}</span>
         <button type="button" className="ic-btn sm ghost" onClick={handleCopy}>
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          {copied ? translate('common.copied') : translate('common.copy')}
+          <CopyMark copied={copied} label={translate('common.copy')} />
         </button>
       </div>
-      <pre className="ic-code-pre ic-md-codeblock-pre">
+      <pre ref={watchRightEdge} className="ic-code-pre ic-md-codeblock-pre">
         <code>{code}</code>
       </pre>
     </div>
@@ -660,7 +669,7 @@ export default function RichContent({ content, projectId = '', baseDir = '', rep
           }
           if (block.type === 'table') {
             return (
-              <div key={idx} className="ic-md-table-wrap">
+              <div key={idx} ref={watchRightEdge} className="ic-md-table-wrap">
                 <table className="ic-table">
                   <thead>
                     <tr>

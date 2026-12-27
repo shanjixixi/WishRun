@@ -3,10 +3,13 @@ import React, { useEffect, useRef } from 'react'
 import { Keyboard, X } from 'lucide-react'
 import { DECK_SHORTCUTS, SHORTCUTS } from '../lib/shortcuts.js'
 import { usePresence } from '../lib/motion.js'
+import useDialogFocus from './useDialogFocus.js'
 
 /** ⌘/ cheat sheet of the global shortcuts. Esc or the backdrop closes it. */
 export default function ShortcutsDialog({ open, onClose }) {
+  const dialogRef = useRef(null)
   const closeRef = useRef(null)
+  useDialogFocus(dialogRef, { open }) // Tab trap and focus return; Esc stays below (capture phase)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
   useEffect(() => {
@@ -35,6 +38,7 @@ export default function ShortcutsDialog({ open, onClose }) {
       }}
     >
       <div
+        ref={dialogRef}
         className={`ic-modal ic-shortcuts${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"

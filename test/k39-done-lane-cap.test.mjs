@@ -72,7 +72,10 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: kernel.base + '/?theme=' + theme + '&welcome=0' })
       await waitFor(() => evaluate(`!!document.querySelector('.ic-shell[data-ic-ready="true"]') && document.documentElement.dataset.theme === '${theme}' && !!${byId(width === 390 ? 'mobile-tab-board' : 'lane-done')}`), 'board')
-      if (width === 390) await click('mobile-tab-board')
+      if (width === 390) {
+        await click('mobile-tab-board')
+        await click('lane-switch-done')
+      }
     }
     const check = async (step, count, rendered, server = 0, capture = false) => {
       const row = await waitFor(() => evaluate(`(() => {

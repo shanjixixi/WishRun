@@ -178,8 +178,9 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
         assert.equal(row.inline, null, name)
       } else {
         assert.equal(row.touchCoarse, true, name)
-        assert.equal(row.countOpacity, '1', name)
-        assert.ok(row.countWidth > 0, name)
+        const inline = row.viewport[0] === 860
+        assert.equal(row.countOpacity, inline ? '1' : null, name)
+        assert.equal(row.countWidth > 0, inline, name)
       }
       if (row.panel) {
         assert.ok(row.panel.fits && row.panel.exposed && !row.panel.coversSend, JSON.stringify(row))
@@ -306,13 +307,18 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
       await size(w, h)
       await wait(`innerWidth === ${w} && byId('mobile-tab-board')?.offsetHeight`)
       if (!await evaluate("byId('mobile-tab-board').ariaCurrent === 'page'")) await tap('mobile-tab-board')
-      await wait("byId('mobile-tab-board').ariaCurrent === 'page' && tab()?.offsetHeight && byId('board-progress')?.textContent === '5/6' && byId('board-progress').offsetWidth > 0")
-      assert.equal(await evaluate("getComputedStyle(byId('board-progress')).opacity"), '1')
+      // A narrow toolbar has no room for the count (#472): there it is the panel's, one tap away.
+      const inline = w === 860
+      await wait(`byId('mobile-tab-board').ariaCurrent === 'page' && tab()?.offsetHeight && ${inline
+        ? "byId('board-progress')?.textContent === '5/6' && byId('board-progress').offsetWidth > 0"
+        : "!byId('board-progress')"}`)
+      if (inline) assert.equal(await evaluate("getComputedStyle(byId('board-progress')).opacity"), '1')
       await closed()
       await tap('board-tab')
       await opened()
       const row = await capture('touch-' + w, w === 390)
-      assert.equal(row.inline, '5/6')
+      assert.equal(row.inline, inline ? '5/6' : null)
+      assert.equal(await evaluate("byId('board-summary-progress')?.textContent || null"), inline ? null : '5/6')
       await tap('board-tab')
       await closed()
       await tap('board-tab')

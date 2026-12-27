@@ -35,7 +35,7 @@ function fixture() {
 }
 
 /** `seed(dataDir)` fills the kernel's data before it starts; `body` gets the page helpers, `kernel` and `dataDir`. */
-export async function withPhonePage(signal, seed, body) {
+export async function withPhonePage(signal, seed, body, { extraArgs = [] } = {}) {
   const [port, mcpPort] = await freePorts(2)
   const dir = makeTempRoot('ic-phone-')
   let kernel, browser, page
@@ -44,7 +44,7 @@ export async function withPhonePage(signal, seed, body) {
     seed(join(dir, 'data'))
     kernel = startKernel({ repo: REPO_ROOT, root: dir, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary: findChromium(), userDataDir: join(dir, 'chrome') })
+    browser = await launchChromium({ binary: findChromium(), userDataDir: join(dir, 'chrome'), extraArgs })
     page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')

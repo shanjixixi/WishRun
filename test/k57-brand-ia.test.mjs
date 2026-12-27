@@ -183,7 +183,7 @@ test('#57 css block sits before #81, token colours only, mirrored in web/dist', 
   assert.ok(i57 > 0 && i81 > i57, '#57 block before #81')
   const block = css.slice(i57, i81)
   assert.doesNotMatch(block.replace(/\/\*[\s\S]*?\*\//g, ''), /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'no hard-coded colour')
-  assert.match(block, /\.ic-project-avatar \{[^}]*width: var\(--pa-size\);[^}]*font-size: calc\(var\(--pa-size\) \* 0\.55\);/)
+  assert.match(block, /\.ic-project-avatar \{[^}]*width: var\(--pa-size\);[^}]*font-size: max\(var\(--fs-xs\), calc\(var\(--pa-size\) \* 0\.55\)\);/)
   assert.match(distCss, /\.ic-project-avatar\{/)
   assert.match(distCss, /\.ic-sb-icon>\.ic-project-avatar\{margin:-2px\}/)
 })

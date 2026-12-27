@@ -1,8 +1,10 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, CircleDot, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import CopyMark, { useCopied } from './CopyMark.jsx'
 import { OrbitThinkingIcon } from './Icons.jsx'
 import { copyText, formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
+import useLiveRefresh from './useLiveRefresh.js'
 import { LoadingOrbitalIllustration, NoLogsIllustration } from './BrandIllustrations.jsx'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
@@ -68,7 +70,7 @@ function TextRow({ row, label, markdownProps, onOpenTranscript = null }) {
 function TranscriptMessageCard({ msg, markdownProps }) {
   const { notify } = markdownProps
   const [thinkingOpen, setThinkingOpen] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copied, markCopied] = useCopied()
   const isUser = msg.role === 'user'
   const content = String(msg.content || '')
   const reasoning = String(msg.reasoning || '')
@@ -78,9 +80,8 @@ function TranscriptMessageCard({ msg, markdownProps }) {
   const handleCopy = async () => {
     const ok = await copyText(content)
     if (ok) {
-      setCopied(true)
+      markCopied()
       notify?.(translate('run.fullMessageCopied'), 'success')
-      setTimeout(() => setCopied(false), 1600)
     } else {
       notify?.(translate('docRefCard.copyFailedSelectTheTextAnd'), 'error')
     }
@@ -94,8 +95,7 @@ function TranscriptMessageCard({ msg, markdownProps }) {
         {tsMs > 0 && <span className="ic-hint ic-mono">{formatShanghaiTime(tsMs, { includeSeconds: true })}</span>}
         {content && (
           <button type="button" className="ic-btn sm ghost" style={{ marginLeft: 'auto' }} onClick={handleCopy}>
-            {copied ? <Check size={11} /> : <Copy size={11} />}
-            <span>{copied ? translate('common.copied') : translate('common.copy')}</span>
+            <CopyMark copied={copied} size={11} label={translate('common.copy')} />
           </button>
         )}
       </div>
@@ -172,21 +172,24 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
     return () => { transcriptSeqRef.current += 1 }
   }, [todoId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadTranscript = useCallback(async () => {
+  const loadTranscript = useCallback(async ({ quiet = false } = {}) => {
     if (!todoId) return
     const seq = ++transcriptSeqRef.current
-    setTranscriptLoading(true)
+    if (!quiet) setTranscriptLoading(true)
     try {
       const res = await rpc('get-todo-conversation', { todoId, limit: 200 })
       if (seq !== transcriptSeqRef.current) return
       setTranscript(res || null)
     } catch (err) {
       if (seq !== transcriptSeqRef.current) return
-      notify?.(String(err?.message || err), 'error')
+      if (!quiet) notify?.(String(err?.message || err), 'error')
     } finally {
       if (seq === transcriptSeqRef.current) setTranscriptLoading(false)
     }
   }, [todoId, notify])
+
+  // The run stream itself comes with the card, which the drawer reads again.
+  useLiveRefresh(() => loadTranscript({ quiet: true }), viewMode === 'transcript')
 
   const openTranscript = useCallback((preferredSrc = '') => {
     if (preferredSrc === 'build' || preferredSrc === 'review') setTranscriptSrc(preferredSrc)

@@ -2,14 +2,11 @@ import { roleName } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -46,8 +43,11 @@ import {
   roleSelectValue,
 } from '../lib/agent-avatar.js'
 import { AgentAvatar, AvatarPicker } from './AgentAvatar.jsx'
-import { effortOptionsForModel } from '../lib/model-picker.js'
+import CopyMark, { useCopied } from './CopyMark.jsx'
+import { effortEntry, effortOptionsForModel, uniqueModels } from '../lib/model-picker.js'
+import { SPEED_TIERS, normalizeSpeedMode } from '../../../src/shared/speed-mode.mjs'
 import ModelCombobox from './ModelCombobox.jsx'
+import ConfirmDialog from './ConfirmDialog.jsx'
 import useBackLayer from './useBackLayer.js'
 import { agentStatus } from '../lib/agent-status.js'
 import { LAYER } from '../lib/phone-nav.js'
@@ -102,6 +102,7 @@ function defaultConfigEntry(harness = 'hermes-acp', sandbox = 'workspace-write')
     provider: '',
     model: '',
     effort: '',
+    speedMode: 'inherit',
     sandbox,
     baseUrl: '',
     customModel: false,
@@ -163,6 +164,39 @@ function buildDraftFromAgent(agent, defaultHarness) {
   }
 }
 
+const SPEED_NAMES = { fast: 'Fast', ultrafast: 'Ultrafast' }
+
+/** #482 Codex speed tier of one route. `tiers` is what the catalog lists for its model, undefined when it does not say. */
+function SpeedField({ idx, mode, tiers, onChange }) {
+  const missing = tier => Array.isArray(tiers) && !tiers.includes(tier)
+  const label = tier => missing(tier)
+    ? translate('agents.speedMissing', { tier: SPEED_NAMES[tier] })
+    : translate(tier === 'fast' ? 'agents.speedFast' : 'agents.speedUltrafast')
+  const hint = SPEED_TIERS.includes(mode) && missing(mode)
+    ? translate('agents.speedMissingHint', { tier: SPEED_NAMES[mode] })
+    : translate('agents.speedHint')
+  return (
+    <div className="ic-field" data-testid={`agent-speed-field-${idx}`}>
+      <label className="ic-label" htmlFor={`agent-speed-${idx}`}>{translate('agents.speed')}</label>
+      <select
+        className="ic-select"
+        id={`agent-speed-${idx}`}
+        aria-describedby={`agent-speed-hint-${idx}`}
+        value={mode}
+        onChange={e => onChange(e.target.value)}
+        data-testid={`agent-speed-${idx}`}
+      >
+        <option value="inherit" title={translate('agents.speedInheritHint')}>{translate('agents.speedInherit')}</option>
+        {SPEED_TIERS.map(tier => (
+          <option key={tier} value={tier} disabled={missing(tier) && mode !== tier}>{label(tier)}</option>
+        ))}
+        <option value="off" title={translate('agents.speedStandardHint')}>{translate('agents.speedStandard')}</option>
+      </select>
+      <span className="ic-hint" id={`agent-speed-hint-${idx}`}>{hint}</span>
+    </div>
+  )
+}
+
 /** Phones: running / engine fault / cooling / idle at the end of an Agent's card. */
 function AgentStatus({ agent, state }) {
   const { kind, count, engine } = agentStatus(agent, state)
@@ -172,21 +206,66 @@ function AgentStatus({ agent, state }) {
   return <span className={`ic-agent-status is-${kind}`} data-testid={`agent-status-${agent.id}`}>{text}</span>
 }
 
-export default function AgentsView({ state, phone = false, catalogRevision = 0, onStateUpdated, onDirtyChange, notify }) {
+// Keep the same fields and draft on both layouts. The primary model belongs with
+// the name and responsibilities on phones, not behind the fallback controls.
+function EditorSections({ phone, avatar, basics, presets, description, options, routes, policy }) {
+  if (phone) return (
+    <div className="ic-agent-detail-body">
+      <details open>
+        <summary>{translate('agents.basicInfo')}</summary>
+        <div className="ic-card ic-agent-section">
+          {basics}{description}{routes[0]}
+        </div>
+      </details>
+      <details>
+        <summary>{translate('agents.avatarRole')}</summary>
+        <div className="ic-card ic-agent-section">{avatar}{presets}</div>
+      </details>
+      <details data-testid="agent-model-chain-section">
+        <summary data-testid="agent-fallback-toggle">{translate('agents.fallbackSettings', { count: routes.length - 1 })}</summary>
+        <div className="ic-card ic-agent-section">
+          {options}
+          <div className="ic-agent-chain-list">{routes.slice(1)}</div>
+        </div>
+      </details>
+      <details>
+        <summary data-testid="agent-policy-toggle">{translate('agents.approvalsInstructions')}</summary>
+        <div className="ic-card ic-agent-section">{policy}</div>
+      </details>
+    </div>
+  )
+  return (
+    <div className="ic-agent-detail-body">
+      <div className="ic-card ic-agent-section">
+        <div className="ic-agent-section-head">
+          <div className="ic-card-title"><OrbitSparkIcon size={15} />{translate('agents.avatarRole')}</div>
+        </div>
+        {avatar}{basics}{presets}{description}
+      </div>
+      <div className="ic-card ic-agent-section" data-testid="agent-model-chain-section">
+        {options}
+        <div className="ic-agent-chain-list">{routes}</div>
+      </div>
+      <div className="ic-card ic-agent-section">
+        <div className="ic-card-title"><Shield size={15} />{translate('agents.approvalsInstructions')}</div>
+        {policy}
+      </div>
+    </div>
+  )
+}
+
+export default function AgentsView({ state, phone = false, catalogRevision = 0, selectedId, setSelectedId, onStateUpdated, onDirtyChange, onConfirmLeave, notify }) {
   const [catalog, setCatalog] = useState({ harnesses: [], models: [], modelWindows: {} })
   const [refreshingHarness, setRefreshingHarness] = useState('')
-  const [selectedId, setSelectedId] = useState('')
   const [creating, setCreating] = useState(false)
-  const [viewMode, setViewMode] = useState('overview') // 'overview' | 'detail'
-  const [confirmLeaveDirty, setConfirmLeaveDirty] = useState(false)
+  const viewMode = creating || selectedId ? 'detail' : 'overview'
   const [draft, setDraft] = useState(null)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [copiedId, setCopiedId] = useState(false)
+  const [copiedId, markIdCopied] = useCopied()
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [expandedAdvanced, setExpandedAdvanced] = useState({})
-  const copiedTimerRef = useRef(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -194,7 +273,6 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     return () => {
       mountedRef.current = false
       onDirtyChange?.(false)
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     }
   }, [onDirtyChange])
 
@@ -230,7 +308,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         models: full.models || [],
         modelWindows: full.modelWindows || {},
       })
-      const count = filterModelsForHarness(full.models || [], target).length
+      const count = uniqueModels(filterModelsForHarness(full.models || [], target)).length
       notify?.(translate('agents.foundModels', { first: formatHarnessLabel(target, full.harnesses || harnessOptions), count }), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -266,11 +344,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
       setSelectedId('')
       setDraft(null)
       setDirty(false)
-      setConfirmLeaveDirty(false)
       setConfirmDeleteId('')
-      setCopiedId(false)
       setExpandedAdvanced({})
-      setViewMode('overview')
       return
     }
     const current = agents.find(a => a.id === selectedId)
@@ -279,16 +354,13 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         setSelectedId('')
         setDraft(null)
         setDirty(false)
-        setConfirmLeaveDirty(false)
         setConfirmDeleteId('')
-        setCopiedId(false)
         setExpandedAdvanced({})
-        setViewMode('overview')
       }
     } else if (!dirty) {
       setDraft(buildDraftFromAgent(current, defaultHarness))
     }
-  }, [agents, selectedId, creating, dirty, defaultHarness])
+  }, [agents, selectedId, setSelectedId, creating, dirty, defaultHarness])
 
   const { chiefAgent, teamMembers } = useMemo(() => {
     const chief = agents.find(a => a.id === chiefAgentId) || agents.find(a => a.role === 'chief') || null
@@ -303,21 +375,15 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
 
   const now = Date.now()
 
-  const returnToOverview = useCallback((force = false) => {
-    if (!force && dirty) {
-      setConfirmLeaveDirty(true)
-      return
-    }
-    setConfirmLeaveDirty(false)
+  const returnToOverview = useCallback(async (force = false) => {
+    if (!force && dirty && !await onConfirmLeave()) return
     setCreating(false)
     setSelectedId('')
     setDraft(null)
     setDirty(false)
     setConfirmDeleteId('')
-    setCopiedId(false)
     setExpandedAdvanced({})
-    setViewMode('overview')
-  }, [dirty])
+  }, [dirty, onConfirmLeave, setSelectedId])
   useBackLayer(viewMode === 'detail', LAYER.detail, () => returnToOverview(false))
 
   useEffect(() => {
@@ -339,11 +405,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     setSelectedId(ag.id)
     setDraft(buildDraftFromAgent(ag, defaultHarness))
     setDirty(false)
-    setConfirmLeaveDirty(false)
     setConfirmDeleteId('')
-    setCopiedId(false)
     setExpandedAdvanced({})
-    setViewMode('detail')
   }
 
   const startCreate = () => {
@@ -351,11 +414,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     setSelectedId('')
     setDraft(buildDraftFromAgent(null, defaultHarness))
     setDirty(true)
-    setConfirmLeaveDirty(false)
     setConfirmDeleteId('')
-    setCopiedId(false)
     setExpandedAdvanced({})
-    setViewMode('detail')
   }
 
   const patchDraft = patch => {
@@ -425,12 +485,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     const ok = await copyText(selectedAgent.id)
     if (!mountedRef.current) return
     if (ok) {
-      setCopiedId(true)
+      markIdCopied(selectedAgent.id)
       notify?.(translate('agents.agentIdCopied', { id: selectedAgent.id }), 'success')
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
-      copiedTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) setCopiedId(false)
-      }, 1800)
     } else {
       notify?.(translate('agents.copyFailedCopyTheIdManually'), 'error')
     }
@@ -444,7 +500,6 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     if (selectedAgent) {
       setDraft(buildDraftFromAgent(selectedAgent, defaultHarness))
       setDirty(false)
-      setConfirmLeaveDirty(false)
     }
   }
 
@@ -494,7 +549,6 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         setDraft(buildDraftFromAgent(savedAgent, defaultHarness))
       }
       setDirty(false)
-      setConfirmLeaveDirty(false)
       notify?.(translate('agents.savedAgent', { name: savedAgent?.name || draft.name.trim() }), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -504,17 +558,15 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
   }
 
   const handleConfirmDelete = async () => {
-    if (!selectedAgent?.id) return
+    if (!selectedAgent?.id || confirmDeleteId !== selectedAgent.id || deleting) return
     setDeleting(true)
     try {
       const targetName = selectedAgent.name
       const res = await rpc('delete-agent', { id: selectedAgent.id })
       setConfirmDeleteId('')
       setDirty(false)
-      setConfirmLeaveDirty(false)
       setSelectedId('')
       setDraft(null)
-      setViewMode('overview')
       if (res?.state) onStateUpdated?.(res.state)
       notify?.(translate('agents.deletedAgent', { targetName }), 'success')
     } catch (err) {
@@ -715,13 +767,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                     <ChevronRight size={12} aria-hidden="true" />
                     <span aria-current="page">{draft.name.trim() || (creating ? translate('agents.newAgent') : translate('common.unnamedAgent'))}</span>
                   </nav>
-                  {confirmLeaveDirty ? (
-                    <div className="ic-agent-leave-confirm" role="alert">
-                      <span>{translate('agents.unsavedChanges')}</span>
-                      <button type="button" className="ic-btn sm ghost" onClick={() => setConfirmLeaveDirty(false)}>{translate('agents.keepEditing')}</button>
-                      <button type="button" className="ic-btn sm danger" onClick={() => returnToOverview(true)}>{translate('agents.discardAndReturn')}</button>
-                    </div>
-                  ) : dirty && (
+                  {dirty && (
                     <button
                       type="submit"
                       className="ic-btn sm primary ic-agent-top-save"
@@ -785,7 +831,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                           data-testid="btn-copy-agent-id"
                         >
                           <span className="ic-mono">{selectedAgent.id}</span>
-                          {copiedId ? <Check size={11} /> : <Copy size={11} />}
+                          <CopyMark copied={copiedId === selectedAgent.id} size={11} />
                         </button>
                       )}
                       <span className="ic-badge" title={translate('agents.primaryWorkspacePermissions')}>
@@ -815,7 +861,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                   <div className="ic-between" style={{ gap: '10px', flexWrap: 'wrap' }}>
                     <div className="ic-row" style={{ gap: '8px' }}>
                       <Snowflake size={15} style={{ color: 'var(--status-warn)', flexShrink: 0 }} />
-                      <span style={{ fontSize: '13px', fontWeight: 600 }}>
+                      <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600 }}>
                         {translate('agents.currently')} {activeCooldowns.length} {translate('agents.modelRoutesCoolingDown')}
                       </span>
                     </div>
@@ -833,16 +879,10 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
               )}
 
               {/* Scrollable Editor Sections */}
-              <div className="ic-agent-detail-body">
-                {/* Section 1: Avatar & Role Identity */}
-                <div className="ic-card ic-agent-section">
-                  <div className="ic-agent-section-head">
-                    <div className="ic-card-title">
-                      <OrbitSparkIcon size={15} />
-                      {translate('agents.avatarRole')}
-                    </div>
-                  </div>
-
+              <EditorSections
+                key={selectedId}
+                phone={phone}
+                avatar={
                   <AvatarPicker
                     value={draft.avatar}
                     agentId={draft.id || 'draft-new'}
@@ -850,7 +890,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                     name={draft.name}
                     onChange={nextAvatar => patchDraft({ avatar: nextAvatar })}
                   />
-
+                }
+                basics={
                   <div className="ic-grid-3">
                     <div className="ic-field">
                       <label className="ic-label" htmlFor="ic-agent-name">{translate('agents.name')}</label>
@@ -907,8 +948,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                       </select>
                     </div>
                   </div>
-
-                  {/* Quick Role Preset Chips */}
+                }
+                presets={
                   <div className="ic-role-chip-bar" data-testid="role-preset-chips">
                     <span className="ic-role-chip-label">{translate('agents.rolePresets')}</span>
                     <div className="ic-role-chip-list">
@@ -928,7 +969,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                       })}
                     </div>
                   </div>
-
+                }
+                description={
                   <div className="ic-field">
                     <label className="ic-label" htmlFor="ic-agent-desc">{translate('agents.responsibilities')}</label>
                     <textarea
@@ -942,10 +984,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                       {...imeGuardProps()}
                     />
                   </div>
-                </div>
-
-                {/* Section 2: Unified Model & Fallback Chain (No duplicate primary listing) */}
-                <div className="ic-card ic-agent-section" data-testid="agent-model-chain-section">
+                }
+                options={<>
                   <div className="ic-card-head">
                     <div>
                       <div className="ic-card-title">
@@ -1031,9 +1071,9 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                       </div>
                     </div>
                   </div>
-
-                  <div className="ic-agent-chain-list">
-                    {draft.configs.map((cfg, idx) => {
+                </>}
+                routes={
+                  draft.configs.map((cfg, idx) => {
                       const cooling = activeCooldowns.find(c => c.configId === cfg.id)
                       const cfgWin = cfg.model
                         ? resolveModelContextWindow(mergedModelWindows, cfg.model, catalog.models)
@@ -1120,7 +1160,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                               <select
                                 className="ic-select"
                                 value={cfg.harness || defaultHarness}
-                                onChange={e => updateConfig(idx, { harness: e.target.value, model: '', provider: '', effort: '', label: '' })}
+                                onChange={e => updateConfig(idx, { harness: e.target.value, model: '', provider: '', effort: '', speedMode: 'inherit', label: '' })}
                               >
                                 {harnessOptions.map(h => {
                                   const st = h.status ? harnessState(h) : ''
@@ -1163,7 +1203,8 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                           {(() => {
                             const rowHarness = cfg.harness || defaultHarness
                             const rowModels = filterModelsForHarness(catalog.models, rowHarness)
-                            const matchedModel = rowModels.find(m => typeof m === 'object' && (m.id === cfg.model || m.model === cfg.model)) || null
+                            const matchedModel = rowModels.find(m => typeof m === 'object' && !(m.autoProvider && cfg.provider)
+                              && (m.id === cfg.model || m.model === cfg.model)) || effortEntry(rowModels, rowHarness, cfg)
                             const effortOpts = effortOptionsForModel(matchedModel)
                             const currentEffort = cfg.effort ? formatEffortLabel(cfg.effort) : ''
                             const selected = effortOpts.find(opt => opt.value === currentEffort)
@@ -1173,12 +1214,13 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                               if (full && mountedRef.current) setCatalog(full)
                             }
                             const isRefreshing = refreshingHarness === rowHarness
+                            const isCodex = rowHarness === 'codex-acp' || harnessOptions.some(h => h.id === rowHarness && h.engine === 'codex')
                             return (
-                              <div className="ic-grid-2">
+                              <div className={isCodex ? 'ic-grid-3' : 'ic-grid-2'}>
                                 <div className="ic-field">
                                   <div className="ic-label-row">
                                     <label className="ic-label">
-                                      {translate('agents.model')}{rowModels.length > 0 ? translate('agents.discovered', { count: rowModels.length }) : ''}
+                                      {translate('agents.model')}{rowModels.length > 0 ? translate('agents.discovered', { count: uniqueModels(rowModels).length }) : ''}
                                     </label>
                                     <button
                                       type="button"
@@ -1195,13 +1237,15 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                   <ModelCombobox
                                     key={rowHarness}
                                     value={cfg.model || ''}
+                                    provider={cfg.provider || ''}
+                                    harness={rowHarness}
                                     models={rowModels}
                                     refreshing={isRefreshing}
                                     refreshDisabled={Boolean(refreshingHarness)}
                                     placeholder={rowModels.length ? translate('agents.showAllModelsOrTypeTo') : translate('agents.leaveBlankForTheEngineDefault')}
                                     onOpen={refreshEfforts}
                                     onChange={nextModel => {
-                                      const next = rowModels.find(m => m.id === nextModel)
+                                      const next = rowModels.find(m => m.id === nextModel) || effortEntry(rowModels, rowHarness, { model: nextModel })
                                       const keep = nextModel === cfg.model || effortOptionsForModel(next).some(opt => opt.value === currentEffort)
                                       const effort = keep ? cfg.effort : ''
                                       updateConfig(idx, { model: nextModel, effort, provider: '', label: '' })
@@ -1234,6 +1278,14 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                     </div>
                                   )}
                                 </div>
+                                {isCodex && (
+                                  <SpeedField
+                                    idx={idx}
+                                    mode={normalizeSpeedMode(cfg.speedMode)}
+                                    tiers={matchedModel?.speedTiers}
+                                    onChange={speedMode => updateConfig(idx, { speedMode })}
+                                  />
+                                )}
                               </div>
                             )
                           })()}
@@ -1268,8 +1320,9 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                   </span>
                                 </div>
                                 <div className="ic-field">
-                                  <label className="ic-label">{translate('agents.endpointUrlRequiredForCustomEndpoints')}</label>
+                                  <label className="ic-label" htmlFor={`agent-endpoint-${idx}`}>{translate('agents.endpointUrlRequiredForCustomEndpoints')}</label>
                                   <input
+                                    id={`agent-endpoint-${idx}`}
                                     className="ic-input ic-mono"
                                     value={cfg.baseUrl || ''}
                                     onChange={e => updateConfig(idx, { baseUrl: e.target.value })}
@@ -1289,17 +1342,9 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                           </div>
                         </div>
                       )
-                    })}
-                  </div>
-                </div>
-
-                {/* Section 3: Policy & System Prompt */}
-                <div className="ic-card ic-agent-section">
-                  <div className="ic-card-title">
-                    <Shield size={15} />
-                    {translate('agents.approvalsInstructions')}
-                  </div>
-
+                  })
+                }
+                policy={<>
                   <div className="ic-field" style={{ maxWidth: '320px' }}>
                     <label className="ic-label" htmlFor="ic-agent-approval">{translate('agents.toolApprovalPolicy')}</label>
                     <select
@@ -1330,50 +1375,21 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                       {...imeGuardProps()}
                     />
                   </div>
-                </div>
-              </div>
+                </>}
+              />
 
-              {/* Sticky Footer with Two-Step Delete Confirmation */}
               <div className="ic-agent-detail-foot">
                 <div className="ic-agent-delete-area">
                   {canDelete && (
-                    confirmDeleteId === selectedAgent.id ? (
-                      <div className="ic-delete-confirm-bar" role="alert" data-testid="agent-delete-confirm-box">
-                        <AlertTriangle size={14} style={{ color: 'var(--status-danger)', flexShrink: 0 }} />
-                        <span className="ic-delete-confirm-text">
-                          {translate('agents.deleteStart')}{selectedAgent.name}{translate('agents.deleteEnd')}
-                        </span>
-                        <button
-                          type="button"
-                          className="ic-btn sm ghost"
-                          disabled={deleting}
-                          onClick={() => setConfirmDeleteId('')}
-                          data-testid="btn-cancel-delete-agent"
-                        >
-                          {translate('common.cancel')}
-                        </button>
-                        <button
-                          type="button"
-                          className="ic-btn sm danger"
-                          disabled={deleting}
-                          onClick={handleConfirmDelete}
-                          data-testid="btn-confirm-delete-agent"
-                        >
-                          <Trash2 size={12} />
-                          {deleting ? translate('common.deleting') : translate('common.confirmDelete')}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="ic-btn sm ghost ic-btn-danger-ghost"
-                        onClick={() => setConfirmDeleteId(selectedAgent.id)}
-                        data-testid="btn-delete-agent-trigger"
-                      >
-                        <Trash2 size={13} />
-                        {translate('agents.deleteAgent')}
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      className="ic-btn sm ghost ic-btn-danger-ghost"
+                      onClick={() => setConfirmDeleteId(selectedAgent.id)}
+                      data-testid="btn-delete-agent-trigger"
+                    >
+                      <Trash2 size={13} />
+                      {translate('agents.deleteAgent')}
+                    </button>
                   )}
                 </div>
 
@@ -1405,6 +1421,15 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
           </section>
         )}
       </div>
+      <ConfirmDialog
+        open={canDelete && confirmDeleteId === selectedAgent.id}
+        title={translate('agents.deleteAgent')}
+        message={translate('agents.deleteConfirmation', { name: selectedAgent?.name })}
+        busy={deleting}
+        onCancel={() => setConfirmDeleteId('')}
+        onConfirm={handleConfirmDelete}
+        testId="confirm-delete-agent"
+      />
     </div>
   )
 }

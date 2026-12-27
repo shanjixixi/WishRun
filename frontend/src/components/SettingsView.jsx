@@ -4,7 +4,7 @@ import MemorySettings from './MemorySettings.jsx'
 import NotificationSettings from './NotificationSettings.jsx'
 import LanguageSwitch from './LanguageSwitch.jsx'
 import { WORKBENCH_NAME } from '../lib/brand.js'
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowLeft,
@@ -30,9 +30,11 @@ import {
   Undo2,
 } from 'lucide-react'
 import { LampMoonIcon, LampSunIcon, OrbitKnowledgeIcon, OrbitPaletteIcon } from './Icons.jsx'
-import { usePresence } from '../lib/motion.js'
+import { isReducedMotion, usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useHoldPage, { isChanged } from './useHoldPage.js'
+import useSavebarRoom from './useSavebarRoom.js'
 import { copyTextSafe, formatShanghaiTime, logoutAllSessions, resetProjectAvatar, rpc, saveAuthSettings, uploadProjectAvatar } from '../lib/api.js'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-settings.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
@@ -72,6 +74,7 @@ import {
   subscribeAudioStatus,
   unlockAudio,
 } from '../lib/notifications.js'
+import BusyButton from './BusyButton.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import SelfUpdatePanel from './SelfUpdatePanel.jsx'
 import DiagnosticsView from './DiagnosticsView.jsx'
@@ -547,6 +550,8 @@ function AuthSection({ auth, onAuthChanged, notify }) {
   const set = (k, v) => { setDraft(prev => ({ ...prev, [k]: v })); setError('') }
   const enabled = Boolean(auth?.enabled)
   const dirty = hasAuthDraftChanges(draft, auth)
+  // #481 On its own: saving the other settings of the page says nothing about this form, nor about ProjectEditor's.
+  useHoldPage('settings-auth', dirty)
 
   const apply = async (opts, okText) => {
     const built = buildAuthPatch(draft, auth, opts)
@@ -1062,8 +1067,10 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
     ownerAgentId: project.ownerAgentId || '',
     reviewerAgentId: project.reviewerAgentId || '',
   }))
+  const [opened] = useState(draft)
   const [pendingAvatarFile, setPendingAvatarFile] = useState(null)
   const [pendingAvatarReset, setPendingAvatarReset] = useState(false)
+  useHoldPage(`project-editor:${project.id}`, isChanged(draft, opened) || Boolean(pendingAvatarFile) || pendingAvatarReset)
   const [avatarError, setAvatarError] = useState('')
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -1241,10 +1248,7 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
           {translate('settings.moreSettings')}
         </button>
         <button type="button" className="ic-btn sm" onClick={onCancel}>{translate('common.collapse')}</button>
-        <button type="button" className="ic-btn primary sm" disabled={saving || removing} onClick={handleSave} data-testid={`btn-save-project-${project.id}`}>
-          <Save size={13} />
-          <span>{saving ? translate('common.saving') : translate('common.save')}</span>
-        </button>
+        <BusyButton className="primary sm" busy={saving} disabled={removing} icon={Save} label={translate('common.save')} busyLabel={translate('common.saving')} onClick={handleSave} data-testid={`btn-save-project-${project.id}`} />
       </div>
       {confirmDialog}
     </div>
@@ -1405,8 +1409,32 @@ function QuotaSummaryRow({ onOpen }) {
   )
 }
 
+const NO_EDGES = { left: false, right: false }
+const stripEdges = (prev, { scrollLeft, clientWidth, scrollWidth }) => {
+  const next = computeAdvNavEdges({ scrollLeft, clientWidth, scrollWidth })
+  return prev.left === next.left && prev.right === next.right ? prev : next
+}
+
+/** Scrolls a horizontal strip, and nothing around it, until the item is `edgePad` clear of the strip's ends. */
+function revealInStrip(strip, item, { instant, edgePad } = {}) {
+  const { scrollLeft, clientWidth, scrollWidth } = strip
+  const itemRect = item.getBoundingClientRect()
+  const itemLeft = itemRect.left - strip.getBoundingClientRect().left + scrollLeft
+  const nextLeft = computeAdvNavScrollLeft({ scrollLeft, clientWidth, scrollWidth, itemLeft, itemWidth: itemRect.width, edgePad })
+  if (Math.abs(nextLeft - scrollLeft) < 1) return
+  strip.scrollTo({ left: nextLeft, behavior: instant || isReducedMotion() ? 'auto' : 'smooth' })
+}
+
+/** How high the next section must be for a strip that rests at the top of the page to stay there; 0 while it does not. */
+function roomUnderStrip(scroller, strip) {
+  const under = strip.offsetHeight + parseFloat(getComputedStyle(strip.parentElement).rowGap)
+  const next = strip.nextElementSibling.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  return next > under + 1 ? 0 : scroller.clientHeight - under - parseFloat(getComputedStyle(scroller).paddingBottom)
+}
+
 export default function SettingsView({
   state,
+  phone = false,
   updates,
   selfUpdate,
   focus = null,
@@ -1439,14 +1467,18 @@ export default function SettingsView({
   useEffect(() => {
     if (activeTab !== SETTINGS_ADVANCED_TAB.id) setLastPrimaryTab(activeTab)
   }, [activeTab])
+  // On a phone a section that is short, or still loading, must not pull the tabs down from the top of the page.
+  const [panelRoom, setPanelRoom] = useState(0)
   const selectTab = useCallback(next => {
     const normalized = normalizeSettingsTab(next)
+    if (phone && tabStripRef.current) setPanelRoom(roomUnderStrip(scrollRef.current, tabStripRef.current))
     if (activeTab !== SETTINGS_ADVANCED_TAB.id && normalized === SETTINGS_ADVANCED_TAB.id) {
       setLastPrimaryTab(activeTab)
+      openedFromRef.current = scrollRef.current.scrollTop
     }
     setLocalTab(normalized)
     onChangeTab?.(normalized)
-  }, [activeTab, onChangeTab])
+  }, [activeTab, onChangeTab, phone])
   const exitAdvanced = useCallback(() => {
     selectTab(lastPrimaryTab || 'general')
   }, [lastPrimaryTab, selectTab])
@@ -1488,50 +1520,50 @@ export default function SettingsView({
   const [activeAdvSection, setActiveAdvSection] = useState('overview')
   const activeAdvSectionRef = useRef(activeAdvSection)
   activeAdvSectionRef.current = activeAdvSection
-  const [advNavEdges, setAdvNavEdges] = useState({ left: false, right: false })
+  const [advNavEdges, setAdvNavEdges] = useState(NO_EDGES)
   const [thresholdsOpen, setThresholdsOpen] = useState(false)
   const [matrixOpen, setMatrixOpen] = useState(false)
   const [storageOpen, setStorageOpen] = useState(false)
 
   const syncAdvNavEdges = useCallback(() => {
     const track = advNavTrackRef.current
-    if (!track) return
-    const next = computeAdvNavEdges({
-      scrollLeft: track.scrollLeft,
-      clientWidth: track.clientWidth,
-      scrollWidth: track.scrollWidth,
-    })
-    setAdvNavEdges(prev => (prev.left === next.left && prev.right === next.right ? prev : next))
+    if (track) setAdvNavEdges(prev => stripEdges(prev, track))
   }, [])
 
   const revealAdvNavItem = useCallback((secId, { instant = false } = {}) => {
     const track = advNavTrackRef.current
     if (!track || !secId) return
     const link = track.querySelector(`[data-testid="adv-nav-${secId}"]`)
-    if (!link) {
-      syncAdvNavEdges()
-      return
-    }
-    const trackRect = track.getBoundingClientRect()
-    const linkRect = link.getBoundingClientRect()
-    const itemLeft = linkRect.left - trackRect.left + track.scrollLeft
-    const nextLeft = computeAdvNavScrollLeft({
-      scrollLeft: track.scrollLeft,
-      clientWidth: track.clientWidth,
-      scrollWidth: track.scrollWidth,
-      itemLeft,
-      itemWidth: linkRect.width,
-    })
-    if (Math.abs(nextLeft - track.scrollLeft) >= 1) {
-      const reduced = instant || (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
-      if (typeof track.scrollTo === 'function') {
-        track.scrollTo({ left: nextLeft, behavior: reduced ? 'auto' : 'smooth' })
-      } else {
-        track.scrollLeft = nextLeft
-      }
-    }
+    if (link) revealInStrip(track, link, { instant })
     syncAdvNavEdges()
   }, [syncAdvNavEdges])
+
+  // On a phone the section tabs are one strip that stays at the top of the page and scrolls sideways (#472).
+  const tabStripRef = useRef(null)
+  const [tabEdges, setTabEdges] = useState(NO_EDGES)
+  const syncTabEdges = () => setTabEdges(prev => stripEdges(prev, tabStripRef.current))
+  useEffect(() => {
+    if (!phone || isAdvanced) return undefined
+    const strip = tabStripRef.current
+    const fit = () => {
+      // In the middle, so the tabs on both sides of it can be seen and tapped.
+      revealInStrip(strip, strip.querySelector('[aria-selected="true"]'), { edgePad: strip.clientWidth })
+      setTabEdges(prev => stripEdges(prev, strip))
+    }
+    const watch = new ResizeObserver(fit)
+    watch.observe(strip)
+    watch.observe(strip.firstElementChild)
+    return () => watch.disconnect()
+  }, [phone, isAdvanced, activeTab])
+
+  // There 高级与诊断 is a page of its own: it opens at its back button and leads back to where it was opened.
+  const openedFromRef = useRef(0)
+  const wasAdvancedRef = useRef(isAdvanced)
+  useLayoutEffect(() => {
+    if (wasAdvancedRef.current === isAdvanced) return
+    wasAdvancedRef.current = isAdvanced
+    if (phone) scrollRef.current.scrollTop = isAdvanced ? 0 : openedFromRef.current
+  }, [phone, isAdvanced])
 
   const measureAdvJump = useCallback(anchorId => {
     const scroller = scrollRef.current
@@ -1756,6 +1788,8 @@ export default function SettingsView({
     }
   }
 
+  useSavebarRoom(scrollRef, phone && dirtyKeys.length > 0)
+
   const currentTab = isAdvanced
     ? SETTINGS_ADVANCED_TAB
     : (SETTINGS_TABS.find(t => t.id === activeTab) || SETTINGS_TABS[0])
@@ -1773,7 +1807,7 @@ export default function SettingsView({
   const settingsTabAnim = tabTrackRef.current.switched
 
   return (
-    <div className={`ic-page-scroll${isAdvanced ? ' ic-adv-scroll' : ''}`} ref={scrollRef}>
+    <div className={`ic-page-scroll ic-settings-scroll${isAdvanced ? ' ic-adv-scroll' : ''}`} ref={scrollRef}>
       <div className={`ic-page-inner ic-settings-inner ic-settings-minimal${isAdvanced ? ' is-advanced' : ''}`}>
         {isAdvanced ? (
           <>
@@ -1837,7 +1871,15 @@ export default function SettingsView({
               <div className="ic-hint">{currentTab.desc}</div>
             </div>
 
-            <div className="ic-settings-nav-bar">
+            <div
+              ref={tabStripRef}
+              className={`ic-settings-nav-bar${tabEdges.left ? ' has-more-left' : ''}${tabEdges.right ? ' has-more-right' : ''}`}
+              onScroll={syncTabEdges}
+              onFocus={e => {
+                // The browser leaves a tab that is cut off at the edge where it is.
+                if (phone && e.target.matches(':focus-visible')) revealInStrip(e.currentTarget, e.target)
+              }}
+            >
               <div className="ic-tab-group ic-settings-tabs" role="tablist" aria-label={translate('settings.settingsSections')}>
                 {SETTINGS_TABS.map(t => {
                   const Icon = TAB_ICONS[t.id] || Activity
@@ -1871,7 +1913,8 @@ export default function SettingsView({
           </>
         )}
 
-        <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}>
+        <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}
+          style={phone && !isAdvanced ? { minHeight: panelRoom } : undefined}>
         {activeTab === 'general' && (
           <>
             <Section title={translate('settings.appearance')}>
@@ -2241,10 +2284,7 @@ export default function SettingsView({
               <Undo2 size={13} />
               <span>{translate('knowledge.undo')}</span>
             </button>
-            <button type="button" className="ic-btn primary sm" onClick={handleSaveDrafts} disabled={saving} data-testid="btn-save-settings">
-              <Save size={13} />
-              <span>{saving ? translate('common.saving') : translate('common.save')}</span>
-            </button>
+            <BusyButton className="primary sm" busy={saving} icon={Save} label={translate('common.save')} busyLabel={translate('common.saving')} onClick={handleSaveDrafts} data-testid="btn-save-settings" />
           </div>
         )}
       </div>

@@ -1,4 +1,4 @@
-// @tier integration @area todos topics
+// @tier integration @area todos topics merge
 // #64 autonomy loops: wake ledger (pending → delivered → settled / dropped, wake_key dedupe, resend after restart),
 // gate resweep + stall resweep (time buckets, per-gate limit), heal reopen after the stall watchdog's hard heal,
 // automatic retry_continue after KERNEL_RESTART_INTERRUPTED (N × base backoff, limit), detached launch (a drain pass
@@ -12,7 +12,11 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createAutonomyLoops } from '../src/core/entry-loops.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { createMergeQueue } from '../src/core/merge-queue.mjs'
+import { createDeferredGate } from './helpers/deterministic.mjs'
+import { setup as setupMerge } from './helpers/merge-kernel.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -263,6 +267,82 @@ test('#64 wake ledger: a pending wake whose card already left that phase is sett
 })
 
 // ── gate resweep ─────────────────────────────────────────────────────────────────────────────────────────────
+
+test('#492 gate resweep: waiting behind a full gate stays quiet across buckets, leaving the queue restores wakes', async t => {
+  let now = Date.now()
+  const env = await setupMerge(t, { autoMerge: false, coreOptions: { drainOnStartup: true, clock: () => now } })
+  const lead = await env.approved('lead')
+  const { id, topicId } = await env.approved('waiting')
+  const scan = async () => {
+    now += env.o.getAutonomy().gateResweepMs + MIN
+    return (await env.o.tickAutonomy()).gateResweep
+  }
+  env.ctl.set('full.hold')
+  const merging = env.o.mergeBuild({ todoId: lead.id })
+  try {
+    await env.ctl.fullStarted(1)
+    const queued = await env.o.dispatchMerge({ todoId: id }, { waitForGate: false })
+    const { progress } = env.todo(id)
+    try {
+      assert.match(queued.note, /已进入合入队列第 2 位/)
+      assert.equal(env.todo(id).phase, 'review')
+      env.db.updateTopic(topicId, { autopilot: true })
+      assert.deepEqual(await scan(), { sent: 0 })
+      env.db.updateTodo(id, { progress: '' }) // The live ticket alone must suffice.
+      assert.deepEqual(await scan(), { sent: 0 })
+      assert.equal(kinds(env.todo(id), 'autonomy.chiefresweep').length, 0)
+      assert.ok(!env.triggers(id).includes('gate_resweep'))
+    } finally {
+      await env.o.cancelBuild({ todoId: id })
+    }
+    assert.equal(env.todo(id).phase, 'review')
+    assert.deepEqual(env.marks(id).slice(-2), ['merge.queued', 'merge.stopped'])
+    env.db.updateTodo(id, { progress }) // A stale position and the old merge.queued must not silence the card.
+    assert.deepEqual(await scan(), { sent: 1 })
+    assert.equal(kinds(env.todo(id), 'autonomy.chiefresweep').length, 1)
+    assert.equal(env.triggers(id).at(-1), 'gate_resweep')
+  } finally {
+    env.ctl.clear('full.hold')
+    await merging
+  }
+})
+
+test('#492 gate resweep: skip a running ticket before it takes the lock, preserve other gates and callers without a queue', async t => {
+  const ctx = await setup()
+  t.after(() => ctx.close())
+  const gate = createDeferredGate()
+  const queue = createMergeQueue()
+  const running = await ctx.card('合入中')
+  const turn = queue.join({ repoKey: 'repo', todoId: running.id, number: running.number, queuedAt: ctx.clockRef.now, turn: () => gate.enter() })
+  try {
+    ctx.db.updateTodo(running.id, { phase: 'review' })
+    const plain = await ctx.card('待审查')
+    ctx.db.updateTodo(plain.id, { phase: 'review' })
+    const confirm = await ctx.card('待确认')
+    ctx.db.updateTodo(confirm.id, { phase: 'confirm' })
+    const failed = await ctx.card('门禁失败')
+    ctx.db.updateTodo(failed.id, { phase: 'failed', testGate: { executed: true, exitCode: 1 } })
+    const wakes = []
+    const deps = {
+      db: ctx.db, clock: () => ctx.clockRef.now, isStopping: () => false, confirmInterruptedStops() {},
+      activeTopicRuns: new Map(), stoppingTopics: new Set(), activeBuilds: new Map(), activeReviews: new Map(),
+      inFlightMerges: new Set(), settlingRuns: new Set(), stallWatch: new Map(),
+      topicStopPending: () => false, topicCompacting: () => false, hasPendingTopicOutbox: () => false,
+      gateOwnerFor: () => 'chief', isReviewHeld: () => false,
+      wakeManagingTopic(todo, trigger) { wakes.push([todo.id, trigger]); return { ok: true } },
+    }
+    assert.equal(queue.find(running.id).running, true)
+    const loops = createAutonomyLoops({ ...deps, mergeQueue: queue })
+    assert.deepEqual((await loops.tickAutonomy(ctx.advance(11 * MIN))).gateResweep, { sent: 3 })
+    assert.deepEqual(wakes, [confirm, plain, failed].map(card => [card.id, 'gate_resweep']))
+
+    const legacy = createAutonomyLoops(deps)
+    assert.deepEqual((await legacy.tickAutonomy(ctx.advance(11 * MIN))).gateResweep, { sent: 4 })
+  } finally {
+    gate.release()
+    await turn
+  }
+})
 
 test('#64 gate resweep: idle Chief + card unchanged at its gate → one wake per time bucket, at most gateResweepMax, then stop note', async () => {
   const ctx = await setup()
@@ -568,7 +648,7 @@ test('#64 diagnostics: each loop switch, limits and last result next to startupR
     assert.equal(saved.autonomy.unknownKey, undefined)
     assert.equal((await ctx.engine.dispatchRpc('get-autonomy-settings', {})).autonomy.gateResweepMax, 10)
     const toolNames = [...ctx.engine.tools.keys()]
-    assert.equal(toolNames.length, 53, 'MCP tool count unchanged')
+    assert.equal(toolNames.length, 56, 'MCP tool count unchanged')
     assert.ok(!toolNames.some(n => /autonom/i.test(n)), 'no MCP tool touches the switches')
   } finally { ctx.close() }
 })

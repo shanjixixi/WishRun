@@ -141,7 +141,7 @@ test('wiring: new-card, project, directory picker and approval inbox share useDi
   assert.match(hook, /isTopDialog\(token\)/)
   assert.match(hook, /e\.isComposing/, 'IME composition never closes a dialog')
   assert.match(hook, /document\.addEventListener\('keydown', onKeyDown\)\n/, 'bubble phase: capture-phase Esc handlers stacked on top still win')
-  assert.match(hook, /trigger\.focus\(/)
+  assert.match(hook, /\[trigger, fallbackRef\.current\?\.\(\)\]\.find\(el => shouldRestoreFocus\(/, 'the trigger first, then what the dialog names for a trigger that is gone')
   assert.doesNotMatch(hook, /fontSize|font-size|color:/, 'focus only, no styling')
 
   const wiring = {
@@ -162,7 +162,7 @@ test('wiring: new-card, project, directory picker and approval inbox share useDi
   assert.match(read('frontend/src/components/DirectoryPickerModal.jsx'), /window\.addEventListener\('keydown', onKey, true\)/)
   const create = read('frontend/src/components/CreateTodoModal.jsx')
   assert.match(create, /escapeRef\.current = \(\) => \{\s*if \(saving\) return\s*if \(!isDirty\) \{ onClose\?\.\(\); return \}/, 'clean form closes on Esc at once')
-  assert.match(create, /notify\?\.\(translate\('newCard\.unsavedCardPressEscAgain'\), 'info'\)/, 'unsaved form asks for a second Esc')
+  assert.match(create, /notify\?\.\(phone \? translate\('newCard\.unsavedBack'\) : translate\('newCard\.unsavedCardPressEscAgain'\), 'info'\)/, 'unsaved form asks for a second Esc')
   assert.equal(zh['newCard.unsavedCardPressEscAgain'], '任务卡有未保存内容：再按一次 Esc 或点「取消」放弃编辑')
   assert.equal(en['newCard.unsavedCardPressEscAgain'], 'Unsaved card. Press Esc again or select Cancel to discard changes.')
 })

@@ -256,7 +256,7 @@ renderTest('#309 real render: one-row topic head across widths/locales (count dr
             label: el.querySelector('.ic-nav-item-label')?.textContent, active: el.classList.contains('active'),
             tag: el.tagName.toLowerCase(), role: el.getAttribute('role'),
             hover: el.matches(':hover'), focus: el.matches(':focus-visible'),
-            bg: cs.backgroundColor, border: cs.borderTopColor, shadow: cs.boxShadow, color: cs.color, weight: cs.fontWeight,
+            bg: cs.backgroundColor, border: cs.borderTopColor, ring: cs.outlineStyle === 'none' ? '' : cs.outlineWidth + ' ' + cs.outlineColor, color: cs.color, weight: cs.fontWeight,
             bar: b.content !== 'none' && b.content !== 'normal',
             avatarInset: av ? Math.round(av.left - r.left) : null,
           }
@@ -296,7 +296,7 @@ renderTest('#309 real render: one-row topic head across widths/locales (count dr
       assert.ok(hov.hover && !hov.active && foc.focus && !foc.active, `${theme}: states applied ${JSON.stringify(states.rows)}`)
       assert.notEqual(hov.bg, states.rows[0].bg, `${theme}: hover tint differs from selected tint`)
       assert.notEqual(hov.border, states.rows[0].border, `${theme}: hover border differs from selected outline`)
-      assert.ok(foc.shadow !== 'none' && foc.shadow !== states.rows[0].shadow, `${theme}: keyboard focus ring visible on its own`)
+      assert.ok(foc.ring.startsWith('2px ') && !states.rows[0].ring, `${theme}: keyboard focus ring visible on its own ${JSON.stringify([foc.ring, states.rows[0].ring])}`)
       // Hovering the selected row keeps its tint (the selection never visually disappears under the pointer).
       const selPt = await evaluate(`(() => { const r = document.querySelectorAll(${JSON.stringify(sbRows)})[0].getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 } })()`)
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: selPt.x, y: selPt.y })

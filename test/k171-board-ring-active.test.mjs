@@ -532,7 +532,9 @@ renderTest('#171 真渲染：未完成三态圆环占比、单类/全完成/空�
       assert.equal(mob.scrolled, 0, `mobile ${w} scrolled`)
       assert.equal(mob.ringTotal, 8)
       assert.equal(mob.ringDone, 92)
-      assert.equal(mob.inlineProgress, '92/100')
+      // The toolbar is one row on a phone (#472): the count is in the panel, not on the tab.
+      assert.equal(mob.inlineProgress, null)
+      assert.equal(mob.panel.progressText, '92/100')
       assert.equal(mob.panel.fits, true)
       assert.deepEqual(mob.segs.map(s => [s.id, s.pct]), [['active', 38], ['review', 25], ['todo', 37]])
       await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [rPt] })

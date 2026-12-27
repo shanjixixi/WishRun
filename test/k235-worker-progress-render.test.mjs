@@ -275,6 +275,7 @@ renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详�
       await evaluate(`document.querySelector('[data-testid="chat-back"]').click()`)
       await wait(`!!document.querySelector('[data-testid="mobile-tab-board"]')`)
       await evaluate(`document.querySelector('[data-testid="mobile-tab-board"]').click()`)
+      await evaluate(`document.querySelector('[data-testid="lane-switch-active"]').click()`)
     }
     await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     await page.send('Emulation.setDeviceMetricsOverride', MOBILE)

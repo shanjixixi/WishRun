@@ -21,6 +21,8 @@ import { classifyHarnessAvailability, flattenAcpConfigOptions, launchOf } from '
 import { acpBaseModels, dshAccountDefault } from './acp/model-options.mjs'
 import { enrichDshModels, readDshLocalConfig } from './dsh-config.mjs'
 import { modelEfforts, normalizeEfforts } from '../shared/reasoning-effort.mjs'
+import { HERMES_BUILTIN_PROVIDERS } from '../shared/hermes-providers.mjs'
+import { SPEED_TIERS } from '../shared/speed-mode.mjs'
 import { VERSION } from '../shared/version.mjs'
 
 export { probeDirectory }
@@ -90,6 +92,7 @@ export function normalizeDiscoveredModel(raw, { harness = '', engine = '' } = {}
     ...(autoProvider ? { autoProvider } : provider ? { provider } : {}),
     ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
+    ...(Array.isArray(obj.speedTiers) ? { speedTiers: SPEED_TIERS.filter(tier => obj.speedTiers.includes(tier)) } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(obj.isDefault ? { isDefault: true } : {}),
   }
@@ -195,10 +198,24 @@ export function parseClaudeInitModels(models, meta) {
   return dedupeModels(out)
 }
 
+// #482 The speed tiers a Codex list names for a model, read as codex-acp's modelSpeedTiers does (`priority` is Fast).
+// undefined = the list does not say (an older CLI), which is not the same as "none".
+function codexSpeedTiers(entry) {
+  const tiers = entry?.serviceTiers ?? entry?.service_tiers
+  const extra = entry?.additionalSpeedTiers ?? entry?.additional_speed_tiers
+  if (!Array.isArray(tiers) && !Array.isArray(extra)) return undefined
+  const ids = new Set((Array.isArray(tiers) ? tiers : []).map(tier => tier?.id))
+  return [
+    ...(ids.has('priority') || ids.has('fast') || (Array.isArray(extra) && extra.includes('fast')) ? ['fast'] : []),
+    ...(ids.has('ultrafast') ? ['ultrafast'] : []),
+  ]
+}
+
 export function parseCodexModelsList(items, meta) {
   const out = []
   for (const entry of Array.isArray(items) ? items : []) {
-    const m = normalizeDiscoveredModel(codexModelFields(entry), meta)
+    const fields = codexModelFields(entry)
+    const m = normalizeDiscoveredModel(fields && { ...fields, speedTiers: codexSpeedTiers(entry) }, meta)
     if (m) out.push(m)
   }
   return dedupeModels(out)
@@ -441,6 +458,12 @@ async function discoverCodexAppServer(bin, meta, { cwd, env, home, timeoutMs, si
   }
 }
 
+function customSlugForBareProvider(lower, named) {
+  if (!lower || lower === 'custom' || lower.startsWith('custom:') || HERMES_BUILTIN_PROVIDERS.has(lower)) return ''
+  const slug = `custom:${lower}`
+  return named.has(slug) ? slug : ''
+}
+
 // Hermes persists session/new even if the client immediately disconnects.
 // The CLI config reader and named /models requests need no ACP session.
 async function discoverHermesLocal(meta, bin, base, { selectCustom, readDefault, readRows }, options) {
@@ -466,7 +489,12 @@ async function discoverHermesLocal(meta, bin, base, { selectCustom, readDefault,
   const emptied = provider => Boolean(provider) && (empty.has(provider.toLowerCase()) || empty.has('custom:' + provider.toLowerCase()))
   if (fallback) {
     const [source, name] = fallback
-    const provider = source.toLowerCase() === 'auto' ? '' : source
+    const lower = source.toLowerCase()
+    // Hermes config.yaml may name a custom provider in model.provider without `custom:`, but a session only accepts
+    // `custom:<name>:<model>`. Add the prefix when the name is a configured custom provider and no ordinary row has it.
+    const customSlug = customSlugForBareProvider(lower, named)
+    const provider = lower === 'auto' ? ''
+      : customSlug && !ordinary.some(([key]) => key.toLowerCase() === lower) ? customSlug : source
     const id = provider ? `${provider}:${name}` : name
     if (!emptied(provider)) models.push(normalizeDiscoveredModel({ id, provider, name, autoProvider: !provider, isDefault: true }, meta))
   }
@@ -915,6 +943,11 @@ export function retainHermesRows({ prev, previous, listed, named, cacheRows = ne
       continue
     }
     const row = rowOf(model.id)
+    // Caches written before the default model got its `custom:` prefix still hold `<name>:<model>`. Drop that row once
+    // the same model is listed as `custom:<name>:<model>`, unless it belongs to an ordinary provider.
+    const colon = model.id.indexOf(':')
+    const customSlug = !row && colon > 0 ? customSlugForBareProvider(model.id.slice(0, colon).toLowerCase(), named) : ''
+    if (customSlug && listed.has(customSlug + model.id.slice(colon))) continue
     const keep = !row ? general(model.id)
       : row.status === 'unknown' ? general(model.id) && Number.isFinite(row.at) && live(row.at * 1000)
         : runtimeIds.has(model.id) && general(model.id)
@@ -1557,6 +1590,7 @@ export function createHarnessDiscoveryService({
           ...(!m.contextWindow && old.contextWindow ? { contextWindow: old.contextWindow } : {}),
           ...(efforts?.length ? { reasoningEfforts: efforts } : {}),
           ...(!m.defaultEffort && old.defaultEffort ? { defaultEffort: old.defaultEffort } : {}),
+          ...(!m.speedTiers && old.speedTiers ? { speedTiers: old.speedTiers } : {}),
         }
       })
       const dshLocal = dsh ? readDshLocalConfig({ env, home, meta: { harness: id, engine: engine || 'dsh' } }) : null

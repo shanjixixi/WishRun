@@ -5,6 +5,7 @@
 // moment a snapshot holds a row with the same id. Which echoes are still waiting is derived from the snapshot while
 // rendering, so the two are never on screen together.
 // Plain ES module without JSX or React so `node --test` drives it directly.
+import { holdPage } from './page-build.js'
 
 /** An echo the kernel has not shown back after this long asks for one full snapshot (both event streams may be silent). */
 export const SEND_CONFIRM_MS = 1500
@@ -34,6 +35,25 @@ export function createLocalSend({ id, topicId, content, cards = [], attachments 
         ...(executor ? { role: 'executor', agentId: executor.id, agentName: executor.name } : {}),
       },
     },
+  }
+}
+
+/**
+ * #481 Holds the page (lib/page-build.js) for the sends that a reload would lose. Pressing send empties the composer and
+ * its stored draft: until the kernel has the message its words are nowhere but here, also while the request has failed
+ * and the tab still asks whether it arrived. The caller puts a refused text back into the draft before it drops the send.
+ *
+ * An accepted send of `openTopicId` holds the page until the snapshot shows it; useLocalSends keeps asking for that one.
+ * In any other topic nobody asks, and the kernel has stored the message: it does not hold the page for ever.
+ *
+ * Returns a function to call with every new list. It releases only what it holds itself.
+ */
+export function sendHolds() {
+  const held = new Set()
+  return (sends, openTopicId = '') => {
+    const now = new Set(sends.filter(s => !s.acceptedAt || s.topicId === openTopicId).map(s => s.id))
+    for (const id of held) if (!now.has(id)) { held.delete(id); holdPage(`local-send:${id}`, false) }
+    for (const id of now) if (!held.has(id)) { held.add(id); holdPage(`local-send:${id}`, true) }
   }
 }
 

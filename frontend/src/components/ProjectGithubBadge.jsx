@@ -2,7 +2,7 @@
 // interactive=true  -> <a> opening the repo in a new tab (only use where the container is NOT a <button>);
 //                      clicks/keys stop propagating so the surrounding row is not selected.
 // interactive=false -> plain <span> with a tooltip (safe inside <button> rows/menus and board cards).
-// The glyph is GitHub's 16px octicon path drawn at 14px with fill=currentColor; the clickable box is 24x24 (app.css).
+// The glyph is GitHub's 16px octicon path drawn at 14px with fill=currentColor; the clickable box is 24x24 on desktop and 40x40 on phones (app.css).
 import React from 'react'
 import { projectGithubMeta } from '../lib/project-github.js'
 

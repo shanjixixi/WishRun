@@ -53,10 +53,10 @@ test('#78 jump targets: quota strip and pause banner open the quota page, never 
   assert.doesNotMatch(app, /onOpenDiagnostics/)
   const strip = app.match(/<QuotaStrip\b[\s\S]*?\/>/)[0]
   const banner = app.match(/<QuotaPauseBanner\b[\s\S]*?\/>/)[0]
-  for (const block of [strip, banner]) {
-    assert.match(block, /onOpenQuota=\{\(\) => handleNavigate\(QUOTA_VIEW_ID\)\}/)
-    assert.doesNotMatch(block, /settings|diagnostics/)
-  }
+  assert.match(strip, /onOpenQuota=\{\(\) => handleNavigate\(QUOTA_VIEW_ID\)\}/)
+  // On a phone the banner also names the pause gate, which lies below the monitors there (#472).
+  assert.match(banner, /onOpenQuota=\{\(\) => handleNavigate\(QUOTA_VIEW_ID, isMobile \? \{ focus: 'quota-gate-card' \} : \{\}\)\}/)
+  for (const block of [strip, banner]) assert.doesNotMatch(block, /settings|diagnostics/)
   const qs = read('frontend/src/components/QuotaStrip.jsx')
   assert.doesNotMatch(qs, /onOpenDiagnostics|设置/)
   const clicks = [...qs.matchAll(/onClick=\{(\w+)\}/g)].map(m => m[1])
@@ -92,6 +92,13 @@ test('#78 settings no longer renders the full quota view; the quota page owns ev
   for (const marker of ['环境自检报告 (--doctor)', '团队技能账本', '近期唤醒日志', 'chief-reply-stats', '核心运行时与存储']) {
     assert.ok(diag.includes(marker), `diagnostics keeps ${marker}`)
   }
+})
+
+test('额度卡省略默认鉴权方式，保留其他鉴权方式与引擎名', () => {
+  const meta = authMode => describeQuotaProvider({ provider: 'kimi', authMode, harness: 'kimi-acp' }).meta
+  assert.equal(meta('native'), 'kimi · kimi-acp')
+  assert.equal(meta(''), 'kimi · kimi-acp')
+  assert.equal(meta('custom'), 'kimi · custom · kimi-acp')
 })
 
 test('#78 helpers: rows, remedies, reset time, summary line, edit payload', () => {

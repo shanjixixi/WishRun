@@ -1,14 +1,13 @@
 import { formatEffortLabel } from '../lib/agent-avatar.js'
 import { cardErrorText, decisionTitle, gateSummary, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { drawerDependencies } from '../lib/drawer-dependencies.js'
 import PaneResizeHandle, { useDrawerWidth } from './PaneResizeHandle.jsx'
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -48,12 +47,23 @@ import { LoadingSproutIllustration, NoCardsIllustration, NoDiffIllustration, NoT
 import { AgentAvatar } from './AgentAvatar.jsx'
 import AgentTodoList from './AgentTodoList.jsx'
 import ConfirmDialog, { useConfirm } from './ConfirmDialog.jsx'
+import CopyMark, { useCopied } from './CopyMark.jsx'
+import DrawerMoreMenu from './DrawerMoreMenu.jsx'
+import useAboveKeyboard from './useAboveKeyboard.js'
+import useBackLayer from './useBackLayer.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useDialogFocus from './useDialogFocus.js'
+import { BOARD_PANE_ID } from '../lib/board-view.js'
+import { LoadFailed } from './LoadState.jsx'
 import DecisionNotice from './DecisionNotice.jsx'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../lib/todo-delete.js'
 import { formatModelDisplayName } from '../lib/workbench-ui.js'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
 import RunLogPanel from './RunLogPanel.jsx'
+import useHoldPage from './useHoldPage.js'
+import useKeepPlace from './useKeepPlace.js'
+import useLiveRefresh from './useLiveRefresh.js'
 import { stopReasonKey } from '../lib/stop-reasons.js'
 import { usePresence } from '../lib/motion.js'
 import DiffLines from './DiffLines.jsx'
@@ -96,9 +106,11 @@ function ReviewRoutingNote({ notice, testId }) {
   )
 }
 
+const TABS = ['overview', 'run', 'diffs', 'timeline']
+
 function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap = true, notify }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
-  const [copied, setCopied] = useState(false)
+  const [copied, markCopied] = useCopied()
   useEffect(() => {
     if (expandSignal && typeof expandSignal.open === 'boolean') {
       setExpanded(expandSignal.open)
@@ -109,9 +121,8 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap 
     e.stopPropagation()
     const ok = await copyText(file.hunk || '')
     if (ok) {
-      setCopied(true)
+      markCopied()
       notify?.(translate('repo.copiedDiffFor', { path: file.path }), 'success')
-      setTimeout(() => setCopied(false), 1800)
     } else {
       notify?.(translate('card.cannotCopyDiffForSelectAnd', { path: file.path }), 'error')
     }
@@ -120,17 +131,18 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap 
   return (
     <div className="ic-diff-file">
       <div className="ic-diff-file-head" onClick={() => setExpanded(v => !v)}>
-        <span className="ic-diff-file-path-wrap">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {/* The whole head toggles for a pointer; the button is what a keyboard reaches. Its click bubbles to the head. */}
+        <button type="button" className="ic-diff-file-path-wrap" aria-expanded={expanded}>
+          {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <span className="ic-diff-file-path" title={file.path}>{file.path}</span>
           {file.status && <span className="ic-badge">{file.status}</span>}
-        </span>
+        </button>
         <span className="ic-diff-file-stats">
           <span style={{ color: 'var(--ic-success)' }}>+{Number(file.additions || 0)}</span>
           <span style={{ color: 'var(--ic-danger)' }}>-{Number(file.deletions || 0)}</span>
           {file.hunk && (
             <button type="button" className="ic-btn sm ghost" onClick={handleCopyDiff} title={translate('repo.copyFileDiff')}>
-              {copied ? <Check size={12} /> : <Copy size={12} />}
+              <CopyMark copied={copied} />
             </button>
           )}
         </span>
@@ -147,6 +159,20 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap 
     </div>
   )
 }
+
+// #456 What an action did, in words. An action that is not listed gets the general sentence, never its internal name.
+const ACTION_DONE_KEY = Object.freeze({
+  start_build: 'card.doneStartBuild',
+  retry_continue: 'card.doneRetryContinue',
+  retry_fresh: 'card.doneRetryFresh',
+  cancel_build: 'card.doneCancelBuild',
+  request_review: 'card.doneRequestReview',
+  request_changes: 'card.doneRequestChanges',
+  message_todo: 'card.doneMessage',
+  reopen: 'card.doneReopen',
+  close: 'card.doneClose',
+  confirm_stopped: 'card.doneConfirmStopped',
+})
 
 export default function TodoDetailDrawer({
   todoId,
@@ -165,14 +191,18 @@ export default function TodoDetailDrawer({
   onOpenDeck,
   onStateUpdated,
   notify,
+  phone = false,
 }) {
   const [todo, setTodo] = useState(null)
   const [tab, setTab] = useState('overview')
+  const placeRef = useRef(useKeepPlace('drawer', () => (todoId ? { todoId, tab } : null)))
   const [loading, setLoading] = useState(false)
+  const [failure, setFailure] = useState(null) // { todoId, missing, message }: the last read gave no card
   const [busyAction, setBusyAction] = useState('')
   const [note, setNote] = useState('')
+  useHoldPage(`drawer-note:${todoId}`, Boolean(todoId && note.trim()), '[data-testid="drawer-note"]')
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const { confirm, dialog: confirmDialog } = useConfirm()
+  const { confirm, confirmDiscard, dialog: confirmDialog } = useConfirm()
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
   const [diffWrap, setDiffWrap] = useState(() => readDiffWrap())
   // Dragged drawer width (desktop only). Kept outside the presence state: the exit animation and the next open
@@ -195,32 +225,37 @@ export default function TodoDetailDrawer({
   const lastTodoRef = useRef(null)
   if (todo && todo.id === todoId) lastTodoRef.current = todo
 
-  const loadDetail = useCallback(async () => {
+  const loadDetail = useCallback(async ({ quiet = false } = {}) => {
     if (!todoId) return
     const seq = ++detailSeqRef.current
-    setLoading(true)
+    if (!quiet) setLoading(true)
     try {
       const res = await rpc('get-todo-detail', { todoId })
       if (seq !== detailSeqRef.current) return
       setTodo(res.todo || null)
+      setFailure(res.todo ? null : { todoId, missing: true })
     } catch (err) {
       if (seq !== detailSeqRef.current) return
-      if (err?.message === `Todo not found: ${todoId}`) {
-        onRemoved?.(todoId)
-        return
-      }
-      notify?.(String(err?.message || err), 'error')
+      // The kernel names the card it does not have. Every other failure says nothing about whether the card exists.
+      const missing = err?.status === 404 || err?.message === `Todo not found: ${todoId}`
+      if (missing && lastTodoRef.current?.id === todoId) onRemoved?.(todoId)
+      // A refresh nobody asked for that got no answer: the top bar says that the page is reconnecting, and reads again.
+      else if (!quiet || err?.status) setFailure({ todoId, missing, message: String(err?.message || err) })
     } finally {
       if (seq === detailSeqRef.current) setLoading(false)
     }
-  }, [todoId, notify, onRemoved])
+  }, [todoId, onRemoved])
 
   useEffect(() => {
-    setTab('overview')
+    // #481 The page loaded a new frontend by itself with this drawer open: the tab it was on, this once.
+    const place = placeRef.current
+    placeRef.current = null
+    setTab(place && place.todoId === todoId && TABS.includes(place.tab) ? place.tab : 'overview')
     setNote('')
     setConfirmDelete(false)
     setDiffExpandSignal(null)
     if (!todoId) return undefined
+    setFailure(null)
     setTodo(prev => (prev?.id === todoId ? prev : null))
     loadDetail()
     return () => { detailSeqRef.current += 1 }
@@ -279,21 +314,25 @@ export default function TodoDetailDrawer({
     }
   }, [todoId, loadDetail])
 
-  // Esc closes the drawer unless a dialog / lightbox is open above it (those handle their own Esc).
-  // The listener stays registered while the drawer is open. App passes a new onClose on every render, and React can
-  // render between two window keydown listeners; re-adding this one at that moment would drop the Esc (#328).
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
-  useEffect(() => {
-    if (!isOpen) return undefined
-    const onKey = e => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
-      if (document.querySelector('.ic-backdrop, .ic-lightbox-backdrop, [role="alertdialog"]')) return
-      onCloseRef.current?.()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [isOpen])
+  // #481 Events that never arrived: the card is read again in place, tab, scroll position and note stay.
+  useLiveRefresh(() => loadDetail({ quiet: true }), isOpen)
+
+  const requestClose = async () => {
+    if (note.trim() && !await confirmDiscard(translate('card.discardInstruction'))) return
+    onClose?.()
+  }
+  useBackLayer(isOpen, LAYER.card, requestClose)
+
+  // #457 Esc closes the drawer only while nothing lies above it: every dialog that can is on the same stack. The hook's
+  // listener stays registered while the drawer is open, whatever onClose App passes on a render (#328).
+  // The card may have moved to another lane meanwhile, which makes it a new button; without one the board takes focus.
+  useDialogFocus(drawerSize.ref, {
+    open: isOpen,
+    onEscape: requestClose,
+    behind: '.ic-shell > :is(.ic-topbar, .ic-body, .ic-tabbar)',
+    fallback: () => document.querySelector(`[data-testid="todo-card-${lastTodoRef.current?.id}"]`) || document.getElementById(BOARD_PANE_ID),
+  })
+  useAboveKeyboard(drawerSize.ref, phone && isOpen)
 
   if (!mounted) return null
 
@@ -320,7 +359,7 @@ export default function TodoDetailDrawer({
       if (state) onStateUpdated?.(state)
       setNote('')
       await loadDetail()
-      notify?.(translate('card.actionComplete', { action }), 'success')
+      notify?.(translate(ACTION_DONE_KEY[action] || 'card.actionComplete'), 'success')
     } catch (err) {
       // #346 An instruction to a card that still waits for an answer gives that decision up: only on an explicit yes.
       if (err?.code === 'CARD_DECISION_PENDING' && err.cardId) {
@@ -347,6 +386,17 @@ export default function TodoDetailDrawer({
     }
   }
 
+  // #459 Reopening puts a card back to the start, so closing one that got further is asked about first.
+  const closeCard = async () => {
+    const agreed = todo.phase === 'todo' || await confirm({
+      title: translate('card.closeCardTitle', { number: todo.number }),
+      message: translate('card.closeCardMessage', { phase: phaseMeta.label }),
+      confirmLabel: translate('card.closeCard'),
+      testId: 'confirm-close-todo',
+    })
+    if (agreed) await runAction('close')
+  }
+
   // The card is written on the first click, or reused, so a gate that nobody was asked about still has a way through.
   const openGate = async () => {
     setBusyAction('open_gate')
@@ -364,6 +414,8 @@ export default function TodoDetailDrawer({
     }
   }
 
+  // While the drawer closes (no todoId) it keeps what it showed.
+  const problem = failure && (!todoId || failure.todoId === todoId) ? failure : null
   const phaseMeta = PHASE_META[todo?.phase] || { label: todo?.phase || '', tone: 'neutral' }
   const kindMeta = TODO_KIND_META[todo?.kind] || { label: todo?.kind || 'code', tone: 'neutral' }
   // #60: a folder-workspace project's card has no git (no branch, merge or review snapshot); it completes like a text card.
@@ -425,12 +477,155 @@ export default function TodoDetailDrawer({
         ? { label: 'Worktree', value: String(todo.worktreePath).split('/').filter(Boolean).pop() || todo.worktreePath, title: todo.worktreePath }
         : null
 
+  // #459 A phone keeps the title and the tabs in place. The rest of the head scrolls with the card, on top of every tab.
+  const flow = phone && Boolean(todo || !problem)
+  const title = todo?.title || translate(problem ? 'card.cardDetails' : 'common.loading')
+  const badges = (
+    <div className="ic-row" style={flow ? undefined : { marginBottom: '4px' }}>
+      {(todo || !problem) && <span className="ic-badge ic-mono">#{todo?.number || '…'}</span>}
+      {(todo || !problem) && <span className={`ic-badge ${phaseMeta.tone}`}>{phaseMeta.label}</span>}
+      {todo?.kind && (
+        <span className={`ic-badge ${kindMeta.tone}`} title={codeCard ? translate('card.codeCard') : translate('card.nonCodeCard')}>
+          {kindMeta.label}
+        </span>
+      )}
+      {workspaceCard && (
+        <span className="ic-badge info" title={translate('app.folderWorkspaceWithoutGitWorktreesBranches')} data-testid="badge-workspace">
+          {translate('project.folderWorkspace')}
+        </span>
+      )}
+      {todo?.branchName && (
+        <span className="ic-badge ic-mono ic-drawer-branch" title={todo.branchName}>
+          <GitBranch size={11} />
+          {todo.branchName}
+        </span>
+      )}
+    </div>
+  )
+  const tools = (
+    <>
+      {todo && onReferenceCard && (
+        <button
+          type="button"
+          className="ic-btn sm ghost"
+          onClick={() => {
+            onReferenceCard({ id: todo.id, number: todo.number, title: todo.title, phase: todo.phase, projectId: todo.projectId })
+            onClose?.()
+          }}
+          title={translate('card.referenceThisCardInChatTo')}
+          data-testid="btn-drawer-reference-card"
+        >
+          <MessageSquare size={13} />
+          <span>{translate('card.askLead')}</span>
+        </button>
+      )}
+      {todo && exportable && (
+        <button
+          type="button"
+          className="ic-btn icon ghost"
+          onClick={handleExport}
+          title={translate('card.exportReplyDeliveryAsMarkdown')}
+          aria-label={translate('card.exportMarkdown')}
+          data-testid="btn-export-markdown"
+        >
+          <Download size={15} />
+        </button>
+      )}
+      <button type="button" className="ic-btn icon ghost" onClick={loadDetail} title={translate('card.refreshDetails')} aria-label={translate('card.refreshDetails')}>
+        <RefreshCw size={15} />
+      </button>
+    </>
+  )
+  const deleteLabel = isRunning ? translate('card.deleteCardAndStopItsRun') : translate('card.deleteCard')
+  const actions = todo && (
+    <>
+      {gateLabelKey && (
+        <button
+          type="button"
+          className="ic-btn primary sm is-long"
+          disabled={Boolean(busyAction)}
+          onClick={openGate}
+          data-testid="drawer-open-gate"
+          data-gate={todo.userGate}
+        >
+          <Layers size={13} />
+          {translate('card.gateAtDesk', { gate: translate(gateLabelKey) })}
+        </button>
+      )}
+      {(todo.phase === 'todo' || todo.phase === 'queued') && !needsDeployApproval && (
+        <button
+          type="button"
+          className="ic-btn primary sm"
+          disabled={Boolean(busyAction)}
+          onClick={() => runAction('start_build')}
+        >
+          <Play size={13} />
+          {translate('card.startBuild')}
+        </button>
+      )}
+      {todo.phase === 'failed' && !needsDeployApproval && (
+        <>
+          <button type="button" className={`ic-btn sm${gateLabelKey ? '' : ' primary'}`} disabled={Boolean(busyAction)} onClick={() => runAction('retry_continue')}>
+            <RotateCcw size={13} />
+            {translate('card.resumeRun')}
+          </button>
+          <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_fresh')}>
+            {translate('card.startFresh')}
+          </button>
+        </>
+      )}
+      {isRunning && (
+        <button type="button" className="ic-btn danger sm" disabled={Boolean(busyAction)} onClick={() => runAction('cancel_build')}>
+          <Square size={13} />
+          {translate('card.cancelRun')}
+        </button>
+      )}
+      {todo.phase === 'review' && (
+        <>
+          {codeCard && (
+            <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('request_review')}>
+              <ShieldCheck size={13} />
+              {translate('card.independentReview')}
+            </button>
+          )}
+          {workspaceCard && (
+            <div className="ic-hint" style={{ flexBasis: '100%' }} data-testid="workspace-git-hint">
+              {translate('card.folderWorkspacesUseNoGitBranches')}
+            </div>
+          )}
+        </>
+      )}
+      {['done', 'closed'].includes(todo.phase) ? (
+        <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('reopen')}>
+          {translate('card.reopen')}
+        </button>
+      ) : (
+        <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={closeCard} data-testid="btn-close-todo">
+          {translate('card.closeCard')}
+        </button>
+      )}
+      {!phone && (
+        <button
+          type="button"
+          className="ic-btn ghost sm"
+          disabled={Boolean(busyAction)}
+          onClick={() => setConfirmDelete(true)}
+          title={deleteLabel}
+          aria-label={translate('card.deleteCard')}
+          data-testid="btn-delete-todo"
+        >
+          <Trash2 size={13} style={{ color: 'var(--ic-danger)' }} />
+        </button>
+      )}
+    </>
+  )
+
   return (
     <div
-      className={`ic-drawer-backdrop${closing ? ' is-closing' : ''}`}
+      className={`ic-drawer-backdrop ic-todo-drawer-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={onClose}
+      onClick={requestClose}
     >
       <aside
         ref={drawerSize.ref}
@@ -455,73 +650,32 @@ export default function TodoDetailDrawer({
         )}
         <div className="ic-modal-head">
           <div className="ic-drawer-head-main">
-            <div className="ic-row" style={{ marginBottom: '4px' }}>
-              <span className="ic-badge ic-mono">#{todo?.number || '…'}</span>
-              <span className={`ic-badge ${phaseMeta.tone}`}>{phaseMeta.label}</span>
-              {todo?.kind && (
-                <span className={`ic-badge ${kindMeta.tone}`} title={codeCard ? translate('card.codeCard') : translate('card.nonCodeCard')}>
-                  {kindMeta.label}
-                </span>
-              )}
-              {workspaceCard && (
-                <span className="ic-badge info" title={translate('app.folderWorkspaceWithoutGitWorktreesBranches')} data-testid="badge-workspace">
-                  {translate('project.folderWorkspace')}
-                </span>
-              )}
-              {todo?.branchName && (
-                <span className="ic-badge ic-mono ic-drawer-branch" title={todo.branchName}>
-                  <GitBranch size={11} />
-                  {todo.branchName}
-                </span>
-              )}
-            </div>
-            <div className="ic-modal-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {todo?.title || translate('common.loading')}
-            </div>
+            {!flow && badges}
+            {phone ? <PhoneTitle key={todo?.id} text={title} /> : (
+              <div className="ic-modal-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</div>
+            )}
           </div>
           <div className="ic-row ic-drawer-head-actions">
-            {todo && onReferenceCard && (
-              <button
-                type="button"
-                className="ic-btn sm ghost"
-                onClick={() => {
-                  onReferenceCard({ id: todo.id, number: todo.number, title: todo.title, phase: todo.phase, projectId: todo.projectId })
-                  onClose?.()
-                }}
-                title={translate('card.referenceThisCardInChatTo')}
-                data-testid="btn-drawer-reference-card"
-              >
-                <MessageSquare size={13} />
-                <span>{translate('card.askLead')}</span>
-              </button>
-            )}
-            {todo && exportable && (
-              <button
-                type="button"
-                className="ic-btn icon ghost"
-                onClick={handleExport}
-                title={translate('card.exportReplyDeliveryAsMarkdown')}
-                aria-label={translate('card.exportMarkdown')}
-                data-testid="btn-export-markdown"
-              >
-                <Download size={15} />
-              </button>
-            )}
-            <button type="button" className="ic-btn icon ghost" onClick={loadDetail} title={translate('card.refreshDetails')} aria-label={translate('card.refreshDetails')}>
-              <RefreshCw size={15} />
-            </button>
-            <button type="button" className="ic-btn icon ghost" onClick={onClose} aria-label={translate('card.closeDrawer')}>
+            {!flow && tools}
+            <button type="button" className="ic-btn icon ghost" onClick={requestClose} aria-label={translate('card.closeDrawer')} data-autofocus data-testid="drawer-close">
               <X size={16} />
             </button>
           </div>
         </div>
 
-        {loading && !todo ? (
+        {problem && !problem.missing && (
+          <div style={{ padding: '12px 16px' }}>
+            <LoadFailed title={translate('card.loadFailed')} error={problem.message} stale={Boolean(todo)}
+              busy={loading} onRetry={loadDetail} testId="drawer-load-failed" />
+          </div>
+        )}
+
+        {!todo && !problem ? (
           <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
             <LoadingSproutIllustration size={60} />
             <div className="ic-empty-title">{translate('card.loading')}</div>
           </div>
-        ) : !todo ? (
+        ) : !todo ? problem.missing && (
           <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
             <NoCardsIllustration size={72} />
             <div className="ic-empty-title">{translate('card.cardNotFound')}</div>
@@ -554,84 +708,7 @@ export default function TodoDetailDrawer({
                 </button>
               </div>
 
-              <div className="ic-row">
-                {gateLabelKey && (
-                  <button
-                    type="button"
-                    className="ic-btn primary sm is-long"
-                    disabled={Boolean(busyAction)}
-                    onClick={openGate}
-                    data-testid="drawer-open-gate"
-                    data-gate={todo.userGate}
-                  >
-                    <Layers size={13} />
-                    {translate('card.gateAtDesk', { gate: translate(gateLabelKey) })}
-                  </button>
-                )}
-                {(todo.phase === 'todo' || todo.phase === 'queued') && !needsDeployApproval && (
-                  <button
-                    type="button"
-                    className="ic-btn primary sm"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => runAction('start_build')}
-                  >
-                    <Play size={13} />
-                    {translate('card.startBuild')}
-                  </button>
-                )}
-                {todo.phase === 'failed' && !needsDeployApproval && (
-                  <>
-                    <button type="button" className={`ic-btn sm${gateLabelKey ? '' : ' primary'}`} disabled={Boolean(busyAction)} onClick={() => runAction('retry_continue')}>
-                      <RotateCcw size={13} />
-                      {translate('card.resumeRun')}
-                    </button>
-                    <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_fresh')}>
-                      {translate('card.startFresh')}
-                    </button>
-                  </>
-                )}
-                {isRunning && (
-                  <button type="button" className="ic-btn danger sm" disabled={Boolean(busyAction)} onClick={() => runAction('cancel_build')}>
-                    <Square size={13} />
-                    {translate('card.cancelRun')}
-                  </button>
-                )}
-                {todo.phase === 'review' && (
-                  <>
-                    {codeCard && (
-                      <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('request_review')}>
-                        <ShieldCheck size={13} />
-                        {translate('card.independentReview')}
-                      </button>
-                    )}
-                    {workspaceCard && (
-                      <div className="ic-hint" style={{ flexBasis: '100%' }} data-testid="workspace-git-hint">
-                        {translate('card.folderWorkspacesUseNoGitBranches')}
-                      </div>
-                    )}
-                  </>
-                )}
-                {['done', 'closed'].includes(todo.phase) ? (
-                  <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('reopen')}>
-                    {translate('card.reopen')}
-                  </button>
-                ) : (
-                  <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('close')}>
-                    {translate('card.closeCard')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="ic-btn ghost sm"
-                  disabled={Boolean(busyAction)}
-                  onClick={() => setConfirmDelete(true)}
-                  title={isRunning ? translate('card.deleteCardAndStopItsRun') : translate('card.deleteCard')}
-                  aria-label={translate('card.deleteCard')}
-                  data-testid="btn-delete-todo"
-                >
-                  <Trash2 size={13} style={{ color: 'var(--ic-danger)' }} />
-                </button>
-              </div>
+              {!phone && <div className="ic-row">{actions}</div>}
             </div>
 
             <div
@@ -639,6 +716,19 @@ export default function TodoDetailDrawer({
               data-drawer-tab={tab}
               style={{ flex: 1 }}
             >
+              {phone && (
+                <PhoneActions key={`${todo.id}:${tab}`} compact={tab === 'diffs' || tab === 'run'}>
+                  {badges}
+                  <div className="ic-row">
+                    {actions}
+                    <div className="ic-drawer-tools">
+                      {tools}
+                      <DrawerMoreMenu disabled={Boolean(busyAction)} deleteLabel={deleteLabel} onDelete={() => setConfirmDelete(true)} />
+                    </div>
+                  </div>
+                </PhoneActions>
+              )}
+
               {/* Pending Question Card */}
               {openQuestion && (
                 <DecisionNotice
@@ -650,6 +740,12 @@ export default function TodoDetailDrawer({
                   data-drawer-pinned="true"
                   onOpenDeck={onOpenDeck}
                 />
+              )}
+              {openQuestion && todo.gateOwner === 'human' && !todo.deployApprovedAt && (
+                <div className="ic-hint" data-drawer-pinned="true" data-testid="drawer-desk-deploy"
+                  style={{ fontSize: 'var(--fs-sm)', color: 'var(--ic-warn)', fontWeight: 600 }}>
+                  {translate('card.deskDeployNote')}
+                </div>
               )}
 
               {/* Plan confirmation Card */}
@@ -832,7 +928,7 @@ export default function TodoDetailDrawer({
                           ? (todoContextStatus.known ? translate('card.reviewModelAndContextWindow') : translate('board.reviewModel'))
                           : (todoContextStatus.known ? translate('card.actualModelAndContextWindowThis') : translate('card.actualModelThisTurn'))}
                       </span>
-                      <span className="ic-mono" style={{ fontSize: '12px', wordBreak: 'break-all' }} data-testid="drawer-active-model">
+                      <span className="ic-mono" style={{ fontSize: 'var(--fs-xs)', wordBreak: 'break-all' }} data-testid="drawer-active-model">
                         {modelInfo?.fullModel || translate('models.engineDefaultModel')}
                       </span>
                       <span className="ic-hint">
@@ -862,7 +958,7 @@ export default function TodoDetailDrawer({
                         )}
                       </span>
                       {isReviewing && buildModelInfo?.fullModel && (
-                        <span className="ic-hint ic-mono" style={{ fontSize: '12px', overflowWrap: 'anywhere' }}>
+                        <span className="ic-hint ic-mono" style={{ fontSize: 'var(--fs-xs)', overflowWrap: 'anywhere' }}>
                           {translate('card.buildModel')}{buildModelInfo.fullModel}
                         </span>
                       )}
@@ -1119,6 +1215,7 @@ export default function TodoDetailDrawer({
                       placeholder={todo.phase === 'building'
                         ? translate('card.interruptToRedirectThisBuildNow')
                         : translate('card.addInstructionsOrRequestChanges')}
+                      data-testid="drawer-note"
                       {...imeGuardProps()}
                     />
                     <div className="ic-row ic-drawer-note-actions" style={{ justifyContent: 'flex-end' }}>
@@ -1338,6 +1435,42 @@ export default function TodoDetailDrawer({
         testId="confirm-delete-todo"
       />
       {confirmDialog}
+    </div>
+  )
+}
+
+// Keyed by card and tab so returning to the overview always restores all the actions.
+function PhoneActions({ compact, children }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <div className="ic-drawer-flow" data-drawer-pinned="true" data-testid="drawer-flow">
+      {compact && (
+        <button type="button" className="ic-btn sm ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? translate('card.collapseActions') : translate('card.expandActions')}
+        </button>
+      )}
+      {(!compact || expanded) && children}
+    </div>
+  )
+}
+
+/** Two lines of the card's title stay on a phone's screen; a longer one opens on a tap (#459). */
+function PhoneTitle({ text }) {
+  const ref = useRef(null)
+  const [long, setLong] = useState(false)
+  const [open, setOpen] = useState(false)
+  useLayoutEffect(() => {
+    if (open) return undefined
+    const watch = new ResizeObserver(() => setLong(ref.current?.scrollHeight > ref.current?.clientHeight + 1))
+    watch.observe(ref.current)
+    return () => watch.disconnect()
+  }, [text, long, open])
+  const lines = <span ref={ref} className={`ic-drawer-title-text${open ? ' is-open' : ''}`}>{text}</span>
+  return (
+    <div className="ic-modal-title">
+      {long
+        ? <button type="button" className="ic-drawer-title-btn" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="drawer-title-toggle">{lines}</button>
+        : lines}
     </div>
   )
 }

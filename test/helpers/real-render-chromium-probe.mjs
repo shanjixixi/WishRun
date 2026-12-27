@@ -18,7 +18,7 @@ const fakeBinary = (root, mode, extraEnv = {}) => {
   return { binary, marker }
 }
 
-export async function runLaunchChromiumHookProbe() {
+export async function runLaunchChromiumHookProbe(t) {
   const root = makeTempRoot('ic-launch-chromium-probe-')
   try {
     const ok = fakeBinary(root, 'success')
@@ -30,7 +30,19 @@ export async function runLaunchChromiumHookProbe() {
     assert.equal(readFileSync(ok.marker, 'utf8'), 'SIGTERM')
 
     const failing = fakeBinary(root, 'failure')
-    await assert.rejects(launchChromium({ binary: failing.binary, userDataDir: join(root, 'profile-fail') }), /timed out after 25000ms waiting for chromium/)
+    // The server really starts and returns an empty target list. Advance only after each reply so
+    // the first poll crosses the old 25s deadline and the second exhausts the cold-start budget.
+    const now = performance.now.bind(performance)
+    const request = globalThis.fetch
+    let polls = 0
+    t.mock.method(performance, 'now', () => now() + polls * 31_000)
+    t.mock.method(globalThis, 'fetch', async (...args) => {
+      const response = await request(...args)
+      polls++
+      return response
+    })
+    await assert.rejects(launchChromium({ binary: failing.binary, userDataDir: join(root, 'profile-fail') }), /timed out after 60000ms waiting for chromium/)
+    assert.equal(polls, 2)
     assert.equal(readFileSync(failing.marker, 'utf8'), 'SIGTERM\n')
   } finally {
     rmSync(root, { recursive: true, force: true })

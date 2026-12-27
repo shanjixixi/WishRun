@@ -106,7 +106,7 @@ test('#364 工具注册与返回：MCP 桥上可见，文本只回一份清单�
   const k = boot(t)
   const project = k.db.createProject({ name: '注册' })
   const card = k.building({ projectId: project.id })
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 56)
   assert.deepEqual([...k.tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
 
   const bridge = createMcpBridge({ tools: k.tools, makeRun: identity => ({ identity }), log: quiet })

@@ -1,6 +1,8 @@
 import { kernelText, roleName } from '../lib/i18n/kernel.js'
 import { countPendingCardsByTopic, isDecisionPutAside } from '../lib/card-deck.js'
+import CopyMark, { useCopied } from './CopyMark.jsx'
 import DecisionNotice from './DecisionNotice.jsx'
+import { isWaitingFolded, waitingInstanceKey, writeWaitingFolded } from '../lib/waiting-card.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
@@ -14,7 +16,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Copy,
   Folder,
   FolderGit2,
   ImagePlus,
@@ -74,8 +75,10 @@ import {
   workbenchStreamDisconnected,
 } from '../lib/api.js'
 import { BrandHeroIllustration, NoCardsIllustration, NoTopicsIllustration } from './BrandIllustrations.jsx'
+import { LoadFailed, LoadingState, UNKNOWN_COUNT } from './LoadState.jsx'
 
 import RepoBrowser from './RepoBrowser.jsx'
+import useLiveRefresh from './useLiveRefresh.js'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import MessageAttachments, { AttachmentTypeIcon } from './MessageAttachments.jsx'
 import { buildTopicDiagnostic } from '../lib/topic-locator.js'
@@ -91,6 +94,8 @@ import { AssistantMessage, ChatHistory, LiveRunBlock } from './ChatStream.jsx'
 import ModelPicker from './ModelPicker.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
+import useHoldPage from './useHoldPage.js'
+import useKeepPlace from './useKeepPlace.js'
 import useTopicHistory from './useTopicHistory.js'
 import useLocalSends from './useLocalSends.js'
 import { acceptSend, addSend, createLocalSend, dropSend, expectsQueue, repliesAbove, rowIdOf, unsettledSends } from '../lib/local-sends.js'
@@ -98,6 +103,7 @@ import OlderMessagesLoader from './OlderMessagesLoader.jsx'
 import { formatDuration, replyLengthInfo, resolveReplyDuration } from '../lib/chat-stream.js'
 import { formatComposerContextLabel, groupTopicMessages, isAutomatedWakeMessage, summarizeAutomatedWake } from '../lib/workbench-ui.js'
 import {
+  MAX_DRAFT_TEXT_CHARS,
   buildComposedPrompt,
   clearComposerDraft,
   hasDraggedCardType,
@@ -122,7 +128,10 @@ import {
   followAfterResize, followBehavior, hasPendingScroll, isNearBottom, jumpLabel,
   readingAnchors, releaseReplyRange, restoreMessageAnchor, survivingAnchor, visibleMessageAnchor,
 } from '../lib/chat-scroll.js'
+import { watchKeyboard } from '../lib/keyboard-viewport.js'
+import { watchTouchScroll } from '../lib/touch-scroll.js'
 import { doneLaneMore, serverProgress } from '../lib/state-view.js'
+import { earliestSeq } from '../lib/topic-history.js'
 import { boardTopics } from '../lib/topic-scope.js'
 import {
   briefRows,
@@ -142,6 +151,7 @@ import {
   writeWorkbenchLayout,
 } from '../lib/workbench-layout.js'
 import {
+  BOARD_PANE_ID,
   DEFAULT_BOARD_FILTERS,
   SPLIT_KEY_STEP,
   applyBoardFilters,
@@ -218,13 +228,12 @@ const CONTEXT_PANEL_WIDTH = 340
 
 // The mobile shell follows the visual viewport, which iOS can both pan and shrink.
 // Measure the fixed panels from its edges, leaving an inset even when the draft fills the screen.
-function composerPanelBounds(workbench, anchorTop, { minimum, gap = 8, keyboardMinimum = minimum }) {
+function composerPanelBounds(workbench, anchorTop, { minimum, gap = 8 }) {
   const shell = workbench?.closest('.ic-shell')?.getBoundingClientRect()
   const top = shell?.top ?? 0
   const bottom = shell?.bottom ?? window.innerHeight
   const height = bottom - top
-  const minHeight = height < window.innerHeight ? keyboardMinimum : minimum
-  const maxHeight = Math.min(560, Math.max(0, height - 16), Math.max(minHeight, anchorTop - top - gap - 8))
+  const maxHeight = Math.min(560, Math.max(0, height - 16), Math.max(minimum, anchorTop - top - gap - 8))
   return { maxHeight, bottom: Math.min(Math.max(8, bottom - anchorTop + gap), height - maxHeight - 8) }
 }
 
@@ -260,6 +269,8 @@ export default function WorkbenchView({
   phoneHome = null,
   phoneBack = null,
   phoneActions = null,
+  streamStatus = 'connected',
+  streamLabel = '',
 }) {
   const WORKBENCH_SLOGAN = translate('brand.slogan')
   const [rightTab, setRightTab] = useState('board')
@@ -372,10 +383,13 @@ export default function WorkbenchView({
   const hasQueue = activeTopic?.queue?.length > 0 || queueEchoes.length > 0
   const [queueCollapsed, setQueueCollapsed] = useState(isPhone)
   const [liveCollapsed, setLiveCollapsed] = useState(false)
-  const [archivedTodos, setArchivedTodos] = useState([])
+  const [archive, setArchive] = useState(null) // the last list that was read: { projectId, todos }
+  const [archiveFailure, setArchiveFailure] = useState(null) // { projectId, message }
+  const [archiveLoading, setArchiveLoading] = useState(false)
+  const archiveSeqRef = useRef(0)
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
-  const [copiedMsgId, setCopiedMsgId] = useState('')
+  const [copiedMsgId, markCopied] = useCopied()
   const [pendingAttachments, setPendingAttachments] = useState(() => initialDraftRef.current.attachments)
   const [dragActive, setDragActive] = useState(false)
   const [cardDragOver, setCardDragOver] = useState(false)
@@ -411,11 +425,8 @@ export default function WorkbenchView({
   const ctxButtonRef = useRef(null)
   const ctxPanelRef = useRef(null)
   // #68 composer model picker
-  const [modelPicker, setModelPicker] = useState(null) // null | { left, bottom, width, maxHeight }
-  const lastModelPickerRef = useRef(null)
-  if (modelPicker) lastModelPickerRef.current = modelPicker
-  const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 130, 'ic-pop-exit')
-  const shownModelPicker = modelPicker || lastModelPickerRef.current
+  const [modelPicker, setModelPicker] = useState(false)
+  const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 150, 'ic-modal-exit')
   const [effortMenu, setEffortMenu] = useState(null) // null | { left, bottom }
   const lastEffortMenuRef = useRef(null)
   if (effortMenu) lastEffortMenuRef.current = effortMenu
@@ -453,6 +464,11 @@ export default function WorkbenchView({
       }
     }
   }, [])
+
+  // #481 The board alone takes the chat off the screen. These two stay here only: a name that could not be saved, and
+  // what the stored draft leaves out (files on their way, the end of a very long text).
+  useHoldPage(`topic-title:${activeTopic?.id}`, editingTitle && Boolean(titleDraft.trim()) && titleDraft !== activeTopic?.title)
+  useHoldPage(`composer:${activeTopic?.id}`, input.length > MAX_DRAFT_TEXT_CHARS || pendingAttachments.some(it => it.status !== 'ready'))
 
   // Persist only the draft rendered for this topic. On switches this runs before changing the owner ref.
   useLayoutEffect(() => {
@@ -508,7 +524,7 @@ export default function WorkbenchView({
     || Boolean(globalChiefId && agent?.id === globalChiefId)
   const changeExecutor = async agentId => {
     setSwitchingExecutor(true)
-    setModelPicker(null)
+    setModelPicker(false)
     setEffortMenu(null)
     setCtxPanel(null)
     try {
@@ -634,12 +650,16 @@ export default function WorkbenchView({
   }), [])
   useLayoutEffect(() => {
     const pane = chatPaneRef.current
-    if (isPhone || !pane || typeof ResizeObserver === 'undefined') {
+    // The compact phone row has a CSS cap. With tools open the extra rows can wrap, so measure them too.
+    if ((isPhone && !optionsOpen) || !pane || typeof ResizeObserver === 'undefined') {
       setComposerAvailableHeight(null)
       return undefined
     }
     const sync = () => {
-      const next = measureComposerBudget()
+      const available = measureComposerBudget()
+      const next = isPhone && available
+        ? Math.max(44, available - Math.ceil(parseFloat(getComputedStyle(messagesWrapRef.current).minHeight)))
+        : available
       setComposerAvailableHeight(prev => (prev === next ? prev : next))
     }
     const ro = new ResizeObserver(sync)
@@ -657,7 +677,7 @@ export default function WorkbenchView({
       ro.disconnect()
       mo.disconnect()
     }
-  }, [isPhone, layoutMode, activeTopic?.id, measureComposerBudget])
+  }, [isPhone, optionsOpen, layoutMode, activeTopic?.id, measureComposerBudget])
 
   const commitChatWidth = useCallback(next => {
     setChatWidth(writeSplitChatWidth(next))
@@ -751,13 +771,13 @@ export default function WorkbenchView({
   const closePhoneOptions = useCallback(() => {
     setPhoneOptions(false)
     setComposerExpanded(false)
-    setModelPicker(null)
+    setModelPicker(false)
     setEffortMenu(null)
     setCtxPanel(null)
   }, [])
 
-  // One press of the back key closes what is open over the composer, the next one leaves the chat.
-  useBackLayer(isPhone && phonePanel === 'chat' && (optionsOpen || modelPicker || effortMenu || ctxPanel), LAYER.sheet, closePhoneOptions)
+  // The model dialog has its own layer above this sheet.
+  useBackLayer(isPhone && phonePanel === 'chat' && (optionsOpen || effortMenu || ctxPanel), LAYER.sheet, closePhoneOptions)
 
   // Buttons may blur the textarea without taking focus. Keep the original pointer target
   // through click, including the quota strip and pickers that live outside the form.
@@ -815,29 +835,19 @@ export default function WorkbenchView({
     ta.style.height = `${Math.min(140, ta.scrollHeight)}px`
   }, [input, composerExpanded, composerHeight, activeTopic?.id, layoutMode, phonePanel, previewDraft, optionsOpen])
 
-  // iOS can pan and shrink the visual viewport without resizing the layout viewport.
+  // iOS can pan and shrink the visual viewport without resizing the layout viewport. Without a keyboard the shell keeps
+  // its 100dvh from the stylesheet (#475).
   useLayoutEffect(() => {
     if (!isPhone || phonePanel !== 'chat') return
-    const viewport = window.visualViewport
     const shell = workbenchRef.current?.closest('.ic-shell')
-    if (!viewport || !shell) return
-    const sync = () => {
-      if (viewport.scale !== 1) return
-      shell.style.setProperty('--chat-viewport-height', `${viewport.height}px`)
-      shell.style.setProperty('--chat-viewport-top', `${viewport.offsetTop}px`)
-      // Browser bars take less than this from the layout height; only a keyboard takes more.
-      shell.toggleAttribute('data-keyboard', document.documentElement.clientHeight - viewport.height > 120)
-    }
-    sync()
-    viewport.addEventListener('resize', sync)
-    viewport.addEventListener('scroll', sync)
-    return () => {
-      viewport.removeEventListener('resize', sync)
-      viewport.removeEventListener('scroll', sync)
-      shell.style.removeProperty('--chat-viewport-height')
-      shell.style.removeProperty('--chat-viewport-top')
-      shell.removeAttribute('data-keyboard')
-    }
+    if (!window.visualViewport || !shell) return
+    return watchKeyboard(left => {
+      for (const side of ['height', 'top']) {
+        if (left) shell.style.setProperty(`--chat-viewport-${side}`, `${left[side]}px`)
+        else shell.style.removeProperty(`--chat-viewport-${side}`)
+      }
+      shell.toggleAttribute('data-keyboard', Boolean(left))
+    })
   }, [isPhone, phonePanel])
 
   const toggleFailureGroup = useCallback(groupId => {
@@ -885,38 +895,53 @@ export default function WorkbenchView({
   const showLiveBlock = Boolean(activeTopic && (liveRunning || live.tools.length > 0 || live.text || live.reasoning))
   const hasHistory = Boolean(topicMessages.length || chatEchoes.length || outbox.length || showLiveBlock || handoffs.size)
 
+  // #475 Under a finger, and while the list glides on from it, new content does not move the list. What has grown is
+  // caught up on when it stands still. Asking for the end (`resumeFollowing`) takes over at once.
+  const touchRef = useRef(null)
+  const arrivingRef = useRef(false)
   const scrollToBottom = useCallback(behavior => {
     const el = messagesRef.current
-    if (!el) return
+    if (!el || touchRef.current?.busy()) return
     bottomTargetRef.current = el.scrollHeight - el.clientHeight
     if (behavior === 'smooth' && typeof el.scrollTo === 'function') el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
     else el.scrollTop = el.scrollHeight
     lastScrollTopRef.current = el.scrollTop
   }, [])
 
-  const resumeFollowing = useCallback(behavior => {
+  const follow = useCallback(() => {
     anchor.current = null
     setReadingReplyId('')
     releaseReplyRange(historyRef.current)
     stickRef.current = true
+    arrivingRef.current = false
     setAtBottom(true)
     setUnread(0)
+  }, [])
+
+  const resumeFollowing = useCallback(behavior => {
+    follow()
+    touchRef.current?.release()
     scrollToBottom(behavior)
-  }, [scrollToBottom])
+  }, [follow, scrollToBottom])
 
   const handleMessagesScroll = useCallback(event => {
     const el = messagesRef.current
     if (!event.isTrusted || !el?.clientHeight || el.scrollTop === lastScrollTopRef.current) return
     if (stickRef.current) {
       // Ignore the scrollTop reduction the browser imposes when the box shrinks.
-      const follow = el.scrollTop >= lastScrollTopRef.current || followAfterResize(lastScrollTopRef.current, bottomTargetRef.current, el)
+      const still = el.scrollTop >= lastScrollTopRef.current || followAfterResize(lastScrollTopRef.current, bottomTargetRef.current, el)
       lastScrollTopRef.current = el.scrollTop
-      if (follow) return
+      if (still) return
       stickRef.current = false
       setAtBottom(false)
-    } else if (el.scrollTop > lastScrollTopRef.current && isNearBottom(el)) {
-      resumeFollowing('auto')
-      return
+    } else if (el.scrollTop < lastScrollTopRef.current) {
+      arrivingRef.current = false
+    } else if (isNearBottom(el)) {
+      if (!touchRef.current?.busy()) return resumeFollowing('auto')
+      // #475 The rest of the way belongs to the glide: it slows down to the end, or stops a little short of it. The
+      // list follows again from there, at rest: redrawing the page for it now would cost the glide a frame.
+      arrivingRef.current = true
+      bottomTargetRef.current = el.scrollHeight - el.clientHeight
     }
     anchor.current = visibleMessageAnchor(el)
     if (anchor.current && handoffs.has(anchor.current.msgId)) anchor.current.holding = true
@@ -1046,18 +1071,69 @@ export default function WorkbenchView({
     observer?.observe(el)
     if (historyRef.current) observer?.observe(historyRef.current)
     el.addEventListener('load', keepBottom, true)
+    const touch = touchRef.current = watchTouchScroll(el)
+    touch.onRest(() => {
+      if (arrivingRef.current) follow()
+      keepBottom()
+    })
     return () => {
+      touch.stop()
+      touchRef.current = null
       observer?.disconnect()
       el.removeEventListener('load', keepBottom, true)
     }
-  }, [activeTopic?.id, layoutMode, phonePanel, hasHistory, restoreReading, scrollToBottom])
+  }, [activeTopic?.id, layoutMode, phonePanel, hasHistory, restoreReading, follow, scrollToBottom])
 
+  // #481 The page loaded a new frontend by itself while the reader was up in the conversation: back to the message they
+  // had on screen, through the earlier pages they had opened. Over once they scroll, or another topic is on screen.
+  const readingPlaceRef = useRef(useKeepPlace('chat', () => {
+    const el = messagesRef.current
+    if (!activeTopic?.id || stickRef.current || !el?.clientHeight) return null
+    return { topicId: activeTopic.id, from: earliestSeq(topicMessages), reading: readingAnchors(el) }
+  }))
+  useLayoutEffect(() => {
+    const place = readingPlaceRef.current
+    const el = messagesRef.current
+    if (!place || !activeTopic?.id) return
+    const over = place.topicId !== activeTopic.id || !stickRef.current
+    if (!over && (activeTopic.messagesWindow !== 'full' || !el?.clientHeight || history.loading)) return
+    const reading = over ? null : survivingAnchor(el, place.reading)
+    if (!over && !reading && history.hasMore && !history.failed && earliestSeq(topicMessages) > place.from) {
+      history.loadOlder()
+      return
+    }
+    readingPlaceRef.current = null
+    if (!reading) return
+    stickRef.current = false
+    setAtBottom(false)
+    anchor.current = reading
+    restoreMessageAnchor(el, reading)
+    lastScrollTopRef.current = el.scrollTop
+  })
+
+  const streamDown = isPhone && streamStatus !== 'connected'
+  const archiveProjectId = activeProject?.id || ''
+  const loadArchive = useCallback(async () => {
+    const seq = ++archiveSeqRef.current
+    setArchiveLoading(true)
+    try {
+      const res = await rpc('list-archived-todos', { projectId: archiveProjectId })
+      if (seq !== archiveSeqRef.current) return
+      setArchive({ projectId: archiveProjectId, todos: res.todos || [] })
+      setArchiveFailure(null)
+    } catch (err) {
+      if (seq === archiveSeqRef.current) setArchiveFailure({ projectId: archiveProjectId, message: String(err?.message || err) })
+    } finally {
+      if (seq === archiveSeqRef.current) setArchiveLoading(false)
+    }
+  }, [archiveProjectId])
   useEffect(() => {
-    if (rightTab !== 'archived') return
-    rpc('list-archived-todos', { projectId: activeProject?.id || '' })
-      .then(res => setArchivedTodos(res.todos || []))
-      .catch(() => setArchivedTodos([]))
-  }, [rightTab, activeProject?.id])
+    if (rightTab === 'archived') loadArchive()
+  }, [rightTab, loadArchive])
+  useLiveRefresh(loadArchive, rightTab === 'archived')
+  // What was read for another project is not this project's archive.
+  const archivedTodos = archive?.projectId === archiveProjectId ? archive.todos : null
+  const archiveError = archiveFailure?.projectId === archiveProjectId ? archiveFailure.message : ''
 
   const hintsSuppressed = Boolean(hintsDismissedInput) && hintsDismissedInput === input
   const mentionMatch = !hintsSuppressed ? /(?:^|\s)@([^\s@]*)$/.exec(input) : null
@@ -1398,9 +1474,9 @@ export default function WorkbenchView({
         releasePreviews()
         return
       }
-      updateSends(list => dropSend(list, id))
       if (!inView()) releasePreviews()
       changeDraft(topicId, draft => draftAfterReject(draft, sent))
+      updateSends(list => dropSend(list, id)) // #481 after the text is back in the draft: this releases the page
       notify?.(String(err?.message || err), 'error')
     } finally {
       queueAnswers.current.get(id)?.resolve(null)
@@ -1560,7 +1636,6 @@ export default function WorkbenchView({
     pendingWithdrawals.current = pendingWithdrawals.current.then(async () => {
       const res = await request
       if (!res) return
-      if (res.deleted && res.item?.meta?.clientSendId === key) updateSends(list => dropSend(list, key))
       if (!res.deleted || !res.item) {
         notify?.(translate('workbench.queueItemGone'), 'error')
       } else if (isAutomatedWakeMessage(res.item)) {
@@ -1569,6 +1644,7 @@ export default function WorkbenchView({
         restoreQueuedMessage(topicId, res.item)
         notify?.(translate('workbench.queuedMessageRestored'), 'success')
       }
+      if (res.deleted && res.item?.meta?.clientSendId === key) updateSends(list => dropSend(list, key))
       refreshState()
     }).catch(onError).finally(() => withdrawing.current.delete(key))
   }
@@ -1599,6 +1675,14 @@ export default function WorkbenchView({
   const waiting = question && !question.answeredAt && (!question.cardId || deckCards.some(c =>
     c.id === question.cardId && (c.status === 'open' || c.status === 'put_aside')
   )) ? question : null
+  // Only this tab remembers a fold. A new decision or revision gets its own key, even on a live update.
+  const waitingKey = useMemo(() => waitingInstanceKey(activeTopic?.id, waiting), [activeTopic?.id, waiting])
+  const [waitingFoldTick, setWaitingFoldTick] = useState(0)
+  const waitingFolded = useMemo(() => isWaitingFolded(waitingKey), [waitingKey, waitingFoldTick])
+  const toggleWaitingFold = useCallback(() => {
+    writeWaitingFolded(waitingKey, !isWaitingFolded(waitingKey))
+    setWaitingFoldTick(n => n + 1)
+  }, [waitingKey])
   const senderOf = meta => meta?.role === 'executor'
     ? { ...agents.find(a => a.id === meta.agentId), id: meta.agentId, name: meta.agentName }
     : chiefAgent
@@ -1726,7 +1810,7 @@ export default function WorkbenchView({
   }, [])
   const toggleEffortMenu = () => {
     if (effortMenu) { setEffortMenu(null); return }
-    setModelPicker(null)
+    setModelPicker(false)
     setCtxPanel(null)
     setEffortMenu(placeEffortMenu())
   }
@@ -1782,30 +1866,15 @@ export default function WorkbenchView({
       setModelSwitchBusy('')
     }
   }
-  const placeModelPicker = useCallback(() => {
-    const btn = modelButtonRef.current
-    if (!btn) return null
-    const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0
-    const width = Math.min(CONTEXT_PANEL_WIDTH, Math.max(240, vw - 16))
-    const pane = chatPaneRef.current?.getBoundingClientRect?.()
-    const lo = pane && pane.width >= width + 16 ? pane.left + 8 : 8
-    const hi = pane && pane.width >= width + 16 ? pane.right - width - 8 : vw - width - 8
-    const left = vw <= 520 ? Math.max(8, (vw - width) / 2) : Math.min(Math.max(lo, rect.left), Math.max(lo, hi))
-    // Open above the whole composer box, not just the capsule, so the draft in the text box stays visible.
-    const boxTop = btn.closest('[data-testid=chat-composer-box]')?.getBoundingClientRect?.().top ?? rect.top
-    // With the keyboard up, leave room for both the search field and scrollable results.
-    return { left, width, ...composerPanelBounds(workbenchRef.current, boxTop, { minimum: 140, keyboardMinimum: 300 }) }
-  }, [])
   const closeModelPicker = useCallback(refocus => {
-    setModelPicker(null)
+    setModelPicker(false)
     if (refocus) modelButtonRef.current?.focus?.()
   }, [])
   const toggleModelPicker = () => {
-    if (modelPicker) { setModelPicker(null); return }
+    if (modelPicker) { setModelPicker(false); return }
     setEffortMenu(null)
     setCtxPanel(null)
-    setModelPicker(placeModelPicker())
+    setModelPicker(true)
   }
   const handleSelectModel = async item => {
     if (!modelTopicId || !item || modelSwitchBusy) return
@@ -1831,23 +1900,7 @@ export default function WorkbenchView({
       setModelSwitchBusy('')
     }
   }
-  useEffect(() => { setModelPicker(null) }, [modelTopicId])
-  useEffect(() => {
-    if (!modelPicker) return undefined
-    const onDown = e => {
-      if (modelPickerRef.current?.contains(e.target) || modelButtonRef.current?.contains(e.target)) return
-      setModelPicker(null)
-    }
-    const onResize = () => setModelPicker(prev => (prev ? placeModelPicker() || prev : prev))
-    document.addEventListener('mousedown', onDown)
-    window.addEventListener('resize', onResize)
-    window.visualViewport?.addEventListener('resize', onResize)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      window.removeEventListener('resize', onResize)
-      window.visualViewport?.removeEventListener('resize', onResize)
-    }
-  }, [Boolean(modelPicker), placeModelPicker])
+  useEffect(() => { setModelPicker(false) }, [modelTopicId])
 
   // ── #56 context ring panel + manual compaction ──────────────────────────────────────────────────────────────
   const ringModel = contextRingModel(topicContextStatus)
@@ -1881,7 +1934,7 @@ export default function WorkbenchView({
   const closeCtxPanel = useCallback(() => setCtxPanel(null), [])
   const toggleCtxPanel = () => {
     if (ctxPanel) { setCtxPanel(null); return }
-    setModelPicker(null)
+    setModelPicker(false)
     setEffortMenu(null)
     setCtxPanel(placeCtxPanel())
     loadCompactInfo(activeTopicId)
@@ -2037,9 +2090,8 @@ export default function WorkbenchView({
     const handleCopyMsg = async () => {
       const ok = await copyText(copyPayload)
       if (ok) {
-        setCopiedMsgId(msg.id)
+        markCopied(msg.id)
         notify?.(translate('workbench.messageCopied'), 'success')
-        setTimeout(() => setCopiedMsgId(cur => (cur === msg.id ? '' : cur)), 1800)
       } else {
         notify?.(translate('workbench.copyFailedSelectAndCopyManually'), 'error')
       }
@@ -2122,7 +2174,7 @@ export default function WorkbenchView({
             aria-label={translate('chat.copyMessage')}
             onClick={handleCopyMsg}
           >
-            {copiedMsgId === msg.id ? <Check size={11} /> : <Copy size={11} />}
+            <CopyMark copied={copiedMsgId === msg.id} size={11} />
           </button>
           {/* One-click diagnostics: [T-xx] title | topicId | errorCode | runId | sessionId | time | summary. */}
           {isErrorMsg && msg.role === 'system' && (
@@ -2210,10 +2262,14 @@ export default function WorkbenchView({
     live.runId, runTimings, handoffs, readingReplyId, agents, chiefAgent, activeTopic, activeProject?.id, notify,
   ])
 
-  const headNarrow = boardHeadNarrow(headNarrowRef.current, boardWidth)
+  // On a phone the pane is as wide as the screen, so the toolbar has its final form before the pane is measured.
+  const headWidth = boardWidth || (isPhone ? window.innerWidth : 0)
+  const headNarrow = boardHeadNarrow(headNarrowRef.current, headWidth)
   headNarrowRef.current = headNarrow
-  const headCompact = boardHeadCompact(headCompactRef.current, boardWidth)
+  const headCompact = boardHeadCompact(headCompactRef.current, headWidth)
   headCompactRef.current = headCompact
+  // A phone keeps the board toolbar in one row (#472): two-letter tabs, their full names stay on the buttons.
+  const headShort = isPhone && headCompact
   const boardExpanded = layoutMode === 'board'
 
   return (
@@ -2294,12 +2350,15 @@ export default function WorkbenchView({
                   <span className="ic-chat-title-text">{activeTopic?.title || translate('workbench.noTopicSelected')}</span>
                   {activeTopic && (
                     <span className="ic-chat-topic-status" title={topicStatus}>
+                      {/* A phone's chat has no top bar with the live-stream dot: say here that nothing new arrives. */}
+                      {streamDown && <><span className={`ic-sse-dot ${streamStatus}`} /> {streamLabel} · </>}
                       {liveRunning && <span className="ic-pulse-dot" />}
                       {activeSender?.name || translate('agents.lead')}{topicStatus && ` · ${topicStatus}`}
                     </span>
                   )}
                 </button>
               )}
+              {isPhone && <span className="ic-sr-only" role="status" data-testid="chat-stream-status">{streamDown ? streamLabel : ''}</span>}
             </div>
 
             <div className="ic-chat-header-actions">
@@ -2433,6 +2492,8 @@ export default function WorkbenchView({
               fallbackTitle={translate('workbench.leadIsWaitingForInstructions')}
               className="ic-waiting-card"
               onOpenDeck={onOpenDeck}
+              folded={waitingFolded}
+              onToggleFold={toggleWaitingFold}
             />
           )}
 
@@ -3066,6 +3127,7 @@ export default function WorkbenchView({
               <textarea
                 ref={textareaRef}
                 className="ic-composer-textarea"
+                style={optionsOpen && composerAvailableHeight ? { maxHeight: composerAvailableHeight } : undefined}
                 rows={composerExpanded ? 10 : 2}
                 value={input}
                 onChange={e => setInput(e.target.value)}
@@ -3127,6 +3189,7 @@ export default function WorkbenchView({
                         : liveRunning ? translate('workbench.addInstructionsToSendAfterThis')
                           : translate('composer.placeholder'))
                   : translate('workbench.createOrSelectATopicFirst')}
+                aria-label={translate('workbench.messageExecutor', { name: executorName })}
                 disabled={!activeTopic}
                 data-testid="chat-composer-input"
               />
@@ -3310,10 +3373,9 @@ export default function WorkbenchView({
               })}
             </div>
           )}
-          {modelPickerPresence.mounted && shownModelPicker && activeTopic && chiefAgent && (
+          {modelPickerPresence.mounted && activeTopic && chiefAgent && (
             <ModelPicker
-              place={shownModelPicker}
-              panelRef={modelPickerRef}
+              overlayRef={modelPickerRef}
               agent={chiefAgent}
               activeConfigId={pickerCurrentConfigId}
               pendingConfigId={pendingSelection?.configId || ''}
@@ -3443,6 +3505,8 @@ export default function WorkbenchView({
       {layoutMode !== 'chat' && (
         <section
           ref={setBoardPaneEl}
+          id={BOARD_PANE_ID}
+          tabIndex={-1}
           className={`ic-board-pane ${headCompact ? 'is-compact' : ''} ${headNarrow ? 'is-narrow' : ''}`}
           aria-label={translate('workbench.boardRepository')}
           data-board-width={boardWidth}
@@ -3454,6 +3518,7 @@ export default function WorkbenchView({
                 onSelect={() => setRightTab('board')}
                 title={translate('workbench.boardOfDone', { done: progress.done, total: progress.total })}
                 tapMode={isPhone || !hasHover}
+                short={headShort}
                 state={state}
                 projectId={boardProjectId}
                 todos={visibleTodos}
@@ -3465,13 +3530,25 @@ export default function WorkbenchView({
                 <span>{translate('workbench.board')}</span>
                 <ProgressRing done={progress.done} total={progress.total} counts={ringCounts} size={14} />
               </BoardSummaryTab>
-              <button type="button" className={`ic-tab-btn ${rightTab === 'archived' ? 'active' : ''}`} onClick={() => setRightTab('archived')}>
+              <button
+                type="button"
+                className={`ic-tab-btn ${rightTab === 'archived' ? 'active' : ''}`}
+                onClick={() => setRightTab('archived')}
+                title={headShort ? translate('common.archived') : undefined}
+                aria-label={headShort ? translate('common.archived') : undefined}
+              >
                 <Archive size={14} />
-                {translate('common.archived')}
+                {headShort ? <span>{translate('workbench.archiveShort')}</span> : translate('common.archived')}
               </button>
-              <button type="button" className={`ic-tab-btn ${rightTab === 'repo' ? 'active' : ''}`} onClick={() => setRightTab('repo')}>
+              <button
+                type="button"
+                className={`ic-tab-btn ${rightTab === 'repo' ? 'active' : ''}`}
+                onClick={() => setRightTab('repo')}
+                title={headShort ? translate('workbench.repositoryReadOnly') : undefined}
+                aria-label={headShort ? translate('workbench.repositoryReadOnly') : undefined}
+              >
                 <FolderGit2 size={14} />
-                {translate('workbench.repositoryReadOnly')}
+                {headShort ? <span>{translate('workbench.repoShort')}</span> : translate('workbench.repositoryReadOnly')}
               </button>
             </div>
 
@@ -3592,8 +3669,12 @@ export default function WorkbenchView({
           {rightTab === 'archived' && (
             <div className="ic-page-scroll">
               <div className="ic-card">
-                <div className="ic-card-title">{translate('workbench.archivedCards')}{archivedTodos.length})</div>
-                {archivedTodos.length === 0 ? (
+                <div className="ic-card-title">{translate('workbench.archivedCards')}{archivedTodos?.length || (archivedTodos && !archiveError ? 0 : UNKNOWN_COUNT)})</div>
+                {archiveError && (
+                  <LoadFailed title={translate('workbench.archiveLoadFailed')} error={archiveError} stale={archivedTodos?.length > 0}
+                    busy={archiveLoading} onRetry={loadArchive} testId="archive-load-failed" />
+                )}
+                {!archivedTodos?.length && archiveError ? null : !archivedTodos ? <LoadingState testId="archive-loading" /> : archivedTodos.length === 0 ? (
                   <div className="ic-dashed-card ic-empty-state">
                     <NoCardsIllustration size={76} />
                     <div className="ic-dashed-title">{translate('workbench.noArchivedCards')}</div>
@@ -3613,7 +3694,8 @@ export default function WorkbenchView({
                       {archivedTodos.map(t => (
                         <tr key={t.id} style={{ cursor: 'pointer' }} onClick={() => onSelectTodo?.(t.id)}>
                           <td className="ic-mono">#{t.number}</td>
-                          <td>{t.title}</td>
+                          {/* The row is the pointer's target, the button the keyboard's; its click bubbles to the row. */}
+                          <td><button type="button" className="ic-cell-btn">{t.title}</button></td>
                           <td><span className="ic-badge">{PHASE_META[t.phase]?.label || t.phase}</span></td>
                           <td className="ic-mono">{formatShanghaiTime(t.updatedAt)}</td>
                         </tr>

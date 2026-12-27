@@ -19,6 +19,7 @@ const before = capture === 'before'
 assert.ok(['', 'before', 'after'].includes(capture))
 if (before) assert.ok(process.env.IC_K275_BASE_DIST)
 const ids = ['todo', 'active', 'review', 'done']
+const phoneIds = ['review', 'todo', 'active', 'done']
 
 // Matched board crops for the visual confirmation card. Outline only after saving the untouched viewport.
 const highlights = {
@@ -162,7 +163,7 @@ renderTest('#275 定时话题查号、窄看板切列、折叠记忆与手机布
       await settled(`!!document.querySelector('[data-testid="lane-${id}"]')`)
       const view = await board()
       assert.deepEqual(view.lanes, ['lane-' + id])
-      assert.deepEqual(view.tabs.map(tab => tab.selected), ids.map(key => String(key === id)))
+      assert.deepEqual(view.tabs.map(tab => tab.selected), (mobile ? phoneIds : ids).map(key => String(key === id)))
       assert.equal(view.buttons, 0)
       assert.equal(view.overflow, 0)
       assert.equal(view.folds, null)
@@ -187,6 +188,12 @@ renderTest('#275 定时话题查号、窄看板切列、折叠记忆与手机布
         await click('lane-switch-todo')
         await checkLane('todo')
       }
+      b = await board()
+    } else if (mobile && !before) {
+      assert.deepEqual(b.tabs.map(tab => tab.id), phoneIds)
+      await checkLane('active')
+      await click('lane-switch-todo')
+      await checkLane('todo')
       b = await board()
     } else {
       assert.deepEqual(b.tabs, [])

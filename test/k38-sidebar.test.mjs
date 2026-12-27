@@ -51,7 +51,7 @@ test('tokens.css carries the same numbers the JS module documents', () => {
   assert.match(tokens, /--sidebar-pad-left:\s*16px;/)
   assert.match(tokens, /--sidebar-row-pad:\s*10px;/)
   assert.match(tokens, /--sidebar-row-h:\s*32px;/)
-  for (const [k, v] of [['xs', 12], ['sm', 13], ['md', 15], ['lg', 20]]) {
+  for (const [k, v] of [['xs', 12], ['sm', 13], ['md', 14], ['lg', 16], ['xl', 18], ['2xl', 24]]) {
     assert.match(tokens, new RegExp(`--fs-${k}:\\s*${v}px;`))
   }
   // The old 80px rail + separate 240px panel are gone.

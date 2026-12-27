@@ -27,6 +27,8 @@ import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitSche
 import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
+import { BOARD_PANE_ID } from '../lib/board-view.js'
 import { copyText } from '../lib/api.js'
 import { railFlyoutPosition, readSidebarProjectsCollapsed, writeSidebarProjectsCollapsed } from '../lib/sidebar.js'
 import { foldTopicErrorsIntoAttention, getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
@@ -158,6 +160,9 @@ export default function Sidebar({
   useEffect(() => {
     setProjectsOpen(Boolean(mobileOpen && isMobile && projectsFirst))
   }, [mobileOpen, isMobile, projectsFirst])
+  // #457 The phone drawer: off screen it cannot hold focus (`inert` below), so opening takes focus in and closing gives
+  // it back. Tab is not trapped, because the menus it opens are drawn outside it.
+  useDialogFocus(asideRef, { open: Boolean(isMobile && mobileOpen), trap: false, bodySelector: '' })
   useBackLayer(isMobile && (newMenu || ctxMenu || assignMenu), LAYER.sheet, () => {
     setNewMenu(null)
     setCtxMenu(null)
@@ -547,7 +552,7 @@ export default function Sidebar({
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon" title={runTitle || errTitle || unreadTitle || undefined}>
               {running && <span className="ic-pulse-dot" aria-hidden="true" data-testid={`topic-running-${tp.id}`} />}
-              {errMark && <span className="ic-topic-err-mark" role="img" aria-label={errTitle} title={errTitle} data-testid={`topic-error-${tp.id}`} />}
+              {errMark && <span className="ic-topic-err-mark" role="img" aria-label={errTitle} title={errTitle} data-testid={`topic-error-${tp.id}`}><AlertTriangle size={12} strokeWidth={2.4} aria-hidden="true" /></span>}
               {!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid={`topic-unread-${tp.id}`} />}
             </span>
             <span className="ic-nav-item-label">{tp.title}</span>
@@ -834,12 +839,27 @@ export default function Sidebar({
       className={`ic-sidebar ${isRail ? 'is-rail' : ''} ${mobileOpen ? 'open' : ''}`}
       aria-label={translate('sidebar.sidebarNavigation')}
       data-rail={isRail ? 'true' : 'false'}
+      inert={isMobile && !mobileOpen}
       onMouseOver={onPointerOver}
       onMouseLeave={hideTip}
       onFocus={onFocusIn}
       onBlur={hideTip}
       onClickCapture={hideTip}
     >
+      {/* First stop in the sidebar, past every topic row. app.css shows it only while the page has a board. */}
+      {!isMobile && (
+        <a
+          className="ic-skip-link"
+          href={`#${BOARD_PANE_ID}`}
+          data-testid="skip-to-board"
+          onClick={e => {
+            e.preventDefault() // focus only: the address stays that of the topic
+            document.getElementById(BOARD_PANE_ID)?.focus()
+          }}
+        >
+          {translate('sidebar.skipToBoard')}
+        </a>
+      )}
       <div className="ic-sb-head">
         {isMobile ? (
           <>
@@ -1009,7 +1029,7 @@ export default function Sidebar({
                   >
                     <span className="ic-nav-item-left">
                       {running ? <span className="ic-pulse-dot" /> : errMark
-                        ? <span className="ic-topic-err-dot" role="img" aria-label={errTitle} title={errTitle} data-testid={`rail-topic-error-${tp.id}`} />
+                        ? <span className="ic-topic-err-mark" role="img" aria-label={errTitle} title={errTitle} data-testid={`rail-topic-error-${tp.id}`}><AlertTriangle size={12} strokeWidth={2.4} aria-hidden="true" /></span>
                         : unread
                           ? <span className="ic-unread-dot is-pop" aria-hidden="true" data-testid={`rail-topic-unread-${tp.id}`} />
                           : <OrbitTopicIcon size={14} strokeWidth={1.65} />}

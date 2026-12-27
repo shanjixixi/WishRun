@@ -15,7 +15,7 @@ import {
   normalizePalette,
   readStoredPalette,
 } from '../frontend/src/lib/theme.js'
-import { CONTROL_PAIRS, LANE_BACKGROUNDS, LANE_TOKENS, PAIRS, accentMatrix, contrastMatrix, controlContrastMatrix, hoverMatrix, laneRingContrastMatrix, effectiveTokens, parseTokens, toRgb } from './helpers/k49-palette-contrast.mjs'
+import { CONTROL_PAIRS, FOCUS_SURFACES, LANE_BACKGROUNDS, LANE_TOKENS, PAIRS, accentMatrix, contrastMatrix, controlContrastMatrix, focusRingMatrix, hoverMatrix, laneRingContrastMatrix, effectiveTokens, parseTokens, toRgb } from './helpers/k49-palette-contrast.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => zhSource(readFileSync(join(ROOT, rel), 'utf8'))
@@ -45,7 +45,7 @@ const REQUIRED = [
   'action-primary', 'action-primary-hover', 'action-primary-text', 'action-secondary', 'action-secondary-hover',
   'status-current', 'status-current-bg', 'status-current-border', 'status-todo', 'status-todo-bg', 'status-todo-border',
   'illust-leaf', 'illust-deep', 'illust-cream', 'illust-ink', 'illust-tint',
-  'scrim', 'focus-ring',
+  'scrim',
 ].sort()
 const OPTIONAL = new Set(['brand-ink', 'mark-bg'])
 const required = decls => Object.keys(decls).filter(k => !OPTIONAL.has(k)).sort()
@@ -145,6 +145,13 @@ test('WCAG 1.4.11: all 5 palettes keep accent fill >= 3.0:1 against page base (z
   assert.equal(rows.length, PALETTES.length * 2)
   const fails = rows.filter(r => r.ratio < 3)
   assert.deepEqual(fails, [], `accent fill too close to page: ${JSON.stringify(fails)}`)
+})
+
+test('WCAG 1.4.11 focus ring: --text-accent >= 3.0:1 on every surface of the 5 palettes x light/dark', () => {
+  const rows = focusRingMatrix(TOKENS)
+  assert.equal(rows.length, PALETTES.length * 2 * FOCUS_SURFACES.length)
+  assert.deepEqual(rows.filter(r => r.ratio < 3), [])
+  assert.doesNotMatch(TOKENS, /--(?:ic-)?focus-ring\b/, 'the shadow ring it replaces (1.7:1 to 2.1:1) is gone')
 })
 
 test('WCAG hover: text on hovered accent and primary buttons >= 4.5:1 for all 5 palettes x light/dark', () => {

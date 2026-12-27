@@ -236,7 +236,8 @@ test('wiring: sidebar handle outside the keyed view panel, drawer handle on the 
   assert.ok(aside > 0 && drawerHandle > aside)
   assert.ok(drawerHandle < drawer.indexOf('<div className="ic-modal-head">', aside))
   assert.ok(drawerHandle < drawer.indexOf('ic-drawer-tab-body'))
-  has(drawer, /inert=\{closing \? true : undefined\}\n\s*onClick=\{onClose\}/, 'backdrop click still closes')
+  // The backdrop shares the unsent-note check with Esc and the close button. The render test below covers an empty note.
+  has(drawer, /inert=\{closing \? true : undefined\}\n\s*onClick=\{requestClose\}/, 'backdrop click checks for an unsent note before closing')
 
   // CSS: one top-level block before #81, desktop-only sizes, phones hide the handles, reduced motion.
   const css = read('frontend/src/styles/app.css')

@@ -28,11 +28,15 @@ import { imeGuardProps, isImeComposing } from '../lib/ime.js'
 import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useHoldPage from './useHoldPage.js'
+import useLiveRefresh from './useLiveRefresh.js'
 import useDialogFocus from './useDialogFocus.js'
 import useDeckPage from './useDeckPage.js'
 import { useConfirm } from './ConfirmDialog.jsx'
 import CardDeckList, { KIND_LABEL_KEY, REASON_LABEL_KEY } from './CardDeckList.jsx'
+import { DeckSendButton, useDeckReceipts } from './CardDeckSend.jsx'
 import { AllClearIllustration } from './BrandIllustrations.jsx'
+import { LoadFailed, UNKNOWN_COUNT } from './LoadState.jsx'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import DocRefCard from './DocRefCard.jsx'
 import { CardBeforeAfterCompare, CardHostFactsBar, CardRiskAssessment, CardStandaloneImages } from './CardDeckMedia.jsx'
@@ -116,10 +120,16 @@ const AUDIT_EVENT_KEY = Object.freeze({
   unarchived: 'deck.auditUnarchived',
 })
 
-function hasNestedOverlay() {
+export function hasNestedOverlay() {
   if (typeof document === 'undefined') return false
+  // Only the task drawer sits under the desk. Other dialogs (including ModelSelectModal) own their shortcuts,
+  // even when mounted inside the drawer or the desk. Exclude just those two dialog roots, not their children.
   return Boolean(document.querySelector(
-    '.ic-lightbox-backdrop:not(.is-closing), .ic-file-preview-backdrop:not(.is-closing), .ic-drawer-backdrop:not(.is-closing), .ic-confirm-backdrop:not(.is-closing), [role="alertdialog"]',
+    '.ic-model-select-backdrop:not(.is-closing) [role="dialog"], ' +
+    '.ic-lightbox-backdrop:not(.is-closing), .ic-file-preview-backdrop:not(.is-closing), ' +
+    '.ic-drawer-backdrop:not(.ic-todo-drawer-backdrop):not(.is-closing), .ic-confirm-backdrop:not(.is-closing), [role="alertdialog"], ' +
+    '.ic-modal-backdrop:not(.is-closing), .ic-backdrop:not(.ic-deck-backdrop):not(.is-closing), ' +
+    '[role="dialog"]:not(.ic-deck-stage, .ic-todo-drawer-backdrop > .ic-drawer, .is-closing, .is-closing *, [inert] *)',
   ))
 }
 
@@ -141,10 +151,13 @@ function stripCardThreadPrefix(text) {
 
 export default function CardDeckStage({
   open,
+  phone = false,
+  overDrawer = false,
   initialCardId = '',
   focusRequest = 0,
   cards = [],
   counts = null,
+  cardsError = '',
   state = null,
   onCardsRefresh,
   onStateUpdated,
@@ -157,18 +170,16 @@ export default function CardDeckStage({
   const stageRef = useRef(null)
   const noteInputRef = useRef(null)
   const titleRef = useRef(null)
+  const cardRef = useRef(null)
   const sectionsRef = useRef(null)
   const threadRef = useRef(null)
   const { confirm, dialog: confirmDialog } = useConfirm()
 
-  const { view, data, loading, load, reset, arrivedCardIds, setArrivedCardIds } = useDeckPage({
-    open,
-    cards,
-    onError: err => notify?.(kernelText(err?.message) || String(err?.message || err), 'error'),
-  })
+  const { view, data, loading, failure, load, ensureLoaded, reset, arrivedCardIds, setArrivedCardIds } = useDeckPage({ open, cards })
   const { tab, archive } = view // tab: 'open' | 'put_aside' | 'closed'
   const answered = data?.view.tab === tab && data.view.archive === archive ? data : null
   const [pane, setPane] = useState('list') // phones show one at a time: 'list' | 'detail'
+  const [metaOpen, setMetaOpen] = useState(false)
 
   const [activeCardId, setActiveCardId] = useState('')
   const prevVisibleRef = useRef([])
@@ -178,15 +189,27 @@ export default function CardDeckStage({
   // Pinned viewed card snapshots keyed by cardId: protects against silent offer_id swaps mid-read.
   const [mountedByCardId, setMountedByCardId] = useState({})
   const [draftsByCardId, setDraftsByCardId] = useState({})
+  const [threadDrafts, setThreadDrafts] = useState({})
+  // #481 They live here only, also those of cards that are not on screen: the page must not reload itself over them.
+  const hasDrafts = useMemo(() => Object.values(threadDrafts).some(text => String(text || '').trim())
+    || Object.values(draftsByCardId).some(draft => String(draft?.note || '').trim()
+      || Object.values(draft?.answers || {}).some(a => a.optionIds?.length || String(a.customText || '').trim())), [draftsByCardId, threadDrafts])
   const [missingByCardId, setMissingByCardId] = useState({})
   const [conflictByCardId, setConflictByCardId] = useState({})
   const [focusedQIdx, setFocusedQIdx] = useState(0)
   const [busyState, setBusyState] = useState(null) // { cardId, action } | null
   const [settling, setSettling] = useState(false)
+  const { receipts, held, send, holdLeft, release, forget } = useDeckReceipts()
+  const [leftToDecide, setLeftToDecide] = useState(0) // after the last answer, for the screen reader
+  const cardsRef = useRef(cards)
+  cardsRef.current = cards
   const advancedRef = useRef(false)
+  const emptiedRef = useRef(false) // the last card was handled: the focus belongs to the title of the empty state
   const rowReadRef = useRef('')
+  const rowNextRef = useRef(null) // { id, next }: a note that is being read on its row, and the row below it
   const [declineOpen, setDeclineOpen] = useState(false)
   const [declineReason, setDeclineReason] = useState('')
+  useHoldPage('deck-drafts', hasDrafts || (open && Boolean(declineReason.trim())))
 
   // Live host details (observations + live delivery snapshot) & in-card thread state
   const [detailByCardId, setDetailByCardId] = useState({})
@@ -197,7 +220,6 @@ export default function CardDeckStage({
   const [threadMessages, setThreadMessages] = useState([])
   const [threadTodoChat, setThreadTodoChat] = useState([])
   const threadCardRef = useRef('')
-  const [threadDrafts, setThreadDrafts] = useState({})
   const threadInput = threadDrafts[activeCardId] || ''
   const [threadSending, setThreadSending] = useState(false)
   const [threadError, setThreadError] = useState('')
@@ -215,8 +237,14 @@ export default function CardDeckStage({
     onClose?.()
   }, [declineOpen, onClose])
 
-  useBackLayer(open, LAYER.desk, handleEscape)
-  useBackLayer(open && pane === 'detail', LAYER.desk, () => setPane('list')) // phones: from the card to the list first
+  // At equal rank the last layer opened closes first: detail → list → task drawer. Dialogs still outrank all three.
+  const deskLayer = overDrawer ? LAYER.card : LAYER.desk
+  useBackLayer(open, deskLayer, handleEscape)
+  const backToList = useCallback(() => {
+    release()
+    setPane('list')
+  }, [release])
+  useBackLayer(open && pane === 'detail', deskLayer, backToList) // phones: from the card to the list first
   useDialogFocus(stageRef, {
     open,
     onEscape: handleEscape,
@@ -227,14 +255,14 @@ export default function CardDeckStage({
 
   // `cards` is every pending card there is, so these numbers hold on any page. Notes and handled cards are counted by the
   // kernel. The length of the page on screen is no count of anything. While the handled cards are listed, their tab says the
-  // same total as the pager.
+  // same total as the pager. null: not known, because the cards were never read (`counts` comes with them).
   const tabCounts = useMemo(() => {
     const notes = counts?.notes || 0
     return {
-      open: listPendingCards(cards).length,
+      open: counts && listPendingCards(cards).length,
       notes,
-      putAside: cards.filter(c => c.status === 'put_aside').length + (counts?.notesPutAside || 0),
-      closed: tab === 'closed' && archive === 'active' && answered ? answered.total : counts?.closed || 0,
+      putAside: counts && cards.filter(c => c.status === 'put_aside').length + counts.notesPutAside,
+      closed: tab === 'closed' && archive === 'active' && answered ? answered.total : counts && counts.closed,
       groups: { ...Object.fromEntries(groupDeckCards(cards, 'open').map(g => [g.id, g.cards.length])), note: notes },
     }
   }, [cards, counts, tab, archive, answered])
@@ -252,21 +280,29 @@ export default function CardDeckStage({
     return filterCardsByTab(source.map(c => reviewCard(sanitizeDeclarativeCard(c))), tab)
   }, [localeTag(), answered, cards, tab, view])
 
+  // #456 Cards that could not be read are not 「nothing waits for you」, and a 0 from before is no count to rely on.
+  const loadError = failure?.message || cardsError
+  const countText = n => (n === null || (loadError && n === 0) ? UNKNOWN_COUNT : n)
+
   const selectCard = useCallback(id => {
     wantedRef.current = null
+    emptiedRef.current = false
+    release()
     setActiveCardId(id)
     setFocusedQIdx(0)
     setDeclineOpen(false)
     setDeclineReason('')
-  }, [])
+  }, [release])
 
   const switchTab = useCallback(next => {
     prevVisibleRef.current = []
     turnedRef.current = false
+    emptiedRef.current = false
+    release()
     setPane('list')
     setArrivedCardIds([])
     void load({ tab: next, archive: 'active', page: 1 })
-  }, [load, setArrivedCardIds])
+  }, [load, release, setArrivedCardIds])
 
   // Another page, page size or archive filter. A new page size keeps the card on screen.
   const turnPage = useCallback(patch => {
@@ -274,7 +310,16 @@ export default function CardDeckStage({
     void load({ page: 1, ...patch, ...(patch.pageSize ? { locateCardId: activeCardId } : {}) })
   }, [load, activeCardId])
 
-  /** Opens one card wherever it is: any tab, any page, archived or not. */
+  const retryLoad = () => {
+    onCardsRefresh?.()
+    turnedRef.current = Boolean(failure)
+    void load(failure?.asked)
+  }
+
+  /**
+   * Opens one card wherever it is: any tab, any page, archived or not. An answer that comes after the card is on screen
+   * already, or after the user went on to another one, moves nothing; the desk still needs its page of cards (#468).
+   */
   const showCard = useCallback(async (id, known = cards.find(c => c.id === id)) => {
     prevVisibleRef.current = []
     turnedRef.current = false
@@ -287,19 +332,19 @@ export default function CardDeckStage({
       try {
         card = (await rpc('get-card', { cardId: id })).card
       } catch (err) {
-        if (wantedRef.current !== wanted) return
+        if (wantedRef.current !== wanted) return ensureLoaded()
         notify?.(kernelText(err?.message) || String(err?.message || err), 'error')
         selectCard('')
         setPane('list')
         void load({ tab: 'open', archive: 'active', page: 1 })
         return
       }
-      if (wantedRef.current !== wanted) return
+      if (wantedRef.current !== wanted) return ensureLoaded()
     }
     wanted.locating = true
     const active = card.status === 'open' || card.status === 'put_aside'
     await load({ tab: active ? card.status : 'closed', archive: card.archivedAt ? 'archived' : 'active', page: 1, locateCardId: id })
-  }, [cards, load, selectCard, notify])
+  }, [cards, load, ensureLoaded, selectCard, notify])
 
   // On open: start on the first page, or on the card that was asked for (`?card=<id>`, a notification, a task's button).
   // A later request while the desk is open only moves to its card.
@@ -317,6 +362,7 @@ export default function CardDeckStage({
       setDeclineReason('')
       setLightboxIndex(-1)
       setSettling(false)
+      setLeftToDecide(0)
       onCardsRefresh?.()
     }
     if (open && initialCardId && (opening || focusRequest !== focusRequestRef.current)) {
@@ -335,6 +381,13 @@ export default function CardDeckStage({
   useLayoutEffect(() => {
     if (!open) {
       prevVisibleRef.current = []
+      emptiedRef.current = false
+      release()
+      return
+    }
+    // A phone shows the tick on the card itself, so the card stays until that has been seen.
+    if (held?.id === activeCardId && !visibleCards.some(c => c.id === held.id)) {
+      holdLeft()
       return
     }
     const wanted = wantedRef.current
@@ -367,17 +420,29 @@ export default function CardDeckStage({
     if (nextId === activeCardId) return
     // The card on screen was handled, here or elsewhere, and the next one came up by itself. Decided here and not when
     // the answer returns: the pushed refresh can be faster, and by then the user may have opened another card.
-    advancedRef.current = leftList && activeCardId !== rowReadRef.current
+    const handled = leftList && activeCardId !== rowReadRef.current
+    advancedRef.current = handled
     selectCard(nextId)
-    if (!nextId) setPane('list')
-  }, [open, tab, view, loading, answered, visibleCards, activeCardId, tabCounts.open, selectCard, load])
+    if (nextId) return
+    emptiedRef.current = handled
+    setPane('list')
+  }, [open, tab, view, loading, answered, visibleCards, activeCardId, held, tabCounts.open, selectCard, load, holdLeft, release])
+
+  // A note was read on its row and the row is gone, with the button that was pressed: go on with the row below it.
+  useLayoutEffect(() => {
+    const read = rowNextRef.current
+    if (!read || visibleCards.some(c => c.id === read.id)) return
+    rowNextRef.current = null
+    const row = read.next && stageRef.current?.querySelector(`[data-row-id="${read.next}"]`)
+    ;(row || stageRef.current)?.focus({ preventScroll: !row })
+  }, [visibleCards])
 
   // Only news while another card is being read. One that was read or decided since then has left the list already.
   const newArrivals = activeCardId ? arrivedCardIds.filter(id => id !== activeCardId) : []
 
   const latestActiveCard = useMemo(
-    () => visibleCards.find(c => c.id === activeCardId) || null,
-    [visibleCards, activeCardId],
+    () => visibleCards.find(c => c.id === activeCardId) || (held?.id === activeCardId ? held : null),
+    [visibleCards, activeCardId, held],
   )
 
   // Pin the viewed snapshot when a card is first opened so backend revisions show a clear stale prompt
@@ -400,6 +465,29 @@ export default function CardDeckStage({
     return pinned && keepsPinnedCard(pinned, latestActiveCard) ? pinned : latestActiveCard
   }, [latestActiveCard, mountedByCardId])
 
+  // #464 On a phone the toasts lie over the desk. This tells them where to start: below the bars at the top and, while a
+  // card is up, below 「back to list」. Bars come and go, which changes the height of the body.
+  const hasCard = Boolean(mountedCard)
+  useLayoutEffect(() => {
+    const body = open && stageRef.current?.querySelector('.ic-deck-body')
+    if (!body) return undefined
+    const shell = body.closest('.ic-shell')
+    if (!shell) return undefined
+    const tell = () => {
+      const back = body.querySelector('.ic-deck-back')
+      let end = back?.offsetHeight || 0
+      for (let el = end ? back : body; el; el = el.offsetParent) end += el.offsetTop
+      shell.style.setProperty('--deck-head-end', `${end}px`)
+    }
+    tell()
+    const sizes = new ResizeObserver(tell)
+    sizes.observe(body)
+    return () => {
+      sizes.disconnect()
+      shell.style.removeProperty('--deck-head-end')
+    }
+  }, [open, pane, hasCard])
+
   const openCard = useCallback(id => {
     // Coming from the list with nothing filled in: show the card as it is now, not the version pinned earlier.
     if (pane === 'list' && !draftsByCardId[id]) {
@@ -416,6 +504,7 @@ export default function CardDeckStage({
   // Another card: read it from the top. When handling the last one brought it up, the focus goes to its title.
   useLayoutEffect(() => {
     threadCardRef.current = open ? activeCardId : ''
+    setMetaOpen(false)
     setThreadOpen(false)
     setThreadShowAll(false)
     setThreadSubtab('chat')
@@ -423,6 +512,7 @@ export default function CardDeckStage({
     setThreadMessages([])
     setThreadTodoChat([])
     if (!open) return undefined
+    if (cardRef.current) cardRef.current.scrollTop = 0
     if (sectionsRef.current) sectionsRef.current.scrollTop = 0
     stageRef.current?.querySelector('[data-row-id][aria-current]')?.scrollIntoView({ block: 'nearest' })
     if (!advancedRef.current) return undefined
@@ -437,17 +527,23 @@ export default function CardDeckStage({
     }
   }, [open, activeCardId])
 
+  // The last card was handled. The pressed button has gone with it, and nothing follows: the title of the empty state
+  // says so. That title comes and goes while the page is read again.
+  useLayoutEffect(() => {
+    if (!open || !emptiedRef.current || (document.activeElement && document.activeElement !== document.body)) return
+    titleRef.current?.focus({ preventScroll: true })
+  })
+
   // On a phone the other pane has just been hidden together with the focused control.
   useEffect(() => {
     const active = document.activeElement
-    if (!open || (active && active !== document.body && active.getClientRects().length > 0)) return
+    if (!open || emptiedRef.current || (active && active !== document.body && active.getClientRects().length > 0)) return
     const target = pane === 'detail' ? titleRef.current : stageRef.current?.querySelector('[data-row-id][tabindex="0"]')
     target?.focus({ preventScroll: true })
   }, [open, pane])
 
   useEffect(() => {
-    if (!threadOpen || !sectionsRef.current || !threadRef.current) return
-    sectionsRef.current.scrollTop = threadRef.current.offsetTop - 12
+    if (threadOpen) threadRef.current?.scrollIntoView({ block: 'start' })
   }, [threadOpen])
 
   const activeDraft = useMemo(
@@ -468,6 +564,11 @@ export default function CardDeckStage({
   const actionable = Boolean(mountedCard && (mountedCard.status === 'open' || mountedCard.status === 'put_aside'))
   const busyAction = mountedCard && busyState?.cardId === mountedCard.id ? busyState.action : ''
   const locked = Boolean(busyAction) || settling
+  // The button that was pressed: a spinner until the kernel has answered, a tick once it has said yes.
+  const phaseOf = action => (busyAction !== action ? '' : receipts[mountedCard.id] === 'done' ? 'done' : 'busy')
+  // Until the next card may be answered its buttons are `disabled`; the focus is on its title. While an answer is on its
+  // way they only refuse to act, so whatever was pressed keeps the focus.
+  const lockProps = { disabled: settling, 'aria-disabled': Boolean(busyAction) || undefined }
   const decisionEval = useMemo(
     () => (mountedCard?.kind === 'decision' ? evaluateDecisionDraft(mountedCard, activeDraft) : null),
     [mountedCard, activeDraft],
@@ -569,6 +670,12 @@ export default function CardDeckStage({
     }
   }, [open, mountedCard?.id, mountedCard?.topicId, mountedCard?.todoId, threadOpen, loadThreadMessages])
 
+  // #481 The card on screen and its thread. The page of cards is read again by useDeckPage, drafts are kept by card.
+  useLiveRefresh(() => {
+    loadCardDetail(mountedCard)
+    if (threadOpen || mountedCard.topicId) loadThreadMessages(mountedCard)
+  }, Boolean(open && mountedCard?.id))
+
   // Live SSE updates for the active card's in-card thread while stage is open
   useEffect(() => {
     if (!open || !mountedCard?.id) return undefined
@@ -597,6 +704,10 @@ export default function CardDeckStage({
     () => filterCardThreadMessages(threadMessages, mountedCard, { showAllTopic: false }).length,
     [threadMessages, mountedCard],
   )
+
+  const threadLabel = phone
+    ? (cardTaggedMsgCount ? translate('deck.threadShortCount', { count: cardTaggedMsgCount }) : translate('deck.threadTabChat'))
+    : (cardTaggedMsgCount ? translate('deck.threadToggleCount', { count: cardTaggedMsgCount }) : translate('deck.threadToggle'))
 
   const updateDraft = useCallback((cardId, updater) => {
     setDraftsByCardId(prev => {
@@ -662,6 +773,21 @@ export default function CardDeckStage({
     await Promise.all([onCardsRefresh?.(), load(locateCardId ? { locateCardId } : null)])
   }, [onStateUpdated, onCardsRefresh, load])
 
+  const endBusy = useCallback(cardId => {
+    setBusyState(prev => (prev?.cardId === cardId ? null : prev))
+    forget(cardId)
+  }, [forget])
+
+  /** Sends what takes `card` off the list it is on. Without that list on screen the pressed button shows the tick. */
+  const sendCard = useCallback((card, name, payload) => send(card, name, payload, {
+    keep: !stageRef.current?.querySelector('[data-testid="deck-list"]')?.getClientRects().length,
+  }), [send])
+
+  // The toast says what was done, the focus is on the next card. This says how much is left.
+  const announceLeft = useCallback(cardId => {
+    setLeftToDecide(listPendingCards(cardsRef.current).filter(c => c.id !== cardId).length)
+  }, [])
+
   const handleSubmitDecision = useCallback(async (overridePayload = null) => {
     if (!mountedCard || !actionable || locked) return
     const result = overridePayload
@@ -685,8 +811,9 @@ export default function CardDeckStage({
     }
     setBusyState({ cardId: mountedCard.id, action: 'resolve' })
     try {
-      const res = await rpc('resolve-card', result.payload)
+      const res = await sendCard(mountedCard, 'resolve-card', result.payload)
       await finishCardMutation(res, mountedCard.id, { clearDraft: true })
+      announceLeft(mountedCard.id)
       if (res.replyDelivered === false) {
         // The decision stands; only its message to the topic is missing. Show the closed card, which offers it again.
         await showCard(mountedCard.id, res.card)
@@ -697,9 +824,9 @@ export default function CardDeckStage({
     } catch (err) {
       await handleCardError(mountedCard, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === mountedCard.id ? null : prev))
+      endBusy(mountedCard.id)
     }
-  }, [mountedCard, actionable, locked, activeDraft, finishCardMutation, showCard, notify, handleCardError])
+  }, [mountedCard, actionable, locked, activeDraft, sendCard, finishCardMutation, announceLeft, showCard, notify, handleCardError, endBusy])
 
   const handleResendReply = useCallback(async () => {
     if (!mountedCard || busyAction) return
@@ -713,9 +840,9 @@ export default function CardDeckStage({
     } catch (err) {
       await handleCardError(mountedCard, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === mountedCard.id ? null : prev))
+      endBusy(mountedCard.id)
     }
-  }, [mountedCard, busyAction, finishCardMutation, loadCardDetail, notify, handleCardError])
+  }, [mountedCard, busyAction, finishCardMutation, loadCardDetail, notify, handleCardError, endBusy])
 
   const handleDeliveryAction = useCallback(async actionBtn => {
     if (!mountedCard || !actionable || locked || !actionBtn || actionBtn.blocked) return
@@ -733,7 +860,7 @@ export default function CardDeckStage({
     })) return
     setBusyState({ cardId: mountedCard.id, action: actionBtn.id })
     try {
-      const res = await rpc('resolve-card', {
+      const res = await sendCard(mountedCard, 'resolve-card', {
         cardId: mountedCard.id,
         offerId: mountedCard.offerId,
         action: actionBtn.id,
@@ -742,13 +869,14 @@ export default function CardDeckStage({
         ...(actionBtn.confirmUnreviewed ? { confirmUnreviewed: true } : {}),
       })
       await finishCardMutation(res, mountedCard.id, { clearDraft: true })
+      announceLeft(mountedCard.id)
       notify?.(translate(mountedCard.kind === 'note' ? 'deck.toastRead' : 'deck.toastResolved', { title: mountedCard.title }), 'success')
     } catch (err) {
       await handleCardError(mountedCard, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === mountedCard.id ? null : prev))
+      endBusy(mountedCard.id)
     }
-  }, [mountedCard, actionable, locked, activeDraft, confirm, finishCardMutation, notify, handleCardError])
+  }, [mountedCard, actionable, locked, activeDraft, confirm, sendCard, finishCardMutation, announceLeft, notify, handleCardError, endBusy])
 
   // 「已读」 on a note's row, without opening it. The focus moves on to the row that takes its place.
   const handleReadNote = useCallback(async card => {
@@ -756,19 +884,20 @@ export default function CardDeckStage({
     const rows = visibleCards.filter(c => c.id !== card.id)
     const neighbour = rows[Math.min(visibleCards.findIndex(c => c.id === card.id), rows.length - 1)]
     rowReadRef.current = card.id
+    rowNextRef.current = { id: card.id, next: neighbour?.id || '' }
     setBusyState({ cardId: card.id, action: 'acknowledge' })
     try {
-      const res = await rpc('resolve-card', { cardId: card.id, offerId: card.offerId, action: 'acknowledge', humanApproved: true })
+      const res = await sendCard(card, 'resolve-card', { cardId: card.id, offerId: card.offerId, action: 'acknowledge', humanApproved: true })
       await finishCardMutation(res, card.id, { clearDraft: true })
       notify?.(translate('deck.toastRead', { title: card.title }), 'success')
-      const row = neighbour && stageRef.current?.querySelector(`[data-row-id="${neighbour.id}"]`)
-      ;(row || stageRef.current)?.focus({ preventScroll: !row })
     } catch (err) {
+      rowNextRef.current = null
       await handleCardError(card, err)
     } finally {
       setBusyState(null)
+      forget(card.id)
     }
-  }, [busyState, settling, visibleCards, finishCardMutation, notify, handleCardError])
+  }, [busyState, settling, visibleCards, sendCard, finishCardMutation, notify, handleCardError, forget])
 
   // 「全部已读」: the notes on this page at this moment, in the versions listed. One that arrives or is rewritten after the
   // click stays unread, and so does every note on another page: the message says how many.
@@ -803,16 +932,16 @@ export default function CardDeckStage({
     if (!card || actionable || locked) return
     setBusyState({ cardId: card.id, action: 'archive' })
     try {
-      const res = await rpc(card.archivedAt ? 'unarchive-card' : 'archive-card', { cardId: card.id })
+      const res = await sendCard(card, card.archivedAt ? 'unarchive-card' : 'archive-card', { cardId: card.id })
       await finishCardMutation(res, card.id)
       if (archive === 'all') await loadCardDetail(card) // it stays in this list, with one more line in its history
       notify?.(translate(card.archivedAt ? 'deck.toastUnarchived' : 'deck.toastArchived', { title: card.title }), 'success')
     } catch (err) {
       await handleCardError(card, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === card.id ? null : prev))
+      endBusy(card.id)
     }
-  }, [mountedCard, actionable, locked, archive, finishCardMutation, loadCardDetail, notify, handleCardError])
+  }, [mountedCard, actionable, locked, archive, sendCard, finishCardMutation, loadCardDetail, notify, handleCardError, endBusy])
 
   const handlePlanCritique = useCallback(async () => {
     if (!mountedCard || mountedCard.kind !== 'plan' || !actionable || locked) return
@@ -844,9 +973,9 @@ export default function CardDeckStage({
     } catch (err) {
       await handleCardError(mountedCard, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === mountedCard.id ? null : prev))
+      endBusy(mountedCard.id)
     }
-  }, [mountedCard, actionable, locked, activeDraft, onStateUpdated, updateDraft, loadCardDetail, loadThreadMessages, onCardsRefresh, notify, handleCardError])
+  }, [mountedCard, actionable, locked, activeDraft, onStateUpdated, updateDraft, loadCardDetail, loadThreadMessages, onCardsRefresh, notify, handleCardError, endBusy])
 
   const handlePutAside = useCallback(async () => {
     const card = mountedCard
@@ -854,27 +983,28 @@ export default function CardDeckStage({
     const note = String(draftsByCardId[card.id]?.note || '').trim()
     setBusyState({ cardId: card.id, action: 'put_aside' })
     try {
-      const res = await rpc('put-aside-card', {
+      const res = await sendCard(card, 'put-aside-card', {
         cardId: card.id,
         offerId: card.offerId,
         ...(note ? { note } : {}),
       })
       // Put aside explicitly preserves the user's in-progress question draft!
       await finishCardMutation(res, card.id, { clearDraft: false })
+      announceLeft(card.id)
       notify?.(translate('deck.toastPutAside', { title: card.title }), 'info')
     } catch (err) {
       await handleCardError(card, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === card.id ? null : prev))
+      endBusy(card.id)
     }
-  }, [mountedCard, locked, draftsByCardId, finishCardMutation, notify, handleCardError])
+  }, [mountedCard, locked, draftsByCardId, sendCard, finishCardMutation, announceLeft, notify, handleCardError, endBusy])
 
   const handleReopen = useCallback(async () => {
     const card = mountedCard
     if (!card || card.status !== 'put_aside' || locked) return
     setBusyState({ cardId: card.id, action: 'reopen' })
     try {
-      const res = await rpc('reopen-card', {
+      const res = await sendCard(card, 'reopen-card', {
         cardId: card.id,
         offerId: card.offerId,
       })
@@ -883,9 +1013,9 @@ export default function CardDeckStage({
     } catch (err) {
       await handleCardError(card, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === card.id ? null : prev))
+      endBusy(card.id)
     }
-  }, [mountedCard, locked, finishCardMutation, notify, handleCardError])
+  }, [mountedCard, locked, sendCard, finishCardMutation, notify, handleCardError, endBusy])
 
   const handleConfirmDecline = useCallback(async () => {
     if (!mountedCard || !actionable || locked) return
@@ -893,20 +1023,21 @@ export default function CardDeckStage({
     const reason = String(declineReason || note).trim()
     setBusyState({ cardId: mountedCard.id, action: 'decline' })
     try {
-      const res = await rpc('decline-card', {
+      const res = await sendCard(mountedCard, 'decline-card', {
         cardId: mountedCard.id,
         offerId: mountedCard.offerId,
         ...(reason ? { reason } : {}),
         ...(note ? { note } : {}),
       })
       await finishCardMutation(res, mountedCard.id, { clearDraft: true })
+      announceLeft(mountedCard.id)
       notify?.(translate('deck.toastDeclined', { title: mountedCard.title }), 'info')
     } catch (err) {
       await handleCardError(mountedCard, err)
     } finally {
-      setBusyState(prev => (prev?.cardId === mountedCard.id ? null : prev))
+      endBusy(mountedCard.id)
     }
-  }, [mountedCard, actionable, locked, activeDraft, declineReason, finishCardMutation, notify, handleCardError])
+  }, [mountedCard, actionable, locked, activeDraft, declineReason, sendCard, finishCardMutation, announceLeft, notify, handleCardError, endBusy])
 
   const handleSendThreadQuestion = useCallback(async (textOverride = '') => {
     // A card without a topic has nobody to ask: a message to its task is an instruction, and that closes the card.
@@ -1088,6 +1219,10 @@ export default function CardDeckStage({
       : { title: 'deck.emptyClosedTitle', desc: 'deck.emptyClosedDesc' },
   }[tab]
 
+  const renderLoadFailed = stale => (
+    <LoadFailed title={translate('deck.loadFailed')} error={loadError} stale={stale} busy={loading} onRetry={retryLoad} testId="deck-load-failed" />
+  )
+
   return (
     <div
       className={`ic-backdrop ic-deck-backdrop${closing ? ' is-closing' : ''}`}
@@ -1121,7 +1256,13 @@ export default function CardDeckStage({
               <h2 className="ic-deck-title">{translate('deck.title')}</h2>
             </div>
 
-            <div className="ic-deck-tabs" role="tablist" aria-label={translate('deck.title')}>
+            {/* With large text the row scrolls on a phone: a tab that is tapped comes into view whole. */}
+            <div
+              className="ic-deck-tabs"
+              role="tablist"
+              aria-label={translate('deck.title')}
+              onClick={event => event.target.closest('[role="tab"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
+            >
               <button
                 type="button"
                 role="tab"
@@ -1132,7 +1273,7 @@ export default function CardDeckStage({
               >
                 <span>{translate('deck.tabOpen')}</span>
                 <span className={`ic-deck-tab-count${tabCounts.open > 0 ? ' is-warn' : ''}`} data-testid="deck-count-open">
-                  {tabCounts.open}
+                  {countText(tabCounts.open)}
                 </span>
                 {tabCounts.notes > 0 && (
                   <span className="ic-deck-tab-notes" data-testid="deck-count-notes">{translate('deck.tabNotes', { count: tabCounts.notes })}</span>
@@ -1147,7 +1288,7 @@ export default function CardDeckStage({
                 data-testid="deck-tab-put-aside"
               >
                 <span>{translate('deck.tabPutAside')}</span>
-                <span className="ic-deck-tab-count" data-testid="deck-count-put-aside">{tabCounts.putAside}</span>
+                <span className="ic-deck-tab-count" data-testid="deck-count-put-aside">{countText(tabCounts.putAside)}</span>
               </button>
               <button
                 type="button"
@@ -1158,7 +1299,7 @@ export default function CardDeckStage({
                 data-testid="deck-tab-closed"
               >
                 <span>{translate('deck.tabClosed')}</span>
-                <span className="ic-deck-tab-count" data-testid="deck-count-closed">{tabCounts.closed}</span>
+                <span className="ic-deck-tab-count" data-testid="deck-count-closed">{countText(tabCounts.closed)}</span>
               </button>
             </div>
           </div>
@@ -1225,27 +1366,35 @@ export default function CardDeckStage({
           </div>
         )}
 
+        {loadError && visibleCards.length > 0 && <div style={{ padding: '8px 18px' }}>{renderLoadFailed(true)}</div>}
+
+        <span className="ic-sr-only" role="status" data-testid="deck-announcement">
+          {leftToDecide > 0 && leftToDecide === tabCounts.open ? translate('deck.announceLeft', { count: leftToDecide }) : ''}
+        </span>
+
         {/* The list on the left, the selected card on the right; a phone shows one of them (data-pane). */}
         <div className="ic-deck-body" data-pane={pane} data-testid="deck-body">
-          {(visibleCards.length > 0 || tab === 'closed' || answered?.total > 0) && (
-            <CardDeckList
-              tab={tab}
-              archive={archive}
-              cards={visibleCards}
-              page={answered}
-              groupCounts={tabCounts.groups}
-              activeCardId={activeCardId}
-              state={state}
-              locked={Boolean(busyState) || settling}
-              onTurn={turnPage}
-              onSelect={selectCard}
-              onOpen={openCard}
-              onRead={handleReadNote}
-              onReadAll={handleReadAll}
-            />
-          )}
+          <CardDeckList
+            tab={tab}
+            archive={archive}
+            cards={visibleCards}
+            page={answered}
+            empty={visibleCards.length === 0 && tab !== 'closed' && !(answered?.total > 0)}
+            groupCounts={tabCounts.groups}
+            activeCardId={activeCardId}
+            state={state}
+            locked={Boolean(busyState) || settling}
+            receipts={receipts}
+            onTurn={turnPage}
+            onSelect={selectCard}
+            onOpen={openCard}
+            onRead={handleReadNote}
+            onReadAll={handleReadAll}
+          />
           <section className={`ic-deck-detail${mountedCard ? '' : ' is-empty'}`} aria-label={translate('deck.detailAria')} data-testid="deck-detail">
-          {!mountedCard && (activeCardId || (loading && visibleCards.length === 0)) ? (
+          {!mountedCard && loadError && visibleCards.length === 0 ? (
+            <div className="ic-deck-empty">{renderLoadFailed(false)}</div>
+          ) : !mountedCard && (activeCardId || !answered || (loading && visibleCards.length === 0)) ? (
             <div className="ic-deck-empty" data-testid="deck-loading">
               <span className="ic-hint">{translate('deck.loading')}</span>
             </div>
@@ -1273,6 +1422,7 @@ export default function CardDeckStage({
             </div>
           ) : (
                   <article
+                    ref={cardRef}
                     className="ic-deck-card"
                     data-testid="deck-active-card"
                     data-card-id={mountedCard.id}
@@ -1280,11 +1430,15 @@ export default function CardDeckStage({
                     data-card-offer={mountedCard.offerId}
                   >
                     {/* Card Header */}
-                    <div className="ic-deck-card-head">
+                    <div className={`ic-deck-card-head${metaOpen ? ' is-open' : ''}`}>
                       <div className="ic-deck-card-meta-row">
-                        <button type="button" className="ic-btn sm ghost ic-deck-back" onClick={() => setPane('list')} data-testid="deck-back-to-list">
-                          <ArrowLeft size={14} aria-hidden="true" />
-                          <span>{translate('deck.backToList')}</span>
+                        <button type="button" className="ic-btn sm ghost ic-deck-back" onClick={backToList} data-testid="deck-back-to-list" aria-label={translate('deck.backToList')}>
+                          <ArrowLeft size={18} aria-hidden="true" />
+                        </button>
+                        <button type="button" className="ic-btn sm ghost ic-deck-meta-toggle" data-testid="deck-meta-toggle"
+                          aria-expanded={metaOpen} onClick={() => setMetaOpen(v => !v)}>
+                          <span>{translate('deck.cardDetails')}</span>
+                          {metaOpen ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
                         </button>
                         {renderCardBadges(mountedCard)}
                         <div className="ic-deck-card-links">
@@ -1556,9 +1710,10 @@ export default function CardDeckStage({
                                         type="button"
                                         role={q.multiSelect ? 'checkbox' : 'radio'}
                                         aria-checked={selected}
-                                        disabled={locked}
+                                        {...lockProps}
                                         className={`ic-deck-option${selected ? ' is-selected' : ''}${opt.default ? ' is-default-marker' : ''}`}
                                         onClick={() => {
+                                          if (locked) return
                                           setFocusedQIdx(qIdx)
                                           updateDraft(mountedCard.id, prev => ({
                                             ...prev,
@@ -1961,20 +2116,21 @@ export default function CardDeckStage({
                               className="ic-input"
                               value={declineReason}
                               onChange={e => setDeclineReason(e.target.value)}
-                              placeholder={translate('deck.declineReasonPlaceholder')}
+                              placeholder={phone ? translate('deck.declineReasonShort') : translate('deck.declineReasonPlaceholder')}
                               aria-label={translate('deck.declineReasonPlaceholder')}
                               data-testid="deck-decline-reason-input"
                               {...imeGuardProps(e => { if (e.key === 'Enter') handleConfirmDecline() })}
                             />
-                            <button
-                              type="button"
-                              className="ic-btn sm danger"
-                              disabled={locked}
+                            <DeckSendButton
+                              className="sm danger"
+                              phase={phaseOf('decline')}
+                              locked={Boolean(busyAction)}
+                              disabled={settling}
                               onClick={handleConfirmDecline}
                               data-testid="deck-btn-decline-confirm"
                             >
                               {translate('deck.declineConfirmBtn')}
-                            </button>
+                            </DeckSendButton>
                             <button
                               type="button"
                               className="ic-btn sm ghost"
@@ -1997,73 +2153,73 @@ export default function CardDeckStage({
                             data-testid="deck-thread-toggle"
                           >
                             <MessageSquare size={13} aria-hidden="true" />
-                            <span>
-                              {cardTaggedMsgCount > 0
-                                ? translate('deck.threadToggleCount', { count: cardTaggedMsgCount })
-                                : translate('deck.threadToggle')}
-                            </span>
+                            <span>{threadLabel}</span>
                           </button>
 
                           {actionable && mountedCard.kind === 'plan' && (
-                            <button
-                              type="button"
-                              className="ic-btn sm ic-deck-btn-critique"
-                              disabled={locked}
+                            <DeckSendButton
+                              icon={Sparkles}
+                              className="sm ic-deck-btn-critique"
+                              phase={phaseOf('critique')}
+                              locked={Boolean(busyAction)}
+                              disabled={settling}
                               onClick={handlePlanCritique}
                               title={translate('deck.critiqueTitle')}
                               data-testid="deck-btn-critique"
                             >
-                              <Sparkles size={13} aria-hidden="true" />
-                              <span>{busyAction === 'critique' ? translate('deck.critiqueRunning') : translate('deck.critiqueBtn')}</span>
-                            </button>
+                              {busyAction === 'critique' ? translate('deck.critiqueRunning') : phone ? translate('deck.critiqueShort') : translate('deck.critiqueBtn')}
+                            </DeckSendButton>
                           )}
 
                           {mountedCard.status === 'open' && (
-                            <button
-                              type="button"
-                              className="ic-btn sm"
-                              disabled={locked}
-                              onClick={() => handlePutAside(mountedCard)}
+                            <DeckSendButton
+                              icon={Archive}
+                              className="sm"
+                              phase={phaseOf('put_aside')}
+                              locked={Boolean(busyAction)}
+                              disabled={settling}
+                              onClick={handlePutAside}
                               data-testid="deck-btn-put-aside"
                             >
-                              <Archive size={13} aria-hidden="true" />
-                              <span>{translate('deck.putAside')}</span>
-                            </button>
+                              {translate('deck.putAside')}
+                            </DeckSendButton>
                           )}
 
                           {mountedCard.status === 'put_aside' && (
-                            <button
-                              type="button"
-                              className="ic-btn sm"
-                              disabled={locked}
-                              onClick={() => handleReopen(mountedCard)}
+                            <DeckSendButton
+                              icon={RotateCcw}
+                              className="sm"
+                              phase={phaseOf('reopen')}
+                              locked={Boolean(busyAction)}
+                              disabled={settling}
+                              onClick={handleReopen}
                               data-testid="deck-btn-reopen"
                             >
-                              <RotateCcw size={13} aria-hidden="true" />
-                              <span>{translate('deck.reopen')}</span>
-                            </button>
+                              {translate('deck.reopen')}
+                            </DeckSendButton>
                           )}
 
                           {!actionable && (
-                            <button
-                              type="button"
-                              className="ic-btn sm"
-                              disabled={locked}
+                            <DeckSendButton
+                              icon={mountedCard.archivedAt ? ArchiveRestore : Archive}
+                              className="sm"
+                              phase={phaseOf('archive')}
+                              locked={Boolean(busyAction)}
+                              disabled={settling}
                               onClick={handleArchive}
                               title={translate(mountedCard.archivedAt ? 'deck.unarchiveTitle' : 'deck.archiveTitle')}
                               data-testid={mountedCard.archivedAt ? 'deck-btn-unarchive' : 'deck-btn-archive'}
                             >
-                              {mountedCard.archivedAt ? <ArchiveRestore size={13} aria-hidden="true" /> : <Archive size={13} aria-hidden="true" />}
-                              <span>{translate(mountedCard.archivedAt ? 'deck.unarchive' : 'deck.archive')}</span>
-                            </button>
+                              {translate(mountedCard.archivedAt ? 'deck.unarchive' : 'deck.archive')}
+                            </DeckSendButton>
                           )}
 
                           {actionable && !isReadOnlySummaryCard(mountedCard) && (
                             <button
                               type="button"
                               className="ic-btn sm ghost"
-                              disabled={locked}
-                              onClick={() => setDeclineOpen(v => !v)}
+                              {...lockProps}
+                              onClick={() => { if (!locked) setDeclineOpen(v => !v) }}
                               data-testid="deck-btn-decline"
                             >
                               <XCircle size={13} aria-hidden="true" />
@@ -2075,40 +2231,41 @@ export default function CardDeckStage({
                         {actionable && (
                           <div className="ic-deck-actions-primary">
                             {mountedCard.kind === 'decision' ? (
-                              <button
-                                type="button"
-                                className="ic-btn primary"
-                                disabled={locked}
+                              <DeckSendButton
+                                icon={Check}
+                                iconSize={14}
+                                className="primary"
+                                phase={phaseOf('resolve')}
+                                locked={Boolean(busyAction)}
+                                disabled={settling}
                                 onClick={() => handleSubmitDecision()}
+                                after={<kbd className="ic-kbd">⌘↵</kbd>}
                                 data-testid="deck-btn-submit"
                               >
-                                <Check size={14} aria-hidden="true" />
-                                <span>
-                                  {mountedCard.questions?.length > 0 && decisionEval?.missingQuestionIds.length > 0
-                                    ? translate('deck.submitRemaining', { count: decisionEval.missingQuestionIds.length })
-                                    : translate('deck.submitDecision')}
-                                </span>
-                                <kbd className="ic-kbd">⌘↵</kbd>
-                              </button>
+                                {mountedCard.questions?.length > 0 && decisionEval?.missingQuestionIds.length > 0
+                                  ? translate('deck.submitRemaining', { count: decisionEval.missingQuestionIds.length })
+                                  : translate('deck.submitDecision')}
+                              </DeckSendButton>
                             ) : (
                               cardActions.map(actBtn => {
                                 const defaultLabel = actBtn.confirmUnreviewed
                                   ? translate('deck.actionApproveMergeUnreviewed')
                                   : (ACTION_LABEL_KEY[actBtn.id] ? translate(ACTION_LABEL_KEY[actBtn.id]) : actBtn.id)
                                 return (
-                                  <button
+                                  <DeckSendButton
                                     key={actBtn.id}
-                                    type="button"
-                                    className={`ic-btn${actBtn.tone === 'primary' ? ' primary' : ''}`}
-                                    disabled={locked || Boolean(actBtn.blocked)}
+                                    className={actBtn.tone === 'primary' ? 'primary' : ''}
+                                    phase={phaseOf(actBtn.id)}
+                                    locked={Boolean(busyAction)}
+                                    disabled={settling || Boolean(actBtn.blocked)}
                                     title={actBtn.blocked ? translate('deck.actionBlockedHint') : undefined}
                                     onClick={() => handleDeliveryAction(actBtn)}
+                                    after={!actBtn.blocked && actBtn.shortcutIndex <= 4 && <kbd className="ic-kbd">⌘{actBtn.shortcutIndex}</kbd>}
                                     data-testid={`deck-action-${actBtn.id}`}
                                     data-blocked={actBtn.blocked ? 'true' : 'false'}
                                   >
-                                    <span>{actBtn.label || defaultLabel}</span>
-                                    {!actBtn.blocked && actBtn.shortcutIndex <= 4 && <kbd className="ic-kbd">⌘{actBtn.shortcutIndex}</kbd>}
-                                  </button>
+                                    {actBtn.label || defaultLabel}
+                                  </DeckSendButton>
                                 )
                               })
                             )}

@@ -4,6 +4,15 @@ import { t as translate } from './i18n/index.js'
 import { PHASE_META, TODO_KIND_META, formatShanghaiTime } from './api.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 
+/** The board pane: where the sidebar's skip link leads, and where focus goes when the card that had it is gone (#457). */
+export const BOARD_PANE_ID = 'ic-board'
+
+/** A phone stacks the lanes in one column: what waits for the user comes first, the rest keeps its order (#459). */
+export function lanesInOrder(lanes, phone = false) {
+  const waits = lane => lane.col.id === 'review'
+  return phone ? [...lanes.filter(waits), ...lanes.filter(lane => !waits(lane))] : lanes
+}
+
 /** localStorage keys (client-only, never sent to the kernel). */
 export const BOARD_SCOPE_KEY = 'infinite-code:board-scope'
 export const BOARD_LANES_STORAGE_KEY = 'infinite-code:board-lanes'
@@ -463,10 +472,21 @@ export function formatCardLiveActivity(card, nowMs = Date.now()) {
   const toolTarget = String(act?.currentCommand ?? act?.toolTarget ?? '').trim()
   const stage = String(act?.stage ?? act?.status ?? '').trim()
   const isThinking = Boolean(act?.thinking || stage === 'thinking')
+  // #466 Counted while the gate runs, from the results of the test files that are done. Projects whose tests do not
+  // report them keep the command as the label. On a four-lane board a card has some 70px for it, so the count comes first.
+  const gatePassed = safeNonNegativeCount(act?.gatePassed)
+  const gateFailed = safeNonNegativeCount(act?.gateFailed)
+  const gateDone = safeNonNegativeCount(act?.gateDoneFiles)
+  const gateTotal = safeNonNegativeCount(act?.gateTotalFiles)
+  const gateCounted = stage === 'gate' && card.phase !== 'reviewing' && (gateTotal > 0 || gatePassed > 0)
 
   let icon = 'wait'
   let label = ''
-  if (card.phase === 'merging' || stage === 'merging') {
+  if (gateCounted) {
+    icon = 'tool'
+    const count = { passed: gatePassed, files: gateTotal > 0 ? `${gateDone}/${gateTotal}` : gateDone }
+    label = card.phase === 'merging' ? translate('board.gateLiveMerge', count) : translate('board.gateLive', count)
+  } else if (card.phase === 'merging' || stage === 'merging') {
     icon = 'tool'
     label = translate('board.merging')
   } else if (stage === 'gate') {
@@ -489,13 +509,17 @@ export function formatCardLiveActivity(card, nowMs = Date.now()) {
     label = translate('board.waiting')
   }
 
+  const gateDetails = gateCounted
+    ? [gateFailed > 0 ? translate('board.gateFailed', { failed: gateFailed }) : '', toolTarget ? translate('board.tests', { toolTarget }) : '']
+    : []
+
   return {
     icon,
     label,
     toolCount,
     toolCountText: toolCount > 0 ? translate('board.calls', { toolCount }) : '',
     elapsedText,
-    title: [label, toolCount > 0 ? translate('board.toolCalls', { toolCount }) : '', elapsedText ? translate('board.elapsed', { elapsedText }) : ''].filter(Boolean).join(' · '),
+    title: [label, ...gateDetails, toolCount > 0 ? translate('board.toolCalls', { toolCount }) : '', elapsedText ? translate('board.elapsed', { elapsedText }) : ''].filter(Boolean).join(' · '),
   }
 }
 

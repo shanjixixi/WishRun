@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { inflateSync } from 'node:zlib'
+import { DEFAULT_PALETTE, PALETTES } from '../frontend/src/lib/theme.js'
+import { contrastMatrix, effectiveTokens, parseTokens } from './helpers/k49-palette-contrast.mjs'
 
 const source = new URL('../README.md', import.meta.url)
 const readme = readFileSync(source, 'utf8')
@@ -70,12 +72,25 @@ test('CHANGELOG 保留近期必备任务编号的独立条目', () => {
   }
 })
 
-test('README 品牌与视觉列出明暗配色和文字色值', () => {
-  const brand = sections.get('品牌与视觉') || ''
-  const colors = new Set(brand.toUpperCase().match(/#[0-9A-F]{6}\b/g))
-  for (const color of ['#FCFFE7', '#67B970', '#16261A', '#4E6B55', '#10190F', '#17231A', '#F3F8E0']) {
-    assert.ok(colors.has(color), '品牌与视觉缺少色值 ' + color)
+// #465: expected values come from tokens.css, so a palette change turns this red until both READMEs follow.
+test('两份 README 的品牌与视觉只列现行色值：默认配色的明暗与文字色、其余 4 套主色，均与 tokens.css 一致', () => {
+  const css = readFileSync(new URL('frontend/src/styles/tokens.css', source), 'utf8')
+  const parsed = parseTokens(css)
+  const pick = (id, mode, ...names) => names.map(name => effectiveTokens(parsed, id, mode)[name].toUpperCase())
+  assert.equal(DEFAULT_PALETTE, 'moon', 'README 把月青写作默认配色')
+  // Same order as the table rows: default palette, text, dark mode, the other palettes.
+  const expected = [
+    ...pick('moon', 'light', 'surface-base', 'accent-block', 'text-on-accent'),
+    ...pick('moon', 'light', 'text-primary', 'text-secondary'),
+    ...pick('moon', 'dark', 'surface-base', 'surface-raised', 'text-primary', 'accent-block', 'text-on-accent'),
+    ...PALETTES.filter(({ id }) => id !== 'moon').flatMap(({ id }) => pick(id, 'light', 'accent-block')),
+  ]
+  for (const [file, brand] of [['README.md', sections.get('品牌与视觉')], ['README.en.md', enSections.get('Brand and visuals')]]) {
+    assert.deepEqual(brand.toUpperCase().match(/#[0-9A-F]{6}\b/g), expected, file + ' 品牌与视觉的色值与 tokens.css 不一致')
   }
+  const onAccent = contrastMatrix(css).filter(row => row.id === 'moon' && row.pair === 'text-on-accent/accent-block')
+  assert.deepEqual(onAccent.map(row => row.mode), ['light', 'dark'])
+  for (const { mode, ratio } of onAccent) assert.ok(ratio >= 4.5, '月青 ' + mode + ' 强调色上的文字对比度不足 ' + ratio)
 })
 
 test('README 本地链接和图片路径可达', () => {

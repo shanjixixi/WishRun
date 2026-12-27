@@ -95,14 +95,15 @@ renderTest('#120 真渲染：总管续跑和许愿台拍板均清除待拍板、
     await wait("notice()?.innerText.includes('保留收藏？')")
     const cleared = async () => {
       await wait("document.querySelector('.ic-inbox-idle') && card() && !card().innerText.includes('待答复') && !notice()")
-      assert.equal(await evaluate("document.querySelector('.ic-toasts')?.innerText.includes('等你回复') || false"), false)
+      // It may still be sliding out (#464), but it no longer counts.
+      assert.equal(await evaluate("[...document.querySelectorAll('.ic-toast:not([inert])')].some(el => el.innerText.includes('等你回复'))"), false)
     }
     const resumed = await core.tools.get('message_todo').execute({ todo_id: id, message: '继续' })
     assert.equal(resumed.ok, true, resumed.content)
     assert.equal(core.db.getTodo(id).phase, 'building')
     await cleared()
     await capture('resumed')
-    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+    await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
     await wait("!document.querySelector('[data-testid=drawer-tab-run]') && card()?.closest('[data-testid=lane-active]') !== null")
     await cleared()
     await capture('resumed-board')

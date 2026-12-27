@@ -210,6 +210,23 @@ let observedCtx1 = ''
 let leakedCtx = ''
 let leakedPort = 0
 
+renderTest('#249 simultaneous first leases share one cold Chromium and keep both contexts', {
+  skip: binary ? false : 'Chromium unavailable',
+}, async () => {
+  const results = await Promise.allSettled([launchChromium({ binary }), launchChromium({ binary })])
+  const browsers = results.filter(r => r.status === 'fulfilled').map(r => r.value)
+  try {
+    for (const r of results) if (r.status === 'rejected') throw r.reason
+    const [a, b] = browsers
+    assert.equal(a.proc.pid, b.proc.pid)
+    assert.notEqual(a.browserContextId, b.browserContextId)
+    const live = await listBrowserContexts(a.debugPort)
+    for (const browser of browsers) assert.ok(live.includes(browser.browserContextId))
+  } finally {
+    await Promise.all(browsers.map(browser => stop(browser.proc)))
+  }
+})
+
 renderTest('#249 shared BrowserContext: same-context newTab & Target.createTarget, dual-client isolation & visibility, context disposal', {
   skip: binary ? false : 'Chromium unavailable',
   timeout: 60_000,

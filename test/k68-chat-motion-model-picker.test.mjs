@@ -14,6 +14,7 @@ import {
   nextMotion,
   parseCssDurationMs,
 } from '../frontend/src/lib/expand-motion.js'
+import { PHASE_DWELL_MS, SWAP_REST_MS, createPhaseRoll } from '../frontend/src/lib/phase-roll.js'
 import {
   buildModelPickerGroups,
   currentConfigIndex,
@@ -62,6 +63,41 @@ test('#68 motion: bounds start from the current rendered height (mid-animation) 
   assert.equal(parseCssDurationMs('0.01ms'), 0.01)
 })
 
+test('#462 phase roll: a line stays for the dwell, a burst shows only its newest phase, and nothing fires after dispose', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const shown = []
+  const roll = createPhaseRoll({ onShow: text => shown.push(text) })
+  roll.push('思考')
+  assert.deepEqual(shown, ['思考'], 'the first line is there at once')
+  // Five phases within 10ms each, right after a line has come in.
+  for (const text of ['读取', '搜索', '编辑', '测试', '汇总']) { t.mock.timers.tick(10); roll.push(text) }
+  t.mock.timers.tick(PHASE_DWELL_MS - 51)
+  assert.deepEqual(shown, ['思考'], 'not before its time is up')
+  t.mock.timers.tick(1)
+  assert.deepEqual(shown, ['思考', '汇总'], 'straight to the newest, no history')
+  // There and back again within the dwell: nothing to show.
+  roll.push('读取')
+  roll.push('汇总')
+  t.mock.timers.tick(PHASE_DWELL_MS * 3)
+  assert.deepEqual(shown, ['思考', '汇总'])
+  // A line that has been there long enough gives way at once, and the new one has its own full dwell.
+  roll.push('读取')
+  roll.push('测试')
+  assert.deepEqual(shown, ['思考', '汇总', '读取'])
+  t.mock.timers.tick(PHASE_DWELL_MS - 1)
+  assert.equal(shown.length, 3)
+  t.mock.timers.tick(1)
+  assert.equal(shown.at(-1), '测试')
+  // Reduced motion replaces the text without waiting.
+  roll.push('提交', { now: true })
+  assert.equal(shown.at(-1), '提交')
+  roll.push('完成')
+  roll.dispose()
+  t.mock.timers.tick(PHASE_DWELL_MS * 3)
+  assert.equal(shown.at(-1), '提交', 'an unmounted line stays silent')
+  assert.ok(SWAP_REST_MS > 220 && SWAP_REST_MS < PHASE_DWELL_MS, 'the old line is gone after --motion-enter and before the next hand-over')
+})
+
 test('#68 source: live body is always mounted, clamp height is not toggled px↔undefined, collapse anchor + scrollIntoView kept', () => {
   const src = read('frontend/src/components/ChatStream.jsx')
   assert.doesNotMatch(src, /\{!collapsed && \(/, 'no conditional unmount of the live body')
@@ -71,7 +107,10 @@ test('#68 source: live body is always mounted, clamp height is not toggled px↔
   assert.match(src, /aria-expanded=\{!collapsed\}/)
   assert.match(src, /aria-controls=\{bodyId\}/)
   assert.match(src, /data-testid="live-run-toggle"/)
-  assert.match(src, /prefers-reduced-motion: reduce/)
+  // #474 reduced motion is read by lib/motion.js, not by a copy in this file
+  assert.match(src, /import \{ isReducedMotion \} from '\.\.\/lib\/motion\.js'/)
+  assert.equal(src.match(/isReducedMotion\(\)/g).length, 2)
+  assert.doesNotMatch(src, /prefersReducedMotion|prefers-reduced-motion/)
   assert.match(src, /transitionend/)
   // AssistantMessage.toggle keeps the pre-#68 scrollIntoView after collapsing
   assert.match(src, /raf\(\(\) => actionsRef\.current\?\.scrollIntoView\?\.\(\{ block: 'nearest' \}\)\)/)
@@ -87,12 +126,16 @@ test('#68 source: the model capsule is a button opening the picker (testid and c
   assert.match(wb.slice(open, i), /onClick=\{toggleModelPicker\}/)
   assert.match(wb, /rpc\('set-topic-model', \{ topicId: modelTopicId, configId: item\.id \}\)/)
   assert.match(wb, /rpc\('get-model-catalog', \{\}\)/)
+  // ModelPicker renders the shared centred dialog, which owns the keyboard and the list; useDialogFocus traps Tab.
   const picker = read('frontend/src/components/ModelPicker.jsx')
-  assert.match(picker, /e\.key === 'Escape'/)
-  assert.match(picker, /e\.key === 'ArrowDown' \|\| e\.key === 'ArrowUp'/)
-  assert.match(picker, /e\.key === 'Tab'/)
-  assert.match(picker, /role="listbox"/)
+  assert.match(picker, /<ModelSelectModal\s+testId="model-picker"/)
   assert.match(picker, /data-testid="model-picker-running-hint"/)
+  const dialog = read('frontend/src/components/ModelSelectModal.jsx')
+  assert.match(dialog, /e\.key === 'Escape'/)
+  assert.match(dialog, /e\.key === 'ArrowDown' \|\| e\.key === 'ArrowUp'/)
+  assert.match(dialog, /useDialogFocus\(dialogRef, \{ open: !closing, onEscape: onDismiss \}\)/)
+  assert.match(read('frontend/src/components/useDialogFocus.js'), /e\.key !== 'Tab'/)
+  assert.match(dialog, /role=\{managing \? 'group' : 'listbox'\}/)
 })
 
 const agent = {

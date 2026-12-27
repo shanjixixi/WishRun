@@ -350,7 +350,7 @@ test('#70 openSessionStream: reconnect is snapshot + increments, never duplicate
   }, { retryMs: [5], EventSourceImpl: FakeES, getRunId: () => live.runId })
   try {
     assert.equal(instances.length, 1)
-    assert.equal(instances[0].url, '/api/sessions/kernel-1/stream')
+    assert.equal(instances[0].url, '/api/sessions/kernel-1/stream?hb=data')
     const first = instances[0]
     first.push({ event: 'resumed', isWorking: true, snapshot: { runId: 'r', running: true, startedAt: 10, text: 'ab', tools: [{ id: 't1', name: 'x', status: 'done' }] } })
     first.push({ event: 'tool.started', run_id: 'r', call_id: 't2', name: 'y' })

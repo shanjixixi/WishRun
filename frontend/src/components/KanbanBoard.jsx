@@ -1,9 +1,10 @@
 import { gateSummary, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, useI18n } from '../lib/i18n/index.js'
-import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Clock, ListFilter, Loader2, MessageSquare, Plus, Wrench, X } from 'lucide-react'
 import { OrbitSearchIcon, OrbitThinkingIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { watchTouchScroll } from '../lib/touch-scroll.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
@@ -33,6 +34,7 @@ import {
   kindFilterOptions,
   laneEmptyText,
   laneGridTemplate,
+  lanesInOrder,
   readDoneWindow,
   readLaneFolds,
   resolveLaneModes,
@@ -41,6 +43,7 @@ import {
   writeLaneFolds,
 } from '../lib/board-view.js'
 import { CARD_DRAG_MIME, serializeDraggedCard } from '../lib/composer-draft.js'
+import { buildPlanTrack } from '../lib/plan-track.js'
 import { resolveCardTopic } from '../lib/topic-scope.js'
 import {
   FADE_MS, FLIP_MS, advanceSeen, completionKey, detectCompletions, pickFxCards, planLaneMove,
@@ -48,8 +51,30 @@ import {
 import { CONFETTI_MAX_PARTICLES, burstAt, prefersReducedMotion, shouldCelebrate } from '../lib/confetti.js'
 import { buildTodoScheduledView, formatScheduleCompact, readScheduledCollapsed, scheduledEntryTooltip, writeScheduledCollapsed } from '../lib/board-scheduled.js'
 import { boardSingleLane, resolveSingleLane } from '../lib/board-single-lane.js'
+import { confirmedSpeedTier } from '../../../src/shared/speed-mode.mjs'
 
 const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
+
+/** #467 The plan of a building card: a dot per step, the real count, the step in hand. Read out as one sentence. */
+function PlanTrack({ plan, cardId }) {
+  const { done, total, current, next, dots } = plan
+  const item = current || next
+  const step = item && translate(current ? 'board.planDoing' : 'board.planNext', { step: item.content })
+  return (
+    <div
+      className="ic-card-live-strip ic-plan-track"
+      role="img"
+      aria-label={step ? translate('board.planSummaryAria', { done, total, step }) : translate('board.planProgress', { done, total })}
+      data-testid={`todo-card-plan-${cardId}`}
+    >
+      <span className="ic-plan-dots" aria-hidden="true">
+        {dots.map((state, i) => <span key={i} className={`ic-plan-dot is-${state}`} />)}
+      </span>
+      <span className="ic-plan-count ic-mono">{done}/{total}</span>
+      {step && <span className="ic-plan-title" title={item.content}>{step}</span>}
+    </div>
+  )
+}
 
 /**
  * #55 Run effect, top-right of a running card: ring progress when a real fraction is known (0–1), otherwise an
@@ -193,8 +218,14 @@ class LaneMotion extends React.Component {
 
   // A fixed ghost lives outside all scrollers. Follow a scrolling destination, or release it
   // synchronously if the target was folded, filtered out, moved again or scrolled out of view.
-  followTargets = () => {
+  // #475 A phone scrolls its board without waiting for this script: the ghost would always be a frame behind, over the
+  // text that slides past. The flight ends there, and the card is in its place.
+  followTargets = event => {
     if (!this.flights.size) return
+    if (event?.type === 'scroll' && this.props.phone) {
+      for (const flight of [...this.flights.values()]) flight.cancel()
+      return
+    }
     const updates = []
     for (const flight of this.flights.values()) {
       const { el, ghost, to, cancel } = flight
@@ -432,17 +463,29 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
   const activeConfigId = isReviewing ? (card.reviewActiveConfigId || '') : card.activeConfigId
   const cardModel = formatActiveModelLabel(activeModelState, ag, activeConfigId, { modelWindows, warnPercent: contextWarnPercent })
   const modelShort = cardModel?.fullModel ? formatCardModelName(cardModel.fullModel) : ''
+  // #482 Only a tier the session read back gets the badge. A requested tier that did not take effect is said in the tooltip.
+  const speedTier = confirmedSpeedTier(activeModelState)
+  const speedMissed = ['unsupported', 'rejected'].includes(activeModelState?.speedStatus)
+    ? { fast: 'Fast', ultrafast: 'Ultrafast', off: translate('board.speedStandard') }[activeModelState.requestedSpeedMode]
+    : ''
   const modelTitle = [
     isReviewing ? translate('board.reviewModel') : translate('board.buildModel'),
     cardModel?.fullModel,
     cardModel ? translate('board.reasoning', { effort: cardModel.effortLabel }) : '',
+    speedMissed ? translate('board.speedNotApplied', { tier: speedMissed }) : '',
     kernelText(cardModel?.reason) || '',
   ]
     .filter(Boolean)
     .join(' · ')
+  const modelEl = modelShort
+    ? <span className="ic-todo-card-model" title={modelTitle} data-testid={`todo-card-model-${card.id}`}>{modelShort}</span>
+    : null
   const running = ['building', 'reviewing', 'merging'].includes(card.phase)
   const liveTelemetry = running ? formatCardLiveActivity(card, liveNow) : null
-  const progressText = !['done', 'closed'].includes(card.phase) ? String(card.progress || '').trim() : ''
+  const plan = card.phase === 'building' ? buildPlanTrack(card.agentTodos) : null
+  const reported = !['done', 'closed'].includes(card.phase) ? String(card.progress || '').trim() : ''
+  // write_todos also stores the step in hand as the progress line. The plan row already says it.
+  const progressText = reported === plan?.current?.content.trim() ? '' : reported
   const progressSummary = progressText ? formatCardProgressSummary(progressText) : ''
   const progressTitle = progressText
     ? (card.progressUpdatedAt > 0
@@ -600,6 +643,7 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
           )}
         </div>
       )}
+      {plan && <PlanTrack plan={plan} cardId={card.id} />}
       {progressSummary && (
         <div
           className="ic-todo-card-progress"
@@ -635,9 +679,20 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
                   <span className="ic-todo-card-owner-name">{ag.name}</span>
                 </span>
               )}
-              {modelShort && (
-                <span className="ic-todo-card-model" title={modelTitle} data-testid={`todo-card-model-${card.id}`}>{modelShort}</span>
-              )}
+              {speedTier && modelEl
+                ? (
+                  <span className="ic-todo-card-run">
+                    {modelEl}
+                    <span
+                      className="ic-todo-card-speed"
+                      title={translate(speedTier === 'fast' ? 'board.speedFast' : 'board.speedUltrafast')}
+                      data-testid={`card-speed-badge-${card.id}`}
+                    >
+                      {speedTier === 'fast' ? 'Fast' : 'Ultra'}
+                    </span>
+                  </span>
+                )
+                : modelEl}
             </div>
           )}
           {facts.length > 0 && (
@@ -801,7 +856,7 @@ function TodoScheduledSection({ items, expanded, onToggle, projectsById, laneId,
  * Four-lane board: each lane folds into a 44px rail (persisted), empty lanes fold automatically when the
  * pane is too narrow, and the done lane shows the last 7 days by default with a 「全部」 switch.
  */
-const KanbanBoard = memo(function KanbanBoard({
+const Lanes = memo(function Lanes({
   todos,
   boardScope,
   activeProjectId = '',
@@ -822,6 +877,8 @@ const KanbanBoard = memo(function KanbanBoard({
   doneMore = null,
   onLoadMoreDone,
   schedules = NO_SCHEDULES,
+  gridRef,
+  touchRef,
 }) {
   useI18n()
   const [userFolds, setUserFolds] = useState(() => readLaneFolds(LANE_IDS))
@@ -835,7 +892,6 @@ const KanbanBoard = memo(function KanbanBoard({
   const [liveNow, setLiveNow] = useState(() => Date.now())
   const prevModesRef = useRef(null)
   const [pickedLane, setPickedLane] = useState('')
-  const gridRef = useRef(null)
   const [edges, setEdges] = useState({ left: false, right: false })
 
   useEffect(() => {
@@ -868,11 +924,11 @@ const KanbanBoard = memo(function KanbanBoard({
   }
 
   // Keep the full window for counts and lane membership. Only visible cards enter JSX and FLIP measurements.
-  const lanes = useMemo(() => windows.map(lane => ({
+  const lanes = useMemo(() => lanesInOrder(windows, phone).map(lane => ({
     ...lane,
     visible: lane.col.id === 'done' ? lane.cards.slice(0, doneLimit) : lane.cards,
     ...(lane.col.id === 'todo' && todoSched.topicEntries.length > 0 ? { cards: [...lane.cards, ...todoSched.topicEntries] } : {}),
-  })), [windows, doneLimit, todoSched])
+  })), [windows, phone, doneLimit, todoSched])
   // Regular todo cards rendered below the pinned "Scheduled" section (scheduled cards excluded).
   const todoRegular = useMemo(() => {
     const v = lanes.find(l => l.col.id === 'todo')?.visible || []
@@ -883,7 +939,7 @@ const KanbanBoard = memo(function KanbanBoard({
   useEffect(() => {
     if (!hasRunningCards) return undefined
     setLiveNow(Date.now())
-    const t = setInterval(() => setLiveNow(Date.now()), 1000)
+    const t = setInterval(() => { if (!touchRef.current?.busy()) setLiveNow(Date.now()) }, 1000)
     return () => clearInterval(t)
   }, [hasRunningCards])
 
@@ -903,7 +959,30 @@ const KanbanBoard = memo(function KanbanBoard({
 
   const counts = Object.fromEntries(lanes.map(l => [l.col.id, l.cards.length]))
   const singleLane = boardSingleLane(boardWidth, phone)
-  const shownLane = singleLane ? resolveSingleLane(pickedLane, counts, LANE_IDS) : ''
+  const first = phone && counts.review ? 'review' : ''
+  const shownLane = singleLane ? resolveSingleLane(pickedLane || first, counts, LANE_IDS) : ''
+  const switchRef = useRef(null)
+  useLayoutEffect(() => {
+    if (!phone) return
+    const bar = switchRef.current
+    const tab = bar.querySelector('[aria-selected="true"]')
+    // Only the strip scrolls sideways, even when the board is far down a long list.
+    const reveal = () => {
+      const start = tab.offsetLeft - bar.scrollLeft
+      const end = start + tab.offsetWidth - bar.clientWidth
+      if (start < 0 || end > 0) bar.scrollLeft += start < 0 ? start : end
+    }
+    const sizes = new ResizeObserver(reveal)
+    sizes.observe(bar)
+    sizes.observe(tab)
+    return () => sizes.disconnect()
+  }, [phone, shownLane])
+
+  const pickLane = id => {
+    if (phone && id !== shownLane) gridRef.current.closest('.ic-board-pane')?.scrollTo({ top: 0, behavior: 'instant' })
+    setPickedLane(id)
+  }
+
   // Leave both manual folds and the wide board's auto-rail hysteresis intact while switching lanes.
   const modes = singleLane
     ? Object.fromEntries(LANE_IDS.map(id => [id, 'open']))
@@ -954,24 +1033,35 @@ const KanbanBoard = memo(function KanbanBoard({
     updateEdges()
   }, [lanesSignature, boardWidth, phone])
 
-  // Pause CSS animations on running cards scrolled outside the visible board viewport.
+  // Pause CSS animations on running cards scrolled outside the visible board viewport. #475 While a finger moves a
+  // phone's board the switch waits: each one restyles a whole card and rebuilds its layers, in the middle of the glide.
+  // A new list switches only what has changed. Clearing all of them first restyled every running card twice.
   useEffect(() => {
     const grid = gridRef.current
     if (!grid || typeof IntersectionObserver !== 'function') return undefined
+    for (const el of grid.querySelectorAll('.ic-todo-card[data-offscreen]:not(.has-fx)')) delete el.dataset.offscreen
     const fxCards = grid.querySelectorAll('.ic-todo-card.has-fx')
     if (!fxCards.length) return undefined
-    const io = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) delete entry.target.dataset.offscreen
-        else entry.target.dataset.offscreen = 'true'
+    const touch = touchRef.current
+    const due = new Map()
+    const apply = () => {
+      for (const [el, visible] of due) {
+        if (visible) delete el.dataset.offscreen
+        else if (!el.dataset.offscreen) el.dataset.offscreen = 'true'
       }
+      due.clear()
+    }
+    const io = new IntersectionObserver(entries => {
+      for (const entry of entries) due.set(entry.target, entry.isIntersecting)
+      if (!touch?.busy()) apply()
     }, { root: null, threshold: 0.01 })
     for (const el of fxCards) io.observe(el)
+    const off = touch?.onRest(apply)
     return () => {
       io.disconnect()
-      for (const el of fxCards) delete el.dataset.offscreen
+      off?.()
     }
-  }, [lanesSignature])
+  }, [lanesSignature, phone])
 
   const toggleLane = id => {
     setUserFolds(prev => writeLaneFolds({ ...prev, [id]: modes[id] !== 'rail' }))
@@ -981,7 +1071,7 @@ const KanbanBoard = memo(function KanbanBoard({
   return (
     <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}${singleLane ? ' is-single-lane' : ''}`}>
     {singleLane && (
-      <div className="ic-lane-switch" role="tablist" aria-label={translate('boardSingleLane.switchLabel')} data-testid="lane-switch">
+      <div ref={switchRef} className="ic-lane-switch" role="tablist" aria-label={translate('boardSingleLane.switchLabel')} data-testid="lane-switch">
         {lanes.map(({ col }) => (
           <button
             key={col.id}
@@ -989,7 +1079,7 @@ const KanbanBoard = memo(function KanbanBoard({
             role="tab"
             aria-selected={col.id === shownLane}
             className={`ic-lane-switch-btn ${col.id === shownLane ? 'is-active' : ''}`}
-            onClick={() => setPickedLane(col.id)}
+            onClick={() => pickLane(col.id)}
             title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}
             data-testid={`lane-switch-${col.id}`}
           >
@@ -1011,7 +1101,7 @@ const KanbanBoard = memo(function KanbanBoard({
       onScroll={updateEdges}
       data-testid="kanban-grid"
     >
-      <LaneMotion ref={motionRef} gridRef={gridRef} signature={lanesSignature} todos={todos} lanes={lanes} />
+      <LaneMotion ref={motionRef} gridRef={gridRef} signature={lanesSignature} todos={todos} lanes={lanes} phone={phone} />
       {lanes.map(({ col, cards, visible, total, olderCount }) => {
         if (singleLane && col.id !== shownLane) return null
         const localRemaining = cards.length - visible.length
@@ -1178,6 +1268,33 @@ const KanbanBoard = memo(function KanbanBoard({
     </div>
     </div>
   )
+})
+
+// What the user has picked. The rest of the board's props is what the kernel reports.
+const PICKED = ['phone', 'boardScope', 'activeProjectId', 'filters', 'boardWidth', 'activeTopicId']
+
+/**
+ * #475 A phone's board stands still while a finger moves it. What arrives meanwhile (a progress line, a card that changes
+ * lanes) is drawn once it has come to rest: a new list in the middle of a glide moved the text under the reader's eyes
+ * and cost frames. A view the user picks is never kept waiting.
+ */
+const KanbanBoard = memo(function KanbanBoard(props) {
+  const gridRef = useRef(null)
+  const touchRef = useRef(null)
+  const shown = useRef(props)
+  const [, redraw] = useReducer(n => n + 1, 0)
+  const { phone } = props
+  useLayoutEffect(() => {
+    if (!phone) return undefined
+    const touch = touchRef.current = watchTouchScroll(gridRef.current.closest('.ic-board-pane') || gridRef.current)
+    touch.onRest(redraw)
+    return () => {
+      touch.stop()
+      touchRef.current = null
+    }
+  }, [phone])
+  if (!touchRef.current?.busy() || PICKED.some(key => props[key] !== shown.current[key])) shown.current = props
+  return <Lanes {...shown.current} gridRef={gridRef} touchRef={touchRef} />
 })
 
 export default KanbanBoard

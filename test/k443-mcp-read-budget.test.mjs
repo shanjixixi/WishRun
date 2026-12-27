@@ -335,9 +335,9 @@ test('#443 write_todos 只回显一份清单', async t => {
   assert.deepEqual(data.state, { todos })
 })
 
-test('#443 工具仍为 53 个；新参数都可选；唤醒提示与记忆首页先指向快照和检索', t => {
+test('#443 工具仍为 56 个；新参数都可选；唤醒提示与记忆首页先指向快照和检索', t => {
   const { tools } = setup(t)
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 56)
   assert.deepEqual([...tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
   for (const [name, keys] of [
     ['get_todo_detail', ['include']], ['get_todo_conversation', ['include_prompts']], ['get_todo_diff', ['paths', 'include_hunks']],

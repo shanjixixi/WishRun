@@ -1,11 +1,16 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
+import { memoryCountSummary, memoryTotalsTitle } from '../lib/ui-copy.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppWindow, Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
 import { OrbitSparkIcon } from './Icons.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
+import { useConfirm } from './ConfirmDialog.jsx'
 import useBackLayer from './useBackLayer.js'
+import useHoldPage, { isChanged } from './useHoldPage.js'
+import useLiveRefresh from './useLiveRefresh.js'
+import useDialogFocus from './useDialogFocus.js'
 import {
   MAX_ATTACHMENT_BYTES,
   artifactArchiveUrl,
@@ -18,6 +23,7 @@ import {
 } from '../lib/api.js'
 import { ATTACHMENT_ACCEPT, attachmentKind, formatAttachmentLimit, isSupportedAttachmentFile } from '../lib/attachments.js'
 import { imeGuardProps } from '../lib/ime.js'
+import { LoadFailed, LoadingState, UNKNOWN_COUNT } from './LoadState.jsx'
 import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
 import {
   KB_SORTS,
@@ -202,14 +208,17 @@ function ArtifactCenter({ groups, published, filter, projectName, query, sortOrd
 // Row summaries live in lib/knowledge-view.js (unit-tested); re-exported for existing importers.
 export { summarize }
 
-export default function DocsMemoriesView({ state, activeProject, initialTab = 'memories', initialFocus = null, artifactRevision = 0, notify, onStateUpdated }) {
+export default function DocsMemoriesView({ state, phone = false, activeProject, initialTab = 'memories', onChangeTab, initialFocus = null, artifactRevision = 0, notify, onStateUpdated }) {
   // #130: a tidy-up turn whose stop is unconfirmed holds further tidy-ups until confirmed here.
   const tidyHeld = (state?.maintenanceStopUnconfirmed || []).filter(item => item.kind === 'tidy')
   const [tab, setTab] = useState(initialTab)
   const [memories, setMemories] = useState([])
+  const [memLoaded, setMemLoaded] = useState(false) // the memories have been read at least once
+  const [memError, setMemError] = useState('')
   const [homeBudget, setHomeBudget] = useState(resolveMemoryHomeBudget)
-  const [docPaged, setDocPaged] = useState({ items: [], total: 0, documentCount: 0 })
+  const [docPaged, setDocPaged] = useState({ items: [], total: 0, documentCount: null }) // documentCount null: never read
   const [docLoading, setDocLoading] = useState(true)
+  const [docError, setDocError] = useState('')
   const [docRevision, setDocRevision] = useState(0)
   const [detailDoc, setDetailDoc] = useState(null)
   const [artifacts, setArtifacts] = useState([])
@@ -219,6 +228,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const [memFilterStatus, setMemFilterStatus] = useState('')
   const [memFilterCategory, setMemFilterCategory] = useState('')
   const [memFilterScope, setMemFilterScope] = useState('')
+  const [filtersOpen, setFiltersOpen] = useState(false)
   const [sortOrder, setSortOrder] = useState('updated-desc')
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
@@ -245,16 +255,25 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const [busy, setBusy] = useState(false)
 
   // New/Edit Memory modal
-  const [memModal, setMemModal] = useState(false)
-  const memPresence = usePresence(memModal, 150, 'ic-modal-exit')
   const [memForm, setMemForm] = useState({ id: '', scope: '', scopeId: '', category: 'general', title: '', content: '' })
+  const [memOpened, setMemOpened] = useState(null)
+  const memModal = Boolean(memOpened)
+  const memDirty = memModal && isChanged(memForm, memOpened)
+  useHoldPage('memory-editor', memDirty, '[data-testid="kb-memory-modal"]')
+  const { confirmDiscard, dialog: discardDialog } = useConfirm()
+  const closeMemory = async () => {
+    if (!memDirty || await confirmDiscard()) setMemOpened(null)
+  }
+  const memPresence = usePresence(memModal, 150, 'ic-modal-exit')
 
   // New/Edit Document modal
   const [docModal, setDocModal] = useState(false)
   const docPresence = usePresence(docModal, 150, 'ic-modal-exit')
   const [docForm, setDocForm] = useState({ id: '', projectId: '', title: '', kind: 'note', content: '' })
+  const [docOpened, setDocOpened] = useState(docForm) // what the editor was opened with
   const [docPreviewMode, setDocPreviewMode] = useState(false)
   const [docUploading, setDocUploading] = useState(false)
+  useHoldPage(`doc-editor:${docForm.id || 'new'}`, docModal && (docUploading || isChanged(docForm, docOpened)), '[data-testid="kb-doc-modal"]')
   const docFileInputRef = useRef(null)
 
   const insertDocImages = async rawFiles => {
@@ -301,20 +320,24 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     return p ? (p.displayName || p.name) : ''
   }
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  const loadSeqRef = useRef(0)
+  const loadData = useCallback(async ({ quiet = false } = {}) => {
+    const seq = ++loadSeqRef.current
+    if (!quiet) setLoading(true)
+    const artifactsRead = showArtifacts && rpc('list-artifacts')
+      .then(res => setArtifacts(res.groups), err => { if (!quiet) notify?.(String(err?.message || err), 'error') })
     try {
-      const [mRes, aRes] = await Promise.all([
-        rpc('list-memories', { archived: 'include' }),
-        showArtifacts ? rpc('list-artifacts') : null,
-      ])
-      setMemories(mRes.memories || [])
-      if (mRes.homeBudget) setHomeBudget(mRes.homeBudget)
-      if (aRes) setArtifacts(aRes.groups)
+      const res = await rpc('list-memories', { archived: 'include' })
+      if (seq !== loadSeqRef.current) return
+      setMemories(res.memories || [])
+      if (res.homeBudget) setHomeBudget(res.homeBudget)
+      setMemLoaded(true)
+      setMemError('')
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      if (seq === loadSeqRef.current) setMemError(String(err?.message || err))
     } finally {
-      setLoading(false)
+      await artifactsRead
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [notify, showArtifacts])
 
@@ -353,14 +376,15 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
         items: documents, page, total, documentCount, pageSize: limit, pageCount: Math.max(1, Math.ceil(total / limit)),
         from: total ? offset + 1 : 0, to: offset + documents.length,
       })
+      setDocError('')
       if (page !== docPage) setDocPage(page)
     }).catch(err => {
-      if (!signal.aborted) notify?.(String(err?.message || err), 'error')
+      if (!signal.aborted) setDocError(String(err?.message || err))
     }).finally(() => {
       if (!signal.aborted) setDocLoading(false)
     })
     return () => controller.abort()
-  }, [docPage, pageSize, docQuery, sortOrder, docRevision, notify])
+  }, [docPage, pageSize, docQuery, sortOrder, docRevision])
 
   // Deep links and artifact documents may be absent from the current page. Re-open by ID every time.
   useEffect(() => {
@@ -380,6 +404,17 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     })
     return () => controller.abort()
   }, [selected, notify])
+
+  // #481 The lists and the open document, in place: the page, the filters and the drawer stay as they are.
+  useLiveRefresh(() => {
+    loadData({ quiet: true })
+    setDocRevision(v => v + 1)
+    if (selected?.type !== 'document') return
+    const { id } = selected
+    rpc('get-document', { id }).then(({ document }) => {
+      if (document) setDetailDoc(prev => (prev?.id === id ? document : prev))
+    }, () => {})
+  })
 
   useEffect(() => {
     if (initialTab) setTab(initialTab)
@@ -402,12 +437,23 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const switchTab = next => {
     closeDetail()
     setTab(next)
+    onChangeTab?.(next)
   }
 
   useBackLayer(selected, LAYER.card, closeDetail)
-  useBackLayer(memModal, LAYER.dialog, () => setMemModal(false))
+  useBackLayer(memModal, LAYER.dialog, closeMemory)
   useBackLayer(docModal, LAYER.dialog, () => setDocModal(false))
   useBackLayer(mergeDraft, LAYER.dialog, () => { if (!busy) setMergeDraft(null) })
+
+  // Tab stays in the layer and focus goes back to the row that opened it; Esc keeps its handler below.
+  const detailRef = useRef(null)
+  const memModalRef = useRef(null)
+  const docModalRef = useRef(null)
+  const mergeModalRef = useRef(null)
+  useDialogFocus(detailRef, { open: Boolean(selected) })
+  useDialogFocus(memModalRef, { open: memModal, onEscape: closeMemory })
+  useDialogFocus(docModalRef, { open: Boolean(docModal) })
+  useDialogFocus(mergeModalRef, { open: Boolean(mergeDraft) })
 
   useEffect(() => {
     if (!selected || memModal || docModal || mergeDraft) return undefined
@@ -421,8 +467,13 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     setSelected({ type, id })
   }
 
+  const openMemory = form => {
+    setMemForm(form)
+    setMemOpened(form)
+  }
+
   const openNewMemory = () => {
-    setMemForm({
+    openMemory({
       id: '',
       scope: activeProject ? 'project' : '',
       scopeId: activeProject?.id || '',
@@ -430,11 +481,10 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
       title: '',
       content: '',
     })
-    setMemModal(true)
   }
 
   const openEditMemory = m => {
-    setMemForm({
+    openMemory({
       id: m.id,
       scope: m.scope === 'project' || m.scope === 'agent' ? m.scope : '',
       scopeId: m.scopeId || '',
@@ -442,7 +492,6 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
       title: m.title || '',
       content: m.content || '',
     })
-    setMemModal(true)
   }
 
   const saveMemory = async e => {
@@ -460,7 +509,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
         ...(editing ? {} : { status: 'approved' }),
       })
       notify?.(memoryWarning(res.warnings) || translate('knowledge.memorySaved'), res.warnings?.length ? 'warn' : 'success')
-      setMemModal(false)
+      setMemOpened(null)
       if (res?.memory?.id) {
         setMemories(list => [res.memory, ...list.filter(x => x.id !== res.memory.id)])
         if (editing) setSelected({ type: 'memory', id: res.memory.id })
@@ -644,14 +693,17 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     }
   }
 
-  const openNewDoc = () => {
-    setDocForm({ id: '', projectId: activeProject?.id || '', title: '', kind: 'note', content: '' })
+  const openDocEditor = form => {
+    setDocForm(form)
+    setDocOpened(form)
     setDocPreviewMode(false)
     setDocModal(true)
   }
 
+  const openNewDoc = () => openDocEditor({ id: '', projectId: activeProject?.id || '', title: '', kind: 'note', content: '' })
+
   const openEditDoc = doc => {
-    setDocForm({
+    openDocEditor({
       id: doc.id,
       baseDir: doc.baseDir || '',
       projectId: doc.projectId || '',
@@ -659,8 +711,6 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
       kind: doc.kind || 'note',
       content: doc.content || '',
     })
-    setDocPreviewMode(false)
-    setDocModal(true)
   }
 
   const saveDoc = async e => {
@@ -744,6 +794,9 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     else notify?.(translate('docRefCard.copyFailedSelectTheTextAnd'), 'error')
   }
 
+  // #456 A number that was never read is unknown, and after a failed read a 0 is not believed either.
+  const countOf = (n, known, error) => (known && (n > 0 || !error) ? n : UNKNOWN_COUNT)
+
   const renderEmpty = (title, desc, onCreate, createLabel, primary = true, scene = 'memories') => (
     <div className="ic-dashed-card ic-empty-state">
       {scene === 'documents'
@@ -761,6 +814,88 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           </button>
         </div>
       )}
+    </div>
+  )
+
+  const conditions = tab === 'memories' ? [memFilterCategory, memFilterScope, memFilterOwner]
+    : showArtifacts ? [artifactFilter.projectId, artifactFilter.topicId] : []
+  const filterCount = conditions.filter(Boolean).length + Number(sortOrder !== 'updated-desc')
+  const subtitle = (
+    <div className="ic-hint ic-kb-subtitle">
+      {showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}
+    </div>
+  )
+  const filters = (
+    <div className="ic-kb-filters" data-testid="kb-filters">
+      {tab === 'documents' && docPaged.total > 0 && (
+        <span className="ic-hint" role="status" aria-busy={docLoading}>
+          {pageRange(docPaged, translate('knowledge.docs'))}
+        </span>
+      )}
+      {tab === 'memories' && (
+        <>
+          <select
+            className={`ic-select sm ic-kb-filter ${memFilterCategory ? 'is-set' : ''}`}
+            value={memFilterCategory}
+            onChange={e => setMemFilterCategory(e.target.value)}
+            aria-label={translate('knowledge.filterByCategory')}
+            data-testid="kb-filter-category"
+          >
+            {categoryOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
+          </select>
+          <select
+            className={`ic-select sm ic-kb-filter ${memFilterScope ? 'is-set' : ''}`}
+            value={memFilterScope}
+            onChange={e => setMemFilterScope(e.target.value)}
+            aria-label={translate('knowledge.filterByScope')}
+            data-testid="kb-filter-scope"
+          >
+            {MEMORY_SCOPE_FILTERS.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
+          </select>
+          <select
+            className={`ic-select sm ic-kb-filter ${memFilterOwner ? 'is-set' : ''}`}
+            value={memFilterOwner}
+            onChange={e => setMemFilterOwner(e.target.value)}
+            aria-label={translate('knowledge.filterByOwner')}
+            data-testid="kb-filter-owner"
+          >
+            {ownerOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.warn ? `⚠ ${o.label}` : o.label}</option>)}
+          </select>
+        </>
+      )}
+      {showArtifacts && (
+        <>
+          <select
+            className={`ic-select sm ic-kb-filter ${artifactFilter.projectId ? 'is-set' : ''}`}
+            value={artifactFilter.projectId}
+            onChange={e => setArtifactFilter({ projectId: e.target.value, topicId: '' })}
+            aria-label={translate('artifacts.filterByProject')}
+            data-testid="kb-artifact-project"
+          >
+            <option value="">{translate('artifacts.allProjects')}</option>
+            {projects.map(p => <option key={p.id} value={p.id}>{projectName(p.id)}</option>)}
+          </select>
+          <select
+            className={`ic-select sm ic-kb-filter ${artifactFilter.topicId ? 'is-set' : ''}`}
+            value={artifactFilter.topicId}
+            onChange={e => setArtifactFilter({ ...artifactFilter, topicId: e.target.value })}
+            aria-label={translate('artifacts.filterByTopic')}
+            data-testid="kb-artifact-topic"
+          >
+            <option value="">{translate('artifacts.allTopics')}</option>
+            {[...artifactTopics].map(([id, title]) => id && <option key={id} value={id}>{title}</option>)}
+          </select>
+        </>
+      )}
+      <select
+        className="ic-select sm ic-kb-filter"
+        value={sortOrder}
+        onChange={e => { setSortOrder(e.target.value); setDocPage(1) }}
+        aria-label={translate('knowledge.sort')}
+        data-testid="kb-sort"
+      >
+        {KB_SORTS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
     </div>
   )
 
@@ -851,7 +986,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
             >
               <OrbitSparkIcon size={14} />
               <span className="ic-kb-tab-label">{translate('knowledge.memories2')}</span>
-              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-memories">{liveMemories.length}</span>
+              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-memories">{countOf(liveMemories.length, memLoaded, memError)}</span>
             </button>
             <button
               type="button"
@@ -863,7 +998,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
             >
               <BookOpen size={14} />
               <span className="ic-kb-tab-label">{translate('diagnostics.documents')}</span>
-              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-documents">{docPaged.documentCount}</span>
+              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-documents">{countOf(docPaged.documentCount, docPaged.documentCount !== null, docError)}</span>
             </button>
             <button
               type="button"
@@ -877,10 +1012,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               <span className="ic-kb-tab-label">{translate('knowledge.artifacts')}</span>
             </button>
           </div>
-
-          <div className="ic-hint ic-kb-subtitle">
-            {showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}
-          </div>
+          {!phone && subtitle}
         </header>
 
         {tab === 'memories' && (
@@ -960,6 +1092,13 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               {...imeGuardProps()}
             />
           </label>
+          {phone && (
+            <button type="button" className="ic-btn ic-kb-filter-toggle" aria-expanded={filtersOpen}
+              aria-controls="kb-filter-panel" data-testid="kb-filter-toggle" onClick={() => setFiltersOpen(open => !open)}>
+              {translate('knowledge.filters')}
+              {filterCount > 0 && <span className="ic-count-pill accent-pill">{filterCount}</span>}
+            </button>
+          )}
           {tab === 'memories' && (
             <div className="ic-tab-group" role="tablist" aria-label={translate('knowledge.filterByStatus')}>
               {STATUS_FILTERS.map(f => (
@@ -973,106 +1112,39 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                   onClick={() => setMemFilterStatus(f.value)}
                 >
                   {f.label}
-                  <span className="ic-kb-count">{statusCounts[f.value]}</span>
+                  <span className="ic-kb-count">{countOf(statusCounts[f.value], memLoaded, memError && memories.length === 0)}</span>
                 </button>
               ))}
             </div>
           )}
-          <div className="ic-kb-filters" data-testid="kb-filters">
-            {tab === 'documents' && docPaged.total > 0 && (
-              <span className="ic-hint" role="status" aria-busy={docLoading}>
-                {pageRange(docPaged, translate('knowledge.docs'))}
-              </span>
-            )}
-            {tab === 'memories' && (
-              <>
-                <select
-                  className={`ic-select sm ic-kb-filter ${memFilterCategory ? 'is-set' : ''}`}
-                  value={memFilterCategory}
-                  onChange={e => setMemFilterCategory(e.target.value)}
-                  aria-label={translate('knowledge.filterByCategory')}
-                  data-testid="kb-filter-category"
-                >
-                  {categoryOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
-                </select>
-                <select
-                  className={`ic-select sm ic-kb-filter ${memFilterScope ? 'is-set' : ''}`}
-                  value={memFilterScope}
-                  onChange={e => setMemFilterScope(e.target.value)}
-                  aria-label={translate('knowledge.filterByScope')}
-                  data-testid="kb-filter-scope"
-                >
-                  {MEMORY_SCOPE_FILTERS.map(o => <option key={o.value || 'all'} value={o.value}>{o.label}</option>)}
-                </select>
-                <select
-                  className={`ic-select sm ic-kb-filter ${memFilterOwner ? 'is-set' : ''}`}
-                  value={memFilterOwner}
-                  onChange={e => setMemFilterOwner(e.target.value)}
-                  aria-label={translate('knowledge.filterByOwner')}
-                  data-testid="kb-filter-owner"
-                >
-                  {ownerOptions.map(o => <option key={o.value || 'all'} value={o.value}>{o.warn ? `⚠ ${o.label}` : o.label}</option>)}
-                </select>
-              </>
-            )}
-            {showArtifacts && (
-              <>
-                <select
-                  className={`ic-select sm ic-kb-filter ${artifactFilter.projectId ? 'is-set' : ''}`}
-                  value={artifactFilter.projectId}
-                  onChange={e => setArtifactFilter({ projectId: e.target.value, topicId: '' })}
-                  aria-label={translate('artifacts.filterByProject')}
-                  data-testid="kb-artifact-project"
-                >
-                  <option value="">{translate('artifacts.allProjects')}</option>
-                  {projects.map(p => <option key={p.id} value={p.id}>{projectName(p.id)}</option>)}
-                </select>
-                <select
-                  className={`ic-select sm ic-kb-filter ${artifactFilter.topicId ? 'is-set' : ''}`}
-                  value={artifactFilter.topicId}
-                  onChange={e => setArtifactFilter({ ...artifactFilter, topicId: e.target.value })}
-                  aria-label={translate('artifacts.filterByTopic')}
-                  data-testid="kb-artifact-topic"
-                >
-                  <option value="">{translate('artifacts.allTopics')}</option>
-                  {[...artifactTopics].map(([id, title]) => id && <option key={id} value={id}>{title}</option>)}
-                </select>
-              </>
-            )}
-            <select
-              className="ic-select sm ic-kb-filter"
-              value={sortOrder}
-              onChange={e => { setSortOrder(e.target.value); setDocPage(1) }}
-              aria-label={translate('knowledge.sort')}
-              data-testid="kb-sort"
-            >
-              {KB_SORTS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
-          </div>
+          {!phone && filters}
         </div>
-
-        {tab === 'memories' && memories.length > 0 && (
-          <div className="ic-kb-overview" data-testid="kb-memory-overview">
-            <span className="ic-kb-overview-item"><strong>{overview.total}</strong> {translate('knowledge.memories3')}</span>
-            <span className="ic-kb-overview-item">{translate('common.global')} {overview.byScope.global}</span>
-            <span className="ic-kb-overview-item">{translate('common.project')} {overview.byScope.project}</span>
-            <span className="ic-kb-overview-item">Agent {overview.byScope.agent}</span>
-            {overview.byScope.other > 0 && (
-              <span className="ic-kb-overview-item warn" title={translate('knowledge.legacyScopesSuchAsChiefAre')}>{translate('knowledge.legacyScope')} {overview.byScope.other}</span>
-            )}
-            <span className="ic-kb-overview-item">{translate('common.archived')} {overview.archived}</span>
-            <span
-              className="ic-kb-overview-item"
-              data-testid="kb-memory-overview-chars"
-              title={translate('knowledge.totalActiveMemoryIndexEachSession', { maxItems: homeBudget.maxItems, second: homeBudget.maxChars.toLocaleString(localeTag()) })}
-            >
-              {translate('knowledge.available')} {overview.injectable} {translate('knowledge.entries')} {overview.injectableChars.toLocaleString(localeTag())} {translate('agents.characters')}
-            </span>
-            <span className="ic-kb-overview-item ic-kb-overview-budget">
-              {translate('knowledge.sessionLimit')} {homeBudget.maxItems} {translate('knowledge.entries2')} {homeBudget.maxChars.toLocaleString(localeTag())} {translate('agents.characters')}
-            </span>
-          </div>
-        )}
+        <div className="ic-kb-filter-panel" id="kb-filter-panel" hidden={phone && !filtersOpen}>
+          {phone && subtitle}
+          {phone && filters}
+          {tab === 'memories' && memories.length > 0 && (
+            <div className="ic-kb-overview" data-testid="kb-memory-overview">
+              <span className="ic-kb-overview-item" data-testid="kb-memory-overview-visible" title={memoryTotalsTitle(overview)}><strong>{memoryCountSummary(overview).visible}</strong> {translate('knowledge.memories3')}</span>
+              <span className="ic-kb-overview-item">{translate('common.global')} {overview.byScope.global}</span>
+              <span className="ic-kb-overview-item">{translate('common.project')} {overview.byScope.project}</span>
+              <span className="ic-kb-overview-item">Agent {overview.byScope.agent}</span>
+              {overview.byScope.other > 0 && (
+                <span className="ic-kb-overview-item warn" title={translate('knowledge.legacyScopesSuchAsChiefAre')}>{translate('knowledge.legacyScope')} {overview.byScope.other}</span>
+              )}
+              <span className="ic-kb-overview-item">{translate('common.archived')} {overview.archived}</span>
+              <span
+                className="ic-kb-overview-item"
+                data-testid="kb-memory-overview-chars"
+                title={translate('knowledge.totalActiveMemoryIndexEachSession', { maxItems: homeBudget.maxItems, second: homeBudget.maxChars.toLocaleString(localeTag()) })}
+              >
+                {translate('knowledge.available')} {overview.injectable} {translate('knowledge.entries')} {overview.injectableChars.toLocaleString(localeTag())} {translate('agents.characters')}
+              </span>
+              <span className="ic-kb-overview-item ic-kb-overview-budget">
+                {translate('knowledge.sessionLimit')} {homeBudget.maxItems} {translate('knowledge.entries2')} {homeBudget.maxChars.toLocaleString(localeTag())} {translate('agents.characters')}
+              </span>
+            </div>
+          )}
+        </div>
 
         {tab === 'memories' && picked.size > 0 && (
           <div className="ic-kb-batch" role="toolbar" aria-label={translate('knowledge.bulkActions')} data-testid="kb-batch-bar">
@@ -1097,9 +1169,20 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           </div>
         )}
 
+        {tab === 'memories' && memError && (
+          <LoadFailed title={translate('knowledge.memoriesLoadFailed')} error={memError} stale={memories.length > 0}
+            busy={loading} onRetry={loadData} testId="memories-load-failed" />
+        )}
+        {tab === 'documents' && docError && (
+          <LoadFailed title={translate('knowledge.documentsLoadFailed')} error={docError} stale={docPaged.items.length > 0}
+            busy={docLoading} onRetry={() => setDocRevision(v => v + 1)} testId="documents-load-failed" />
+        )}
+
         {tab === 'memories' && (
           visibleMemories.length === 0 ? (
-            memories.length === 0
+            memories.length === 0 && memError ? null
+              : !memLoaded ? <LoadingState testId="memories-loading" />
+              : memories.length === 0
               ? renderEmpty(translate('knowledge.noMemoriesYet'), translate('knowledge.recordArchitectureDecisionsConventionsAndLessons'), openNewMemory, translate('knowledge.addFirstMemory'))
               : renderEmpty(
                 viewingArchived ? translate('knowledge.noArchivedMemories') : translate('knowledge.noMatchingMemories'),
@@ -1170,7 +1253,9 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
         )}
         {tab === 'documents' && (
           docPaged.items.length === 0 ? (
-            docLoading ? <div className="ic-muted" role="status">{translate('common.loading')}</div>
+            docError ? null
+            : docPaged.documentCount === null ? <LoadingState testId="documents-loading" />
+            : docLoading ? <div className="ic-muted" role="status">{translate('common.loading')}</div>
             : docPaged.documentCount === 0
               ? renderEmpty(translate('knowledge.noDocumentsYet'), '', openNewDoc, translate('knowledge.newDocument'), true, 'documents')
               : renderEmpty(translate('knowledge.noMatchingDocuments'), translate('knowledge.tryAnotherKeyword'), null, '', false, 'search')
@@ -1212,6 +1297,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           onClick={closeDetail}
         >
           <aside
+            ref={detailRef}
             className={`ic-drawer ic-kb-drawer${detailPresence.closing ? ' is-closing' : ''}`}
             role="dialog"
             aria-modal="true"
@@ -1243,7 +1329,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                 <h2 className="ic-doc-title">{detailItem.title}</h2>
                 <div className="ic-hint">{translate('docRefCard.updated')} {formatShanghaiTime(detailItem.updatedAt)}</div>
               </div>
-              <button type="button" className="ic-btn icon ghost" onClick={closeDetail} aria-label={translate('knowledge.closeDetails')}>
+              <button type="button" className="ic-btn icon ghost" data-autofocus onClick={closeDetail} aria-label={translate('knowledge.closeDetails')}>
                 <X size={16} />
               </button>
             </div>
@@ -1351,9 +1437,10 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           className={`ic-backdrop${memPresence.closing ? ' is-closing' : ''}`}
           data-presence={memPresence.closing ? 'closing' : 'open'}
           inert={memPresence.closing ? true : undefined}
-          onClick={() => setMemModal(false)}
+          onClick={closeMemory}
         >
           <div
+            ref={memModalRef}
             className={`ic-modal${memPresence.closing ? ' is-closing' : ''}`}
             role="dialog"
             aria-modal="true"
@@ -1365,7 +1452,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           >
             <div className="ic-modal-head">
               <div className="ic-modal-title"><OrbitSparkIcon size={16} /><span>{memForm.id ? translate('knowledge.editMemory') : translate('knowledge.addMemory')}</span></div>
-              <button type="button" className="ic-btn icon ghost" onClick={() => setMemModal(false)}><X size={16} /></button>
+              <button type="button" className="ic-btn icon ghost" onClick={closeMemory}><X size={16} /></button>
             </div>
             <form onSubmit={saveMemory}>
               <div className="ic-modal-body">
@@ -1416,13 +1503,15 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                 </div>
               </div>
               <div className="ic-modal-foot">
-                <button type="button" className="ic-btn" onClick={() => setMemModal(false)}>{translate('common.cancel')}</button>
+                <button type="button" className="ic-btn" onClick={closeMemory}>{translate('common.cancel')}</button>
                 <button type="submit" className="ic-btn primary">{translate('knowledge.saveMemory')}</button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {discardDialog}
 
       {/* #62 Merge draft: nothing is written until the person confirms; sources are kept unless chosen otherwise */}
       {mergePresence.mounted && shownMergeDraft && (
@@ -1433,6 +1522,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           onClick={() => !busy && setMergeDraft(null)}
         >
           <div
+            ref={mergeModalRef}
             className={`ic-modal wide${mergePresence.closing ? ' is-closing' : ''}`}
             role="dialog"
             aria-modal="true"
@@ -1498,6 +1588,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           onClick={() => setDocModal(false)}
         >
           <div
+            ref={docModalRef}
             className={`ic-modal wide${docPresence.closing ? ' is-closing' : ''}`}
             role="dialog"
             aria-modal="true"

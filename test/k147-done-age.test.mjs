@@ -255,10 +255,20 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
     if (evidence) mkdirSync(evidence, { recursive: true })
     const report = { browser: (await send('Browser.getVersion')).product, kernel: 'main.mjs --no-engine', clock: 'Date.now starts at the seed time T on each navigation; the board 60s interval is fired by the test', runs: [] }
     const byId = id => `document.querySelector('[data-testid="${id}"]')`
+    const switchLane = async lane => {
+      const chip = byId('lane-switch-' + lane)
+      await waitFor(() => evaluate(`!!${chip}?.getClientRects().length`), 'visible chip ' + lane)
+      await evaluate(`${chip}.click()`)
+      await waitFor(() => evaluate(`${chip}?.ariaSelected === 'true' && !!${byId('lane-' + lane)}?.getClientRects().length`), 'visible lane ' + lane)
+    }
     const all = [...CARDS, EDITED]
     const doneIds = all.filter(c => c[1] === 'done').map(c => c[0])
 
-    for (const [locale, width, height, theme] of [['zh', 1440, 900, 'light'], ['en', 1440, 900, 'dark'], ['zh', 390, 844, 'dark'], ['en', 390, 844, 'light']]) {
+    for (const [locale, width, height, theme] of [
+      ['zh', 1440, 900, 'light'], ['en', 1440, 900, 'dark'],
+      ['zh', 390, 844, 'dark'], ['en', 390, 844, 'light'],
+      ['zh', 390, 844, 'light'], ['en', 390, 844, 'dark'],
+    ]) {
       const phone = width <= 860
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: phone ? 2 : 1, mobile: phone })
       await send('Page.navigate', { url: kernel.base + '/?theme=' + theme })
@@ -266,7 +276,10 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
       await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
       await send('Page.navigate', { url: kernel.base + '/?theme=' + theme })
       await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}') && !!${byId(phone ? 'mobile-tab-board' : 'lane-done')}`), 'board ' + locale + width)
-      if (phone) await evaluate(`${byId('mobile-tab-board')}.click(); true`)
+      if (phone) {
+        await evaluate(`${byId('mobile-tab-board')}.click()`)
+        await switchLane('done')
+      }
       await waitFor(() => evaluate(`${doneIds.map(id => `!!${byId('todo-card-done-age-' + id)}`).join(' && ')}`), 'done ages ' + locale + width)
 
       const check = async (stage, expectIdx) => {
@@ -279,6 +292,13 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
           })
           return ok && got
         }, `${stage} ${locale} ${width}`)
+        if (phone) {
+          for (const lane of ['todo', 'review']) {
+            await switchLane(lane)
+            rows.push(...await evaluate('k147Measure()'))
+          }
+          await switchLane('done')
+        }
         for (const [id, phase, , , , ...expect] of all) {
           const r = rows.find(x => x.id === id)
           assert.ok(r, `${id} rendered (${locale} ${width})`)
@@ -303,7 +323,7 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
           assert.equal(r.host, topic ? 'ic-todo-card-foot-tail' : (all.find(c => c[0] === id)[4] ? 'ic-todo-card-facts' : 'ic-todo-card-foot-tail'), at)
         }
         const geo = await evaluate(`({ docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          scrolledX: [...document.querySelectorAll('*')].filter(e => e.scrollLeft > 0 && !e.closest('.ic-kanban-grid')).length })`)
+          scrolledX: [...document.querySelectorAll('*')].filter(e => e.scrollLeft > 0 && !e.closest('.ic-kanban-grid, .ic-lane-switch')).length })`)
         assert.equal(geo.docOverflow, 0, `${stage} ${locale} ${width}: no horizontal page overflow`)
         assert.equal(geo.scrolledX, 0)
         return rows

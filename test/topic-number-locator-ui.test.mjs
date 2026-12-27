@@ -252,7 +252,7 @@ test('C1 接线：聊天头显示话题名称、无编号徽标（全局顶栏�
   assert.match(sync, /window\.history\.replaceState\(window\.history\.state, '', next\)/)
   assert.match(sync, /withTopicParam\(window\.location\.href, urlTopicId\)/)
   assert.doesNotMatch(sync, /setView|setActiveView|pushState|setActiveTopicId/, 'the address sync never switches views or topics')
-  assert.match(app, /data-testid=\{t\.openEvent\.kind === 'topic-error' \? 'toast-open-topic' : 'toast-open-card'\}/)
+  assert.match(read('frontend/src/components/ToastStack.jsx'), /data-testid=\{t\.openEvent\.kind === 'topic-error' \? 'toast-open-topic' : 'toast-open-card'\}/)
 
   const wb = read('frontend/src/components/WorkbenchView.jsx')
   const header = sliceBetween(wb, '<div className="ic-chat-header" data-testid="chat-header">', '<div className="ic-chat-header-actions">')
@@ -393,7 +393,7 @@ async function sidebarProbe() {
       codeEffOpacity: code ? effOpacity(code) : 0,
       codeColor: cs ? cs.color : '',
       codeRect: c ? { left: Math.round(c.left * 10) / 10, right: Math.round(c.right * 10) / 10, w: Math.round(c.width * 10) / 10, h: Math.round(c.height * 10) / 10 } : null,
-      pinVisible: Boolean(pin && pin.offsetHeight > 0),
+      pinVisible: Boolean(pin && pin.offsetHeight > 0 && effOpacity(pin) > 0),
       moreVisible: Boolean(more && more.offsetHeight > 0),
       hasClutter: row.querySelectorAll('.ic-topic-auto, .ic-topic-assign-btn, .ic-topic-unassigned').length,
       labelRect: label ? { left: Math.round(label.left * 10) / 10, right: Math.round(label.right * 10) / 10, w: Math.round(label.width * 10) / 10 } : null,
@@ -404,7 +404,7 @@ async function sidebarProbe() {
       markShown: !!(m && m.width >= 6 && m.height >= 6),
       markInSlot: !!(m && slot && slot.width > 0 && m.left + m.width / 2 >= slot.left - 0.5 && m.left + m.width / 2 <= slot.right + 0.5
         && Math.abs((m.top + m.height / 2) - (slot.top + slot.height / 2)) <= 1),
-      markColor: mark ? getComputedStyle(mark).backgroundColor : '',
+      markColor: mark?.querySelector('svg') ? getComputedStyle(mark.querySelector('svg')).color : '',
       rightInside: !aside || rr.right <= aside.right + 0.5,
       overflow: row.scrollWidth > row.clientWidth + 0.5 || (line ? line.scrollWidth > line.clientWidth + 0.5 : false),
     }
@@ -556,7 +556,9 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
     assert.equal(await evaluate(`localStorage.getItem('infinite-code:sidebar-projects-collapsed')`), '0')
     assert.ok(row(rows, ids[1]).markShown && row(rows, ids[1]).markInSlot, JSON.stringify(row(rows, ids[1])))
     assert.match(row(rows, ids[1]).markTitle, /provider_http_500 · HTTP 500 upstream/)
-    assert.notEqual(row(rows, ids[1]).markColor, 'rgba(0, 0, 0, 0)')
+    // #457 A warning icon in the danger colour; the red dot looked like the running one without its colour.
+    const danger = await evaluate(`(el => { el.style.color = 'var(--ic-danger)'; document.body.append(el); const { color } = getComputedStyle(el); el.remove(); return color })(document.createElement('i'))`)
+    assert.equal(row(rows, ids[1]).markColor, danger)
     assert.equal(row(rows, ids[0]).error, false)
     assert.ok(rows.every(r => !r.overflow), 'no row overflow at 252px ' + JSON.stringify(rows))
     const topbarCodeCount = await evaluate(`document.querySelectorAll('.ic-topbar .ic-topic-code, .ic-topbar .ic-topic-code-badge, .ic-topbar [data-testid="chat-topic-code"]').length`)

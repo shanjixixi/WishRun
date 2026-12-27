@@ -1,9 +1,11 @@
 // Build pipeline for infinite-code standalone workbench frontend (React 19 + esbuild -> ../web/dist/).
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import { WORKBENCH_NAME, WORKBENCH_SLOGAN } from './src/lib/brand.js'
+import { WEB_BUILD_META } from '../src/shared/stream-heartbeat.mjs'
 import { DEFAULT_PALETTE, LEGACY_PALETTE_ALIASES, PALETTES, PALETTE_STORAGE_KEY } from './src/lib/theme.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -12,11 +14,13 @@ const WATCH = process.argv.includes('--watch')
 
 mkdirSync(OUT_DIR, { recursive: true })
 
-const INDEX_HTML = `<!doctype html>
+// #481 `build` names this frontend, so that an open page notices when the kernel serves another one.
+const indexHtml = build => `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />${build && `
+  <meta name="${WEB_BUILD_META}" content="${build}" />`}
   <title>${WORKBENCH_NAME} · ${WORKBENCH_SLOGAN}</title>
   <link rel="icon" href="/web/logo.svg" type="image/svg+xml" />
   <script>
@@ -64,7 +68,14 @@ const INDEX_HTML = `<!doctype html>
 </html>
 `
 
-writeFileSync(resolve(OUT_DIR, 'index.html'), INDEX_HTML, 'utf8')
+const writeIndex = build => writeFileSync(resolve(OUT_DIR, 'index.html'), indexHtml(build), 'utf8')
+
+/** The same sources give the same name: a kernel restart without a frontend change is not a new build. */
+function buildName() {
+  const hash = createHash('sha256').update(indexHtml(''))
+  for (const name of ['app.js', 'app.css']) hash.update(readFileSync(resolve(OUT_DIR, name)))
+  return hash.digest('hex').slice(0, 16)
+}
 
 const buildOptions = {
   entryPoints: [resolve(HERE, 'src/main.jsx')],
@@ -87,11 +98,13 @@ const buildOptions = {
 }
 
 if (WATCH) {
+  writeIndex('')
   const ctx = await esbuild.context(buildOptions)
   await ctx.watch()
   console.log('[build:web] watching frontend/src -> web/dist/')
 } else {
   const result = await esbuild.build({ ...buildOptions, metafile: true })
+  writeIndex(buildName())
   const outputs = Object.entries(result.metafile?.outputs || {}).map(([file, info]) => {
     const kb = (info.bytes / 1024).toFixed(1)
     return `${file.split('/').slice(-2).join('/')} (${kb} KB)`

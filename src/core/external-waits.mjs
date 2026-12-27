@@ -225,30 +225,35 @@ function ghError(message, extra = {}) {
 /** ({ repo, sha }) → { checks, runs }. Never sees the token: gh signs the requests itself. */
 export function createGithubCiReader({ env = process.env, timeoutMs = GH_TIMEOUT_MS, signal } = {}) {
   const get = (bin, path, jq) => new Promise((resolve, reject) => {
-    execFile(bin, ['api', '--method', 'GET', '--paginate', path, '--jq', jq], {
+    // An abort can invoke the execFile callback on 'error', before the child and its pipes have closed.
+    let failure
+    const child = execFile(bin, ['api', '--method', 'GET', '--paginate', path, '--jq', jq], {
       timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, signal, env: { ...env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' },
     }, (err, stdout, stderr) => {
       if (err) {
         const text = String(stderr || '').trim()
         const status = Number(/\(HTTP (\d{3})\)/.exec(text)?.[1] || 0)
-        reject(ghError(err.killed ? `gh 在 ${timeoutMs / 1000} 秒内没有返回` : text.split('\n')[0] || 'gh api 执行失败', { status }))
+        failure = ghError(err.killed ? `gh 在 ${timeoutMs / 1000} 秒内没有返回` : text.split('\n')[0] || 'gh api 执行失败', { status })
         return
       }
       try {
         resolve(stdout.split('\n').filter(Boolean).map(line => JSON.parse(line)))
       } catch {
-        reject(ghError('gh api 返回的不是 JSON'))
+        failure = ghError('gh api 返回的不是 JSON')
       }
     })
+    child.once('close', () => { if (failure) reject(failure) })
   })
   return async ({ repo, sha }) => {
     const bin = resolveGhBin(env)
     if (!bin) throw ghError(`未找到 gh 命令，安装 GitHub CLI 后运行 ${GH_LOGIN_COMMAND}`, { missingGh: true })
-    const [checks, runs] = await Promise.all([
+    const [checks, runs] = await Promise.allSettled([
       get(bin, `repos/${repo}/commits/${sha}/check-runs?per_page=100`, CHECKS_JQ),
       get(bin, `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`, RUNS_JQ),
     ])
-    return { checks, runs }
+    if (checks.status === 'rejected') throw checks.reason
+    if (runs.status === 'rejected') throw runs.reason
+    return { checks: checks.value, runs: runs.value }
   }
 }
 

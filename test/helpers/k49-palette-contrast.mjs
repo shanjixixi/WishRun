@@ -184,3 +184,21 @@ export function laneRingContrastMatrix(css) {
   }
   return rows
 }
+
+// #457 The keyboard focus ring is an outline in --text-accent, drawn on whatever surface the control sits on.
+export const FOCUS_SURFACES = [
+  'surface-base', 'surface-canvas', 'surface-panel', 'surface-raised', 'surface-row', 'surface-control',
+  'surface-control-hover', 'surface-code', 'accent-soft',
+]
+
+export function focusRingMatrix(css) {
+  const parsed = parseTokens(css)
+  return PALETTES.flatMap(({ id }) => ['light', 'dark'].flatMap(mode => {
+    const t = effectiveTokens(parsed, id, mode)
+    const page = toRgb(t['surface-base']).rgb
+    return FOCUS_SURFACES.map(bg => {
+      const bgRgb = over(toRgb(t[bg]), page)
+      return { id, mode, surface: bg, ratio: Number(contrast(over(toRgb(t['text-accent']), bgRgb), bgRgb).toFixed(2)) }
+    })
+  }))
+}

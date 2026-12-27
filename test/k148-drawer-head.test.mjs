@@ -1,6 +1,7 @@
 // @tier render @area todos cards merge
 // #148 Card detail drawer head on phones: the title keeps (nearly) the whole head width instead of being squeezed
-// into a narrow left column by the action buttons; on <= 860px the actions drop to their own right-aligned row.
+// into a narrow left column by the action buttons. Since #459 the head of a phone holds the title and the close button
+// only; badges and the other buttons lie on top of the scrolling content (.ic-drawer-flow). Desktop is unchanged.
 // IC_K148_EVIDENCE=1 node --test test/k148-drawer-head.test.mjs also writes head screenshots + report.json to
 // evidence/k148-drawer-head/.
 import test from 'node:test'
@@ -32,25 +33,25 @@ function phoneBlock(css) {
   throw new Error('unbalanced k148 media block')
 }
 
-test('#148 抽屉头部换行规则只在 ≤860px 生效，构建产物同步，标题块改用类名而非内联 flex', () => {
+test('#148 #459 手机抽屉头部规则只在 ≤860px 生效，构建产物同步，标题块改用类名而非内联 flex', () => {
   const src = readFileSync(join(repo, 'frontend/src/styles/app.css'), 'utf8')
   const block = phoneBlock(src)
   for (const rule of [
-    /\.ic-drawer > \.ic-modal-head \{[^}]*flex-wrap: wrap;/,
-    /\.ic-drawer > \.ic-modal-head > \.ic-drawer-head-main \{[^}]*flex: 1 1 100%;/,
-    /\.ic-drawer > \.ic-modal-head > \.ic-drawer-head-actions \{[^}]*flex: 1 1 100%;[^}]*justify-content: flex-end;/,
+    /\.ic-drawer-title-text \{[^}]*-webkit-line-clamp: 2;[^}]*overflow-wrap: anywhere;/,
+    /\.ic-drawer > \.ic-subtabs > \.ic-tab-group \{[^}]*flex-wrap: nowrap;/,
+    /\.ic-drawer-flow \{[^}]*flex-direction: column;/,
   ]) assert.match(block, rule)
   // Outside the media query only the desktop-equivalent base rule (it replaces the old inline style 1:1).
   const outside = src.slice(src.indexOf(MARK), src.indexOf('@media (max-width: 860px) {', src.indexOf(MARK)))
   assert.match(outside, /\.ic-drawer-head-main \{\s*min-width: 0;\s*flex: 1;\s*\}/)
-  assert.doesNotMatch(outside, /flex-wrap|justify-content|order:/, 'no layout change leaks to desktop')
+  assert.doesNotMatch(outside, /flex-wrap|justify-content|order:|\.ic-drawer-(title|flow|tools|more)[\w-]* \{/, 'no layout change leaks to desktop')
   const dist = readFileSync(join(repo, 'web/dist/app.css'), 'utf8')
   assert.match(dist, /\.ic-drawer-head-main/, 'web/dist ships the rules')
   const jsx = readFileSync(join(repo, 'frontend/src/components/TodoDetailDrawer.jsx'), 'utf8')
   // No inline style on the title block: an inline `flex: 1` would beat the phone rule.
   assert.match(jsx, /<div className="ic-modal-head">\s*<div className="ic-drawer-head-main">/)
   assert.match(jsx, /<span className="ic-badge ic-mono ic-drawer-branch" title=\{todo\.branchName\}>/, 'a clipped desktop branch badge keeps its full name')
-  assert.match(block, /\.ic-drawer > \.ic-modal-head \.ic-drawer-branch \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/, 'phones wrap a long branch name')
+  assert.match(block, /\.ic-drawer-flow \.ic-drawer-branch \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/, 'phones wrap a long branch name')
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -105,6 +106,7 @@ const measureFixture = `(() => {
     const title = head && head.querySelector('.ic-modal-title')
     const actions = head && head.querySelector('.ic-drawer-head-actions')
     const subtabs = drawer && drawer.querySelector('.ic-subtabs')
+    const flow = drawer && drawer.querySelector('.ic-drawer-flow')
     if (!title || !actions || !subtabs) return null
     const main = title.parentElement
     const cs = getComputedStyle(head)
@@ -124,12 +126,15 @@ const measureFixture = `(() => {
     }
     lines.sort((a, b) => a.t - b.t).forEach(x => { x.w = x.r - x.l })
     const tab = subtabs.querySelector('.ic-tab-btn')
+    const button = el => ({ label: el.getAttribute('aria-label') || el.textContent.trim(), hit: hits(el), clipped: el.scrollWidth > el.clientWidth + 0.5, ...box(el) })
     return {
       vw: innerWidth, vh: innerHeight, headGap: parseFloat(cs.columnGap) || 0,
       drawer: box(drawer), head: h, content, main: box(main), title: box(title), actions: box(actions), subtabs: box(subtabs),
       subtabHit: !!tab && hits(tab), titleText: title.textContent, lines,
-      badges: [...main.querySelectorAll('.ic-badge')].map(el => ({ text: el.textContent, title: el.title || '', clipped: el.scrollWidth > el.clientWidth + 0.5 || el.scrollHeight > el.clientHeight + 0.5, ...box(el) })),
-      buttons: [...actions.querySelectorAll('button')].map(el => ({ label: el.getAttribute('aria-label') || el.textContent.trim(), hit: hits(el), clipped: el.scrollWidth > el.clientWidth + 0.5, ...box(el) })),
+      flow: flow && box(flow),
+      badges: [...(flow || main).querySelectorAll('.ic-badge')].map(el => ({ text: el.textContent, title: el.title || '', clipped: el.scrollWidth > el.clientWidth + 0.5 || el.scrollHeight > el.clientHeight + 0.5, ...box(el) })),
+      buttons: [...actions.querySelectorAll('button')].map(button),
+      tools: flow ? [...flow.querySelectorAll('.ic-drawer-tools button')].map(button) : [],
       overflow: {
         doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         drawer: drawer.scrollWidth - drawer.clientWidth, head: head.scrollWidth - head.clientWidth,
@@ -157,60 +162,63 @@ function judgeHead(m, { phone, exportable, locale }) {
   const { content: c } = m
   // 1. The drawer fills the phone; desktop keeps its 720px slide-over.
   if (!near(m.drawer.w, phone ? m.vw : Math.min(720, m.vw))) p.push(`drawer width ${r1(m.drawer.w)}`)
-  // 2. Phones: the title gets >= 70% of the head content (in fact the whole row). Desktop keeps the old single
-  //    row (title = everything left of the actions, checked in 4), which is ~69% with four actions.
+  // 2. Phones: the title gets >= 70% of the head content. Everywhere it is all that is left of the actions (checked
+  //    in 4), which is ~69% on the desktop with four actions.
   const ratio = m.title.w / c.w
   if (phone && ratio < 0.7) p.push(`title only ${Math.round(ratio * 100)}% of the head (${r1(m.title.w)}/${r1(c.w)}px)`)
-  if (phone && (m.title.w < c.w - 1 || m.main.w < c.w - 1)) p.push(`phone title block not full width (${r1(m.main.w)}/${r1(c.w)}px)`)
   // 3. No narrow column / word-by-word wrapping: the widest line uses the row, line count matches the text length.
-  const avail = phone ? c.w : m.title.w
+  const avail = m.title.w
   const textW = m.lines.reduce((s, x) => s + x.w, 0)
   const widest = Math.max(...m.lines.map(x => x.w))
   if (m.lines.length > 1 && widest < 0.75 * avail) p.push(`narrow title column: widest line ${r1(widest)}px of ${r1(avail)}px`)
   if (m.lines.length > Math.ceil(textW / avail) + 1) p.push(`title wraps into ${m.lines.length} lines for ${r1(textW)}px of text in ${r1(avail)}px`)
   if (m.lines.some(x => x.l < m.title.l - 0.5 || x.r > m.title.r + 0.5)) p.push('title text clipped horizontally')
-  // 4. Actions: own right-aligned row under the title on phones; first row, right of the title on desktop.
+  // 4. Actions: right of the title, in the first row on desktop. On phones that is the close button alone; the others
+  //    are one group in the scrolling content (#459).
   if (!near(m.actions.r, c.r)) p.push(`actions not right-aligned (${r1(m.actions.r)} vs ${r1(c.r)})`)
-  if (phone) {
-    if (m.actions.t < m.main.b - 0.5) p.push(`actions share the title row (actions top ${r1(m.actions.t)} < title block bottom ${r1(m.main.b)})`)
-    if (m.actions.l < c.l - 0.5) p.push('actions row starts left of the head')
-  } else {
-    if (!near(m.actions.t, c.t)) p.push(`desktop actions left the first row (top ${r1(m.actions.t)} vs ${r1(c.t)})`)
-    if (m.actions.l < m.main.r + m.headGap - 1) p.push('desktop actions overlap the title block')
-    if (m.title.w < c.w - m.actions.w - m.headGap - 1) p.push('desktop title narrower than the space left of the actions')
-  }
+  if (!phone && !near(m.actions.t, c.t)) p.push(`desktop actions left the first row (top ${r1(m.actions.t)} vs ${r1(c.t)})`)
+  if (m.actions.l < m.main.r + m.headGap - 1) p.push('actions overlap the title block')
+  if (m.title.w < c.w - m.actions.w - m.headGap - 1) p.push('title narrower than the space left of the actions')
+  if (Boolean(m.flow) !== phone) p.push(phone ? 'phone actions are not in the content' : 'desktop actions left the head')
   // 5. Buttons: all present, hittable, unclipped, >= 40px on phones, inside the viewport, no overlaps.
   const want = exportable ? 4 : 3
-  if (m.buttons.length !== want) p.push(`expected ${want} buttons, got ${m.buttons.length}`)
-  if (m.buttons[0]?.label !== ASK[locale]) p.push(`first action is ${m.buttons[0]?.label}`)
-  if (phone && new Set(m.buttons.map(b => Math.round(b.t))).size !== 1) p.push('phone action buttons wrapped onto several rows')
-  m.buttons.forEach((b, i) => {
+  if (phone && m.buttons.length !== 1) p.push(`phone head has ${m.buttons.length} buttons`)
+  const buttons = phone ? [...m.tools.slice(0, -1), ...m.buttons] : m.buttons // the last tool is the more menu
+  if (buttons.length !== want) p.push(`expected ${want} buttons, got ${buttons.length}`)
+  if (buttons[0]?.label !== ASK[locale]) p.push(`first action is ${buttons[0]?.label}`)
+  if (phone && new Set(m.tools.map(b => Math.round((b.t + b.b) / 2))).size !== 1) p.push('phone action buttons wrapped onto several rows')
+  if (phone && m.flow.t < m.subtabs.b - 0.5) p.push('phone actions start under the tabs')
+  const every = phone ? [...m.tools, ...m.buttons] : m.buttons
+  every.forEach((b, i) => {
     if (!b.hit) p.push(`${b.label}: centre not hittable`)
     if (b.clipped) p.push(`${b.label}: clipped`)
     if (phone && (b.w < 40 || b.h < 40)) p.push(`${b.label}: ${r1(b.w)}x${r1(b.h)} < 40px`)
     if (b.l < -0.5 || b.r > m.vw + 0.5 || b.t < -0.5 || b.b > m.vh + 0.5) p.push(`${b.label}: outside the viewport`)
     if (overlaps(b, m.main)) p.push(`${b.label}: overlaps the title block`)
-    for (const o of m.buttons.slice(i + 1)) if (overlaps(b, o)) p.push(`${b.label} overlaps ${o.label}`)
+    for (const o of every.slice(i + 1)) if (overlaps(b, o)) p.push(`${b.label} overlaps ${o.label}`)
   })
-  // 6. Badges: inside the head row, never on the title or each other. Phones show every badge in full (a long
-  //    branch wraps inside its badge); on desktop a clipped one must carry its full text as title.
+  // 6. Badges: above the title on desktop, on top of the content on phones; never on the actions or each other. Phones
+  //    show every badge in full (a long branch wraps inside its badge); on desktop a clipped one must carry its full
+  //    text as title.
+  const row = phone ? m.flow : c
   m.badges.forEach((b, i) => {
-    if (b.l < c.l - 0.5 || b.r > c.r + 0.5) p.push(`badge ${b.text} leaves the head`)
-    if (b.b > m.title.t + 0.5) p.push(`badge ${b.text} sits on the title`)
-    if (overlaps(b, m.actions)) p.push(`badge ${b.text} overlaps the actions`)
+    if (b.l < row.l - 0.5 || b.r > row.r + 0.5) p.push(`badge ${b.text} leaves its row`)
+    if (phone ? b.t < m.subtabs.b - 0.5 : b.b > m.title.t + 0.5) p.push(`badge ${b.text} sits on the ${phone ? 'tabs' : 'title'}`)
+    for (const o of every) if (overlaps(b, o)) p.push(`badge ${b.text} overlaps ${o.label}`)
     if (b.clipped && (phone || b.title !== b.text)) p.push(`badge ${b.text} clipped${phone ? ' on a phone' : ' without a full-text title'}`)
     for (const o of m.badges.slice(i + 1)) if (overlaps(b, o)) p.push(`badge ${b.text} overlaps ${o.text}`)
   })
   // 7. No sideways overflow anywhere in the drawer or page.
   for (const [k, v] of Object.entries(m.overflow)) if (v > 0) p.push(`overflow ${k}=${v}`)
   // 8. Head height stays reasonable and the sub-tabs start right below it, uncovered.
-  if (m.head.h > (phone ? 0.4 : 0.3) * m.vh) p.push(`head ${r1(m.head.h)}px tall in a ${m.vh}px viewport`)
+  if (m.head.h > 0.3 * m.vh) p.push(`head ${r1(m.head.h)}px tall in a ${m.vh}px viewport`)
+  if (phone && m.subtabs.b > 0.25 * m.vh) p.push(`head and tabs take ${r1(m.subtabs.b)}px of a ${m.vh}px phone`)
   if (m.subtabs.t < m.head.b - 0.5) p.push('sub-tabs start under the head')
   if (!m.subtabHit) p.push('first sub-tab covered')
   return p
 }
 
-renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立成行右对齐，360/390/430/768 × 中英 × 明暗；1280/1440 桌面布局不回退', {
+renderTest('#148 #459 真渲染：手机抽屉头部只有标题和关闭、其余按钮在内容最上方成组，360/390/430/768 × 中英 × 明暗；1280/1440 桌面布局不回退', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
   const [port, mcpPort] = await freePorts(2)
@@ -262,8 +270,8 @@ renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立
             card: key, width, height, locale, theme, problems: issues, screenshot: shotName ? `${shotName}.png` : null,
             titleRatio: r1(m.title.w / m.content.w * 100), titleLines: m.lines.length, widestLine: r1(Math.max(...m.lines.map(x => x.w))),
             headContentW: r1(m.content.w), headH: r1(m.head.h), subtabsTop: r1(m.subtabs.t),
-            actionsRow: m.actions.t >= m.main.b - 0.5 ? 'own row' : 'title row',
-            buttons: m.buttons.map(b => ({ label: b.label, w: r1(b.w), h: r1(b.h), hit: b.hit })),
+            actionsRow: m.flow ? 'content' : 'title row',
+            buttons: [...m.tools, ...m.buttons].map(b => ({ label: b.label, w: r1(b.w), h: r1(b.h), hit: b.hit })),
             badges: m.badges.map(b => ({ text: b.text, w: r1(b.w), clipped: b.clipped, rowTop: r1(b.t) })),
             overflow: m.overflow,
           })

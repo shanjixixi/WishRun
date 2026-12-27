@@ -337,9 +337,10 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       await waitCssSettled(evaluate, '[data-testid="card-deck-stage"]')
       await settleFrames(evaluate, 3)
     }
-    // #350 A card that came up by itself takes no click for a moment.
+    // #350 A card that came up by itself takes no click for a moment. #461 Nor does one whose last answer is still being
+    // taken in, and that one is only `aria-disabled`.
     const clickWhenReady = async id => {
-      await wait(`!!document.querySelector('[data-testid="${id}"]:not([disabled])')`)
+      await wait(`!!document.querySelector('[data-testid="${id}"]:not([disabled], [aria-disabled="true"])')`)
       await evaluate(`document.querySelector('[data-testid="${id}"]').click(); true`)
     }
     const openSpecificCard = async cardId => {

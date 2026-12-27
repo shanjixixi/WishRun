@@ -341,7 +341,7 @@ async function reconcileSnapshots(t, pages, signal) {
   let hold
   server.server.off('request', serve).on('request', (req, res) => {
     const run = () => serve.call(server.server, req, res)
-    if (!hold || req.url !== '/api/messages') return run()
+    if (!hold || !req.url.startsWith('/api/messages')) return run()
     hold(run, () => res.end())
     hold = null
   })
@@ -428,7 +428,7 @@ async function reconcileEvents(t, pages, signal, source) {
   await core.updateChecker.checkNow()
   const streams = []
   server.server.prependListener('request', (req, res) => {
-    if (req.url === '/api/messages') streams.push(res)
+    if (req.url.startsWith('/api/messages')) streams.push(res)
   })
   const { port } = await server.listen(0)
   await openClients(port, pages)

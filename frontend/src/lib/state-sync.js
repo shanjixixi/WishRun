@@ -12,6 +12,9 @@
 //     a repeated or reordered event fetches the same current rows, a lost one is caught by the next delta;
 //   - one request in flight at a time, and an answer is merged only onto the very snapshot it was asked against
 //     (a snapshot applied meanwhile, e.g. the `state` an action RPC returned, discards it and asks again);
+//   - a request that was overtaken changes nothing (#481). A full snapshot asked for when the page comes back does not
+//     queue behind one that was on its way when the device fell asleep: that one is aborted, and should its answer
+//     arrive all the same, it is dropped, whichever of the two comes first;
 //   - the full snapshot is still what the first load, every SSE reconnect, a view change, an event this module does
 //     not recognise, the sync after a failed request, an answer that does not fit and a kernel that does not answer
 //     deltas (an older build ignores `delta` and sends the snapshot) use, plus a periodic reconciliation while deltas
@@ -25,6 +28,10 @@ import {
 export const STATE_SYNC_DEBOUNCE_MS = 180
 /** While deltas are being applied, a full snapshot replaces the merged one this often. */
 export const STATE_SYNC_RECONCILE_MS = 60_000
+/** A full snapshot does not queue behind a request that has been on its way for this long: it may never be answered. */
+export const STATE_SYNC_STUCK_MS = 10_000
+/** After the page came back or the stream did, a request without an answer is repeated, once, after this. */
+export const STATE_SYNC_REPEAT_MS = 4_000
 
 /** Set on a snapshot produced by mergeStateDelta (a full snapshot from the kernel never carries it). */
 export const stateSyncMerged = Symbol('stateSyncMerged')
@@ -145,7 +152,7 @@ export function patchLiveActivity(snapshot, todoId, liveActivity) {
 
 /**
  * The sync controller of one workbench.
- *   fetchState(input)  → Promise of get-state's result ({} = full snapshot, { delta } = delta request)
+ *   fetchState(input, { signal })  → Promise of get-state's result ({} = full snapshot, { delta } = delta request)
  *   apply(snapshot)    hands a full or merged snapshot to the workbench (which calls accept() for the ones it takes)
  *   onOk() / onError(err)  after every finished request
  * Timers are injectable for tests.
@@ -155,6 +162,7 @@ export function createStateSync({
   debounceMs = STATE_SYNC_DEBOUNCE_MS, reconcileMs = STATE_SYNC_RECONCILE_MS,
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id),
   setRepeat = (fn, ms) => setInterval(fn, ms), clearRepeat = id => clearInterval(id),
+  now = () => Date.now(),
 } = {}) {
   const fresh = () => ({ full: false, reason: '', dirty: false, retried: false, waiters: [] })
   let pending = fresh()
@@ -164,7 +172,7 @@ export function createStateSync({
   let deltaSupported = true
   let timer = null
   let repeat = null
-  let running = false
+  let running = null // the pump at work: { job, sentAt, controller }. Only its answers count
   let again = false
   let stopped = false
   const stats = { full: 0, delta: 0, discarded: 0, errors: 0, events: 0, fullReasons: {} }
@@ -175,19 +183,27 @@ export function createStateSync({
     if (!pending.reason) pending.reason = reason
   }
 
-  async function runFull(reason) {
+  const overtaken = run => stopped || run !== running
+  const isStuck = (ms = STATE_SYNC_STUCK_MS) => running !== null && Math.abs(now() - running.sentAt) > ms
+
+  function ask(run, input) {
+    run.sentAt = now()
+    return fetchState(input, { signal: run.controller.signal })
+  }
+
+  async function runFull(run, reason) {
     countFull(reason)
-    const snap = await fetchState({})
-    if (stopped) return
+    const snap = await ask(run, {})
+    if (overtaken(run)) return
     apply(snap)
   }
 
-  async function runDelta(job) {
+  async function runDelta(run, job) {
     const startRev = rev
     const request = buildDeltaRequest(base)
-    if (!request) return runFull('no-delta-base')
-    const res = await fetchState({ delta: request })
-    if (stopped) return
+    if (!request) return runFull(run, 'no-delta-base')
+    const res = await ask(run, { delta: request })
+    if (overtaken(run)) return
     if (!res?.delta) {
       // A kernel without delta support (or an answer over its budget) sent the full snapshot: use it, and ask for
       // full snapshots until the stream reconnects or the next reconcile tick.
@@ -200,28 +216,30 @@ export function createStateSync({
       // Another snapshot was applied while this answer was on its way: what it leaves out was compared against the
       // old one. Ask again against the new one (a second miss in a row takes the full snapshot).
       stats.discarded += 1
-      if (job.retried) return runFull('base-moved')
+      if (job.retried) return runFull(run, 'base-moved')
       pending.dirty = true
       pending.retried = true
       again = true
       return
     }
     const merged = mergeStateDelta(base, res)
-    if (!merged) return runFull('answer-does-not-fit')
+    if (!merged) return runFull(run, 'answer-does-not-fit')
     stats.delta += 1
     apply(merged)
   }
 
-  async function runJob(job) {
+  async function runJob(run, job) {
     try {
       let reason = ''
       if (job.full) reason = job.reason || 'requested'
       else if (!deltaSupported) reason = 'kernel-without-delta'
       else if (!base) reason = 'no-snapshot-yet'
-      if (reason) await runFull(reason)
-      else await runDelta(job)
-      if (!stopped) onOk()
+      if (reason) await runFull(run, reason)
+      else await runDelta(run, job)
+      if (!overtaken(run)) onOk()
     } catch (err) {
+      // An overtaken request was aborted on purpose, and what it was about is part of the one that overtook it.
+      if (run !== running) return
       stats.errors += 1
       // Whatever this request was about is still unknown to the tab: the next sync is a full snapshot.
       wantFull('after-error')
@@ -236,20 +254,31 @@ export function createStateSync({
       again = true
       return
     }
-    running = true
+    const run = { job: null, sentAt: 0, controller: new AbortController() }
+    running = run
     try {
-      while (!stopped && (pending.full || pending.dirty)) {
+      while (!overtaken(run) && (pending.full || pending.dirty)) {
         const job = pending
+        run.job = job
         pending = fresh()
         again = false
-        await runJob(job)
+        await runJob(run, job)
         // Frames that arrived meanwhile wait for their own window (their timer is armed), unless a full snapshot was
         // requested or the answer has to be asked again.
         if (!again && !(pending.full && pending.waiters.length)) break
       }
     } finally {
-      running = false
+      if (running === run) running = null
     }
+  }
+
+  // Gives up on the request in flight. Whoever waits for it is served by the next one, which has to be a full snapshot.
+  function overtake() {
+    const { job, controller } = running
+    pending.waiters.push(...job.waiters.splice(0))
+    stats.discarded += 1
+    running = null
+    controller.abort()
   }
 
   function arm() {
@@ -271,14 +300,32 @@ export function createStateSync({
       pending.dirty = true
       arm()
     },
-    /** Full snapshot now (first in line after the request in flight). Resolves when it has been applied or failed. */
-    requestFull(reason) {
+    /**
+     * Full snapshot now. Resolves when it has been applied or failed. It is first in line after the request in flight,
+     * or takes its place: with `overtaking`, or when that one has been on its way for too long. An overtaking one is
+     * itself repeated: the browser may have sent it over an idle connection that died while the page was away.
+     */
+    requestFull(reason, { overtaking = false } = {}) {
       if (stopped) return Promise.resolve()
+      if (running && (overtaking || isStuck())) overtake()
       // Also used as an onClick handler: anything but a string reason (a DOM event) is just "requested".
       wantFull(typeof reason === 'string' && reason ? reason : 'requested')
       const done = new Promise(resolve => pending.waiters.push(resolve))
       void pump()
+      if (overtaking) {
+        setTimer(() => {
+          if (stopped || !isStuck(STATE_SYNC_REPEAT_MS)) return
+          overtake()
+          void this.requestFull('unanswered')
+        }, STATE_SYNC_REPEAT_MS + 1)
+      }
       return done
+    },
+    /** Something may have changed without an event: ask for a delta in the next window. */
+    requestDelta() {
+      if (stopped) return
+      pending.dirty = true
+      arm()
     },
     /** The workbench took this snapshot (full or merged) as its state. */
     accept(snapshot) {
@@ -303,7 +350,10 @@ export function createStateSync({
         repeat = setRepeat(() => {
           // A kernel that answered one delta request with the full snapshot (an answer over its budget) is asked again.
           deltaSupported = true
-          if (deltasSinceFull > 0 || pending.full) {
+          // Lost on a dead connection, and perhaps no event comes that would ask again.
+          const stuck = isStuck()
+          if (stuck) overtake()
+          if (stuck || deltasSinceFull > 0 || pending.full) {
             wantFull('reconcile')
             void pump()
           }

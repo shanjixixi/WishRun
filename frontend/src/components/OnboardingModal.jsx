@@ -16,6 +16,7 @@ import { DEMO_AGENT_ID, seedDemoProject } from '../../../src/shared/demo-seed.mj
 
 import { BrandMark } from './BrandIllustrations.jsx'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+import useHoldPage, { isChanged } from './useHoldPage.js'
 import { usePresence } from '../lib/motion.js'
 
 // Command → words (split at spaces) → segments (split after '/'). Each segment is kept whole, so a pinned package can
@@ -25,6 +26,7 @@ const commandWords = text => String(text || '').split(' ').map(w => w.split(/(?<
 // #71 four steps: 0 engine check → 1 first project (or the demo project) → 2 lead engine/model → 3 confirm & finish.
 const STEPS = Object.freeze([0, 1, 2, 3])
 const LAST_STEP = STEPS[STEPS.length - 1]
+const FIRST_PROJECT = Object.freeze({ projectName: '', repoPath: '', defaultBranch: 'main', testCommand: 'npm test' })
 
 export default function OnboardingModal({
   open,
@@ -39,10 +41,10 @@ export default function OnboardingModal({
   const [diag, setDiag] = useState(null)
   const [diagStatus, setDiagStatus] = useState('loading') // loading | ready | error
   const [diagError, setDiagError] = useState('')
-  const [projectName, setProjectName] = useState('')
-  const [repoPath, setRepoPath] = useState('')
-  const [defaultBranch, setDefaultBranch] = useState('main')
-  const [testCommand, setTestCommand] = useState('npm test')
+  const [projectName, setProjectName] = useState(FIRST_PROJECT.projectName)
+  const [repoPath, setRepoPath] = useState(FIRST_PROJECT.repoPath)
+  const [defaultBranch, setDefaultBranch] = useState(FIRST_PROJECT.defaultBranch)
+  const [testCommand, setTestCommand] = useState(FIRST_PROJECT.testCommand)
   const [firstProject, setFirstProject] = useState(null) // { id, name, demo }
   const [chiefHarness, setChiefHarness] = useState('')
   const [chiefAuthMode, setChiefAuthMode] = useState('native')
@@ -52,6 +54,11 @@ export default function OnboardingModal({
   const wasOpenRef = useRef(false)
   // The user picked an engine by hand: a later diagnostics refresh must not overwrite the choice.
   const harnessTouchedRef = useRef(false)
+  // #481 The guide starts over when the page is loaded again: what was filled in is here only, on whichever step it is.
+  const lead = { chiefAuthMode, chiefModel }
+  const [openedLead, setOpenedLead] = useState(lead)
+  useHoldPage('onboarding', open && (step > 1 || harnessTouchedRef.current || isChanged(lead, openedLead)
+    || isChanged({ projectName, repoPath, defaultBranch, testCommand }, FIRST_PROJECT)), '[data-testid="onboarding-guide"]')
   const stateRef = useRef(state)
   stateRef.current = state
 
@@ -100,8 +107,13 @@ export default function OnboardingModal({
     const current = (chief && primaryHarness(chief)) || curState?.settings?.defaultHarness || ''
     chiefHarnessRef.current = current
     setChiefHarness(current)
-    setChiefAuthMode(chief?.modelConfigs?.[0]?.authMode || chief?.authMode || 'native')
-    setChiefModel(chief?.modelConfigs?.[0]?.model ?? chief?.model ?? '')
+    const filled = {
+      chiefAuthMode: chief?.modelConfigs?.[0]?.authMode || chief?.authMode || 'native',
+      chiefModel: chief?.modelConfigs?.[0]?.model ?? chief?.model ?? '',
+    }
+    setChiefAuthMode(filled.chiefAuthMode)
+    setChiefModel(filled.chiefModel)
+    setOpenedLead(filled)
     cancelDiagRef.current = loadDiagnostics()
     return () => {
       cancelDiagRef.current?.()
@@ -458,9 +470,10 @@ export default function OnboardingModal({
                   ) : (
                     <>
                       <div className="ic-field">
-                        <label className="ic-label">{translate('guide.localGitRepositoryPath')}</label>
+                        <label className="ic-label" htmlFor="ic-guide-repo">{translate('guide.localGitRepositoryPath')}</label>
                         <div className="ic-input-row">
                           <input
+                            id="ic-guide-repo"
                             className="ic-input ic-mono"
                             value={repoPath}
                             onChange={e => setRepoPath(e.target.value)}
@@ -474,17 +487,17 @@ export default function OnboardingModal({
                       </div>
                       <div className="ic-grid-2">
                         <div className="ic-field">
-                          <label className="ic-label">{translate('guide.projectName')}</label>
-                          <input className="ic-input" value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="my-app" />
+                          <label className="ic-label" htmlFor="ic-guide-project">{translate('guide.projectName')}</label>
+                          <input id="ic-guide-project" className="ic-input" value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="my-app" />
                         </div>
                         <div className="ic-field">
-                          <label className="ic-label">{translate('guide.defaultBranch')}</label>
-                          <input className="ic-input ic-mono" value={defaultBranch} onChange={e => setDefaultBranch(e.target.value)} />
+                          <label className="ic-label" htmlFor="ic-guide-branch">{translate('guide.defaultBranch')}</label>
+                          <input id="ic-guide-branch" className="ic-input ic-mono" value={defaultBranch} onChange={e => setDefaultBranch(e.target.value)} />
                         </div>
                       </div>
                       <div className="ic-field">
-                        <label className="ic-label">{translate('guide.testCommand')}</label>
-                        <input className="ic-input ic-mono" value={testCommand} onChange={e => setTestCommand(e.target.value)} />
+                        <label className="ic-label" htmlFor="ic-guide-test">{translate('guide.testCommand')}</label>
+                        <input id="ic-guide-test" className="ic-input ic-mono" value={testCommand} onChange={e => setTestCommand(e.target.value)} />
                       </div>
                       <div className="ic-guide-inset">
                         <div className="ic-hint">{translate('guide.demoProjectHint')}</div>
@@ -512,8 +525,9 @@ export default function OnboardingModal({
               {step === 2 ? (
                 <div className="ic-guide-inset">
                   <div className="ic-field">
-                    <label className="ic-label">{translate('guide.acpEngineHarness')}</label>
+                    <label className="ic-label" htmlFor="ic-guide-harness">{translate('guide.acpEngineHarness')}</label>
                     <select
+                      id="ic-guide-harness"
                       className="ic-select"
                       value={chiefHarness}
                       onChange={e => {
@@ -529,14 +543,14 @@ export default function OnboardingModal({
                     )}
                   </div>
                   <div className="ic-field">
-                    <label className="ic-label">{translate('guide.authenticationAuthmode')}</label>
-                    <select className="ic-select" value={chiefAuthMode} onChange={e => setChiefAuthMode(e.target.value)}>
+                    <label className="ic-label" htmlFor="ic-guide-auth">{translate('guide.authenticationAuthmode')}</label>
+                    <select id="ic-guide-auth" className="ic-select" value={chiefAuthMode} onChange={e => setChiefAuthMode(e.target.value)}>
                       {AUTH_MODE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                     </select>
                   </div>
                   <div className="ic-field">
-                    <label className="ic-label">{translate('guide.modelIdOptional')}</label>
-                    <input className="ic-input ic-mono" value={chiefModel} onChange={e => setChiefModel(e.target.value)} placeholder={translate('guide.leaveBlankForEngineDefault')} />
+                    <label className="ic-label" htmlFor="ic-guide-model">{translate('guide.modelIdOptional')}</label>
+                    <input id="ic-guide-model" className="ic-input ic-mono" value={chiefModel} onChange={e => setChiefModel(e.target.value)} placeholder={translate('guide.leaveBlankForEngineDefault')} />
                   </div>
                 </div>
               ) : (

@@ -128,7 +128,7 @@ async function runScenario(t, signal, page, body) {
   const web = f.listen()
   let streamSocket
   web.server.on('request', req => {
-    if (req.url.endsWith('/stream')) streamSocket = req.socket
+    if (req.url.includes('/stream')) streamSocket = req.socket
   })
   try {
     const { port } = await web.listen(0)
@@ -145,7 +145,7 @@ async function runScenario(t, signal, page, body) {
       await read("draft('会话检查')")
       await read("byId('btn-send-chat').click()")
       await f.ready()
-      await wait("!!byId('live-run-block') && streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)")
+      await wait("!!byId('live-run-block') && streams.some(s => s.url.includes('/stream') && s.readyState === 1)")
       await wait("gap() <= 1 && !byId('jump-to-bottom')")
     }
     const disconnect = async () => {
@@ -293,7 +293,7 @@ composerCase('双流丢失结束事件后快照解锁，跳转清除未读，刷
   console.log('双流断开到恢复发送并计入未读', elapsed, 'ms，回到底部后间距', await read('gap()'), 'px')
 
   await page.send('Page.reload')
-  await wait("!!byId('btn-send-chat') && !byId('live-run-block') && streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)")
+  await wait("!!byId('btn-send-chat') && !byId('live-run-block') && streams.some(s => s.url.includes('/stream') && s.readyState === 1)")
 })
 
 const sendRestored = "!!byId('btn-send-chat') && !byId('live-run-block') && !chat().textContent.includes('总管正在输出')"
@@ -459,7 +459,7 @@ streamCase('会话请求失败且全局刷新挂起三秒仍能在两秒内恢�
 streamCase('空闲快照之后迟到的真实增量不会复活同一轮，新一轮正常', async ({ f, start, disconnect, read, wait }) => {
   await start()
   await read(`(() => {
-    const source = streams.find(s => s.url.endsWith('/stream') && s.readyState === 1)
+    const source = streams.find(s => s.url.includes('/stream') && s.readyState === 1)
     const deliver = source.onmessage
     source.onmessage = e => {
       if (JSON.parse(e.data).event === 'message.delta') window.deliverLate = () => deliver(e)
@@ -479,7 +479,7 @@ streamCase('空闲快照之后迟到的真实增量不会复活同一轮，新�
   await f.ready(2)
   f.write('新一轮正文')
   await wait("byId('live-run-block')?.textContent.includes('新一轮正文')", 2000)
-  assert.equal(await read("streams.filter(s => s.url.endsWith('/stream') && s.readyState === 1).length"), 1, '重用会话时补建已断开的流')
+  assert.equal(await read("streams.filter(s => s.url.includes('/stream') && s.readyState === 1).length"), 1, '重用会话时补建已断开的流')
   f.finish()
   await waitFor(() => !f.topic().running)
 })
@@ -517,7 +517,7 @@ streamCase('#60 断流后只有连续空闲的全局快照，未见本轮运行�
   await f.ready(2)
   f.write('仅靠全局恢复')
   await wait("byId('live-run-block')?.textContent.includes('仅靠全局恢复') && !!byId('btn-stop-chat')")
-  await read("streams.filter(s => s.url.endsWith('/stream')).forEach(s => s.close())")
+  await read("streams.filter(s => s.url.includes('/stream')).forEach(s => s.close())")
   await wait('probes > 0')
   f.finish()
   await waitFor(() => !f.topic().running)
@@ -676,7 +676,7 @@ for (const [offline, reversed] of [[false, false], [true, false], [true, true]])
     if (offline) await read('window.blockSnapshots = true')
     // Inspect A's buffered start before releasing its terminal: the latter
     // can trigger another refresh that masks even a full replacement of B.
-    await read(`streams.filter(s => s.url.endsWith('/stream')).at(-1).addEventListener('message', e => {
+    await read(`streams.filter(s => s.url.includes('/stream')).at(-1).addEventListener('message', e => {
       if (JSON.parse(e.data).text === '积压旧正文') requestAnimationFrame(() => requestAnimationFrame(() => { window.seenA = true }))
     })`)
     const end = held.findIndex(({ frame }) => frame.event === 'run.completed')
@@ -715,7 +715,7 @@ for (const path of ['收到终态', '会话快照直接切换', '全局快照直
     if (path === '会话快照直接切换') await disconnect()
     if (path === '全局快照直接切换') {
       await read(`(() => {
-        streams.filter(s => s.url.endsWith('/stream')).forEach(s => s.close())
+        streams.filter(s => s.url.includes('/stream')).forEach(s => s.close())
         const normal = window.fetch
         window.fetch = (url, init) => url.startsWith('/api/sessions/')
           ? Promise.reject(new Error('session unavailable')) : normal(url, init)
@@ -767,7 +767,7 @@ anchorCase('#60 队列续发，上翻与 A 终态同帧时仍在 B 挂载前采�
   // Move immediately before delivering the real terminal, so onScroll has
   // not yet run when React replaces A. Hold the saved reply independently.
   await read(`(() => {
-    const stream = streams.find(s => s.url.endsWith('/stream') && s.readyState === 1)
+    const stream = streams.find(s => s.url.includes('/stream') && s.readyState === 1)
     const deliver = stream.onmessage
     stream.onmessage = event => {
       if (JSON.parse(event.data).event === 'run.completed') {
@@ -827,7 +827,7 @@ const recoveryCase = browserGroup('总管会话 · 补查、会话切换与阅�
 // Flush the workbench's pending SSE batch before disconnecting or intercepting
 // get-state. Only a snapshot taken after this change can render the new title.
 async function syncIdleTopic({ f, wait }) {
-  await wait("streams.some(s => s.url.endsWith('/api/messages') && s.readyState === EventSource.OPEN)")
+  await wait("streams.some(s => s.url.includes('/api/messages') && s.readyState === EventSource.OPEN)")
   const title = '空闲同步完成'
   await f.core.dispatchRpc('update-topic', { topicId: f.topicId, title })
   await wait(`byId('topic-row-${f.topicId}')?.textContent.includes('${title}') && !!byId('btn-send-chat') && !byId('live-run-block')`)
@@ -839,23 +839,27 @@ recoveryCase('#60 复审 会话已空闲且首次全局补查超时，仍在两�
   await syncIdleTopic(ctx)
   // Keep the topic idle in the browser throughout this external turn. Only
   // the session stream sees it start, and only a session GET observes its end.
-  // The workbench goes silent as a whole: a refresh armed by its last event leaves up to 180 ms after the
-  // stream is closed, and would fetch the reply itself or be taken for the first recheck (#326). Only a
-  // recheck carries a deadline (signal).
+  // The last workbench event may still trigger a debounced refresh after close.
+  // It too carries a signal (#481). Deltas identify themselves in the body;
+  // runFull increments the workbench's full count synchronously before fetch.
   await read(`(() => {
     const normal = window.fetch
+    const stats = window.__icStateSync.stats
+    let workbenchFull = stats.full
     window.aborted = false
     window.checks = 0
     window.fetch = (url, init) => {
       if (!url.endsWith('/get-state')) return normal(url, init)
-      if (!init.signal) return new Promise(() => {})
+      const workbench = stats.full !== workbenchFull || JSON.parse(init.body).input?.delta
+      workbenchFull = stats.full
+      if (!init.signal || workbench) return new Promise(() => {})
       checks++
       init.signal.addEventListener('abort', () => { window.aborted = true })
       return normal(url, init)
     }
-    streams.filter(s => !s.url.endsWith('/stream')).forEach(s => s.close())
+    streams.filter(s => !s.url.includes('/stream')).forEach(s => s.close())
   })()`)
-  await wait("streams.every(s => s.url.endsWith('/stream') || s.readyState === EventSource.CLOSED) && streams.some(s => s.url.endsWith('/stream') && s.readyState === EventSource.OPEN)")
+  await wait("streams.every(s => s.url.includes('/stream') || s.readyState === EventSource.CLOSED) && streams.some(s => s.url.includes('/stream') && s.readyState === EventSource.OPEN)")
   await f.send('只有会话流看到本轮')
   await f.ready(2)
   f.write('流式开头')
@@ -917,7 +921,7 @@ for (const switchEngine of [false, true]) {
       if (name === 'get-state') await stateGate.enter()
       return result
     }
-    if (switchEngine) await read("streams.filter(s => s.url.endsWith('/stream')).forEach(s => s.close())")
+    if (switchEngine) await read("streams.filter(s => s.url.includes('/stream')).forEach(s => s.close())")
     try {
       f.finish()
       await f.ready(2)
@@ -977,8 +981,8 @@ recoveryCase('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内
   try {
     const obs = await armInPageObserver(read, {
       key: '__firstSendObserved',
-      readyExpr: "streams.some(s => s.url.endsWith('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat')",
-      captureExpr: "({ visible: streams.some(s => s.url.endsWith('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat'), userMsgVisible: Boolean(chat()?.textContent.includes('首次建立会话')) })",
+      readyExpr: "streams.some(s => s.url.includes('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat')",
+      captureExpr: "({ visible: streams.some(s => s.url.includes('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat'), userMsgVisible: Boolean(chat()?.textContent.includes('首次建立会话')) })",
       triggerExpr: "byId('btn-send-chat').click()",
       timeoutMs: 2500,
     })
@@ -995,7 +999,7 @@ recoveryCase('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内
     // Keep the first get-state gated until the client's timeout fires a second poll to recover the user message.
     await wait("chat().textContent.includes('首次建立会话')")
     assert.ok(checks >= 2, '超时后通过全局补查拿到用户消息')
-    assert.equal(await read("streams.filter(s => s.url.endsWith('/stream')).length"), 1, '全局补查不重复建连')
+    assert.equal(await read("streams.filter(s => s.url.includes('/stream')).length"), 1, '全局补查不重复建连')
   } finally {
     firstGetStateGate.release()
   }
@@ -1008,7 +1012,7 @@ recoveryCase('#60 正式回复先到，已结束轮次的 run.started 和增量�
   await idleSession(ctx)
   // Hold the actual SSE delivery until a single idle snapshot carries the saved reply.
   await read(`(() => {
-    const stream = streams.find(s => s.url.endsWith('/stream') && s.readyState === 1)
+    const stream = streams.find(s => s.url.includes('/stream') && s.readyState === 1)
     const deliver = stream.onmessage
     window.backlog = []
     stream.onmessage = e => backlog.push({ frame: JSON.parse(e.data), release: () => deliver(e) })
@@ -1045,7 +1049,8 @@ recoveryCase('#60 展开工具详情与思考后上翻 345px，交接占位等�
   f.write('带工具的长回复\n' + '正文段落\n'.repeat(100) + '工具回复末尾')
   await wait("byId('live-run-block')?.textContent.includes('工具回复末尾') && !!byId('tool-pill')")
   await read("byId('live-thinking-toggle').click(); byId('tool-pill').click()")
-  await wait("!!byId('live-thinking-content') && !!byId('tool-detail-output') && gap() <= 1")
+  // #462 The two panels grow to their height. This case is about the place of a reader once they stand still.
+  await wait("!!byId('live-thinking-content') && !!byId('tool-detail-output') && !byId('live-run-block').querySelector('[data-motion=expanding]') && gap() <= 1")
   await read('chat().scrollTop -= 345')
   await wait("!!byId('jump-to-bottom') && gap() === 345")
   const height = await read("byId('live-run-block').getBoundingClientRect().height")
@@ -1095,7 +1100,7 @@ recoveryCase('#60 首次补查失败后，终态前发出的旧空闲快照不�
   await f.core.dispatchRpc('update-topic', { topicId: f.topicId, title: '空闲时的快照' })
   await wait('!!window.releaseIdle')
   assert.ok(await read('window.wasIdle'))
-  await read("streams.filter(s => !s.url.endsWith('/stream')).forEach(s => s.close())")
+  await read("streams.filter(s => !s.url.includes('/stream')).forEach(s => s.close())")
   await f.send('外部发起新轮')
   await f.ready(2)
   f.write('第二轮已写入')

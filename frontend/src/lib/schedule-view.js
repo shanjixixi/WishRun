@@ -67,6 +67,7 @@ export function scheduleTargetView(s, { todos = [], topics = [] } = {}) {
 }
 
 const RESULT_LABELS = {
+  get sent() { return translate('schedule.sent') },
   get started() { return translate('schedule.buildStarted') },
   get queued() { return translate('schedule.queued') },
   get 'quota-paused'() { return translate('schedule.pausedForQuotaQueued') },

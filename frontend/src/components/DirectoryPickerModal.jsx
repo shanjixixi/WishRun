@@ -110,6 +110,7 @@ export default function DirectoryPickerModal({
               value={pathInput}
               onChange={e => setPathInput(e.target.value)}
               placeholder="/Users/example/projects"
+              aria-label={translate('directory.path')}
             />
             <button type="submit" className="ic-btn" disabled={loading}>
               <RefreshCw size={14} />

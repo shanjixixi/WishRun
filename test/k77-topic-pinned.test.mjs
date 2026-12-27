@@ -140,8 +140,8 @@ test('#77 RPC set-topic-pinned：写库后返回更新后的话题 + state；非
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('#77 不新增 pin 相关 MCP 工具（总计 53 个），且没有任何 MCP 工具名含 pin', () => {
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+test('#77 不新增 pin 相关 MCP 工具（总计 56 个），且没有任何 MCP 工具名含 pin', () => {
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 56)
   assert.equal(NATIVE_MCP_TOOL_NAMES.filter(n => /pin/i.test(n)).length, 0)
 })
 
@@ -182,7 +182,8 @@ test('#77 / #244 侧栏：置顶徽章仅 pinned=true 时常驻可见；未置�
   assert.match(beforeMedia, /\.ic-nav-item \.ic-topic-pin:not\(\.is-pinned\) \{\s*display: none;/, '未置顶图钉默认全端隐藏')
   const hoverRule = block.match(/@media \(hover: hover\) and \(pointer: fine\) and \(min-width: 861px\) \{([\s\S]*?)\n\}/)
   assert.ok(hoverRule, '桌面悬停/聚焦显现规则必须限定在 hover:hover + pointer:fine + 桌面宽 媒体查询里')
-  assert.match(hoverRule[1], /\.ic-topic-row:not\(\.is-confirm\):hover \.ic-topic-pin:not\(\.is-pinned\)/)
-  assert.match(hoverRule[1], /\.ic-topic-row:not\(\.is-confirm\):focus-visible \.ic-topic-pin:not\(\.is-pinned\)/)
+  // #457 显隐交给动作组的 opacity：图钉在桌面一直占位，否则焦点移上去的瞬间它变成 display: none，焦点掉回页面开头。
+  assert.match(hoverRule[1], /\.ic-topic-row:not\(\.is-confirm\) \.ic-topic-acts > \.ic-topic-pin:not\(\.is-pinned\) \{\s*display: inline-flex;/)
+  assert.doesNotMatch(hoverRule[1].replace(/\/\*[\s\S]*?\*\//g, ''), /:hover|:focus/, '图钉的 display 不得再随悬停或焦点切换')
   assert.doesNotMatch(hoverRule[1], /\.active\s+\.ic-topic-pin/, '激活态未置顶行不得常驻显示图钉')
 })

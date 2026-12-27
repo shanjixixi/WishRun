@@ -1,8 +1,9 @@
 // Standalone HTTP/SSE/FS workbench server for infinite-code (zero third-party runtime dependencies).
 // Serves prebuilt web/dist/ static bundle, core engine RPCs, real-time SSE event stream,
 // read-only local directory browser, and direct session-runtime REST/SSE endpoints.
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
@@ -30,12 +31,12 @@ import { runningCommit } from './release-meta.mjs'
 import { HOST_PAGE_CSP, createArtifactRoutes } from './artifact-routes.mjs'
 import { VERSION } from './shared/version.mjs'; import { BRAND_NAME } from './shared/brand.mjs'
 import { DOCUMENT_ID_RE } from './shared/reply-length.mjs'
+import { HEARTBEAT_COMMENT, SSE_HEARTBEAT_MS, WEB_BUILD_META, heartbeatFrame, wantsHeartbeatFrames } from './shared/stream-heartbeat.mjs'
 import { guardRequestHandler } from './shared/runtime-faults.mjs'; import { MAX_META_PREVIEW_BYTES, serveLocalFileRequest } from './local-files.mjs'; import { classifyLocalFile } from './shared/local-file-kinds.mjs'; import { MAX_PROJECT_AVATAR_BYTES, MAX_PROJECT_AVATAR_MB, assertProjectAvatarMutable, isValidProjectIdSegment, loadProjectAvatar, resetProjectAvatar, saveProjectAvatar } from './project-avatars.mjs'
 
 const WEB_DIR = resolve(fileURLToPath(new URL('../web/', import.meta.url)))
 const DEFAULT_WEB_DIST_DIR = resolve(fileURLToPath(new URL('../web/dist/', import.meta.url)))
 const MAX_BODY = 8 * 1024 * 1024
-const SSE_HEARTBEAT_MS = 25000
 
 const FS_SKIP_NAMES = new Set([
   '.git',
@@ -369,6 +370,8 @@ export function createStandaloneServer({
   }
   // #361 Read once: what this process runs cannot change under it.
   const up = { ok: true, pid: process.pid, sha: runningCommit(), startedAt: new Date(performance.timeOrigin).toISOString() }
+  // #481 New for every kernel process: a page that sees another one knows that the kernel was restarted.
+  const instanceId = randomUUID()
   const artifactRoutes = createArtifactRoutes({ db: core.db, dataDir, sendJson })
   const auth = createAuthGate({ db: core.db, trustProxy: Boolean(trustProxy), log, onSessionsRevoked: closeAllStreams })
 
@@ -691,12 +694,16 @@ export function createStandaloneServer({
           'x-accel-buffering': 'no',
         })
         res.flushHeaders?.()
-        res.write(initialWorkbenchFrame(core))
+        const framed = wantsHeartbeatFrames(url.searchParams)
+        const kernel = framed && { instanceId, webBuild: readWebBuild(distRoot) }
+        const beat = () => framed ? heartbeatFrame(kernel) : HEARTBEAT_COMMENT
+        // The first heartbeat follows at once: the page learns which kernel answers without waiting for a period.
+        res.write(initialWorkbenchFrame(core) + (framed ? beat() : ''))
 
         let closed = false
         const heartbeat = setInterval(() => {
           if (closed || res.writableEnded || res.destroyed) return
-          try { res.write(': ping\n\n') } catch { cleanup() }
+          try { res.write(beat()) } catch { cleanup() }
         }, SSE_HEARTBEAT_MS)
         heartbeat.unref?.()
 
@@ -744,11 +751,13 @@ export function createStandaloneServer({
           res.flushHeaders?.()
           res.write(': connected\n\n')
 
+          const framed = wantsHeartbeatFrames(url.searchParams)
+          const beat = () => framed ? heartbeatFrame({ instanceId }) : HEARTBEAT_COMMENT
           let closed = false
           let handle = null
           const heartbeat = setInterval(() => {
             if (closed || res.writableEnded || res.destroyed) return
-            try { res.write(': ping\n\n') } catch { cleanup() }
+            try { res.write(beat()) } catch { cleanup() }
           }, SSE_HEARTBEAT_MS)
           heartbeat.unref?.()
 
@@ -778,6 +787,8 @@ export function createStandaloneServer({
               try { h?.close?.() } catch {}
             } else {
               handle = h
+              // After `resumed`, which is the first frame of a session stream by contract (#70).
+              if (framed) res.write(beat())
             }
           } catch (err) {
             log?.warn?.(`[server] session stream ${sid} failed`, { error: String(err?.message || err).slice(0, 300) })
@@ -1005,6 +1016,19 @@ export function createStandaloneServer({
       closeAllStreams()
       return new Promise(ok => server.close(() => ok()))
     },
+  }
+}
+
+/**
+ * #481 The build of the frontend in `distRoot`, as its index.html names it; '' when it names none. Read for every
+ * connection, because `npm run build:web` can replace the files under a running kernel.
+ */
+function readWebBuild(distRoot) {
+  try {
+    const html = readFileSync(join(distRoot, 'index.html'), 'utf8')
+    return new RegExp(`<meta name="${WEB_BUILD_META}" content="([0-9a-f]+)"`).exec(html)?.[1] ?? ''
+  } catch {
+    return ''
   }
 }
 

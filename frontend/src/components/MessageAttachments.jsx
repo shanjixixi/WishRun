@@ -27,6 +27,7 @@ import RichContent, { ImageLightbox } from './RichContent.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
 
 const DOC_ICONS = {
   text: FileText,
@@ -111,6 +112,8 @@ export function AttachmentPreviewDrawer({ open, att, onClose, notify }) {
   const shownState = useRetainedValue(state, isOpen)
   const [reload, setReload] = useState(0)
   const closeRef = useRef(null)
+  const drawerRef = useRef(null)
+  useDialogFocus(drawerRef, { open: isOpen })
 
   useEffect(() => {
     if (!isOpen || !href) return undefined
@@ -156,6 +159,7 @@ export function AttachmentPreviewDrawer({ open, att, onClose, notify }) {
       onClick={onClose}
     >
       <aside
+        ref={drawerRef}
         className={`ic-att-preview${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"

@@ -3,7 +3,8 @@
 // The fixtures are real Git repositories with a real second worktree; the lock root is private (IC_RENDER_GLOBAL_DIR).
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import {
@@ -223,11 +224,13 @@ test('#365 门禁超时不计排队时间，但轮到之后照常计时', { time
   const gate = createFileGate(root, 'queued')
   const script = join(root, 'gate.mjs')
   // Reports 1 more ms of waiting for each ms that passes, exactly like the runner, until released.
-  writeFileSync(script, `import { existsSync, writeFileSync } from 'node:fs'
+  writeFileSync(script, `import { existsSync, renameSync, writeFileSync } from 'node:fs'
+const file = process.env.IC_GATE_QUEUED_FILE
 const t0 = performance.now()
 writeFileSync(process.env.K365_READY, '')
 while (!existsSync(process.env.K365_RELEASE)) {
-  writeFileSync(process.env.IC_GATE_QUEUED_FILE, String(Math.round(performance.now() - t0 + 200)))
+  writeFileSync(file + '.tmp', String(Math.round(performance.now() - t0 + 200)))
+  renameSync(file + '.tmp', file)
   await new Promise(r => setTimeout(r, 20))
 }
 if (process.env.K365_HANG) setInterval(() => {}, 1000)
@@ -248,4 +251,69 @@ if (process.env.K365_HANG) setInterval(() => {}, 1000)
   const hung = await start({ K365_HANG: '1' })
   assert.equal(hung.exitCode, 124)
   assert.equal(hung.timedOut, true)
+})
+
+test('#365 排队时长整份替换：读的一方只会读到完整的旧值或新值，不留临时文件', { timeout: 60_000 }, async t => {
+  const env = setup(t)
+  const dir = join(env.root, 'gate')
+  const file = join(dir, 'queued-ms')
+  mkdirSync(dir)
+  const release = await acquireFullRunLock({ dir: env.lockDir })
+  let fd
+  try {
+    const queued = env.run('Q', { extra: { IC_GATE_QUEUED_FILE: file } })
+    await until(t, () => existsSync(file), 'first report')
+    fd = openSync(file, 'r')
+    const seen = () => { const buf = Buffer.alloc(32); return buf.toString('utf8', 0, readSync(fd, buf, 0, 32, 0)) }
+    const first = seen()
+    assert.match(first, /^\d+$/)
+    await until(t, () => Number(readFileSync(file, 'utf8')) > Number(first), 'a later report')
+    assert.equal(seen(), first, 'a reader that opened the file before the next report still has the whole old value')
+    release()
+    env.go('Q')
+    assert.equal((await queued.exit).code, 0, queued.out())
+    assert.deepEqual(readdirSync(dir), ['queued-ms'])
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+    release()
+  }
+})
+
+/** A gate with the shortest timeout whose command waits to be released, and which finds `reads` one after the other when
+ *  it looks up the reported waiting time. The command is released with the last one, unless it is to hang. */
+async function gateReading(t, reads, { hang = false } = {}) {
+  const root = tempRoot(t, 'ic-k365-reads-')
+  const command = createFileGate(root, 'command')
+  const real = fs.readFileSync
+  let looks = 0
+  fs.readFileSync = (file, ...rest) => {
+    if (!String(file).endsWith('gate-queued-ms')) return real(file, ...rest)
+    const text = reads[Math.min(looks++, reads.length - 1)]
+    if (!hang && looks === reads.length) command.release()
+    return text
+  }
+  syncBuiltinESMExports()
+  try {
+    const result = await runDeterministicTestGate({ command: command.nodeWaitCommand(), cwd: root, timeoutMs: 200, tempBase: root, signal: t.signal })
+    return { ...result, looks }
+  } finally {
+    fs.readFileSync = real
+    syncBuiltinESMExports()
+  }
+}
+
+test('#365 读到空值或比上次更小的排队时长会重读，不当成排队结束而误杀', { timeout: 60_000 }, async t => {
+  for (const reads of [['', '60000'], ['300', '30', '60000'], ['300', '', '30', '60000']]) {
+    const result = await gateReading(t, reads)
+    assert.equal(result.exitCode, 0, `${JSON.stringify(reads)}: ${result.summary}`)
+    assert.equal(result.looks, reads.length)
+  }
+})
+
+test('#365 重读有上限：时长一直读不对，或停在原值不再增长，挂死的命令照样超时', { timeout: 60_000 }, async t => {
+  for (const reads of [[''], ['300', '30'], ['300', '300']]) {
+    const result = await gateReading(t, reads, { hang: true })
+    assert.equal(result.exitCode, 124, JSON.stringify(reads))
+    assert.equal(result.timedOut, true)
+  }
 })

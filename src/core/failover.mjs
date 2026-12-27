@@ -4,6 +4,7 @@ import { MODEL_CONFIG_LIMITS, assertMaxLength, clampText } from './diff-budget.m
 import { automaticQuotaProviders, kimiRowProvider, parseUsageTimestamp } from './quota-engine.mjs'
 import { HARNESS_FAILURE_RULES } from '../shared/failure-classifier.mjs'
 import { formatEffortLabel } from '../shared/reasoning-effort.mjs'
+import { normalizeSpeedMode, speedModeTag } from '../shared/speed-mode.mjs'
 import { ERRORS } from '../shared/errors.mjs'
 
 export const CONFIG_COOLDOWN_MS = 60 * 60 * 1000
@@ -220,6 +221,7 @@ export function normalizeModelConfigs(inputConfigs, fallbackPrimary = {}, { enfo
       provider,
       model,
       effort,
+      speedMode: normalizeSpeedMode(raw.speedMode),
       sandbox,
       baseUrl,
       customModel: Boolean(raw.customModel),
@@ -236,6 +238,7 @@ export function normalizeModelConfigs(inputConfigs, fallbackPrimary = {}, { enfo
       provider: String(fallbackPrimary.provider || '').trim(),
       model: String(fallbackPrimary.model || '').trim(),
       effort: String(fallbackPrimary.effort ?? fallbackPrimary.reasoningEffort ?? '').trim(),
+      speedMode: normalizeSpeedMode(fallbackPrimary.speedMode),
       sandbox: String(fallbackPrimary.sandbox ?? fallbackPrimary.sandboxMode ?? '').trim(),
       baseUrl: String(fallbackPrimary.baseUrl || '').trim(),
       customModel: Boolean(fallbackPrimary.customModel),
@@ -962,6 +965,7 @@ export function formatConfigLabel(cfg, index = 0) {
   if (!cfg) return '默认配置'
   const prefix = index < 0 ? '目录直选' : (index === 0 ? '首选' : `备选 #${index}`)
   const modelPart = cfg.model ? cfg.model : `${cfg.harness} 默认`
-  const effortPart = ` · effort ${formatEffortLabel(cfg.effort)}`
-  return cfg.label ? `${prefix}（${cfg.label}：${modelPart}${effortPart}）` : `${prefix}（${cfg.harness} / ${modelPart}${effortPart}）`
+  const speedTag = speedModeTag(cfg.speedMode)
+  const setup = `${modelPart} · effort ${formatEffortLabel(cfg.effort)}${speedTag ? ` · ${speedTag}` : ''}`
+  return cfg.label ? `${prefix}（${cfg.label}：${setup}）` : `${prefix}（${cfg.harness} / ${setup}）`
 }

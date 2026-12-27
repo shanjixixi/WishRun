@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut, REPO_ROOT } from './helpers/evidence-out.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor,
@@ -36,9 +37,7 @@ async function seed(root) {
   }
 }
 
-async function measure() {
-  await document.fonts.ready
-  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+function measure() {
   const card = document.querySelector('.ic-waiting-card')
   const pane = card.closest('.ic-chat-pane')
   // A text node has no box: its sizes stay undefined, only its lines count.
@@ -52,13 +51,14 @@ async function measure() {
   const { x, y, width, height } = open.getBoundingClientRect()
   return {
     width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme, cardId: card.dataset.cardId,
-    controls: card.querySelectorAll('button, input, textarea').length, aurora: document.querySelector('.ic-chief-aurora').dataset.state,
+    controls: [...card.querySelectorAll('button, input, textarea')].map(el => el.dataset.testid),
+    aurora: document.querySelector('.ic-chief-aurora').dataset.state,
     pane: size(pane), card: size(card), title: textSize(card.querySelector('strong')), brief: textSize(card.querySelector('.ic-decision-notice-brief')),
     open: { ...size(open), lines: textSize(open.lastChild).lines, reachable: open.contains(document.elementFromPoint(x + width / 2, y + height / 2)) },
   }
 }
 
-renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口：长文本不撑破；暂搁后不再催，拍板后消失', {
+renderTest('#86 / #346 聊天区的摘要可收起，答复仍在许愿台：长文本不撑破；暂搁后不再催，拍板后消失', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
   const [port, mcpPort] = await freePorts(2)
@@ -79,6 +79,8 @@ renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口
         await send('Page.navigate', { url: kernel.base + '/?theme=' + theme + (width === 390 ? '&topic=moving' : '') })
         await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' &&
           document.querySelector('.ic-waiting-card')?.offsetWidth > 0`), 'waiting card')
+        await evaluate('document.fonts.ready.then(() => true)')
+        await settleFrames(evaluate)
         const check = await evaluate('(' + measure + ')()')
         const { pane, card, title, brief, open } = check
         const where = JSON.stringify(check)
@@ -86,7 +88,7 @@ renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口
         for (const el of [card, title, brief, open, pane]) assert.ok(el.clientWidth > 0 && el.scrollWidth <= el.clientWidth, where)
         assert.ok(title.lines > 1 && title.text.includes('观测位置、历史记录和备注是否需要一起迁移'), where)
         assert.match(brief.text, /StarAtlasSavedObservationLocationsAndPersonalNotesFromDesktop/)
-        assert.equal(check.controls, 1, 'the chat offers no answer and no way to drop the question')
+        assert.deepEqual(check.controls, ['decision-fold-toggle', 'decision-open-desk'], 'no answer or dismissal in the chat')
         assert.ok(open.reachable && open.lines === 1, where)
         assert.ok(card.clientHeight <= height / 2 && card.scrollHeight <= card.clientHeight, where)
         assert.equal(check.aurora, 'waiting')

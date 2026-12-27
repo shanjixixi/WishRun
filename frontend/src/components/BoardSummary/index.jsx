@@ -43,7 +43,7 @@ function usePagedCompletions({ state, projectId, todos, filtered, progress }, no
   return extra.times.filter(time => time >= now - DONE_WINDOW_MS && time <= now).length
 }
 
-function Summary({ model, tapMode }) {
+function Summary({ model, inlineCount }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60000)
@@ -65,7 +65,7 @@ function Summary({ model, tapMode }) {
         <div role="progressbar" aria-label={t('board.summary.title')} aria-valuenow={summary.percent}>
           <div style={{ width: `${summary.percent}%` }} />
         </div>
-        {!tapMode && <ProgressCount progress={summary} testId="board-summary-progress" />}
+        {!inlineCount && <ProgressCount progress={summary} testId="board-summary-progress" />}
       </div>
       {summary.lanes.map(({ col, count, percent }) => (
         <div className="ic-summary-row" key={col.id} data-summary-lane={col.id}>
@@ -87,7 +87,9 @@ function Summary({ model, tapMode }) {
   )
 }
 
-export default function BoardSummaryTab({ active, onSelect, children, title, tapMode, ...model }) {
+// `short` leaves no room beside the tab's name, so the count moves into the popover, as it does for a mouse.
+export default function BoardSummaryTab({ active, onSelect, children, title, tapMode, short, ...model }) {
+  const inlineCount = tapMode && !short
   const [open, setOpen] = useState(false)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
   const anchor = useRef(null)
@@ -153,7 +155,7 @@ export default function BoardSummaryTab({ active, onSelect, children, title, tap
         className={`ic-tab-btn ${active ? 'active' : ''}`}
         data-testid="board-tab"
         title={open ? undefined : title}
-        aria-label={tapMode ? undefined : title}
+        aria-label={inlineCount ? undefined : title}
         aria-expanded={open}
         aria-describedby={open ? id : undefined}
         onPointerEnter={e => { if (!tapMode && e.pointerType === 'mouse') setOpen(true) }}
@@ -166,7 +168,7 @@ export default function BoardSummaryTab({ active, onSelect, children, title, tap
         }}
       >
         {children}
-        {tapMode && <ProgressCount progress={model.progress} testId="board-progress" />}
+        {inlineCount && <ProgressCount progress={model.progress} testId="board-progress" />}
       </button>
       {mounted && createPortal(
         <div
@@ -180,7 +182,7 @@ export default function BoardSummaryTab({ active, onSelect, children, title, tap
           inert={closing ? true : undefined}
           onAnimationEnd={onAnimationEnd}
         >
-          <Summary model={model} tapMode={tapMode} />
+          <Summary model={model} inlineCount={inlineCount} />
         </div>,
         document.body,
       )}

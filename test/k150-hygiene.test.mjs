@@ -1927,8 +1927,8 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
   rmSync(keptDir, { recursive: true, force: true })
 
   if (process.platform !== 'win32') {
-    // #396 The wrapper registers the command's process group and takes over the signals right after it has started the
-    // command. On a busy machine the command is up first, so its own ready mark says nothing about the wrapper.
+    // #396 The wrapper registers the command's process group right after it has started the command. On a busy machine
+    // the command is up first, so its own ready mark says nothing about the registration.
     const wrapperReady = () => waitUntil(() => readTempRegistry(tmp)[0]?.entry?.holders?.some(h => h.group), 'wrapper registered the command')
 
     // 4) SIGTERM to wrapper: forwards to child process group, cleans temp dir & unregisters.
@@ -1938,13 +1938,12 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
       process.execPath, termProbe.file,
     ], { cwd: root, env, stdio: 'ignore' })
     t.after(() => { try { termProc.kill('SIGKILL') } catch {} })
-    const termExit = new Promise(r => termProc.once('exit', code => r(code)))
+    const termExit = new Promise(r => termProc.once('exit', (code, signal) => r({ code, signal })))
     await termProbe.gate.waitReady({ timeoutMs: 10_000 })
     const termDir = termProbe.gate.readReady()
     await wrapperReady()
     termProc.kill('SIGTERM')
-    const code = await termExit
-    assert.equal(code, 143)
+    assert.deepEqual(await termExit, { code: 143, signal: null })
     assert.match(basename(termDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
     assert.equal(existsSync(termDir), false, 'cleaned on SIGTERM')
     assert.deepEqual(readTempRegistry(tmp), [])
@@ -1987,6 +1986,49 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
     assert.deepEqual(names(cleanSweep.removed), [basename(killDir)])
     assert.equal(existsSync(killDir), false)
     assert.deepEqual(readTempRegistry(tmp), [])
+  }
+})
+
+test('#474 run-with-temp helper: a signal while it is starting stops the command and removes the temp dir', { skip: process.platform === 'win32' }, async t => {
+  // The wrapper writes its registry entry twice: with itself as holder, then with the command's process group. Whoever
+  // reads the second one may send a signal at once, as step 4 above does. Here the signal is there at that very moment.
+  const root = mkRoot(t)
+  const script = fileURLToPath(new URL('../scripts/run-with-temp.mjs', import.meta.url))
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
+  for (const [nth, moment] of [[1, 'before the command is started'], [2, 'right after the command was registered']]) {
+    const tmp = dir(join(root, `tmp-${nth}`))
+    const seen = join(root, `seen-${nth}.json`)
+    const preload = join(root, `signal-${nth}.mjs`)
+    writeFileSync(preload, [
+      "import fs from 'node:fs'",
+      "import { syncBuiltinESMExports } from 'node:module'",
+      'const { renameSync } = fs',
+      'let written = 0',
+      'fs.renameSync = (from, to) => {',
+      '  renameSync(from, to)',
+      `  if (++written !== ${nth}) return`,
+      `  fs.writeFileSync(${JSON.stringify(seen)}, fs.readFileSync(to))`,
+      "  process.kill(process.pid, 'SIGTERM')",
+      '}',
+      'syncBuiltinESMExports()',
+    ].join('\n'))
+    const command = createFileGate(root, `command-${nth}`)
+    const proc = spawn(process.execPath, ['--import', pathToFileURL(preload).href, script, '--card', '233', '--', '/bin/sh', '-c', `exec ${command.nodeWaitCommand()}`],
+      { cwd: root, env: { ...cleanEnv, TMPDIR: tmp }, stdio: 'ignore' })
+    const exit = new Promise(r => proc.once('exit', (code, signal) => r({ code, signal })))
+    let group = 0
+    t.after(() => {
+      try { proc.kill('SIGKILL') } catch {}
+      if (group) { try { process.kill(-group, 'SIGKILL') } catch {} }
+    })
+    const how = await exit
+    const entry = JSON.parse(readFileSync(seen, 'utf8'))
+    group = entry.holders.find(h => h.group)?.pid || 0
+    assert.equal(Boolean(group), nth === 2, `${moment}: the signal was sent at that moment`)
+    assert.deepEqual(how, { code: 143, signal: null }, moment)
+    assert.equal(existsSync(entry.path), false, `${moment}: temp dir removed`)
+    assert.deepEqual(readTempRegistry(tmp), [], `${moment}: nothing left registered`)
+    if (group) assert.equal(processGroupAlive(group), false, `${moment}: the command does not run on`)
   }
 })
 

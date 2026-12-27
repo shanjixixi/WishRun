@@ -7,6 +7,7 @@ import { memoryOwnerKey, resolveMemoryOwner, paginate } from '../lib/kb-governan
 import { MEMORY_CATEGORY_LABEL, memoryCategoryOptions, memoryConflictMap, memoryWarning, workerMemory } from '../lib/knowledge-view.js'
 import { memoryContentLimit } from '../../../src/shared/memory-budget.mjs'
 import KbPager from './KbPager.jsx'
+import useHoldPage, { isChanged } from './useHoldPage.js'
 
 const statuses = {
   approved: 'knowledge.active', pending: 'knowledge.pending',
@@ -24,6 +25,7 @@ function statusLabel(memory) {
 
 function Editor({ initial, onSave, cancel, busy }) {
   const [form, set] = useState(initial)
+  useHoldPage(`memory-editor:${initial.id || 'new'}`, isChanged(form, initial)) // #481 see AuthSection in SettingsView
   const limit = memoryContentLimit(form)
   const field = name => ({ value: form[name], onChange: e => set({ ...form, [name]: e.target.value }) })
   return (

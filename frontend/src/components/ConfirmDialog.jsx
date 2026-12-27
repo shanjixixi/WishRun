@@ -3,12 +3,16 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
+import BusyButton from './BusyButton.jsx'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
 
 /**
  * Shared confirmation dialog for irreversible actions (delete card / schedule / topic …).
  * Controlled: render with `open`, get `onConfirm` / `onCancel`. Focus starts on 取消 so a stray Enter
  * never confirms; Esc and the backdrop cancel. Sits above drawers (z-index via .ic-confirm-backdrop).
+ * A caller whose dialog stays open while the work runs passes `busy` all the time, also while it is false: the confirm
+ * button then keeps room for its working label.
  */
 export default function ConfirmDialog({
   open,
@@ -18,11 +22,12 @@ export default function ConfirmDialog({
   confirmLabel = translate('common.confirmDelete'),
   cancelLabel = translate('common.cancel'),
   tone = 'danger',
-  busy = false,
+  busy,
   onConfirm,
   onCancel,
   testId = 'confirm-dialog',
 }) {
+  const dialogRef = useRef(null)
   const cancelRef = useRef(null)
   const titleId = useId()
   const descId = useId()
@@ -31,7 +36,10 @@ export default function ConfirmDialog({
     { title, message, detail, confirmLabel, cancelLabel, tone, testId },
     Boolean(open),
   )
-  useBackLayer(open, LAYER.dialog, () => { if (!busy) onCancel?.() })
+  const dismiss = () => { if (!busy) onCancel?.() }
+  const dismissRef = useRef(dismiss)
+  dismissRef.current = dismiss
+  useBackLayer(open, LAYER.dialog, dismiss)
 
   useEffect(() => {
     if (!open) return undefined
@@ -41,7 +49,7 @@ export default function ConfirmDialog({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopImmediatePropagation()
-        if (!busy) onCancel?.()
+        dismissRef.current()
       }
     }
     // Capture phase so the drawer / page Esc handlers underneath do not also fire.
@@ -50,7 +58,9 @@ export default function ConfirmDialog({
       window.removeEventListener('keydown', onKey, true)
       if (prev && typeof prev.focus === 'function') prev.focus()
     }
-  }, [open, busy, onCancel])
+  }, [open]) // Only then: a parent that renders again or turns busy must not take the focus off the pressed button.
+  // Tab stays in here and the dialog below keeps still. Focus in and out is the effect above.
+  useDialogFocus(dialogRef, { open, restoreFocus: false })
 
   if (!mounted) return null
   return (
@@ -61,10 +71,11 @@ export default function ConfirmDialog({
       onClick={e => {
         // Stop here: the dialog may be rendered inside a drawer backdrop that closes on click.
         e.stopPropagation()
-        if (!busy) onCancel?.()
+        dismiss()
       }}
     >
       <div
+        ref={dialogRef}
         className={`ic-modal ic-confirm${closing ? ' is-closing' : ''}`}
         role="alertdialog"
         aria-modal="true"
@@ -86,7 +97,7 @@ export default function ConfirmDialog({
               {display.detail && <div className="ic-confirm-detail">{display.detail}</div>}
             </div>
           </div>
-          <button type="button" className="ic-btn icon ghost sm" onClick={() => !busy && onCancel?.()} aria-label={translate('common.close')}>
+          <button type="button" className="ic-btn icon ghost sm" onClick={dismiss} aria-label={translate('common.close')}>
             <X size={14} />
           </button>
         </div>
@@ -94,15 +105,14 @@ export default function ConfirmDialog({
           <button type="button" ref={cancelRef} className="ic-btn" disabled={busy} onClick={onCancel} data-testid={`${display.testId}-cancel`}>
             {display.cancelLabel}
           </button>
-          <button
-            type="button"
-            className={`ic-btn ${display.tone === 'danger' ? 'danger' : 'primary'}`}
-            disabled={busy}
+          <BusyButton
+            className={display.tone === 'danger' ? 'danger' : 'primary'}
+            busy={busy}
+            label={display.confirmLabel}
+            busyLabel={busy === undefined ? undefined : translate('confirmDialog.working')}
             onClick={onConfirm}
             data-testid={`${display.testId}-confirm`}
-          >
-            {busy ? translate('confirmDialog.working') : display.confirmLabel}
-          </button>
+          />
         </div>
       </div>
     </div>
@@ -142,5 +152,11 @@ export function useConfirm() {
       onConfirm={onConfirm}
     />
   )
-  return { confirm, dialog }
+  const confirmDiscard = (message = translate('confirmDialog.discardChanges')) => confirm({
+    title: translate('confirmDialog.unsaved'),
+    message,
+    confirmLabel: translate('confirmDialog.discard'),
+    testId: 'confirm-discard-changes',
+  })
+  return { confirm, confirmDiscard, dialog }
 }

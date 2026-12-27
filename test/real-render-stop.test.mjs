@@ -190,8 +190,8 @@ test('stop waits for a detached child process group after its parent exits', asy
   }
 })
 
-test('launchChromium fake binary exercises production hook on success and startup failure', async () => {
-  await runLaunchChromiumHookProbe()
+test('launchChromium fake binary exercises production hook on success and startup failure', async t => {
+  await runLaunchChromiumHookProbe(t)
 })
 
 test('launchChromium starts the headless browser with --mute-audio so page audio never reaches the host speakers', async () => {

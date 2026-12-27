@@ -15,7 +15,7 @@ import { createOrchestrator, gitExec } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
+import { createDeferredGate, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -177,9 +177,14 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     emitEvent(type, data) { web?.broadcast({ type, data }) },
   })
 
-  const calls = { full: 0, delta: 0 }
+  const calls = { full: 0, delta: 0, reopen: 0 }
+  const listReads = createDeferredGate({ open: true })
   const origDispatch = core.dispatchRpc
   core.dispatchRpc = async (name, input, opts) => {
+    if (name === 'reopen-card') calls.reopen += 1
+    // Not any earlier: reads that are held take up the few connections a browser has, and this request needs one.
+    if (name === 'put-aside-card') listReads.close()
+    if (name === 'list-cards') await listReads.enter()
     const res = await origDispatch(name, input, opts)
     if (name === 'get-state') {
       if (res?.delta) calls.delta += 1
@@ -424,6 +429,9 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     const q = v => JSON.stringify(v)
     const evaluate = expr => page.evaluate(expr)
     const wait = expr => waitFor(() => evaluate(expr), 15000, expr)
+    // #461 While an answer is being taken in, the buttons of its card are `aria-disabled` and refuse the press without
+    // being `disabled`. The counts and the next list can be on screen before that is over.
+    const canPress = id => `(el => !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true')(document.querySelector('[data-testid="${id}"]'))`
 
     const assertLayoutClean = async label => {
       await settleFrames(evaluate, 2)
@@ -693,7 +701,7 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
 
     // Click "加载最新版本" -> now press ⌘2 -> quickCard resolves cleanly at r2 with option 2 + preserved note!
     await evaluate(`document.querySelector('[data-testid="deck-btn-reload-latest"]').click()`)
-    await wait(`!document.querySelector('[data-testid="deck-conflict-banner"]') && document.querySelector('[data-testid="deck-card-revision"]')?.innerText === 'r2'`)
+    await wait(`!document.querySelector('[data-testid="deck-conflict-banner"]') && document.querySelector('[data-testid="deck-card-revision"]')?.innerText === 'r2' && ${canPress('deck-btn-submit')}`)
     await dispatchShortcut('2', 'Digit2', { metaKey: true })
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId !== ${q(quickCard.id)}`)
     const resolvedQuick = db.getCard(quickCard.id)
@@ -702,19 +710,27 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     assert.equal(resolvedQuick.resolution.note, '确认按 r2 立即清理')
 
     // 8. Test Put aside -> switch to Put aside tab -> Reopen -> Decline with reason -> verify in Closed tab!
-    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && !!document.querySelector('[data-testid="deck-btn-put-aside"]:not([disabled])')`)
+    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && ${canPress('deck-btn-put-aside')}`)
+    // #474 The kernel's push moves the card at once. The lists are read again after that, and until they are here the
+    // card takes no other answer. They are held back from here on, so that this is seen on a fast machine too.
     await evaluate(`document.querySelector('[data-testid="deck-btn-put-aside"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-count-put-aside"]')?.innerText === '1'`)
     assert.equal(db.getCard(escapeCard.id).status, 'put_aside')
 
     await evaluate(`document.querySelector('[data-testid="deck-tab-put-aside"]').click()`)
-    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && !!document.querySelector('[data-testid="deck-btn-reopen"]:not([disabled])')`)
+    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && !!document.querySelector('[data-testid="deck-btn-reopen"]')`)
+    assert.equal(await evaluate(`document.querySelector('[data-testid="deck-btn-reopen"]').getAttribute('aria-disabled')`), 'true')
+    await evaluate(`document.querySelector('[data-testid="deck-btn-reopen"]').click()`)
+    listReads.release()
+    await wait(canPress('deck-btn-reopen'))
+    assert.equal(calls.reopen, 0, 'a press while the card is still being put aside sends nothing')
+    assert.equal(db.getCard(escapeCard.id).status, 'put_aside')
     await evaluate(`document.querySelector('[data-testid="deck-btn-reopen"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-count-put-aside"]')?.innerText === '0'`)
     assert.equal(db.getCard(escapeCard.id).status, 'open')
 
     await evaluate(`document.querySelector('[data-testid="deck-tab-open"]').click()`)
-    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && !!document.querySelector('[data-testid="deck-btn-decline"]:not([disabled])')`)
+    await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(escapeCard.id)} && ${canPress('deck-btn-decline')}`)
     await evaluate(`document.querySelector('[data-testid="deck-btn-decline"]').click()`)
     await wait(`!!document.querySelector('[data-testid="deck-decline-reason-input"]')`)
     await evaluate(`(() => {
@@ -739,6 +755,7 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
       writeFileSync(join(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     }
   } finally {
+    listReads.release()
     unwatch()
     page?.close()
     await stop(browser?.proc)

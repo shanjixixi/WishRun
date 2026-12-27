@@ -171,18 +171,21 @@
   --lane-review: color-mix(in srgb, var(--status-warn) 58%, var(--status-warn-border));
   --lane-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
   --scrim: rgba(28, 32, 36, 0.42);
-  --focus-ring: 0 0 0 3px rgba(91, 91, 214, 0.28);
 
   /* --- Typography (System Stacks Only, Zero External CDN) --- */
   --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-serif: "Source Serif 4", "Newsreader", "Lora", "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, "Times New Roman", serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* --- Type Scale (the legacy plugin four steps: 12 / 13 / 15 / 20px) --- */
-  --fs-xs: 12px;
-  --fs-sm: 13px;
-  --fs-md: 15px;
-  --fs-lg: 20px;
+  /* --- Type Scale: six steps, nothing smaller than 12px ---
+   * Every font-size in app.css is one of these (test/k460-font-scale.test.mjs). Pick by what the text is, not by the
+   * pixels: a new size in between is a seventh step for everybody. */
+  --fs-xs: 12px;  /* badges, counts, meta lines, hints, code */
+  --fs-sm: 13px;  /* controls, tabs, list rows, form text */
+  --fs-md: 14px;  /* reading text and the titles of cards */
+  --fs-lg: 16px;  /* headings inside a page; fields on phones, where iOS zooms in on anything smaller */
+  --fs-xl: 18px;  /* titles of dialogs and panels, key figures */
+  --fs-2xl: 24px; /* page titles, the one big figure of a tile */
 
   /* --- Spacing Scale (4/8 Grid) --- */
   --space-1: 4px;
@@ -215,7 +218,7 @@
   --topbar-height: 52px;
   --phone-gutter: 16px;
   --phone-head-h: 68px;
-  --phone-tabbar-h: 54px;
+  --phone-tabbar-h: 66px;
 
   /* --- Motion (unified durations, Tone UI spring physics & exit acceleration) --- */
   --motion-fast: 140ms;
@@ -288,7 +291,6 @@
   --ic-shadow-sm: var(--shadow-control);
   --ic-shadow-md: var(--shadow-floating);
   --ic-shadow-modal: var(--shadow-modal);
-  --ic-focus-ring: var(--focus-ring);
   --ic-font: var(--font-sans);
   --ic-serif: var(--font-serif);
   --ic-mono: var(--font-mono);
@@ -456,7 +458,6 @@
   --lane-review: var(--status-warn);
   --lane-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
   --scrim: rgba(17, 17, 19, 0.68);
-  --focus-ring: 0 0 0 3px rgba(177, 169, 255, 0.34);
 }
 
 /* Radix Colors 3.0 / Tailwind CSS 3.4.17 palette overrides. */
@@ -507,7 +508,6 @@
   --illust-ink: #21201c;
   --illust-tint: #f6eee7;
   --scrim: rgba(33, 32, 28, 0.42);
-  --focus-ring: 0 0 0 3px rgba(129, 94, 70, 0.28);
 }
 
 /* 素笺 · Radix Colors Sand (neutral) × Brown (accent) — dark */
@@ -557,7 +557,6 @@
   --illust-ink: #eeeeec;
   --illust-tint: #28211d;
   --scrim: rgba(17, 17, 16, 0.68);
-  --focus-ring: 0 0 0 3px rgba(219, 181, 148, 0.34);
 }
 
 /* 玄墨 · Tailwind CSS Zinc 单色 — light */
@@ -606,7 +605,6 @@
   --illust-ink: #18181b;
   --illust-tint: #e4e4e7;
   --scrim: rgba(9, 9, 11, 0.42);
-  --focus-ring: 0 0 0 3px rgba(24, 24, 27, 0.26);
 }
 
 /* 玄墨 · Tailwind CSS Zinc 单色 — dark */
@@ -656,7 +654,6 @@
   --illust-ink: #f4f4f5;
   --illust-tint: #27272a;
   --scrim: rgba(9, 9, 11, 0.68);
-  --focus-ring: 0 0 0 3px rgba(250, 250, 250, 0.32);
 }
 
 /* 晴蓝 · Sky × Ocean Blue — light */
@@ -706,7 +703,6 @@
   --illust-ink: #1d1c1c;
   --illust-tint: #d4eaf7;
   --scrim: rgba(29, 28, 28, 0.42);
-  --focus-ring: 0 0 0 3px rgba(0, 102, 140, 0.28);
 }
 
 /* 晴蓝 · Charcoal × Vivid Blue — dark */
@@ -757,7 +753,6 @@
   --illust-ink: #ffffff;
   --illust-tint: #172b3d;
   --scrim: rgba(30, 30, 30, 0.72);
-  --focus-ring: 0 0 0 3px rgba(0, 133, 255, 0.36);
 }
 
 /* 月青 · 银白 — light */
@@ -806,7 +801,6 @@
   --illust-ink: #172725;
   --illust-tint: #d7eee7;
   --scrim: rgba(23, 39, 37, 0.42);
-  --focus-ring: 0 0 0 3px rgba(19, 111, 98, 0.28);
 }
 
 /* 月青 · 墨青 — dark */
@@ -856,5 +850,4 @@
   --illust-ink: #e8eeed;
   --illust-tint: #193835;
   --scrim: rgba(13, 18, 21, 0.68);
-  --focus-ring: 0 0 0 3px rgba(150, 222, 207, 0.34);
 }

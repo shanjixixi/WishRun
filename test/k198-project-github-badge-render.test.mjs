@@ -2,11 +2,11 @@
 // #198 Real Chromium render verification for ported public PR #22:
 // "Show a GitHub mark next to projects bound to a GitHub repo"
 // Covers all 5 mount sites across desktop (1440x900) and mobile (390x844), zh light & en dark:
-//   1. Sidebar project rows (interactive <a> inside div[role=button], 24x24 hit box, -5px margin fold, non-bubbling click & keys)
+//   1. Sidebar project rows (interactive <a> inside div[role=button], 24px desktop / 40px phone target, non-bubbling click & keys)
 //   2. Sidebar topic assign menu (passive <span> inside <button>, zero <a> inside <button>)
 //   3. Sidebar rail projects flyout menu (passive <span> inside <button>, zero <a> inside <button>)
 //   4. Kanban board card project chip (passive <span> 14x14 inside <button>, long name retains ellipsis)
-//   5. Settings -> Projects list (interactive <a> outside <button>, 24x24 hit box, zero overflow)
+//   5. Settings -> Projects list (interactive <a> outside <button>, 24px desktop / 40px phone target, zero overflow)
 // Also verifies unbound, `local/*` placeholder, and `javascript:` stored values render NO badge at all.
 // Set IC_K198_EVIDENCE=1 to write screenshots + report.json to evidence/k198-pr22/.
 import assert from 'node:assert/strict'
@@ -389,8 +389,9 @@ renderTest('#198 真渲染（PR #22）：桌面 1440 与手机 390 明暗双语�
           assert.equal(row.title, wantTitle, `${tag} ${p.id} title`)
           assert.equal(row.ariaLabel, wantTitle, `${tag} ${p.id} aria-label`)
           assert.equal(row.opacity, '1', `${tag} ${p.id} full opacity`)
-          assert.equal(row.box.w, 24, `${tag} ${p.id} 24px width hit box`)
-          assert.equal(row.box.h, 24, `${tag} ${p.id} 24px height hit box`)
+          const target = data.vw <= 860 ? 40 : 24
+          assert.equal(row.box.w, target, `${tag} ${p.id} hit box width`)
+          assert.equal(row.box.h, target, `${tag} ${p.id} hit box height`)
           assert.equal(row.svgBox.w, 14, `${tag} ${p.id} 14px glyph w`)
           assert.equal(row.svgBox.h, 14, `${tag} ${p.id} 14px glyph h`)
           assert.ok(row.box.r <= row.rowR + 1, `${tag} ${p.id} badge within row right bound`)
@@ -488,8 +489,9 @@ renderTest('#198 真渲染（PR #22）：桌面 1440 与手机 390 明暗双语�
           assert.equal(row.title, wantTitle)
           assert.equal(row.ariaLabel, wantTitle)
           assert.equal(row.opacity, '1')
-          assert.equal(row.box.w, 24)
-          assert.equal(row.box.h, 24)
+          const target = data.vw <= 860 ? 40 : 24
+          assert.equal(row.box.w, target)
+          assert.equal(row.box.h, target)
           assert.equal(row.svgBox.w, 14)
           assert.equal(row.svgBox.h, 14)
           assert.ok(row.box.r <= row.rowR + 1 && row.box.r <= data.vw + 1, `${tag} ${p.id} badge within row & viewport`)

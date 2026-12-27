@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { SEND_CONFIRM_MS, unsettledSends } from '../lib/local-sends.js'
+import { SEND_CONFIRM_MS, sendHolds, unsettledSends } from '../lib/local-sends.js'
 
 const NO_SENDS = []
 
@@ -11,10 +11,23 @@ export default function useLocalSends({ topics, snapshotAt, topicId, refresh }) 
   const [held, setHeld] = useState(NO_SENDS)
   // Read by handlers: two presses within one frame must see each other.
   const sendsRef = useRef(held)
+  // #481 The page is held in the same breath as the list changes, not when it is rendered: a request that is still out
+  // when the view is closed holds it until `updateSends` hears how it ended.
+  const [hold] = useState(sendHolds)
+  const openTopicRef = useRef(topicId)
   const updateSends = useCallback(change => {
     sendsRef.current = change(sendsRef.current)
+    hold(sendsRef.current, openTopicRef.current)
     setHeld(sendsRef.current)
-  }, [])
+  }, [hold])
+  useLayoutEffect(() => {
+    const open = id => {
+      openTopicRef.current = id
+      hold(sendsRef.current, id)
+    }
+    open(topicId)
+    return () => open('')
+  }, [topicId, hold])
 
   const sends = useMemo(() => unsettledSends(held, topics, snapshotAt), [held, topics, snapshotAt])
   useLayoutEffect(() => {

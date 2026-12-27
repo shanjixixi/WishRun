@@ -2,7 +2,11 @@
 // #349 Real render of a message on its way: on screen before the kernel answers, one copy whatever happens to the
 // answer, given back when refused, confirmed without a full snapshot unless both event streams are silent, and no
 // board card rendered for it. Order is asserted, never milliseconds: requests are held at a gate.
+// #481 The same lost requests while the kernel comes back with another frontend: the page does not load it over a message
+// that is nowhere but in this tab.
 import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer, request } from 'node:http'
 import { join } from 'node:path'
 import { storeAttachment } from '../src/attachments.mjs'
 import { createOrchestrator } from '../src/core/index.mjs'
@@ -30,7 +34,7 @@ const PAGE = `
   window.EventSource = class extends EventSource {
     constructor(url) {
       super(url)
-      if (url === '/api/messages') window.globalStream = this
+      if (url.startsWith('/api/messages')) window.globalStream = this
     }
     set onmessage(fn) { super.onmessage = evt => { if (!window.muted) fn(evt) } }
   }
@@ -87,9 +91,57 @@ function workbenchTest(title, setup, body) {
   renderTest(title, options, (signal, t) => withWorkbench(signal, t, setup, body))
 }
 
-async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
+/**
+ * #481 The line between the page and the kernel. `line.lose`: a send does not arrive ('request'), or the kernel takes it
+ * and its answer gets lost ('answer'). `line.hold()` keeps every snapshot waiting until the function it returns is called.
+ */
+async function lossyLine(port) {
+  const waiting = new Set()
+  let held = null
+  const line = {
+    lose: '',
+    get waiting() { return waiting.size },
+    hold() {
+      const gate = held = Promise.withResolvers()
+      return () => { gate.resolve(); if (held === gate) held = null }
+    },
+  }
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const losing = req.url.endsWith('/send-topic-message') && line.lose
+    if (losing === 'request') return req.socket.destroy()
+    if (req.url.endsWith('/get-state') && held) {
+      waiting.add(req)
+      await held.promise
+      waiting.delete(req)
+    }
+    const onward = request({ port, host: '127.0.0.1', method: req.method, path: req.url, headers: { ...req.headers, connection: 'close' } }, answer => {
+      if (losing) { answer.resume(); return req.socket.destroy() }
+      // One connection per request: the browser sends nothing again by itself.
+      res.writeHead(answer.statusCode, { ...answer.headers, connection: 'close' })
+      res.flushHeaders()
+      answer.on('error', () => res.destroy())
+      answer.pipe(res)
+    })
+    onward.on('error', () => res.destroy())
+    res.on('close', () => onward.destroy())
+    onward.end(Buffer.concat(chunks))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  return Object.assign(line, {
+    port: server.address().port,
+    close() {
+      held?.resolve()
+      server.closeAllConnections()
+      return new Promise(resolve => server.close(resolve))
+    },
+  })
+}
+
+async function withWorkbench(signal, t, { seed, storage = () => ({}), lossy = false }, body) {
   const root = makeTempRoot('ic-k349-')
-  let web, browser, page
+  let web, browser, page, line
   const turns = []
   const handlers = new Set()
   const runtime = createSessionRuntime({
@@ -127,6 +179,7 @@ async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
     await buildCountedFrontend(dist, COUNT_CARDS)
     web = createStandaloneServer({ core, runtime, webDistDir: dist })
     const { port } = await web.listen(0)
+    if (lossy) line = await lossyLine(port)
     browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     page = await openPage(browser.debugPort)
     const { evaluate, send } = page
@@ -150,7 +203,7 @@ async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
     const ui = {
       wait, quiet, fulls, evaluate,
       async open(topicId) {
-        await send('Page.navigate', { url: `http://127.0.0.1:${port}/?theme=light&welcome=0&topic=${topicId}` })
+        await send('Page.navigate', { url: `http://127.0.0.1:${line?.port || port}/?theme=light&welcome=0&topic=${topicId}` })
         await wait("!!document.querySelector('[data-ic-ready=true]') && !!input()", 'workbench ready')
         await quiet()
       },
@@ -180,8 +233,29 @@ async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
         turns.at(-1).resolve({ stopReason: 'end_turn' })
         await waitFor(() => turns.length > length || !core.db.getTopic(topicId).running, 'turn over')
       },
+      /** #481 The kernel's server comes back on the same port with this frontend. The page has heard of it afterwards. */
+      async newBuild(build) {
+        await evaluate('window.samePage = true')
+        const index = join(dist, 'index.html')
+        const html = readFileSync(index, 'utf8').replace(/(name="infinite-code:web-build" content=")[0-9a-f]+/, `$1${build}`)
+        assert.match(html, new RegExp(`content="${build}"`))
+        writeFileSync(index, html)
+        const closing = web.close()
+        web.server.closeAllConnections()
+        await closing
+        web = createStandaloneServer({ core, runtime, webDistDir: dist })
+        await web.listen(port)
+        await wait("window.samePage === undefined || toasts().includes('新版界面会在发送、保存或清空后自动换上')", 'the page has heard of the new frontend')
+      },
+      /** Longer than the page takes to look again at what is unsaved. */
+      async stays(what) {
+        await evaluate('new Promise(resolve => setTimeout(resolve, 1300))').catch(() => {})
+        assert.equal(await evaluate('window.samePage'), true, what)
+      },
+      loads: build => wait(`window.samePage === undefined && !!document.querySelector('[data-ic-ready=true]')
+        && document.querySelector('meta[name="infinite-code:web-build"]').content === ${q(build)}`, `the page loaded ${build}`),
     }
-    await body({ t, ui, net, core, turns, ...seeded })
+    await body({ t, ui, net, line, core, turns, ...seeded })
     assert.deepEqual(await evaluate('pageErrors'), [])
   } catch (err) {
     if (page) t.diagnostic(await page.evaluate('document.body.innerText.slice(0, 1500)').catch(() => ''))
@@ -193,6 +267,7 @@ async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
     unwatch()
     page?.close()
     await stop(browser?.proc)
+    await line?.close()
     await web?.close()
     core.dispose()
     runtime.close()
@@ -622,4 +697,115 @@ workbenchTest('#349 真渲染：全局流已断时立即显示待同步消息，
   await wait(`${history} && !${preview} && pending() === 0`)
   assert.deepEqual(await evaluate('copies'), { most: 1, gone: 0 })
   await ui.endTurn(topic.id)
+})
+
+workbenchTest('#481 真渲染：请求丢了、补查还没回音时内核带新前端回来，不刷新；还回草稿、确认送达之后才换上', { seed: seedBoard, lossy: true }, async ({ ui, line, core, turns, topic }) => {
+  const { evaluate, wait } = ui
+  await ui.open(topic.id)
+  const stored = () => evaluate(`localStorage.getItem(${q(COMPOSER_DRAFT_STORAGE_KEY)}) || ''`)
+  const kernelHas = text => messagesOf(core, topic.id).filter(m => m.content === text).length
+  /** Sends `text`, whose request ends as `line.lose` says. The composer and its stored draft are empty, the check waits. */
+  async function sendsIntoSilence(text, onScreen = 'bubbles') {
+    const release = line.hold()
+    const failed = await evaluate("__icRpcLog.filter(r => r.name === 'send-topic-message' && !r.ok).length")
+    await ui.say(text)
+    await wait(`${onScreen}(${q(text)}).length === 1 && input().value === ''`)
+    if (line.lose) await wait(`__icRpcLog.filter(r => r.name === 'send-topic-message' && !r.ok).length === ${failed + 1}`, 'the request is lost')
+    else await wait("__icRpcLog.findLast(r => r.name === 'send-topic-message')?.ok", 'the kernel answered')
+    await waitFor(() => line.waiting > 0, 'the page asks for a snapshot')
+    assert.doesNotMatch(await stored(), new RegExp(text), 'the stored draft is gone as well')
+    return release
+  }
+
+  // ── The request never arrived and nobody knows yet: the words are in this tab only.
+  line.lose = 'request'
+  const lost = '请求没能到内核的一句'
+  let release = await sendsIntoSilence(lost)
+  await ui.newBuild('b1')
+  await ui.stays('reloaded over a message that is nowhere else')
+  assert.deepEqual(await evaluate(`[bubbles(${q(lost)}).length, input().value]`), [1, ''])
+  release()
+  await wait(`input().value === ${q(lost)} && bubbles(${q(lost)}).length === 0`, 'the text is back')
+  assert.match(await stored(), new RegExp(lost))
+  await ui.stays('a sentence does not disappear from under the caret either')
+  line.lose = ''
+  await ui.pressEnter()
+  await ui.loads('b1')
+  await wait(`bubbles(${q(lost)}).length === 1 && input().value === ''`, 'the message, sent once')
+  assert.equal(kernelHas(lost), 1)
+  await waitFor(() => turns.length === 1, 'turn started')
+  await ui.endTurn(topic.id)
+  await wait("!byId('live-run-block')")
+
+  // ── The same, but the user went to another view meanwhile: the chat is gone, the message still on its way back.
+  line.lose = 'request'
+  const left = '发完就去了设置页的一句'
+  release = await sendsIntoSilence(left)
+  await evaluate(`document.querySelector('.ic-sb-foot button[aria-label="设置"]').click()`)
+  await wait('!input()', 'the settings')
+  await ui.newBuild('b2')
+  await ui.stays('reloaded while the chat was closed')
+  release()
+  await ui.loads('b2')
+  assert.match(await stored(), new RegExp(left), 'stored before the page was released')
+  await evaluate("document.querySelector('.ic-sb-foot .ic-rail-btn').click()")
+  await wait(`input()?.value === ${q(left)}`, 'the text waits in its topic after the reload')
+  assert.equal(kernelHas(left), 0)
+  await evaluate("input().select(); document.execCommand('delete')")
+
+  // ── The kernel took it, only the answer is lost.
+  line.lose = 'answer'
+  const taken = '应答丢在路上的一句'
+  release = await sendsIntoSilence(taken)
+  assert.equal(kernelHas(taken), 1)
+  await ui.newBuild('b3')
+  await ui.stays('reloaded before the page knew')
+  release()
+  await ui.loads('b3')
+  await wait(`bubbles(${q(taken)}).length === 1 && input().value === ''`, 'one message, no draft to send twice')
+  await waitFor(() => turns.length === 2, 'turn started')
+  await ui.endTurn(topic.id)
+  await wait("!byId('live-run-block')")
+
+  // ── The kernel answered, the snapshot that shows the message is still on its way.
+  line.lose = ''
+  const accepted = '内核已应答、快照还没到的一句'
+  release = await sendsIntoSilence(accepted)
+  await ui.newBuild('b4')
+  await ui.stays('reloaded before the snapshot showed the message')
+  assert.equal(await evaluate('pending()'), 1)
+  release()
+  await ui.loads('b4')
+  await wait(`bubbles(${q(accepted)}).length === 1 && input().value === ''`)
+  assert.deepEqual([lost, left, taken, accepted].map(kernelHas), [1, 0, 1, 1])
+})
+
+workbenchTest('#481 真渲染：撤回排队消息要等前一条的下落时，撤回的文字只在页面里，同样不刷新', { seed: seedBoard, lossy: true }, async ({ ui, line, core, topic }) => {
+  const { evaluate, wait } = ui
+  const queue = () => core.db.listTopicQueue(topic.id).map(item => item.text)
+  const withdraw = text => evaluate(`queued(${q(text)})[0].querySelector('button[aria-label^="撤回"]').click()`)
+  await ui.open(topic.id)
+  await ui.say('先开始一轮')
+  await ui.settled()
+  await wait("!!byId('live-run-block')")
+  await ui.say('排在前面的一条')
+  await ui.settled()
+  await wait("queued('排在前面的一条').length === 1")
+
+  // The one that is lost is withdrawn first: the other waits behind it, although the kernel has deleted it already.
+  line.lose = 'request'
+  const release = line.hold()
+  await ui.say('下落不明的一条')
+  await wait("queued('下落不明的一条').length === 1 && input().value === ''")
+  await wait("__icRpcLog.some(r => r.name === 'send-topic-message' && !r.ok)", 'the request is lost')
+  await withdraw('下落不明的一条')
+  await withdraw('排在前面的一条')
+  await wait("__icRpcLog.some(r => r.name === 'cancel-topic-queue-item' && r.ok)", 'the kernel has let go of the other one')
+  assert.equal(await evaluate('input().value'), '')
+  await ui.newBuild('b1')
+  await ui.stays('reloaded over a message that was withdrawn')
+  release()
+  await wait("input().value.includes('下落不明的一条') && input().value.includes('排在前面的一条')", 'both are back')
+  await ui.stays('they are in the composer')
+  assert.deepEqual(queue(), [])
 })

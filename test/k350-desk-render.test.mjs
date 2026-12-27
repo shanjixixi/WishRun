@@ -107,7 +107,7 @@ function deskTest(name, body, { extraArgs } = {}) {
           await settleFrames(evaluate)
         },
         click: async id => {
-          await wait(`!!byId(${q(id)}) && !byId(${q(id)}).disabled`)
+          await wait(`(el => !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true')(byId(${q(id)}))`)
           await evaluate(`byId(${q(id)}).click()`)
         },
         // Real keys go to the focused element: put the focus on this one and see it there first.
@@ -230,22 +230,24 @@ deskTest('#350 真渲染：布局 B 在 390～1440 宽度下一屏 14 条、无�
       assert.deepEqual(d.pressable.filter(p => p.h < 44), [], `${name} 详情：按钮至少 44px`)
       await shot(`after-desk-${width}-detail`)
     }
-    // Only the middle of the detail scrolls: the title, the footer and the list stay where they are.
-    const parts = `[...document.querySelectorAll('.ic-deck-card-head, .ic-deck-footer, [data-testid=deck-list]')].map(el => ${box}(el.getBoundingClientRect()))`
+    // On a phone the title scrolls with the whole card. On desktop it stays above the scrolling sections.
+    const scroller = phone ? 'deck-active-card' : 'deck-card-sections'
+    const parts = `[...document.querySelectorAll('${phone ? '' : '.ic-deck-card-head, '}.ic-deck-footer, [data-testid=deck-list]')].map(el => ${box}(el.getBoundingClientRect()))`
     const before = await evaluate(parts)
     const scrolled = await evaluate(`(async () => {
-      const el = byId('deck-card-sections')
+      const el = byId('${scroller}')
       el.scrollTop = el.scrollHeight
       await waitPaint(2)
       const last = byId('deck-custom-wrap-old').getBoundingClientRect(), box = el.getBoundingClientRect()
-      return { top: el.scrollTop, seen: last.bottom <= box.bottom + 0.5 && last.top >= box.top - 0.5 }
+      const bottom = Math.min(box.bottom, document.querySelector('.ic-deck-footer').getBoundingClientRect().top)
+      return { top: el.scrollTop, seen: last.bottom <= bottom + 0.5 && last.top >= box.top - 0.5 }
     })()`)
     assert.ok(scrolled.seen, `${name}：右栏滚到底能看到最后一项`)
     if (width < 1100 || height < 800) assert.ok(scrolled.top > 0, `${name}：右栏自己滚动`)
-    assert.deepEqual(await evaluate(parts), before, `${name}：标题、底栏和列表不跟着滚`)
+    assert.deepEqual(await evaluate(parts), before, `${name}：底栏、列表和桌面标题不跟着滚`)
     const footer = await evaluate(`${box}(document.querySelector('.ic-deck-footer').getBoundingClientRect())`)
     assert.ok(footer.bottom <= m.stage.bottom && footer.top > m.stage.top, `${name}：底栏在台面内`)
-    await evaluate("byId('deck-card-sections').scrollTop = 0")
+    await evaluate(`byId('${scroller}').scrollTop = 0`)
   }
 
   if (shots) {
@@ -495,7 +497,7 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
     await click('deck-opt-q-opt-1')
     await click('deck-btn-submit')
     await held.waitEntered()
-    await wait("byId('deck-btn-submit').disabled")
+    await wait("byId('deck-btn-submit').getAttribute('aria-busy') === 'true'") // #461 busy, not disabled: the focus stays
     await click(`deck-row-${split}`)
     await wait(`shown() === ${q(split)}`)
   } finally {

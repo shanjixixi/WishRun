@@ -421,7 +421,7 @@ renderTest('#310 真渲染：审查详情/时间线路由说明与审查官跨�
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
     await wait('document.querySelector("[data-testid=toggle-cross-family-review]").checked === false', 'toggled off by keyboard')
     await wait(`[...document.querySelectorAll('.ic-badge.warn')].some(b => b.textContent === ${JSON.stringify(zh['agents.unsaved'])})`, 'dirty badge')
-    assert.equal(await evaluate('getComputedStyle(document.querySelector("[data-testid=toggle-cross-family-review]")).boxShadow !== "none"'), true, 'focus ring visible')
+    assert.equal(await evaluate('(s => s.outlineStyle + " " + s.outlineWidth)(getComputedStyle(document.querySelector("[data-testid=toggle-cross-family-review]")))'), 'solid 2px', 'focus ring visible')
     await evaluate('document.querySelector("[data-testid=btn-save-agent]").click(); true')
     await waitFor(() => db.getAgent('agent-reviewer').crossFamilyReview === false, 10_000, 'saved off')
     await open({})
@@ -441,6 +441,7 @@ renderTest('#310 真渲染：审查详情/时间线路由说明与审查官跨�
 
     await open({ w: 390, h: 844, mobile: true })
     await goAgent('agent-reviewer', { mobile: true })
+    await evaluate('document.querySelector("[data-testid=agent-fallback-toggle]").click()')
     await centre('[data-testid=agent-cross-family-review]')
     const phoneAgents = await evaluate(`({ box: rectOf('[data-testid=agent-cross-family-review]'), ox: overflowX(), vw: innerWidth })`)
     assert.ok(phoneAgents.box.l >= 0 && phoneAgents.box.r <= phoneAgents.vw && phoneAgents.ox <= 0, 'phone agents fits')

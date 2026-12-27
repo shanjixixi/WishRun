@@ -202,17 +202,19 @@ export const settleFrames = (evaluate, n = 2) => evaluate(waitFramesExpr(n))
 
 /**
  * Browser-side expression checking that `selector` exists, matches `extraExpr`, has no running
- * CSS animations/transitions (including on its enclosing view-panel), and holds identical bounding
- * coordinates across two animation frames.
+ * CSS animations/transitions, and holds identical bounding coordinates across two animation frames.
+ * An ancestor that is still moving, scaling or changing its padding carries the element along, and two
+ * equal frames do not rule that out: it may not have started, or be in its last pixels (#459). So no
+ * ancestor may be running one either, except those that never end (a pulse, a spinner).
  */
 export function settledDomExpr(selector, extraExpr = 'true') {
   return `new Promise(resolve => {
     const read = () => {
       const el = document.querySelector(${JSON.stringify(selector)})
       if (!el || !(${extraExpr})) return null
-      const panel = el.closest('[data-view-panel]')
-      const anims = [...(el.getAnimations ? el.getAnimations() : []), ...(panel?.getAnimations ? panel.getAnimations() : [])]
-      if (anims.some(a => a.playState === 'running')) return null
+      for (let node = el; node; node = node.parentElement) {
+        if (node.getAnimations().some(a => a.playState === 'running' && (node === el || a.effect?.getComputedTiming().endTime !== Infinity))) return null
+      }
       const r = el.getBoundingClientRect()
       if (r.width === 0 && r.height === 0) return null
       return [Math.round(r.x * 10), Math.round(r.y * 10), Math.round(r.width * 10), Math.round(r.height * 10)]

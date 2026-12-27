@@ -298,8 +298,11 @@ renderTest('#423 one back press closes one layer, and closing by button leaves t
     await wait(onBoard)
     await tap('[data-testid=todo-card-one]')
     await wait(`!!document.querySelector('.ic-drawer') && ${depth} === 1`)
+    // Deleting is in the more menu (#459), a layer of its own until the question takes its place.
+    await tap('[data-testid=btn-drawer-more]')
+    await wait(`${shows('drawer-more-menu')} && ${depth} === 2`)
     await tap('[data-testid=btn-delete-todo]')
-    await wait(`!!document.querySelector('.ic-confirm, [role=alertdialog]') && ${depth} === 2`)
+    await wait(`${gone('drawer-more-menu')} && !!document.querySelector('.ic-confirm, [role=alertdialog]') && ${depth} === 2`)
     await back()
     await wait(`!document.querySelector('.ic-confirm, [role=alertdialog]') && !!document.querySelector('.ic-drawer') && ${depth} === 1`)
     await back()
@@ -373,9 +376,9 @@ renderTest('#423 更多 reaches every other page and action within two taps, by 
         await wait(`${there} && ${gone('more-sheet')}`, id)
         if (!leave) assert.deepEqual(await evaluate(currentTabs), ['more'], id)
         await leave?.()
-        await wait(`${depth} === 0`, id + ' closed')
+        await wait(`${depth} === ${leave ? 0 : 1}`, id + ' after the sheet closed')
         await tap(tab('topics'))
-        await wait(onList)
+        await wait(`${onList} && ${depth} === 0`)
       }
 
       // Focus moves in, stays in, and comes back; Escape and the scrim close the sheet only.
@@ -452,7 +455,9 @@ renderTest('#423 team page: status on every card, and unsaved edits hold every w
     }
     // The back key does not throw the draft away either, and still works afterwards.
     await evaluate('history.back()')
-    await wait(`${shows('agents-detail-pane')} && ${draft} && ${depth} === 1 && document.querySelectorAll('.ic-agents-detail .ic-btn.danger, [data-testid=agents-detail-pane] .ic-btn.danger').length > 0`, 'back asks too')
+    await wait(`${shows('agents-detail-pane')} && ${draft} && ${depth} === 2 && ${dialog}`, 'back asks too')
+    await evaluate('history.back()')
+    await wait(`${gone('confirm-leave-dirty-view')} && ${depth} === 1`, 'back cancels the question only')
     assert.ok(await evaluate(draft))
 
     await tap(tab('board'))

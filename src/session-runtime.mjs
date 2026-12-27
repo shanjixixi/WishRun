@@ -19,6 +19,7 @@ import {
   resolveModelContextWindow,
 } from './shared/context-window.mjs'
 import { effortFailure } from './shared/reasoning-effort.mjs'
+import { judgeSpeed, normalizeSpeedMode, speedFailure } from './shared/speed-mode.mjs'
 import { classifyHarnessFailure } from './shared/failure-classifier.mjs'
 import { WAL_SIZE_LIMIT_BYTES } from './shared/limits.mjs'
 import { iterateRows, runInBatches } from './shared/sqlite-rows.mjs'
@@ -110,8 +111,13 @@ export function inputToText(input) {
   return ''
 }
 
+// #482 The speed part of a model state. The tier is always the session's own reading, never the requested mode.
+const speedState = (requestedSpeedMode, { status, tier, reason }) => ({
+  requestedSpeedMode, currentSpeedTier: tier, speedStatus: status, speedReason: reason,
+})
+
 /**
- * Apply a picked agent model config ({ provider, model, effort, baseUrl, customModel }) to a live ACP adapter session.
+ * Apply a picked agent model config ({ provider, model, effort, speedMode, baseUrl, customModel }) to a live ACP adapter session.
  * Never fakes success: unsupported harnesses return `{ applied: false, unsupported: true, reason }`;
  * rejected / mismatched switches return `{ applied: false, unsupported: false, rejected: true, reason }` so
  * callers treat them as switchable model failures.
@@ -127,10 +133,12 @@ export async function applyModelConfig(adapter, sessionId, config) {
   const provider = norm.provider
   const model = norm.model
   const effort = String(cfg?.effort || '').trim()
+  const speedMode = normalizeSpeedMode(cfg?.speedMode)
+  const speedNow = judgeSpeed(speedMode, existingMeta?.speed)
   const requestedModel = norm.displayId
   // #132 Requested vs session-confirmed vs sent effort. The level a provider is actually sent is not observable
   // through ACP (an engine may route it, e.g. Hermes maps Kimi K3 medium to high), so it is reported unknown.
-  const effortValues = confirmed => (effort ? { confirmedEffort: confirmed, wireEffortStatus: 'unknown' } : {})
+  const effortValues = (confirmed, asked = effort) => (asked ? { confirmedEffort: confirmed, wireEffortStatus: 'unknown' } : {})
   const windowForModel = (modelId, explicitWindow) => {
     const direct = parseContextWindow(explicitWindow)
     if (direct !== undefined) return direct
@@ -141,7 +149,10 @@ export async function applyModelConfig(adapter, sessionId, config) {
     return null
   }
 
-  if (!model && !effort) {
+  // Only the adapter knows whether this ACP session carries an override it can give back.
+  const wantsDefault = effort.toLowerCase() === 'default'
+  const resetEffort = (!effort || wantsDefault) && existingMeta?.effortPin === 'set'
+  if (!model && !effort && !resetEffort && speedNow.status !== 'pending') {
     const actualModelId = existingMeta?.currentModelId || ''
     return {
       ok: true,
@@ -158,16 +169,19 @@ export async function applyModelConfig(adapter, sessionId, config) {
       contextWindow: windowForModel(actualModelId, existingMeta?.contextWindow),
       effortStatus: 'skipped',
       effortReason: '',
+      ...speedState(speedMode, speedNow),
     }
   }
 
-  // Skip redundant setModel round-trip when live session is already confirmed on the exact requested model & effort.
+  // Skip redundant setModel round-trip when live session is already confirmed on the exact requested model & effort,
+  // with no speed option left to set.
   // The session's currentEffort is an engine readback (the ACP adapter never stores a requested level as current).
   // Never skip when the adapter's live connection is marked catalog-stale (#199).
   const adapterStale = Boolean(adapter?.catalogStale || existingMeta?.stale)
   const alreadyModelOk = !model || Boolean(existingMeta?.currentModelId && modelMatchesTarget(existingMeta.currentModelId, { provider, model }, { choices: existingModels }))
-  const alreadyEffortOk = !effort || Boolean(existingMeta?.currentEffort && existingMeta.currentEffort.toLowerCase() === effort.toLowerCase())
-  if (!adapterStale && existingMeta && (model || effort) && alreadyModelOk && alreadyEffortOk && (model ? Boolean(existingMeta.currentModelId) : true)) {
+  const alreadyEffortOk = !resetEffort && (!effort || existingMeta?.currentEffort?.toLowerCase() === effort.toLowerCase()
+    || (wantsDefault && existingMeta?.effortPin === 'default'))
+  if (!adapterStale && existingMeta && (model || effort) && alreadyModelOk && alreadyEffortOk && speedNow.status !== 'pending' && (model ? Boolean(existingMeta.currentModelId) : true)) {
     const actualModelId = existingMeta.currentModelId || ''
     return {
       ok: true,
@@ -185,6 +199,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
       effortStatus: effort ? 'applied' : 'skipped',
       effortReason: '',
       ...effortValues(existingMeta.currentEffort || ''),
+      ...speedState(speedMode, speedNow),
     }
   }
 
@@ -207,13 +222,14 @@ export async function applyModelConfig(adapter, sessionId, config) {
       effortStatus: effort ? 'unsupported' : 'skipped',
       effortReason: effort ? effortFailure(effort, `${adapterName} 未提供 reasoning_effort 控制面`) : '',
       ...effortValues(''),
+      ...speedState(speedMode, speedNow),
     }
   }
 
   const res = await adapter.setModel(sessionId, {
-    provider,
-    model,
+    ...(resetEffort && alreadyModelOk && !adapterStale ? { provider: '', model: '' } : { provider, model }),
     effort,
+    ...(speedMode !== 'inherit' ? { speedMode } : {}),
     baseUrl: String(cfg?.baseUrl || '').trim(),
     customModel: Boolean(cfg?.customModel),
   })
@@ -222,7 +238,8 @@ export async function applyModelConfig(adapter, sessionId, config) {
   const actualModelId = String(res?.currentModelId || afterMeta?.currentModelId || existingMeta?.currentModelId || '')
   // #132 A requested level is current only as the adapter read it back after this call: an unconfirmed set leaves it
   // empty, and the level from before the call must not stand in for it.
-  const currentEffort = effort
+  const askedEffort = effort || (res?.effort?.reset ? 'default' : '')
+  const currentEffort = askedEffort
     ? String(res?.currentEffort ?? res?.effort?.value ?? '')
     : String(res?.currentEffort || res?.effort?.value || afterMeta?.currentEffort || existingMeta?.currentEffort || '')
   const contextWindow = actualModelId
@@ -232,15 +249,21 @@ export async function applyModelConfig(adapter, sessionId, config) {
     : (parseContextWindow(res?.contextWindow) ?? null)
   const effortRes = res?.effort || null
   // #132 A requested level the adapter never set (the model switch failed first) is not applied either.
-  const effortUntried = Boolean(effort && effortRes?.skipped)
-  const effortStatus = !effort
+  const effortUntried = Boolean(askedEffort && effortRes?.skipped)
+  const effortStatus = !askedEffort
     ? 'skipped'
     : (effortRes?.ok && !effortUntried ? 'applied' : (effortRes?.unsupported ? 'unsupported' : 'failed'))
-  const effortReason = effortUntried ? effortFailure(effort, '模型切换未生效，未设置推理档位') : String(effortRes?.reason || '')
+  const effortReason = effortUntried ? effortFailure(askedEffort, '模型切换未生效，未设置推理档位') : String(effortRes?.reason || '')
   const effortFields = {
-    ...effortValues(effortStatus === 'applied' ? currentEffort : ''),
-    ...(effort && effortRes?.readback ? { effortReadback: String(effortRes.readback) } : {}),
+    ...effortValues(effortStatus === 'applied' ? currentEffort : '', askedEffort),
+    ...(askedEffort && effortRes?.readback ? { effortReadback: String(effortRes.readback) } : {}),
   }
+  // `inherit` has no speed result and reads the tier the picked model left. Any other mode without one means that the
+  // setup broke off: the model switch failed first, or a call timed out and took the session (and its reading) with it.
+  const speedBroken = Boolean(speedMode !== 'inherit' && !res?.speed && (afterMeta?.speed || existingMeta?.speed))
+  const speedFields = speedState(speedMode, speedBroken
+    ? { status: 'rejected', tier: afterMeta?.speed?.tier || '', reason: speedFailure(speedMode, '模型配置未生效，速度档未确认') }
+    : (res?.speed || judgeSpeed(speedMode, afterMeta?.speed)))
 
   if (res?.rejected) {
     return {
@@ -259,10 +282,11 @@ export async function applyModelConfig(adapter, sessionId, config) {
       effortStatus,
       effortReason,
       ...effortFields,
+      ...speedFields,
     }
   }
   if (res?.unsupported) {
-    const status = effort ? (effortStatus === 'applied' ? 'applied' : (!effortRes || effortRes.unsupported ? 'unsupported' : 'failed')) : 'skipped'
+    const status = askedEffort ? (effortStatus === 'applied' ? 'applied' : (!effortRes || effortRes.unsupported ? 'unsupported' : 'failed')) : 'skipped'
     return {
       ok: false,
       applied: false,
@@ -277,13 +301,16 @@ export async function applyModelConfig(adapter, sessionId, config) {
       currentEffort,
       contextWindow,
       effortStatus: status,
-      effortReason: effortReason || (effort && status !== 'applied' ? String(res.reason || '') : ''),
+      effortReason: effortReason || (askedEffort && status !== 'applied' ? String(res.reason || '') : ''),
       ...effortFields,
+      ...speedFields,
     }
   }
   return {
     ok: Boolean(res?.ok !== false),
-    applied: Boolean(model ? (res?.model?.ok ?? res?.ok !== false) : effortStatus === 'applied'),
+    applied: model
+      ? Boolean(res?.model?.ok ?? res?.ok !== false) && (!askedEffort || effortStatus === 'applied')
+      : (askedEffort ? effortStatus : speedFields.speedStatus) === 'applied',
     skipped: false,
     unsupported: false,
     rejected: false,
@@ -297,6 +324,7 @@ export async function applyModelConfig(adapter, sessionId, config) {
     effortStatus,
     effortReason,
     ...effortFields,
+    ...speedFields,
   }
 }
 
@@ -1896,6 +1924,7 @@ export function createSessionRuntime({
             reason: '',
             actualModelId: appliedModelId,
             currentEffort: appliedEffort,
+            ...speedState('inherit', judgeSpeed('inherit', sessionMeta?.speed)),
             contextWindow: resolvedWindow,
             ...(prevUsed !== null ? { contextUsed: prevUsed, ...(prevSessionMs?.contextUpdatedAt ? { contextUpdatedAt: prevSessionMs.contextUpdatedAt } : {}) } : {}),
             appliedAt: now(),

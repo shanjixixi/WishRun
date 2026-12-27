@@ -1,5 +1,5 @@
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Copy, Download, ExternalLink, FileText, X } from 'lucide-react'
 import { copyText, formatShanghaiTime, rpc } from '../lib/api.js'
@@ -16,6 +16,7 @@ import RichContent from './RichContent.jsx'
 import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
 
 /**
  * #73: a document reference inside chat Markdown (`[标题](/api/documents/<id> "N 字")`), rendered as a
@@ -88,6 +89,8 @@ export default function DocRefCard({ docId, label = '', linkTitle = '', notify, 
 function DocPreviewDrawer({ open, doc, docId, fallbackTitle, missing, projectId, notify, onClose }) {
   const { mounted, closing, onAnimationEnd } = usePresence(open, 170, 'ic-drawer-exit')
   useBackLayer(open, LAYER.dialog, onClose)
+  const drawerRef = useRef(null)
+  useDialogFocus(drawerRef, { open })
   useEffect(() => {
     if (!open) return undefined
     const onKey = e => {
@@ -120,6 +123,7 @@ function DocPreviewDrawer({ open, doc, docId, fallbackTitle, missing, projectId,
       onClick={e => { e.stopPropagation(); onClose() }}
     >
       <aside
+        ref={drawerRef}
         className={`ic-drawer ic-kb-drawer ic-docref-drawer${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
@@ -138,7 +142,7 @@ function DocPreviewDrawer({ open, doc, docId, fallbackTitle, missing, projectId,
             <h2 className="ic-doc-title">{doc?.title || fallbackTitle}</h2>
             {doc && <div className="ic-hint">{translate('docRefCard.updated')} {formatShanghaiTime(doc.updatedAt)}</div>}
           </div>
-          <button type="button" className="ic-btn icon ghost" onClick={onClose} aria-label={translate('docRefCard.closeDocumentPreview')}>
+          <button type="button" className="ic-btn icon ghost" data-autofocus onClick={onClose} aria-label={translate('docRefCard.closeDocumentPreview')}>
             <X size={16} />
           </button>
         </div>

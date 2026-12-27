@@ -98,7 +98,7 @@ renderTest('浏览器连按回车只提交一次，迟到的响应不清空其�
     await viewport(1440, 900)
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
       window.EventSource = class extends EventSource {
-        constructor(url, options) { super(url, options); if (url === '/api/messages') window.stream = this }
+        constructor(url, options) { super(url, options); if (url.startsWith('/api/messages')) window.stream = this }
       }
       window.byId = id => document.querySelector('[data-testid="' + id + '"]')
       window.input = () => byId('chat-composer-input')
@@ -120,7 +120,7 @@ renderTest('浏览器连按回车只提交一次，迟到的响应不清空其�
     await page.evaluate("typeDraft('乙的下一步')")
     hold.resolve()
     await wait("window.__icRpcLog.some(r => r.name === 'send-topic-message' && r.ok)")
-    await wait("document.querySelector('.ic-toasts') !== null")
+    await wait("document.querySelector('.ic-toast') !== null")
     assert.equal(sends, 1)
     assert.deepEqual(db.listTopicQueue('first').map(q => q.text), ['先检查队列'])
     assert.equal(await page.evaluate('input().value'), '乙的下一步')

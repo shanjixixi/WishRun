@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+// 在 macOS 上把一条命令放进一次性的 launchd 交互级作业里跑（ProcessType=Interactive），跑完即移除：内核以守护进程启动，子进程的定时器会被系统合并到 100 ms 以上，无头 Chromium 因此只有 7–15 帧每秒；经本工具启动后恢复 60 帧，可以量帧率与动效。
+// usage: .agents/tools/run-interactive <command> [args...]
+//   The command runs in the current directory with the current environment; stdout and stderr are passed through and
+//   the exit code is the command's own. SIGINT / SIGTERM end the job. Elsewhere than on macOS it just runs the command.
+//   The job lives in the user's launchd session under the label ic-interactive-<pid> and is removed on every way out.
+import { spawnSync, spawn } from 'node:child_process'
+import { closeSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { makeRegisteredTemp } from '../../src/shared/temp-registry.mjs'
+
+const [command, ...args] = process.argv.slice(2)
+if (!command) { console.error('usage: run-interactive <command> [args...]'); process.exit(2) }
+
+if (process.platform !== 'darwin') {
+  const child = spawn(command, args, { stdio: 'inherit' })
+  child.on('error', err => { console.error(err.message); process.exit(127) })
+  child.on('exit', (code, signal) => process.exit(signal ? 1 : code))
+} else {
+  const dir = makeRegisteredTemp('ic-interactive-', { worktree: resolve(import.meta.dirname, '../..') })
+  const label = `ic-interactive-${process.pid}`
+  const domain = `gui/${process.getuid()}`
+  const [plist, out, done] = ['job.plist', 'out.log', 'exit'].map(name => join(dir, name))
+  const xml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const strings = list => list.map(s => `<string>${xml(s)}</string>`).join('')
+  // The shell writes the exit code down: launchd forgets a job that has been removed.
+  const run = ['/bin/sh', '-c', '"$@"; echo $? > "$0.tmp"; mv "$0.tmp" "$0"', done, command, ...args]
+  writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProcessType</key><string>Interactive</string><key>RunAtLoad</key><true/>
+<key>WorkingDirectory</key><string>${xml(process.cwd())}</string><key>StandardOutPath</key><string>${xml(out)}</string><key>StandardErrorPath</key><string>${xml(out)}</string>
+<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>8192</integer></dict><key>ExitTimeOut</key><integer>15</integer>
+<key>EnvironmentVariables</key><dict>${Object.entries(process.env).map(([k, v]) => `<key>${xml(k)}</key><string>${xml(v)}</string>`).join('')}</dict>
+<key>ProgramArguments</key><array>${strings(run)}</array></dict></plist>\n`, { mode: 0o600 })
+  writeFileSync(out, '')
+  const fd = openSync(out, 'r')
+  const buf = Buffer.alloc(65536)
+  const pass = () => { for (let n; (n = readSync(fd, buf)) > 0;) process.stdout.write(Buffer.from(buf.subarray(0, n))) }
+  const finish = code => {
+    clearInterval(timer)
+    // Also ends what is still running: bootout sends SIGTERM to the job's process group and waits for it.
+    spawnSync('launchctl', ['bootout', `${domain}/${label}`], { stdio: 'ignore' })
+    pass()
+    closeSync(fd)
+    rmSync(dir, { recursive: true, force: true })
+    process.exitCode = code
+  }
+  const made = spawnSync('launchctl', ['bootstrap', domain, plist], { encoding: 'utf8' })
+  let timer
+  if (made.status !== 0) { console.error(made.stderr); finish(1) } else {
+    timer = setInterval(() => {
+      pass()
+      let code
+      try { if (statSync(done).size) code = Number(spawnSync('cat', [done], { encoding: 'utf8' }).stdout) } catch { return }
+      if (code !== undefined) finish(code)
+    }, 100)
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => finish(130))
+  }
+}

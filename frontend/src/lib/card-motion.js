@@ -1,5 +1,5 @@
 // #55 Board motion rules, pure (node --test): lane-change FLIP planning, completion detection for the confetti,
-// and which running cards get the orb / border beam.
+// and which running cards get the orb / border beam. Below them, how a handled card leaves the Wish Desk (#461).
 
 /** Running phases that show the run effects (orb + beam). */
 export const RUNNING_PHASES = Object.freeze(['building', 'reviewing', 'merging'])
@@ -66,4 +66,76 @@ export function pickFxCards(cards, limit = MAX_FX_CARDS) {
     if (RUNNING_PHASES.includes(c?.phase)) ids.add(c.id)
   }
   return ids
+}
+
+// ── #461 How a handled card leaves the list of the Wish Desk ──
+//
+// Its row goes in two beats: it stands for CONFIRM_MS with a tick, then it closes for COLLAPSE_MS and the rows below move
+// up with it. The second beat starts because the card is no longer listed, never because a request came back: the pushed
+// event is usually faster than the answer. The tick needs that answer. Until the kernel has said yes to what this desk
+// sent, or when somebody else handled the card, the row closes without one.
+
+/** `--motion-fast` and `--motion-enter`. Together they fit into the 400ms in which the next card does not react yet. */
+export const CONFIRM_MS = 140
+export const COLLAPSE_MS = 220
+
+/** More rows than this never move at the same time, for instance after 「全部已读」. The others are gone at once. */
+export const MAX_LEAVING = 6
+
+// Every section of a tab, top to bottom (groupDeckCards in card-deck.js). A section that has emptied keeps its place.
+const SECTIONS = ['', 'redline', 'decision', 'delivery', 'plan', 'note', 'read']
+
+/** How long a leaving row stays. A card this desk did not handle has nothing to confirm. */
+export const leavingMs = ({ own }) => (own ? CONFIRM_MS + COLLAPSE_MS : COLLAPSE_MS)
+
+/** The rows of a list as they stand: `{ place, receipts, sections: [{ id, rows: [{ card, leaving }] }] }`. */
+const still = (place, groups, receipts) => ({
+  place,
+  receipts,
+  sections: groups.map(({ id, cards }) => ({ id, rows: cards.map(card => ({ card, leaving: null })) })),
+})
+
+/** Every row that is on its way out. */
+export const leavingRows = list => list.sections.flatMap(section => section.rows.filter(row => row.leaving))
+
+/**
+ * The next list to draw. `place` names the tab, the archive filter and the page: anywhere else the rows are simply there.
+ * `receipts` holds what this desk has sent, by card: 'sent' while the answer is on its way, 'done' once it was yes.
+ * A receipt that is put away in the same moment in which the row goes still counts: without a pushed event both come with
+ * the list that was read again. With `moves` off (reduced motion, or a list nobody sees) nothing lingers.
+ */
+export function nextDeckList(before, { place, groups, receipts = {}, moves = true }) {
+  if (!before || before.place !== place || !moves) return still(place, groups, receipts)
+  const listed = new Set(groups.flatMap(group => group.cards.map(card => card.id)))
+  let room = MAX_LEAVING - leavingRows(before).filter(row => !listed.has(row.card.id)).length
+  const leave = ({ card, leaving }) => {
+    if (listed.has(card.id)) return null
+    const receipt = receipts[card.id] || before.receipts[card.id]
+    if (leaving) return leaving.own && !leaving.done && receipt === 'done' ? { own: true, done: true } : leaving
+    if (room <= 0) return null
+    room -= 1
+    return { own: Boolean(receipt), done: receipt === 'done' }
+  }
+  const next = new Map(still(place, groups, receipts).sections.map(section => [section.id, section]))
+  for (const { id, rows } of before.sections) {
+    const section = next.get(id) || { id, rows: [] }
+    let at = 0 // right below the row that was above it, wherever that one is now
+    for (const row of rows) {
+      const leaving = leave(row)
+      if (leaving) section.rows.splice(at++, 0, { card: row.card, leaving })
+      else at = section.rows.findIndex(r => r.card.id === row.card.id) + 1 || at
+    }
+    if (section.rows.length > 0) next.set(id, section)
+  }
+  return { place, receipts, sections: [...next.values()].sort((a, b) => SECTIONS.indexOf(a.id) - SECTIONS.indexOf(b.id)) }
+}
+
+/** The list after a leaving row has closed. A card that has come back in the meantime is not touched. */
+export function dropLeavingRow(list, cardId) {
+  const gone = row => row.leaving && row.card.id === cardId
+  if (!leavingRows(list).some(gone)) return list
+  return {
+    ...list,
+    sections: list.sections.map(s => ({ ...s, rows: s.rows.filter(row => !gone(row)) })).filter(s => s.rows.length > 0),
+  }
 }

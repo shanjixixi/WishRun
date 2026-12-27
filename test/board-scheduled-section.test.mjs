@@ -296,9 +296,9 @@ test('P10 source contract: lib imports i18n only; board wiring keeps the card co
   assert.ok(end > start, 'narrow-lane container query')
   const block = css.slice(start, css.indexOf('\n}\n', end) + 2)
   assert.doesNotMatch(block.replace(/\/\*[\s\S]*?\*\//g, ''), /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i, 'no colour literals')
-  const sizes = [...block.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)]
+  const sizes = [...block.matchAll(/font-size:\s*([^;]+);/g)]
   assert.ok(sizes.length >= 5)
-  for (const px of sizes) assert.ok(Number(px[1]) >= 12, px[0])
+  for (const size of sizes) assert.match(size[1], /^var\(--fs-(xs|sm|md)\)$/, size[0]) // the smallest step is 12px
   assert.ok(start < css.indexOf('#81 Mobile touch targets'), 'block sits before the #81 mobile block')
 
   const keys = Object.keys(zh).filter(k => k.startsWith('boardScheduled'))

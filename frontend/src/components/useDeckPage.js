@@ -3,25 +3,27 @@
 // next page and what came in are there without a click.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { openWorkbenchStream, rpc } from '../lib/api.js'
+import useLiveRefresh from './useLiveRefresh.js'
 import { DECK_PAGE_SIZES, applyCardToPage, changesDeckCards, deckPageQuery } from '../lib/card-deck.js'
 
 const FIRST_VIEW = Object.freeze({ tab: 'open', archive: 'active', page: 1, pageSize: DECK_PAGE_SIZES[0], locateCardId: '' })
 const REFRESH_DELAY_MS = 120
 
 /** `cards`: every pending card there is, on any page. */
-export default function useDeckPage({ open, cards, onError }) {
+export default function useDeckPage({ open, cards }) {
   const [view, setView] = useState(FIRST_VIEW) // what the user asked for
   const [data, setData] = useState(null) // the last answer, with the view it answers
   const [loading, setLoading] = useState(false)
+  const [failure, setFailure] = useState(null) // { message, asked }: the last read did not work
   const [arrivedCardIds, setArrivedCardIds] = useState([]) // cards that came to the open ones since the desk was opened, on any page
   const viewRef = useRef(FIRST_VIEW)
   const answeredRef = useRef(null)
-  const requestRef = useRef(null)
+  const requestRef = useRef(null) // the last request since the desk was opened, answered or not
   const timerRef = useRef(null)
-  const onErrorRef = useRef(onError)
-  onErrorRef.current = onError
   const cardsRef = useRef(cards)
   cardsRef.current = cards
+  const openRef = useRef(open)
+  openRef.current = open
 
   const show = useCallback(next => {
     viewRef.current = next
@@ -47,31 +49,41 @@ export default function useDeckPage({ open, cards, onError }) {
       answeredRef.current = shown
       show(shown)
       setData(request.changed.reduce(applyCardToPage, { ...answer, view: shown }))
+      setFailure(null)
       setLoading(false)
     } catch (err) {
       if (request !== requestRef.current) return
       // Say so and stay on the page that is there, instead of showing the other one as empty.
       if (answeredRef.current) show(answeredRef.current)
+      setFailure({ message: String(err?.message || err), asked })
       setLoading(false)
-      onErrorRef.current(err)
     }
   }, [show])
+
+  /** #468 Reads the first page, unless a page was asked for since the desk was opened. */
+  const ensureLoaded = useCallback(() => {
+    if (openRef.current && !requestRef.current) void load()
+  }, [load])
 
   /** For a desk that has just been opened: nothing from last time. */
   const reset = useCallback(() => {
+    requestRef.current = null
     answeredRef.current = null
     show({ ...FIRST_VIEW, pageSize: viewRef.current.pageSize })
     setData(null)
+    setFailure(null)
     setArrivedCardIds([])
   }, [show])
 
+  const refreshSoon = useCallback(() => {
+    clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => load(), REFRESH_DELAY_MS)
+  }, [load])
+  // Events were lost while the stream was down or the page was away.
+  useLiveRefresh(refreshSoon, open)
+
   useEffect(() => {
     if (!open) return undefined
-    let dropped = false
-    const refreshSoon = () => {
-      clearTimeout(timerRef.current)
-      timerRef.current = setTimeout(() => load(), REFRESH_DELAY_MS)
-    }
     const close = openWorkbenchStream(evt => {
       const type = String(evt?.type || '')
       if (!changesDeckCards(type)) return
@@ -86,17 +98,13 @@ export default function useDeckPage({ open, cards, onError }) {
         })
       }
       refreshSoon()
-    }, status => {
-      // Events were lost while the stream was down.
-      if (status === 'connected' && dropped) refreshSoon()
-      dropped = status !== 'connected'
     })
     return () => {
       clearTimeout(timerRef.current)
       requestRef.current = null
       close()
     }
-  }, [open, load])
+  }, [open, refreshSoon])
 
-  return { view, data, loading, load, reset, arrivedCardIds, setArrivedCardIds }
+  return { view, data, loading, failure, load, ensureLoaded, reset, arrivedCardIds, setArrivedCardIds }
 }

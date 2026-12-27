@@ -202,6 +202,7 @@ export default function DiagnosticsView({ notify, embedded = false }) {
   const doctorChecks = Array.isArray(diag?.doctor?.checks) ? diag.doctor.checks : []
   // #62: the doctor report is one summary line; only warn/fail items are always shown, passes fold away.
   const doctor = splitDoctorChecks(doctorChecks)
+  const allPassed = diag?.doctor?.ok && doctor.total > 0 && doctor.attention.length === 0
   const [doctorOpen, setDoctorOpen] = useState(false)
   // #62: the skill ledger is one flat, searchable, paged table instead of one full table per project.
   const [skillQuery, setSkillQuery] = useState('')
@@ -321,15 +322,17 @@ export default function DiagnosticsView({ notify, embedded = false }) {
       {/* Primary health signals: always visible above the fold without digging through logs */}
       <div className="ic-diag-health-stack" data-testid="diag-health-stack">
         {/* Doctor checks */}
-        <div className="ic-diag-panel" data-testid="diag-doctor-card">
+        <div className="ic-diag-panel ic-diag-doctor" data-testid="diag-doctor-card">
           <div className="ic-card-head">
             <div className="ic-diag-panel-title">
               <Activity size={15} className="ic-diag-icon" aria-hidden="true" />
               <span>{translate('diagnostics.environmentCheckDoctor')}</span>
             </div>
-            {diag?.doctor && (
-              <span className={`ic-badge ${diag.doctor.ok ? 'success' : 'warn'}`}>
-                {diag.doctor.ok ? translate('diagnostics.allPassed') : translate('diagnostics.warningsOrFailures')}
+            {doctor.total > 0 && (
+              <span className={`ic-badge ${allPassed ? 'success' : 'warn'}`}>
+                {allPassed ? translate('diagnostics.allPassed')
+                  : doctor.attention.length ? translate('diagnostics.attentionCount', { count: doctor.attention.length })
+                  : translate('diagnostics.warningsOrFailures')}
               </span>
             )}
           </div>

@@ -1,9 +1,9 @@
 import { SPLIT_BOARD_MIN } from './board-view.js'
 
-/** Use the measured desktop pane, not the window width. Zero means it hasn't been measured yet. */
+/** Phones always show one lane. Desktop uses the measured pane (zero means it hasn't been measured yet). */
 export function boardSingleLane(boardWidth, phone = false) {
   const width = Number(boardWidth)
-  return !phone && width > 0 && width < SPLIT_BOARD_MIN
+  return phone || (width > 0 && width < SPLIT_BOARD_MIN)
 }
 
 /** An explicit pick survives filtering, even when it becomes empty. */

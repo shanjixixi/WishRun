@@ -318,7 +318,8 @@ artifactTest('#359 知识库产物中心：与文件同列、筛选、预览、�
     await waitCssSettled(phone.evaluate, root)
     return phone.evaluate(`(() => {
       const root = document.querySelector('${root}')
-      const seen = [...root.querySelectorAll('button, a, select')].map(el => [el.dataset.testid || el.textContent.trim(), el.getBoundingClientRect()])
+      const seen = [...root.querySelectorAll('button, a, select')].filter(el => !el.closest('[hidden]'))
+        .map(el => [el.dataset.testid || el.textContent.trim(), el.getBoundingClientRect()])
       return {
         small: seen.filter(([, r]) => r.height < 40).map(([name, r]) => name + ' ' + r.height),
         out: seen.filter(([, r]) => r.left < 0 || r.right > innerWidth).map(([name]) => name),
@@ -326,7 +327,10 @@ artifactTest('#359 知识库产物中心：与文件同列、筛选、预览、�
       }
     })()`)
   }
-  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 17, page: true })
+  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 15, page: true })
+  await phone.click('kb-filter-toggle')
+  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 18, page: true })
+  await phone.click('kb-filter-toggle')
   assert.deepEqual(await phone.evaluate(`[...document.querySelectorAll('.ic-artifact-open .ic-kb-row-meta > *')].filter(el => {
     const text = document.createRange()
     text.selectNodeContents(el)

@@ -4,6 +4,7 @@ import { LogIn } from 'lucide-react'
 import { login } from '../lib/api.js'
 
 import { BrandMark } from './BrandIllustrations.jsx'
+import BusyButton from './BusyButton.jsx'
 
 /**
  * #72 Login card: rendered by the auth gate in App.jsx instead of the workbench while login is on and the
@@ -16,6 +17,7 @@ export default function LoginView({ onLoggedIn }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false) // the same within the tick of the press, before it is rendered
   const [error, setError] = useState('')
   const userRef = useRef(null)
   const passRef = useRef(null)
@@ -24,11 +26,12 @@ export default function LoginView({ onLoggedIn }) {
 
   const submit = async e => {
     e.preventDefault()
-    if (busy) return
+    if (busyRef.current) return
     if (!username.trim() || !password) {
       setError(translate('login.enterYourUsernameAndPassword'))
       return
     }
+    busyRef.current = true
     setBusy(true)
     setError('')
     try {
@@ -40,6 +43,7 @@ export default function LoginView({ onLoggedIn }) {
       setError(String(err?.message || err))
       passRef.current?.focus()
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
@@ -55,6 +59,7 @@ export default function LoginView({ onLoggedIn }) {
           </div>
         </div>
 
+        {/* readOnly while busy: Enter in a field sends the form, and a disabled field would drop the focus. */}
         <label className="ic-field">
           <span className="ic-label">{translate('login.username')}</span>
           <input
@@ -66,7 +71,7 @@ export default function LoginView({ onLoggedIn }) {
             spellCheck={false}
             value={username}
             onChange={e => setUsername(e.target.value)}
-            disabled={busy}
+            readOnly={busy}
             data-testid="login-username"
           />
         </label>
@@ -80,7 +85,7 @@ export default function LoginView({ onLoggedIn }) {
             autoComplete="current-password"
             value={password}
             onChange={e => setPassword(e.target.value)}
-            disabled={busy}
+            readOnly={busy}
             data-testid="login-password"
           />
         </label>
@@ -89,10 +94,17 @@ export default function LoginView({ onLoggedIn }) {
           <div className="ic-login-error" role="alert" data-testid="login-error">{error}</div>
         )}
 
-        <button type="submit" className="ic-btn primary ic-login-submit" disabled={busy} data-testid="login-submit">
-          <LogIn size={15} strokeWidth={1.7} />
-          <span>{busy ? translate('login.signingIn') : translate('login.signIn')}</span>
-        </button>
+        <BusyButton
+          type="submit"
+          className="primary ic-login-submit"
+          busy={busy}
+          icon={LogIn}
+          iconSize={15}
+          strokeWidth={1.7}
+          label={translate('login.signIn')}
+          busyLabel={translate('login.signingIn')}
+          data-testid="login-submit"
+        />
         <p className="ic-hint ic-login-foot">{translate('login.forgotYourPasswordRun')} <code className="ic-mono">node main.mjs --set-password</code> {translate('login.onTheKernelHostToReset')}</p>
       </form>
     </div>

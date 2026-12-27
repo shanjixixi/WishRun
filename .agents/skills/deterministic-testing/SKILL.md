@@ -15,7 +15,7 @@ description: 编写或排查 WishRun 异步、子进程、ACP 假代理或 Chrom
 - **有界条件等待 `waitUntil(fn, { timeoutMs, intervalMs, label, signal })`**：替代裸 `while` 循环与“固定 `setTimeout` 后立即断言”。
 - **浏览器真渲染观测**：
   - `settleFrames(evaluate, n)` / `waitFramesExpr(n)`：仅用于状态已就绪后的绘制/滚动事件提交；检测到 `document.hidden === true` 自动退化为宏任务，避免后台标签页暂停 rAF 导致 CDP `Runtime.evaluate` 超时。
-  - `waitCssSettled(evaluate, selector, { extraExpr })`：校验元素存在、自身及所在 `[data-view-panel]` 无运行中 CSS 动画/过渡，且连续两帧几何稳定。
+  - `waitCssSettled(evaluate, selector, { extraExpr })`：校验元素存在、自身及所有祖先无运行中 CSS 动画/过渡（祖先上的无限循环动画除外），且连续两帧几何稳定。只看两帧不够：祖先的过渡可能还没起步，或只剩最后零点几像素（#459）。
   - `reopenMidExit(evaluate, { selector, closeExpr | triggerClose, reopenExpr })`：以 `MutationObserver` 精确捕获 `data-presence="closing"` 瞬间重开，替代 `setTimeout(30~35)` 盲赌退场窗口。
   - `armInPageObserver(evaluate, { key, readyExpr, triggerExpr, captureExpr })`：在页内以 `MutationObserver + performance.now()` 计时/采样，剔除 Node 侧 100ms 轮询与 CDP 往返抖动。
 

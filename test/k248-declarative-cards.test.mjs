@@ -678,8 +678,8 @@ test('#248-4 角色权限边界（fail-closed）：总管/主程/审查官/话�
   await bridge.listen(0)
 
   // Tool registry & ACP reviewer read-only allowlist invariants.
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
-  assert.equal(engine.tools.size, 53)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 56)
+  assert.equal(engine.tools.size, 56)
   for (const readTool of ['list_cards', 'get_card', 'get_delivery_snapshot']) {
     assert.equal(engine.tools.get(readTool)?.readOnly, true)
     assert.equal(REVIEWER_KERNEL_MCP_READ_TOOLS.includes(readTool), true)

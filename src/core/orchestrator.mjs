@@ -20,6 +20,7 @@ import { DEFAULT_FIRST_RESPONSE_TIMEOUT_MS, DEFAULT_TEST_GATE_TIMEOUT_SEC, RUN_T
 import { collectMetaWakeIds, createTopicQueue } from './topic-queue.mjs'
 import { buildReplyLengthMeta } from '../shared/reply-length.mjs'; import { createRunLogTap } from './run-log-tap.mjs' // #55
 import { effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
+import { normalizeSpeedMode } from '../shared/speed-mode.mjs'
 import { isReadOnlySession, normalizeModelTarget } from '../harness/acp/adapter.mjs'
 import { detectHarnessInstall, harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
 import { createInstallDetections } from '../harness/install-detections.mjs'
@@ -85,7 +86,7 @@ import {
   mergeTriedConfigIds,
   selectNextFallbackConfig,
 } from './failover.mjs'
-import { runDeterministicTestGate } from './gate-runner.mjs'
+import { GATE_PROGRESS_FIELDS, runDeterministicTestGate } from './gate-runner.mjs'
 import {
   affectedRunMissing, failedMergeGate, gateScope, judgeHumanGates, lastMergeMark, mergeEligibility, mergeTicket,
   pendingMergeFailure, selectAffectedTests, selectionScale, stampGateScope, testCommandDigest,
@@ -867,9 +868,25 @@ export function createOrchestrator({
         db.appendTodoTimeline(todoId, `开始运行测试门禁（上限 ${timeoutSec}s）：${clampText(cmdText, 160)}${scopeSuffix}${driftSuffix}`)
         announce(cmdText, gateScope(fullCommand, selection))
       }
-      const run = runCommand => runDeterministicTestGate({
-        command: runCommand, cwd, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
-      })
+      // #466 The live count belongs to one run of the gate. When it is over the fields go, without an event of their own:
+      // the card keeps the last count until its next activity, which comes without them.
+      const run = async runCommand => {
+        try {
+          return await runDeterministicTestGate({
+            command: runCommand, cwd, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
+            onGateProgress(counts) {
+              const act = sessionActivity.get(String(todoId))
+              if (act?.stage !== 'gate') return
+              for (const field of GATE_PROGRESS_FIELDS) act[field] = counts[field]
+              act.updatedAt = clock()
+              emitLiveActivityThrottled(todoId)
+            },
+          })
+        } finally {
+          const act = sessionActivity.get(String(todoId))
+          if (act) for (const field of GATE_PROGRESS_FIELDS) delete act[field]
+        }
+      }
       let gate = await run(cmdText)
       if (selection?.command && !ac.signal.aborted && affectedRunMissing(gate)) {
         selection = { reason: `受影响的测试未能执行（rc=${gate.exitCode}）` }
@@ -1149,6 +1166,12 @@ export function createOrchestrator({
     }
   }
 
+  // #482 The tier stays empty until the session has read it back.
+  function initialSpeedState(mode) {
+    const requestedSpeedMode = normalizeSpeedMode(mode)
+    return { requestedSpeedMode, currentSpeedTier: '', speedStatus: requestedSpeedMode === 'inherit' ? 'skipped' : 'pending', speedReason: '' }
+  }
+
   function resetModelStateForTurn(todo, config = null) {
     if (config && typeof config === 'object') {
       return initialModelState(config)
@@ -1167,6 +1190,7 @@ export function createOrchestrator({
       reason: '',
       effortReason: '',
       effortStatus: prev.requestedEffort ? 'pending' : 'skipped',
+      ...initialSpeedState(prev.requestedSpeedMode),
     }
   }
 
@@ -1189,6 +1213,7 @@ export function createOrchestrator({
       effortStatus: config.effort ? 'pending' : 'skipped',
       reason: '',
       effortReason: '',
+      ...initialSpeedState(config.speedMode),
     }
   }
 
@@ -7316,6 +7341,7 @@ export function createOrchestrator({
     const nextPhase = transitionPhase(todo.phase, 'REOPEN')
     const updated = db.updateTodo(todo.id, {
       phase: nextPhase, question: null,
+      mergeCommitSha: '', reviewSha: '', review: null, testGate: null,
       uiConfirmedAt: 0, uiConfirmedSha: '',
       lastError: '',
       timeline: [...(todo.timeline || []), { at: Date.now(), event: '重新打开任务卡' }],
@@ -8283,7 +8309,7 @@ export function createOrchestrator({
     launchCapable, loopStats, pendingReopens, restartResumes, detachedRows,
   } = createAutonomyLoops({
     db, clock, emit, log, drainOnStartup, isStopping, RESTART_INTERRUPTION,
-    activeTopicRuns, stoppingTopics, activeBuilds, activeReviews, inFlightMerges, settlingRuns, stallWatch,
+    activeTopicRuns, stoppingTopics, activeBuilds, activeReviews, inFlightMerges, mergeQueue, settlingRuns, stallWatch,
     topicStopPending, topicCompacting, hasPendingTopicOutbox, settleTopicModelSelection,
     sendTopicMessage, wakeCarrier, cancelQueuedWakeCopy, wakeManagingTopic,
     gateOwnerFor, readTodoBaseDrift, isSessionUnsettled, startBuild, runIndependentReview, drainTodoQueue,

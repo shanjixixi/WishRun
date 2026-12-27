@@ -3,13 +3,14 @@
 // 时钟、随机数、GitHub 应答都由用例给定，不联网，不用固定等待。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import diagnostics from 'node:diagnostics_channel'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, NATIVE_MCP_TOOL_NAMES, openCoreDb } from '../src/core/index.mjs'
 import { createExternalWaits, createGithubCiReader, EXTERNAL_WAIT_LIMITS as L } from '../src/core/external-waits.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { evaluatePermissionPolicy, REVIEWER_KERNEL_MCP_READ_TOOLS } from '../src/harness/acp/adapter.mjs'
-import { waitUntil } from './helpers/deterministic.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import { fakeGhEnv } from './helpers/spawn-env.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
@@ -582,6 +583,59 @@ test('#429 gh 出错：按状态码分类，凭据不进错误文本，找不到
   await assert.rejects(missing({ repo: REPO, sha: SHA }), err => err.category === 'fatal' && /gh/.test(err.message))
 })
 
+// 放行慢的一路之前，让先退出的一路跑完 close 回调和 Promise 微任务。
+// 即使旧实现提前拒绝，也等到两个真实子进程都关闭再清理目录。
+for (const first of ['checks', 'runs', 'abort']) {
+  test(`#429 gh 两路都关闭后才拒绝，双错优先 checks（${first}）`, async t => {
+    const { root } = tempDir(t, 'ic-k429-gh-')
+    const gate = createFileGate(root, 'slow')
+    const calls = join(root, 'gh-calls')
+    writeFileSync(calls, '')
+    const gh = fakeGhEnv(root, 'gh-order', `
+      const fs = require('node:fs')
+      const side = process.argv.some(a => a.includes('/check-runs')) ? 'checks' : 'runs'
+      if (side !== '${first}') {
+        const flag = new Int32Array(new SharedArrayBuffer(4))
+        while (!fs.existsSync(${JSON.stringify(gate.releasePath)})) Atomics.wait(flag, 0, 0, 10)
+      }
+      fs.appendFileSync(${JSON.stringify(calls)}, side + '\\n')
+      fs.writeSync(2, side === 'checks' ? 'Not Found (HTTP 404) ${FAKE_TOKEN}' : 'Too Many Requests (HTTP 429)')
+      process.exit(1)
+    `)
+    const controller = new AbortController()
+    const read = createGithubCiReader({ env: { ...process.env, ...gh }, signal: controller.signal })
+    const exits = []
+    let closed = 0
+    const watch = ({ process: child }) => exits.push(new Promise(resolve => {
+      child.once('close', () => { closed++; setImmediate(resolve) })
+    }))
+    let result
+    diagnostics.subscribe('child_process', watch)
+    try {
+      result = read({ repo: REPO, sha: SHA }).catch(error => ({ error, closed, calls: readFileSync(calls, 'utf8') }))
+    } finally {
+      diagnostics.unsubscribe('child_process', watch)
+    }
+    try {
+      assert.equal(exits.length, 2)
+      if (first === 'abort') controller.abort()
+      else await Promise.race(exits)
+    } finally {
+      gate.release()
+      await Promise.all(exits)
+    }
+    const atReject = await result
+    assert.equal(atReject.closed, 2, `拒绝时已写入：${atReject.calls}`)
+    assert.equal(atReject.calls, readFileSync(calls, 'utf8'), '拒绝后没有迟到的写入')
+    assert.equal(atReject.error.category, first === 'abort' ? 'retry' : 'fatal')
+    if (first !== 'abort') {
+      assert.equal(atReject.calls, first === 'checks' ? 'checks\nruns\n' : 'runs\nchecks\n')
+      assert.match(atReject.error.message, /HTTP 404/)
+      assert.ok(!atReject.error.message.includes(FAKE_TOKEN))
+    }
+  })
+}
+
 // ---- The real kernel ----
 
 function makeRuntime() {
@@ -665,7 +719,8 @@ test('#429 工具登记与权限：写工具，只有总管会话能用，未知
   const engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet })
   defer(() => engine.dispose())
   const tool = engine.tools.get('wait_for_external')
-  assert.equal(NATIVE_MCP_TOOL_NAMES.at(-1), 'wait_for_external')
+  assert.equal(NATIVE_MCP_TOOL_NAMES[52], 'wait_for_external')
+  assert.equal(NATIVE_MCP_TOOL_NAMES.at(-1), 'close_todo')
   assert.equal(tool.readOnly, false)
   assert.equal(tool.inputSchema.additionalProperties, false)
   assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(),

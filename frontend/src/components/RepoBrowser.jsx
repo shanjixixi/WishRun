@@ -46,7 +46,7 @@ function TreeNodes({ nodes = [], selectedPath, onSelectFile, depth = 0 }) {
       >
         <span className="ic-nav-item-left">
           <FileCode2 size={13} />
-          <span className="ic-nav-item-label ic-mono" style={{ fontSize: '12px' }}>{node.name}</span>
+          <span className="ic-nav-item-label ic-mono" style={{ fontSize: 'var(--fs-xs)' }}>{node.name}</span>
         </span>
       </button>
     )
@@ -258,12 +258,12 @@ export default function RepoBrowser({ project, notify }) {
                 onClick={() => openCommitDiff(c.sha)}
               >
                 <div className="ic-row" style={{ width: '100%', justifyContent: 'space-between' }}>
-                  <span className="ic-mono" style={{ fontSize: '12px', color: 'var(--ic-accent)' }}>
+                  <span className="ic-mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--ic-accent)' }}>
                     <GitCommitHorizontal size={12} style={{ verticalAlign: 'middle' }} /> {c.shortSha}
                   </span>
                   <span className="ic-hint">{formatShanghaiTime(c.timestamp)}</span>
                 </div>
-                <div style={{ fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }}>
+                <div style={{ fontSize: 'var(--fs-xs)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }}>
                   {c.subject}
                 </div>
               </button>

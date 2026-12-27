@@ -280,7 +280,7 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   const sb = read('frontend/src/components/Sidebar.jsx')
   has(sb, /import \{ topicAttentionCounts, unreadTopicIds \} from '\.\.\/lib\/topic-unread\.js'/)
   // Running pulse dot > #210 fault red mark > PR #30 unread dot share the 10px slot without colliding.
-  has(sb, /\{running && <span className="ic-pulse-dot" aria-hidden="true" data-testid=\{`topic-running-\$\{tp\.id\}`\} \/>\}\n\s*\{errMark && <span className="ic-topic-err-mark"[^>]+data-testid=\{`topic-error-\$\{tp\.id\}`\} \/>\}\n\s*\{!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid=\{`topic-unread-\$\{tp\.id\}`\} \/>\}/)
+  has(sb, /\{running && <span className="ic-pulse-dot" aria-hidden="true" data-testid=\{`topic-running-\$\{tp\.id\}`\} \/>\}\n\s*\{errMark && <span className="ic-topic-err-mark"[^>]+data-testid=\{`topic-error-\$\{tp\.id\}`\}><AlertTriangle [^>]+\/><\/span>\}\n\s*\{!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid=\{`topic-unread-\$\{tp\.id\}`\} \/>\}/)
   has(sb, /\$\{unread \? 'is-unread' : ''\}/)
   has(sb, /data-topic-unread=\{unread \? 'true' : 'false'\}/)
   has(sb, /\{unread && translate\('topicUnread\.srSuffix'\)\}/)

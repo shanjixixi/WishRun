@@ -139,10 +139,35 @@ export async function runWithTempCli(argv = [], {
   const base = tempBase ? String(tempBase) : tmpdir()
   const { todoNumber, todoId } = resolveCardIdentity({ card: parsed.card, todoId: parsed.todoId, cwd, env, readBranch })
   const prefix = buildCardTempPrefix({ todoNumber, todoId, role: parsed.role || 'test' })
+
+  // #474 The handlers come before the temp dir and the command. A signal that finds none ends the wrapper on the spot:
+  // the command runs on in its own process group and the dir stays. Everything up to the promise below is synchronous,
+  // so a signal that comes in meanwhile is handled once `child` and `finish` are there.
+  const signals = windows ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
+  const timers = []
+  let signalReceived = ''
+  let child
+  let finish
+  const onSignal = sig => {
+    if (signalReceived) {
+      killTree(child, 'SIGKILL')
+      return
+    }
+    signalReceived = sig
+    killTree(child, sig)
+    const hard = setTimeout(() => killTree(child, 'SIGKILL'), SIGNAL_KILL_GRACE_MS)
+    hard.unref?.()
+    timers.push(hard)
+    const fallback = setTimeout(() => finish(SIGNAL_EXIT_CODES[sig] || 1), SIGNAL_KILL_GRACE_MS + 1500)
+    fallback.unref?.()
+    timers.push(fallback)
+  }
+  const unhook = () => { for (const sig of signals) process.off(sig, onSignal) }
+  for (const sig of signals) process.on(sig, onSignal)
+
   const tempDir = makeRegisteredTemp(prefix, { base, worktree: cwd, todoId, kind: 'script-temp' })
   const childEnv = applyTempEnv({ ...env }, tempDir, windows)
 
-  let child
   try {
     child = spawn(parsed.cmd[0], parsed.cmd.slice(1), {
       cwd,
@@ -156,6 +181,7 @@ export async function runWithTempCli(argv = [], {
     stderr.write(`[run-with-temp] failed to spawn ${parsed.cmd[0]}: ${err?.message || err}\n`)
     if (parsed.keep) unregisterTemp(tempDir)
     else releaseGateTemp(tempDir)
+    unhook()
     return 127
   }
 
@@ -173,15 +199,11 @@ export async function runWithTempCli(argv = [], {
 
   return new Promise(resolvePromise => {
     let settled = false
-    let signalReceived = ''
-    const timers = []
-    const signals = windows ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
 
-    const finish = exitCode => {
+    finish = exitCode => {
       if (settled) return
       settled = true
       for (const t of timers) clearTimeout(t)
-      for (const sig of signals) process.off(sig, onSignal)
       if (parsed.keep) {
         unregisterTemp(tempDir)
         stderr.write(`[run-with-temp] kept temp dir (unregistered): ${tempDir}\n`)
@@ -191,25 +213,9 @@ export async function runWithTempCli(argv = [], {
           stderr.write(`[run-with-temp] warning: failed to remove temp dir (${cleanup.error}); registration kept for hygiene sweep\n`)
         }
       }
+      unhook() // after the cleanup, which a signal must not cut short either
       resolvePromise(exitCode)
     }
-
-    const onSignal = sig => {
-      if (signalReceived) {
-        killTree(child, 'SIGKILL')
-        return
-      }
-      signalReceived = sig
-      killTree(child, sig)
-      const hard = setTimeout(() => killTree(child, 'SIGKILL'), SIGNAL_KILL_GRACE_MS)
-      hard.unref?.()
-      timers.push(hard)
-      const fallback = setTimeout(() => finish(SIGNAL_EXIT_CODES[sig] || 1), SIGNAL_KILL_GRACE_MS + 1500)
-      fallback.unref?.()
-      timers.push(fallback)
-    }
-
-    for (const sig of signals) process.on(sig, onSignal)
 
     child.on('error', err => {
       stderr.write(`[run-with-temp] failed to run ${parsed.cmd[0]}: ${err?.message || err}\n`)

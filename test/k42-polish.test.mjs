@@ -230,13 +230,16 @@ test('#346 every text input in the card drawer carries the IME guard', () => {
   for (const tag of tags) assert.match(tag, /\{\.\.\.imeGuardProps\(/, `unguarded text input: ${tag}`)
 })
 
-test('irreversible deletes go through ConfirmDialog (card / schedule / topic); AgentsView keeps its own two-step', () => {
+test('irreversible deletes go through ConfirmDialog (card / schedule / topic / agent)', () => {
   const drawer = read('frontend/src/components/TodoDetailDrawer.jsx')
   assert.doesNotMatch(drawer, /onClick=\{\(\) => runAction\('delete'\)\}\s+title/, 'no one-click delete button')
   assert.match(drawer, /onClick=\{\(\) => setConfirmDelete\(true\)\}/)
+  assert.match(drawer, /<DrawerMoreMenu [^>]*onDelete=\{\(\) => setConfirmDelete\(true\)\}/, '#459 the entry in the phone menu asks too')
   assert.match(drawer, /<ConfirmDialog[\s\S]*testId="confirm-delete-todo"/)
   // #45: the backend now stops a running card before deleting it, so the button stays usable and says so.
-  assert.match(drawer, /title=\{isRunning \? '删除任务卡（会先停止运行）' : '删除任务卡'\}/, 'running cards are deleted after a stop')
+  assert.match(drawer, /const deleteLabel = isRunning \? '删除任务卡（会先停止运行）' : '删除任务卡'\n/, 'running cards are deleted after a stop')
+  assert.match(drawer, /title=\{deleteLabel\}/)
+  assert.match(drawer, /<DrawerMoreMenu [^>]*deleteLabel=\{deleteLabel\}/)
   const sched = read('frontend/src/components/SchedulesView.jsx')
   assert.match(sched, /const ok = await confirm\(\{[\s\S]*testId: 'confirm-delete-schedule'/)
   assert.match(sched, /if \(!ok\) return\s+const id = sch\.id/)
@@ -244,7 +247,8 @@ test('irreversible deletes go through ConfirmDialog (card / schedule / topic); A
   assert.match(app, /testId: 'confirm-delete-topic'/)
   assert.match(app, /if \(!ok\) return\s+try \{\s+const res = await rpc\('delete-topic'/)
   const agents = read('frontend/src/components/AgentsView.jsx')
-  assert.match(agents, /data-testid="btn-confirm-delete-agent"/)
+  assert.match(agents, /<ConfirmDialog[\s\S]*busy=\{deleting\}[\s\S]*onConfirm=\{handleConfirmDelete\}/)
+  assert.doesNotMatch(agents, /ic-delete-confirm-bar|ic-agent-leave-confirm/)
   const dlg = read('frontend/src/components/ConfirmDialog.jsx')
   assert.match(dlg, /role="alertdialog"/)
   assert.match(dlg, /ref=\{cancelRef\}/, 'focus starts on cancel')

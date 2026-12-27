@@ -16,6 +16,8 @@
 | `./.agents/tools/recall-bench` | [只读召回基线、同卡双报告压缩对照、显式检索与记忆首页任务相关性对照](../../docs/recall-baseline.md) | `./.agents/tools/recall-bench --details`、`./.agents/tools/recall-bench --memory` |
 | `./.agents/tools/render-lock-stress` | 多克隆并发跑 `npm test` 压测渲染锁命名空间隔离、机器级配额与超时 | `./.agents/tools/render-lock-stress 3` |
 | `./.agents/tools/render-lock-trace` | 汇总 `IC_RENDER_TRACE=lock|1` 门禁日志的锁、机器级配额与浏览器清理统计 | `./.agents/tools/render-lock-trace run*.log` |
+| `./.agents/tools/run-interactive` | macOS 上把命令放进一次性 launchd 交互级作业运行，避开守护进程下的定时器合并（无头 Chromium 从 7–15 帧恢复到 60 帧每秒），量帧率或动效时套在外层，退出码透传、跑完即移除 | `./.agents/tools/run-interactive node .agents/tools/scroll-bench` |
+| `./.agents/tools/scroll-bench` | 进程内真内核与 Chromium 手机仿真下用真触摸手势量看板、聊天、设置与额度页的滚动：帧耗时分位、未画完就上屏的帧、光栅与图层、手势期样式与 `scrollTop` 写入、惯性滑行；慢帧按整数帧数计，流式场景固定注入条数与统计时间窗；`--repo` 换源码树做改前改后，`--compare` 出对照表 | `./.agents/tools/scroll-bench --rounds 5 --out after.json` / `./.agents/tools/scroll-bench --compare before.json after.json` |
 | `./.agents/tools/verify-webhook` | 临时内核与本地接收器端到端验证外部通知与证据脱敏 | `./.agents/tools/verify-webhook` |
 
 > 仅限开发仓内部使用的专用工具随其对应源码一并排除在公开导出树之外，不在此表列举。

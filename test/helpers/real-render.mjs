@@ -1036,6 +1036,8 @@ export async function freePorts(n) {
 export const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 const WAIT_MS = 25_000
+// A cold Chromium competes with the other test tracks on four-core CI runners. Keep ordinary waits short.
+const CHROMIUM_START_MS = 60_000
 /** waitFor(fn, label[, signal]) or waitFor(fn, ms, label[, signal]). */
 export async function waitFor(fn, timeoutMs = WAIT_MS, what, signal = currentRenderSignal()) {
   if (typeof timeoutMs === 'string') {
@@ -1052,6 +1054,9 @@ export async function waitFor(fn, timeoutMs = WAIT_MS, what, signal = currentRen
   signal?.addEventListener('abort', onAbort, { once: true })
   const evalTimeout = timeoutMs >= 8_000 ? Math.min(5_000, Math.floor(timeoutMs / 2)) : undefined
   const callFn = evalTimeout ? () => waitEvalTimeout.run(evalTimeout, fn) : fn
+  // Check the first few frames of a UI update promptly, then resume the normal polling rate.
+  // Keep the same deadline and leave waits outside renderTest at their usual cadence.
+  let interval = currentRenderSignal() ? 16 : 100
   let last
   try {
     do {
@@ -1067,7 +1072,8 @@ export async function waitFor(fn, timeoutMs = WAIT_MS, what, signal = currentRen
       }
       const left = until - performance.now()
       if (left <= 0) break
-      await Promise.race([sleep(Math.min(100, left)), cancelled.promise])
+      await Promise.race([sleep(Math.min(interval, left)), cancelled.promise])
+      interval = Math.min(100, interval * 2)
       signal?.throwIfAborted()
     } while (performance.now() < until)
     throw new Error(`timed out after ${timeoutMs}ms waiting for ${what}; last ${last}`)
@@ -1653,7 +1659,8 @@ async function spawnSharedBrowserHost({ binary, extraArgs, lockDir, slot = 0, me
   let exitedInfo = null
   const onExitChild = (code, sig) => { exitedInfo = { code, sig } }
   child.once('exit', onExitChild)
-  const deadline = performance.now() + 35_000
+  // Allow for spawning the host, probing /json/version and writing the handshake after DevTools is ready.
+  const deadline = performance.now() + CHROMIUM_START_MS + 10_000
   try {
     for (;;) {
       signal?.throwIfAborted()
@@ -1838,7 +1845,22 @@ async function disposeRenderLeases(leases) {
   await Promise.allSettled(list.map(lease => stopSharedLease(lease.procHandle)))
 }
 
-async function openSharedLease({ binary, extraArgs = [], signal, lockDir, slot = 0, ctx }) {
+// The slot lock excludes other tests, but a single test can ask for two pages at once. Queue only the
+// setup on that slot, through lease registration, so the second orphan sweep can't close the first page.
+const openingBySlot = new Map()
+async function openSharedLease(options) {
+  const key = slotLockDir(options.lockDir, options.slot)
+  const previous = openingBySlot.get(key)
+  const pending = previous ? previous.then(() => createSharedLease(options)) : createSharedLease(options)
+  openingBySlot.set(key, pending)
+  try {
+    return await pending
+  } finally {
+    if (openingBySlot.get(key) === pending) openingBySlot.delete(key)
+  }
+}
+
+async function createSharedLease({ binary, extraArgs = [], signal, lockDir, slot = 0, ctx }) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const shared = await acquireSharedBrowser({ binary, extraArgs, lockDir, slot, signal })
     let browserCdp
@@ -1978,7 +2000,7 @@ async function launchChromiumDirect({ binary, userDataDir, extraArgs = [], tempR
       debugPort ||= readDevToolsPort(userDataDir)
       if (!debugPort) throw new Error('Chromium has not reported a DevTools port yet (no DevToolsActivePort in its profile)')
       return (await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/list`, {}, 3000)).json()).some(t => t.type === 'page')
-    }, 'chromium')
+    }, CHROMIUM_START_MS, 'chromium')
   } catch (e) {
     trackChromeSingleton(proc, userDataDir, tempRoots)
     await stop(proc)

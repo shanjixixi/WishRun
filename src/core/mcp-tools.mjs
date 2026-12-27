@@ -1,4 +1,4 @@
-// Registers all 53 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 56 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { CARD_KINDS, CARD_STATUSES } from './cards.mjs'
@@ -28,6 +28,7 @@ import {
 import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'
 import { createPreviewSigner, previewUrls } from '../shared/preview-token.mjs'
 import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
+import { SPEED_MODES } from '../shared/speed-mode.mjs'
 
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
 const knowledgeQuery = {
@@ -47,6 +48,8 @@ const CREATE_CARD_ARG_KEYS = Object.freeze(new Set([
 const DELIVERY_SNAPSHOT_ARG_KEYS = Object.freeze(new Set(['todo_id', 'project_id', 'topic_id', 'include_completed', 'limit']))
 // The only writes a topic executor session may make. Both stay inside its own topic.
 const EXECUTOR_WRITE_TOOLS = new Set(['save_document', 'publish_artifact'])
+const CHIEF_SAFE_OPS_AUDIT = 'chief_safe_ops_audit'
+const CHIEF_SAFE_OPS_AUDIT_MAX = 50
 const WRITE_TODOS_REMINDER = '已完成步骤请及时再次调用 write_todos 更新状态，收尾前确保所有完成项为 completed。'
 const DEFAULT_TODO_LIST_LIMIT = 50
 const MAX_TODO_LIST_LIMIT = 100
@@ -138,6 +141,9 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'read_artifact',
   'write_todos',
   'wait_for_external',
+  'resume_topic_queue',
+  'reopen_todo',
+  'close_todo',
 ])
 
 function ok(data, content = '') {
@@ -476,6 +482,21 @@ const cardSummary = card => ({
   updatedAt: card.updatedAt,
 })
 
+// #482 The other fields of a config stay open, as before.
+const MODEL_CONFIGS_SCHEMA = Object.freeze({
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      speedMode: {
+        type: 'string',
+        enum: [...SPEED_MODES],
+        description: '仅 Codex 生效。inherit=跟随 Codex 配置（默认），fast / ultrafast=高速档，配额消耗更高，off=标准速度。模型不支持时不生效并如实标记。改备选链时要带上原值，缺省按 inherit。',
+      },
+    },
+  },
+})
+
 // A description is free text its owner may have put credentials in, so the model sees no more than it needs to pick.
 function agentSummary({ systemPrompt, description, modelConfigs, avatar, baseUrl, createdAt, updatedAt, ...agent }) {
   const { length } = String(description || '')
@@ -484,7 +505,10 @@ function agentSummary({ systemPrompt, description, modelConfigs, avatar, baseUrl
     description: clampText(description, AGENT_DESCRIPTION_CHARS),
     ...(length > AGENT_DESCRIPTION_CHARS ? { descriptionTruncated: true, descriptionChars: length } : {}),
     systemPromptChars: String(systemPrompt || '').length,
-    modelConfigs: arrayOf(modelConfigs).map(({ id, label, harness, model, effort }) => ({ id, label, harness, model, effort })),
+    modelConfigs: arrayOf(modelConfigs).map(({ id, label, harness, model, effort, speedMode }) => ({
+      id, label, harness, model, effort,
+      ...(speedMode && speedMode !== 'inherit' ? { speedMode } : {}), // a config that names none follows Codex
+    })),
   }
 }
 
@@ -552,6 +576,11 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           }
           return await execute(args || {}, run || {})
         } catch (err) {
+          // Preserve these refusal codes in the text seen by MCP clients.
+          if ((name === 'complete_todo' && err?.code === 'COMPLETE_REFUSED')
+            || (name === 'close_todo' && err?.code === 'ITEM_HAS_OPEN_WORK')) {
+            return fail(`${err.code}：${err.message}`)
+          }
           return fail(err?.message || String(err))
         }
       },
@@ -1358,7 +1387,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         sandbox: { type: 'string' },
         base_url: { type: 'string' },
         custom_model: { type: 'boolean' },
-        model_configs: { type: 'array', items: { type: 'object' } },
+        model_configs: MODEL_CONFIGS_SCHEMA,
         auto_fallback: { type: 'boolean' },
         model_cooldown_minutes: { type: 'number' },
         quota_cooldown_minutes: { type: 'number' },
@@ -1411,7 +1440,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         base_url: { type: 'string' },
         custom_model: { type: 'boolean' },
         system_prompt: { type: 'string' },
-        model_configs: { type: 'array', items: { type: 'object' } },
+        model_configs: MODEL_CONFIGS_SCHEMA,
         auto_fallback: { type: 'boolean' },
         model_cooldown_minutes: { type: 'number' },
         quota_cooldown_minutes: { type: 'number' },
@@ -3123,6 +3152,80 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         ...(replaced.length ? { replaced } : {}),
         ...(topic.autopilot ? {} : { notice: '本话题未开 AUTO：结果出来后只在话题里留一条系统消息，不会自动开跑' }),
       })
+    },
+  })
+
+  // 54–56. The caller guard above also applies. Only successful operations enter the audit ring.
+  const idSchema = key => ({
+    type: 'object', required: [key], additionalProperties: false,
+    properties: { [key]: { type: 'string', minLength: 1 } },
+  })
+  function requiredId(args, key, tool) {
+    const id = args[key]
+    if (typeof id !== 'string' || !id.trim()) throw new Error(`${tool} 需要非空 ${key}`)
+    return id.trim()
+  }
+  function chiefReceipt(run, tool, result, summary = result) {
+    const data = { ok: true, ...result }
+    const audit = { at: Date.now(), actor: 'chief', callerSessionId: callerSessionId(run), tool, ...summary }
+    try {
+      const previous = orchestrator.db.getKv(CHIEF_SAFE_OPS_AUDIT, [])
+      const records = Array.isArray(previous) ? previous : []
+      orchestrator.db.setKv(CHIEF_SAFE_OPS_AUDIT, [...records, audit].slice(-CHIEF_SAFE_OPS_AUDIT_MAX))
+    } catch {
+      return ok(data) // The operation already succeeded. Do not invite a retry or claim an audit was saved.
+    }
+    return ok({ ...data, audit }, JSON.stringify(data))
+  }
+  function todoReceipt(run, tool, todoId, from, phase) {
+    orchestrator.emit?.('core.todo.updated', { todoId })
+    return chiefReceipt(run, tool, { todoId, from, phase }, { todoId, from, to: phase })
+  }
+
+  register({
+    name: 'resume_topic_queue',
+    description: '仅总管。恢复暂停的话题消息队列并按顺序发送。话题运行中、停止中、已归档、结算未同步或上一回合尚未确认停止时拒绝。',
+    inputSchema: idSchema('topic_id'),
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return fail('权限不足：仅总管会话可调用 resume_topic_queue')
+      const topicId = requiredId(args, 'topic_id', 'resume_topic_queue')
+      const res = await orchestrator.resumeTopicQueue(topicId)
+      orchestrator.emit?.('core.topic.updated', { topicId })
+      return chiefReceipt(run, 'resume_topic_queue', {
+        topicId, launched: Boolean(res?.launched), queuePaused: Boolean(res?.topic?.queuePaused),
+      })
+    },
+  })
+
+  register({
+    name: 'reopen_todo',
+    description: '仅总管。将已完成、已关闭或失败的任务卡重新打开到 todo，清除旧的合入、审查和测试门禁结果。',
+    inputSchema: idSchema('todo_id'),
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return fail('权限不足：仅总管会话可调用 reopen_todo')
+      const todoId = requiredId(args, 'todo_id', 'reopen_todo')
+      const from = orchestrator.db.getTodo(todoId)?.phase
+      const { todo } = await orchestrator.reopenTodo({ todoId })
+      return todoReceipt(run, 'reopen_todo', todoId, from, todo.phase)
+    },
+  })
+
+  register({
+    name: 'close_todo',
+    description: '仅总管。仅可关闭 todo、queued、failed 阶段的任务卡。仍有工作在运行或关联会话尚未确认退出时拒绝，不能强制关闭。',
+    inputSchema: idSchema('todo_id'),
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) return fail('权限不足：仅总管会话可调用 close_todo')
+      if (args.force) return fail('close_todo 不支持 force：强制关闭仅限用户在看板操作')
+      const todoId = requiredId(args, 'todo_id', 'close_todo')
+      const todo = orchestrator.db.getTodo(todoId)
+      if (!todo) return fail(`Todo not found: ${clampText(todoId, 200)}`)
+      // Closing supersedes open decisions. Keep this check before the synchronous start of closeTodo.
+      if (!['todo', 'queued', 'failed'].includes(todo.phase)) {
+        return fail(`close_todo 仅允许关闭 todo、queued、failed 阶段的任务卡，当前阶段为 ${todo.phase}`)
+      }
+      const result = await orchestrator.closeTodo({ todoId, caller: 'chief' })
+      return todoReceipt(run, 'close_todo', todoId, todo.phase, result.todo.phase)
     },
   })
 

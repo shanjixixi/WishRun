@@ -26,6 +26,7 @@
 | 探活 | `getSession` 返回 `is_running`；`connect` 首帧同步发 `resumed`（含 `isWorking` / `runStartedAt` / `queueLength`） | 浏览器重连与状态恢复依赖确定性首帧 |
 | 运行快照（#70） | `resumed` 首帧另带 `snapshot { runId, running, startedAt, text, textLength, tools[{id,name,status}] }`，`getSession` 同值放在 `live`；数据取自运行中写入的内存态（`toolsByRun` / `assistantByRun`），无运行时为空快照。前端 `lib/chat-stream.js` 以快照为底、工具按 `call_id` 去重、文本按 `message.delta.offset` 去重，忽略他 run 的帧；断线由 `openSessionStream` 关源后退避重开，每次重连都走「快照 + 增量」 | 离开会话页再回来、断线重连时工具数与文本不从 0 开始；注册监听与取快照在同一同步步骤内，二者之间不会漏帧 |
 | 看板状态增量（#188） | 工作台 SSE 事件只是"该问一次了"的提示，载荷不被采信：前端每 180 ms 一个窗口，调用 `get-state { delta: { known } }`，`known` 是本页所持**每张卡片、每个话题行**（按列表顺序）与其余各栏目的摘要（`src/shared/state-delta.mjs`，内核与前端同一实现）。卡片摘要含看板渲染的全部字段（含活动行），只排除纯时钟字段（`liveActivity.updatedAt`、`stall.silentMs` / `since`）。内核照常按当前视图构建并按预算裁剪快照，再只回摘要不同的行与栏目，外加与对方不一致时的列表顺序（`delta.todoOrder` / `topicOrder`）和对方多出的栏目（`delta.gone`）；前端合并进所持快照（`frontend/src/lib/state-sync.js`），结果再走原来的 `applySnapshot`。因此"所持快照 + 增量"恒等于同一时刻的全量快照（上述时钟字段除外）；新增快照栏目或行字段自动纳入比对，无需改协议，但带时钟的派生字段必须从摘要排除，否则每次都会回传。同时只有一个请求在途，答案只合并到它提问时所对的那份快照上。首次加载、SSE 重连、视图变化、不认识的事件、请求失败之后、答案合不上、内核不回增量（旧内核忽略 `delta`）以及合并过增量后每 60 秒一次的对账，仍取全量 `get-state`。内核无会话状态；不带 `delta` 的调用行为不变 | 密集事件下不再每 180 ms 整份重取并重建页面状态；事件重复、乱序、丢失、重连、多标签页、别处直接改库（含已完成页）都不会让页面偏离数据库 |
+| 页面保鲜（#481） | 两条实时流都用不带事件名的 `data:` 帧发心跳（`src/shared/stream-heartbeat.mjs`，连上即发、之后每 25 秒一帧，带内核进程的 `instanceId` 与前端构建号 `webBuild`），只发给在地址里声明 `hb=data` 的连接；没有声明的（升级前就打开着的页面）仍收注释帧。心跳只在传输层消费，绝不派给业务监听器。`frontend/src/lib/live-stream.js` 按墙钟判断沉默并换连接，被换下的连接迟到的回调一律不算数；`page-wake.js` 把「回到页面 / 网络恢复」合成一个信号。需要重新读数据时由 `api.js` 的 `subscribeWorkbenchRefresh` 统一通知，自己另拉数据的视图用 `useLiveRefresh` 订阅。前端构建变了时 `page-build.js` 自动刷新页面一次；有未发送或未保存的输入就等它清空。草稿存在组件 state 里、输入框可能不在屏幕上时，由草稿所属的组件用 `useHoldPage` 登记（新加输入框漏了登记，`test/k481-draft-inventory.test.mjs` 会失败）。聊天发送按 `clientSendId` 在 `useLocalSends` 登记：从按下发送起占住页面，直到快照里有了这条消息，或正文先还回草稿之后才放开；刷新后要回到的位置（抽屉页签、聊天读到哪条）用 `useKeepPlace` 留给下一页，只取一次 | 手机息屏、合盖或换网络会悄悄断开连接：浏览器仍显示已连接，也不报错。注释帧 `onmessage` 看不见，心跳必须是数据帧；派给业务监听器又会让每个心跳触发一次全量快照，不认识这种帧的旧页面正是如此。输入框离开屏幕不等于草稿没了，只看输入框会在刷新时丢字 |
 | 终态只发一次 | 每个 `run_id` 只发一次 `chat.run.completed / failed / stopped`（以及 connect 流对应终态） | 重复终态会导致编排结算（测试门禁、审查派发、记忆写入）重入 |
 | 合入前全量门禁（#331、#365） | 配置了测试命令的 Git 代码卡，须同时满足两条才能合入：按项目现行 `testCommand` 对即将落仓的合并提交跑完全量且退出码为 0；独立审查 `APPROVED` 并绑定分支的当前提交。落仓的就是测过的那个合并提交。全量通过不能代替审查，未审合入只认用户本人对该提交的确认。总管合入和自动合入还须没有待人工确认的事项。补跑全量后全部重核。排队的卡可以共用一次全量，每张仍各自满足以上全部条件，落仓后基准分支指向的就是测过的提交（#367）。选测或预览命令不算全量，配成 `testCommand` 时拒绝合入。合入守卫与交付快照共用 `mergeEligibility` 的判定 | 审查前只跑受影响的测试，不能代替全量结论。选测和预览命令没跑测试也会以 0 退出。全量耗时长，期间配置、审查和确认状态都可能变化 |
 | 每会话串行队列 | 同一会话同时最多 1 个在途 prompt；新请求返回 `queued` + `queue_id` | 避免同会话并发污染上下文 |
@@ -426,21 +427,27 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（53 个）
+## 原生 MCP 工具（56 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 53。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 56。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `write_todos` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
-| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `write_todos` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` `reopen_todo` `close_todo` |
+| 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` `resume_topic_queue` |
 | 系统 | `get_system_config` `configure_chief` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时与外部等待（#429） | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` `wait_for_external` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |
 | 声明式卡片（#248） | `list_cards` `get_card` `create_card` `get_delivery_snapshot` |
 | 可交互产物（#359） | `publish_artifact` `list_artifacts` `read_artifact` |
+
+以下三项写工具仅总管可调用，参数只有目标 ID。内核在 `kv_state` 的 `chief_safe_ops_audit` 中保留最近 50 次成功操作的时间、调用会话、目标与结果。审计写入失败时，已完成的操作仍然生效。
+
+- `resume_topic_queue` 先尝试同步待结算的回合。仍有结算积压、话题正在运行或停止、已归档、停止未确认时拒绝恢复。通过后按原顺序发送。MCP 不提供清空队列或代用户确认停止的工具。
+- `reopen_todo` 将已完成、已关闭或失败的任务卡退回 `todo`。看板与 MCP 共用的重开逻辑会清空 `mergeCommitSha`、`reviewSha`、`review` 和 `testGate`，代码卡须重新走合入流程。
+- `close_todo` 只接受 `todo`、`queued`、`failed` 阶段，仍检查在跑工作与会话退出状态。看板允许用户确认后关闭的 `confirm`、`review` 卡在此直接拒绝，关联决策卡保持原状。成功关闭时，`work_journal` 记录的操作者是 `chief`。
 
 写工具发给模型的 `content` 是精简回执（#442）。卡片写工具保留标识、阶段、门禁与审查结论、`deliverable.text` 前 2000 字、timeline 末 8 条和同级字段，省略量写在 `omitted`，目标是每次不超过 8000 字符。`ask_user` 只回卡号、首题与选项，`rename_topic`、`update_topic_brief`、`set_topic_project` 的话题只回 `id`、`title`、`projectId`、`brief`、`running`。全文用 `get_todo_detail` 或 `get_card` 读取。工具在进程内返回的 `data` 和 RPC 仍是完整对象。错误文本超过 4000 字符时保留首尾并注明省略量。
 

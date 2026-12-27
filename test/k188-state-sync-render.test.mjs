@@ -113,6 +113,10 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     const open = async (pg, what) => {
       const baseFull = calls.full
       await pg.send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${encodeURIComponent(topic.id)}` })
+      if (what === 'mobile') {
+        await waitFor(() => pg.evaluate("innerWidth === 390 && !!document.querySelector('[data-testid=lane-switch-active]')"), 'phone lanes')
+        await pg.evaluate("document.querySelector('[data-testid=lane-switch-active]').click()")
+      }
       await waitFor(() => pg.evaluate(`!!card(${JSON.stringify(building)}) && streamOpen() && Boolean(document.querySelector('[data-ic-ready="true"]'))`), 30000, `${what}: board rendered, stream open`)
       // The view settles (active topic → one more full snapshot) before anything is counted:
       // wait for a quiet window on calls.full instead of a blind 900ms sleep that can race under CPU load.
@@ -245,14 +249,13 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     assert.equal(calls.full - loaded.full, 1)
     assert.equal((await stats()).fullReasons['unrecognised-event'], 1)
 
-    // ── 8. The stream drops: what happened meanwhile arrives with the full snapshot of the reconnect.
+    // ── 8. The stream drops: what the page was not told arrives with the full snapshot of the reconnect. The change comes
+    // without a frame and before the drop, because the next connection is there within half a second (#481).
     const beforeDrop = { full: calls.full, streams: await page.evaluate('streams.length') }
-    await page.evaluate("streams.at(-1).dispatchEvent(new Event('error'))")
-    await waitFor(() => page.evaluate('streams.at(-1).readyState === EventSource.CLOSED'), 5000, 'stream closed after error')
     db.updateTodo(building, { title: '导入观测点（断线期间）' })
-    frame('core.todo.updated', { todoId: building })
     await sleep(600)
-    assert.equal(await page.evaluate(`cardText(${q(building)}).includes('断线期间')`), false, 'no stream, no frame')
+    assert.equal(await page.evaluate(`cardText(${q(building)}).includes('断线期间')`), false, 'no frame, no change')
+    await page.evaluate("streams.at(-1).dispatchEvent(new Event('error'))")
     await wait(`streams.length > ${beforeDrop.streams} && streamOpen() && cardText(${q(building)}).includes('断线期间')`)
     assert.ok(calls.full > beforeDrop.full, 'the reconnect asked for the full snapshot')
     await sleep(600)

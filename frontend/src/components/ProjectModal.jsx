@@ -8,6 +8,7 @@ import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useHoldPage, { isChanged } from './useHoldPage.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 
@@ -80,8 +81,16 @@ export default function ProjectModal({
   const wasOpenRef = useRef(false)
   const initProjectIdRef = useRef('')
   const backdropArmedAtRef = useRef(0)
-  const isDirty = (!isEdit && Boolean(name.trim() || displayName.trim() || repoPath.trim() || githubRepo.trim() || description.trim() || selectedRepo || pendingAvatarFile))
-    || (isEdit && Boolean(pendingAvatarFile || pendingAvatarReset))
+  // #481 Everything the user can change, compared with what the dialog was opened with. Closing it and loading a new
+  // frontend ask the same question.
+  const form = {
+    name, displayName, accent, repoPath, githubRepo, cloneParentDir, defaultBranch, testCommand, testTimeoutSec, description,
+    ownerAgentId, reviewerAgentId, autoDispatch, autoAnswerRoutine, autoMergeAfterReview, requireHumanForDeploy, requireUiConfirm,
+    selectedRepo, pendingAvatarFile, pendingAvatarReset,
+  }
+  const initialRef = useRef(form)
+  const isDirty = isChanged(form, initialRef.current)
+  useHoldPage(`project-form:${project?.id || 'new'}`, open && isDirty) // #481 another source hides the fields of this one
   const dismissRef = useRef(null)
   // Focus in on open, Tab trap, focus back to the trigger on close. Esc keeps its own handler below; the nested
   // directory picker registers on the same stack, so Tab there stays in the picker.
@@ -130,53 +139,54 @@ export default function ProjectModal({
     wasOpenRef.current = true
     initProjectIdRef.current = projKey
     backdropArmedAtRef.current = 0
+    setSourceMode(!project ? 'github-list' : project.mode === 'workspace' ? 'workspace' : 'local')
     setNameTouched(isEdit)
     setPickerTarget(null)
     setQuery('')
-    setSelectedRepo('')
     setHighlight(0)
-    setPendingAvatarFile(null)
-    setPendingAvatarReset(false)
     setAvatarError('')
-    if (project) {
-      setSourceMode(project.mode === 'workspace' ? 'workspace' : 'local')
-      setName(project.name || '')
-      setDisplayName(project.displayName || project.name || '')
-      setAccent(project.accent || PROJECT_ACCENTS[0])
-      setRepoPath(project.repoPath || '')
-      setGithubRepo(project.githubRepo || '')
-      setCloneParentDir(defaultCloneRoot || '')
-      setDefaultBranch(project.defaultBranch || 'main')
-      setTestCommand(project.testCommand || '')
-      setTestTimeoutSec(project.testTimeoutSec ? String(project.testTimeoutSec) : '')
-      setDescription(project.description || '')
-      setOwnerAgentId(project.ownerAgentId || '')
-      setReviewerAgentId(project.reviewerAgentId || '')
-      setAutoDispatch(project.autoDispatch !== false)
-      setAutoAnswerRoutine(Boolean(project.autoAnswerRoutine))
-      setAutoMergeAfterReview(Boolean(project.autoMergeAfterReview))
-      setRequireHumanForDeploy(project.requireHumanForDeploy !== false)
-      setRequireUiConfirm(Boolean(project.requireUiConfirm))
-    } else {
-      setSourceMode('github-list')
-      setName('')
-      setDisplayName('')
-      setAccent(PROJECT_ACCENTS[0])
-      setRepoPath('')
-      setGithubRepo('')
-      setCloneParentDir(defaultCloneRoot || '')
-      setDefaultBranch('')
-      setTestCommand('')
-      setTestTimeoutSec('')
-      setDescription('')
-      setOwnerAgentId(agents.find(a => a.role === 'builder')?.id || '')
-      setReviewerAgentId(agents.find(a => a.role === 'reviewer')?.id || '')
-      setAutoDispatch(true)
-      setAutoAnswerRoutine(false)
-      setAutoMergeAfterReview(false)
-      setRequireHumanForDeploy(true)
-      setRequireUiConfirm(false)
+    const initial = initialRef.current = {
+      name: project?.name || '',
+      displayName: project?.displayName || project?.name || '',
+      accent: project?.accent || PROJECT_ACCENTS[0],
+      repoPath: project?.repoPath || '',
+      githubRepo: project?.githubRepo || '',
+      cloneParentDir: defaultCloneRoot || '',
+      defaultBranch: project ? project.defaultBranch || 'main' : '',
+      testCommand: project?.testCommand || '',
+      testTimeoutSec: project?.testTimeoutSec ? String(project.testTimeoutSec) : '',
+      description: project?.description || '',
+      ownerAgentId: (project ? project.ownerAgentId : agents.find(a => a.role === 'builder')?.id) || '',
+      reviewerAgentId: (project ? project.reviewerAgentId : agents.find(a => a.role === 'reviewer')?.id) || '',
+      autoDispatch: project?.autoDispatch !== false,
+      autoAnswerRoutine: Boolean(project?.autoAnswerRoutine),
+      autoMergeAfterReview: Boolean(project?.autoMergeAfterReview),
+      requireHumanForDeploy: project?.requireHumanForDeploy !== false,
+      requireUiConfirm: Boolean(project?.requireUiConfirm),
+      selectedRepo: '',
+      pendingAvatarFile: null,
+      pendingAvatarReset: false,
     }
+    setName(initial.name)
+    setDisplayName(initial.displayName)
+    setAccent(initial.accent)
+    setRepoPath(initial.repoPath)
+    setGithubRepo(initial.githubRepo)
+    setCloneParentDir(initial.cloneParentDir)
+    setDefaultBranch(initial.defaultBranch)
+    setTestCommand(initial.testCommand)
+    setTestTimeoutSec(initial.testTimeoutSec)
+    setDescription(initial.description)
+    setOwnerAgentId(initial.ownerAgentId)
+    setReviewerAgentId(initial.reviewerAgentId)
+    setAutoDispatch(initial.autoDispatch)
+    setAutoAnswerRoutine(initial.autoAnswerRoutine)
+    setAutoMergeAfterReview(initial.autoMergeAfterReview)
+    setRequireHumanForDeploy(initial.requireHumanForDeploy)
+    setRequireUiConfirm(initial.requireUiConfirm)
+    setSelectedRepo(initial.selectedRepo)
+    setPendingAvatarFile(initial.pendingAvatarFile)
+    setPendingAvatarReset(initial.pendingAvatarReset)
   }, [open, project, defaultCloneRoot, agents])
 
   const loadRepos = async ({ refresh = false, append = false } = {}) => {
@@ -324,34 +334,26 @@ export default function ProjectModal({
             {translate('agents.refresh')}
           </button>
         </div>
-        {ghFallback ? (
+        {ghFallback && (
+          <div className="ic-repo-notice" data-testid="gh-fallback">
+            <div>{kernelText(gh.remedy) || translate('project.cannotLoadGithubRepositories')}</div>
+            <div className="ic-hint">{translate('project.loginCommand')}<code className="ic-md-inline-code">{gh.loginCommand}</code>{translate('punctuation.open')}{gh.code}{translate('project.youCanAlsoEnterARepository')}</div>
+          </div>
+        )}
+        {/* Keep the same input so a late GitHub reply can't run autoFocus again over another field. */}
+        <input
+          id="ic-gh-search"
+          className={ghFallback ? 'ic-input ic-mono' : 'ic-input'}
+          value={ghFallback ? githubRepo : query}
+          onChange={ghFallback ? e => setGithubRepo(e.target.value) : e => { setQuery(e.target.value); setSelectedRepo('') }}
+          onKeyDown={ghFallback ? undefined : onSearchKey}
+          placeholder={ghFallback ? translate('project.ownerRepoOrHttpsGithubCom') : translate('project.searchNameOrDescriptionToBrowse')}
+          autoFocus
+          autoComplete={ghFallback ? undefined : 'off'}
+          data-testid={ghFallback ? 'gh-manual-input' : 'gh-search'}
+        />
+        {!ghFallback && (
           <>
-            <div className="ic-repo-notice" data-testid="gh-fallback">
-              <div>{kernelText(gh.remedy) || translate('project.cannotLoadGithubRepositories')}</div>
-              <div className="ic-hint">{translate('project.loginCommand')}<code className="ic-md-inline-code">{gh.loginCommand}</code>{translate('punctuation.open')}{gh.code}{translate('project.youCanAlsoEnterARepository')}</div>
-            </div>
-            <input
-              className="ic-input ic-mono"
-              value={githubRepo}
-              onChange={e => setGithubRepo(e.target.value)}
-              placeholder={translate('project.ownerRepoOrHttpsGithubCom')}
-              autoFocus
-              data-testid="gh-manual-input"
-            />
-          </>
-        ) : (
-          <>
-            <input
-              id="ic-gh-search"
-              className="ic-input"
-              value={query}
-              onChange={e => { setQuery(e.target.value); setSelectedRepo('') }}
-              onKeyDown={onSearchKey}
-              placeholder={translate('project.searchNameOrDescriptionToBrowse')}
-              autoFocus
-              autoComplete="off"
-              data-testid="gh-search"
-            />
             <div className="ic-dir-list ic-repo-list" role="listbox" aria-label={translate('project.githubRepository')}>
               {gh.loading && !visibleRepos.length ? (
                 <div className="ic-empty">{translate('project.loadingGithubRepositories')}</div>
@@ -395,9 +397,10 @@ export default function ProjectModal({
 
   const renderCloneParent = () => (
     <div className="ic-field">
-      <label className="ic-label">{translate('project.cloneIntoParentDirectory')}</label>
+      <label className="ic-label" htmlFor="ic-project-clone-dir">{translate('project.cloneIntoParentDirectory')}</label>
       <div className="ic-input-row">
         <input
+          id="ic-project-clone-dir"
           className="ic-input ic-mono"
           value={cloneParentDir}
           onChange={e => setCloneParentDir(e.target.value)}
@@ -413,9 +416,10 @@ export default function ProjectModal({
 
   const renderPathField = (label, placeholder) => (
     <div className="ic-field">
-      <label className="ic-label">{label}</label>
+      <label className="ic-label" htmlFor="ic-project-path">{label}</label>
       <div className="ic-input-row">
         <input
+          id="ic-project-path"
           className="ic-input ic-mono"
           value={repoPath}
           onChange={e => setRepoPath(e.target.value)}
@@ -474,7 +478,7 @@ export default function ProjectModal({
           <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
             <div className="ic-modal-body">
               {!isEdit && (
-                <div className="ic-tab-group" role="tablist" aria-label={translate('project.projectSource')}>
+                <div className="ic-tab-group ic-project-sources" role="tablist" aria-label={translate('project.projectSource')}>
                   {SOURCES.map(s => {
                     const Icon = s.icon
                     return (
@@ -499,8 +503,9 @@ export default function ProjectModal({
               {!isEdit && sourceMode === 'github' && (
                 <>
                   <div className="ic-field">
-                    <label className="ic-label">{translate('project.githubUrlOrOwnerRepo')}</label>
+                    <label className="ic-label" htmlFor="ic-project-github">{translate('project.githubUrlOrOwnerRepo')}</label>
                     <input
+                      id="ic-project-github"
                       className="ic-input ic-mono"
                       value={githubRepo}
                       onChange={e => setGithubRepo(e.target.value)}
@@ -524,8 +529,9 @@ export default function ProjectModal({
 
               <div className="ic-grid-2">
                 <div className="ic-field">
-                  <label className="ic-label">{translate('project.projectIdentifier')}</label>
+                  <label className="ic-label" htmlFor="ic-project-name">{translate('project.projectIdentifier')}</label>
                   <input
+                    id="ic-project-name"
                     className="ic-input"
                     value={effectiveName}
                     onChange={e => { setNameTouched(true); setName(e.target.value) }}
@@ -534,8 +540,9 @@ export default function ProjectModal({
                   />
                 </div>
                 <div className="ic-field">
-                  <label className="ic-label">{translate('project.displayName')}</label>
+                  <label className="ic-label" htmlFor="ic-project-display-name">{translate('project.displayName')}</label>
                   <input
+                    id="ic-project-display-name"
                     className="ic-input"
                     value={displayName}
                     onChange={e => setDisplayName(e.target.value)}
@@ -547,10 +554,11 @@ export default function ProjectModal({
               <div className="ic-grid-2">
                 {!isWorkspace && (
                   <div className="ic-field">
-                    <label className="ic-label">{translate('project.mainBranch')}</label>
+                    <label className="ic-label" htmlFor="ic-project-branch">{translate('project.mainBranch')}</label>
                     <div className="ic-input-row">
                       <GitBranch size={14} style={{ color: 'var(--ic-text-muted)' }} />
                       <input
+                        id="ic-project-branch"
                         className="ic-input ic-mono"
                         value={defaultBranch}
                         onChange={e => setDefaultBranch(e.target.value)}
@@ -560,8 +568,9 @@ export default function ProjectModal({
                   </div>
                 )}
                 <div className="ic-field">
-                  <label className="ic-label">{translate('guide.testCommand')}</label>
+                  <label className="ic-label" htmlFor="ic-project-test">{translate('guide.testCommand')}</label>
                   <input
+                    id="ic-project-test"
                     className="ic-input ic-mono"
                     value={testCommand}
                     onChange={e => setTestCommand(e.target.value)}
@@ -569,8 +578,9 @@ export default function ProjectModal({
                   />
                 </div>
                 <div className="ic-field">
-                  <label className="ic-label">{translate('project.testTimeoutSecondsBlankForGlobal')}</label>
+                  <label className="ic-label" htmlFor="ic-project-test-timeout">{translate('project.testTimeoutSecondsBlankForGlobal')}</label>
                   <input
+                    id="ic-project-test-timeout"
                     type="number"
                     min={30}
                     max={3600}
@@ -585,8 +595,8 @@ export default function ProjectModal({
 
               <div className="ic-grid-2">
                 <div className="ic-field">
-                  <label className="ic-label">{translate('project.defaultDeveloper')}</label>
-                  <select className="ic-select" value={ownerAgentId} onChange={e => setOwnerAgentId(e.target.value)}>
+                  <label className="ic-label" htmlFor="ic-project-developer">{translate('project.defaultDeveloper')}</label>
+                  <select id="ic-project-developer" className="ic-select" value={ownerAgentId} onChange={e => setOwnerAgentId(e.target.value)}>
                     <option value="">{translate('project.chooseByRole')}</option>
                     {agents.map(a => (
                       <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
@@ -594,8 +604,8 @@ export default function ProjectModal({
                   </select>
                 </div>
                 <div className="ic-field">
-                  <label className="ic-label">{translate('project.defaultIndependentReviewer')}</label>
-                  <select className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
+                  <label className="ic-label" htmlFor="ic-project-reviewer">{translate('project.defaultIndependentReviewer')}</label>
+                  <select id="ic-project-reviewer" className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
                     <option value="">{translate('project.chooseByRole')}</option>
                     {agents.map(a => (
                       <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
@@ -657,8 +667,9 @@ export default function ProjectModal({
               </div>
 
               <div className="ic-field">
-                <label className="ic-label">{translate('project.projectDescription')}</label>
+                <label className="ic-label" htmlFor="ic-project-description">{translate('project.projectDescription')}</label>
                 <textarea
+                  id="ic-project-description"
                   className="ic-textarea"
                   rows={2}
                   value={description}

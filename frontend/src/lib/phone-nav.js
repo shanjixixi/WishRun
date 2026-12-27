@@ -48,8 +48,8 @@ export function tapPhoneTab(where, tab) {
   return tab === 'topics' || tab === 'board' ? { view: 'workbench', panel: tab } : { view: tab }
 }
 
-/** Stacking order of everything the back key can close. Within a rank the one opened last is on top. */
-export const LAYER = { detail: 1, sheet: 2, desk: 3, card: 4, dialog: 5 }
+/** A page from 更多 covers its source detail, but its own details (e.g. advanced settings) still close first. */
+export const LAYER = { source: 0, page: 1, detail: 2, sheet: 3, desk: 4, card: 5, dialog: 6 }
 
 /** The open layers, bottom to top. Each registers when it opens and unregisters however it closes. */
 export function createLayers() {

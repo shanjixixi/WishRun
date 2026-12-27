@@ -1,8 +1,8 @@
 import { weekdays } from '../lib/usage-labels.js'
 import { kernelText, scheduleDetail } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useState } from 'react'
-import { CalendarClock, Check, Pencil, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { CalendarClock, Check, ChevronDown, Pencil, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { SCHEDULE_PRESETS, activePresetId } from '../lib/schedule-presets.js'
@@ -26,10 +26,14 @@ import {
   scheduleTargetView,
 } from '../lib/schedule-view.js'
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
+import { LoadFailed, LoadingState } from './LoadState.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import useLiveRefresh from './useLiveRefresh.js'
+import useDialogFocus from './useDialogFocus.js'
+import useHoldPage, { isChanged } from './useHoldPage.js'
 import { topicDisplayTitle } from '../lib/topic-locator.js'
 
 const FREQ_LABELS = {
@@ -40,9 +44,13 @@ const FREQ_LABELS = {
 }
 
 
-export default function SchedulesView({ state, notify }) {
+export default function SchedulesView({ state, notify, phone = false }) {
+  const [expandedId, setExpandedId] = useState('')
+  const Target = phone ? 'button' : 'div'
   const [schedules, setSchedules] = useState([])
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false) // the list has been read at least once
+  const [loadError, setLoadError] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
   const modalPresence = usePresence(modalOpen, 150, 'ic-modal-exit')
   const [editingId, setEditingId] = useState('')
@@ -59,12 +67,22 @@ export default function SchedulesView({ state, notify }) {
   const [agentId, setAgentId] = useState('')
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
-  useBackLayer(modalOpen, LAYER.dialog, () => { if (!saving) setModalOpen(false) })
   // Edit-session target facts: stale (original target archived / gone → placeholder),
   // extra (live target outside the loaded page), previousName, reenableOffer; plus the "save and re-enable" tick.
   const [targetEdit, setTargetEdit] = useState(null)
   const [reenable, setReenable] = useState(false)
-  const { confirm, dialog: confirmDialog } = useConfirm()
+  // #481 A preset or another target takes fields off the screen, and neither is a field itself.
+  const form = { target, topicId, todoId, frequency, hour, minute, weekday, runAtIso, agentId, note, retryMode, retryTime, reenable }
+  const [opened, setOpened] = useState(form)
+  const dirty = modalOpen && isChanged(form, opened)
+  useHoldPage(`schedule-form:${editingId || 'new'}`, dirty)
+  const { confirm, confirmDiscard, dialog: confirmDialog } = useConfirm()
+  const requestClose = async () => {
+    if (!saving && (!dirty || await confirmDiscard())) setModalOpen(false)
+  }
+  const dialogRef = useRef(null)
+  useBackLayer(modalOpen, LAYER.dialog, requestClose)
+  useDialogFocus(dialogRef, { open: modalOpen, onEscape: requestClose })
 
   const todos = state?.todos || []
   const agents = state?.agents || []
@@ -78,76 +96,58 @@ export default function SchedulesView({ state, notify }) {
     try {
       const res = await rpc('list-schedules', {})
       setSchedules(res.schedules || [])
+      setLoaded(true)
+      setLoadError('')
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      setLoadError(String(err?.message || err))
     } finally {
       setLoading(false)
     }
-  }, [notify])
+  }, [])
 
   useEffect(() => {
     loadSchedules()
   }, [loadSchedules])
+  useLiveRefresh(loadSchedules)
 
-  useEffect(() => {
-    if (!modalOpen) return undefined
-    const onKey = e => { if (e.key === 'Escape' && !e.defaultPrevented) setModalOpen(false) }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [modalOpen])
-
-  const openCreate = () => {
-    setEditingId('')
-    setTarget('card')
-    setTopicId(topics[0]?.id || '')
-    setRetryMode('')
-    setRetryTime('06:00')
-    setTodoId(todos[0]?.id || '')
-    setFrequency('daily')
-    setHour(9)
-    setMinute(0)
-    setWeekday(1)
-    setRunAtIso('')
-    setAgentId('')
-    setNote('')
-    setTargetEdit(null)
+  const openForm = (id, next, edit = null) => {
+    setEditingId(id)
+    setTarget(next.target)
+    setTopicId(next.topicId)
+    setTodoId(next.todoId)
+    setFrequency(next.frequency)
+    setHour(next.hour)
+    setMinute(next.minute)
+    setWeekday(next.weekday)
+    setRunAtIso(next.runAtIso)
+    setAgentId(next.agentId)
+    setNote(next.note)
+    setRetryMode(next.retryMode)
+    setRetryTime(next.retryTime)
     setReenable(false)
+    setOpened({ ...next, reenable: false })
+    setTargetEdit(edit)
     setModalOpen(true)
   }
+
+  const openCreate = () => openForm('', {
+    target: 'card', topicId: topics[0]?.id || '', todoId: todos[0]?.id || '',
+    frequency: 'daily', hour: 9, minute: 0, weekday: 1, runAtIso: '',
+    agentId: '', note: '', retryMode: '', retryTime: '06:00',
+  })
 
   const openEdit = sch => {
     const retry = retryFormFromValue(sch.retryAfter)
-    setEditingId(sch.id)
     // A stored target that is not a select option starts as '' + disabled placeholder
     // (it used to be kept in state while the browser showed option 1: a fake selection that saved the dead id).
     const sel = resolveScheduleEditSelection(sch, { topics, todos })
-    setTarget(sel.target)
-    setTopicId(sel.topicId)
-    setTodoId(sel.todoId)
-    setTargetEdit({ stale: sel.stale, extra: sel.extra, previousName: sel.previousName, reenableOffer: scheduleNeedsReenableOffer(sch, ctx) })
-    setReenable(false)
-    setRetryMode(retry.mode)
-    setRetryTime(retry.time)
-    setFrequency(sch.frequency || 'daily')
-    setHour(sch.hour ?? 9)
-    setMinute(sch.minute ?? 0)
-    setWeekday(sch.weekday ?? 1)
-    setRunAtIso(String(sch.runAtIso || '').replace('T', ' ').slice(0, 16))
-    setAgentId(sch.agentId || '')
-    setNote(sch.note || '')
-    setModalOpen(true)
+    openForm(sch.id, {
+      target: sel.target, topicId: sel.topicId, todoId: sel.todoId,
+      frequency: sch.frequency || 'daily', hour: sch.hour ?? 9, minute: sch.minute ?? 0, weekday: sch.weekday ?? 1,
+      runAtIso: String(sch.runAtIso || '').replace('T', ' ').slice(0, 16),
+      agentId: sch.agentId || '', note: sch.note || '', retryMode: retry.mode, retryTime: retry.time,
+    }, { stale: sel.stale, extra: sel.extra, previousName: sel.previousName, reenableOffer: scheduleNeedsReenableOffer(sch, ctx) })
   }
-
-  useEffect(() => {
-    if (!modalOpen) return undefined
-    const onKey = e => {
-      if (e.key !== 'Escape' || saving) return
-      e.preventDefault()
-      setModalOpen(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [modalOpen, saving])
 
   const applyPreset = preset => {
     setFrequency(preset.frequency)
@@ -248,6 +248,8 @@ export default function SchedulesView({ state, notify }) {
 
   // Target <select> views. A value that is not an option renders as the disabled
   // placeholder (value '') instead of letting the browser fake-select option 1; switching target kind blanks a dead id.
+  const foldPresets = phone && editingId
+  const Presets = foldPresets ? 'details' : 'div'
   const topicSel = scheduleSelectView(topicId, topics, { stale: Boolean(targetEdit?.stale?.topic), extra: targetEdit?.extra?.topic })
   const cardSel = scheduleSelectView(todoId, todos, { stale: Boolean(targetEdit?.stale?.card), extra: targetEdit?.extra?.card })
   const targetOk = target === 'topic' ? topicSel.valid : cardSel.valid
@@ -281,7 +283,12 @@ export default function SchedulesView({ state, notify }) {
           </div>
         </div>
 
-        {schedules.length === 0 ? (
+        {loadError && (
+          <LoadFailed title={translate('schedules.loadFailed')} error={loadError} stale={schedules.length > 0}
+            busy={loading} onRetry={loadSchedules} testId="schedules-load-failed" />
+        )}
+
+        {schedules.length === 0 ? loadError ? null : !loaded ? <LoadingState testId="schedules-loading" /> : (
           <div className="ic-dashed-card ic-schedules-empty ic-empty-state" data-testid="schedules-empty">
             <NoSchedulesIllustration size={84} />
             <div className="ic-dashed-title">{translate('schedules.noSchedulesYet')}</div>
@@ -295,7 +302,7 @@ export default function SchedulesView({ state, notify }) {
           </div>
         ) : (
         <>
-        <div className="ic-card">
+        <div className="ic-card ic-sched-list">
           <div className="ic-sched-table-scroll" data-testid="schedule-table-scroll">
             <table className="ic-table ic-sched-table ic-sched-rules">
               <thead>
@@ -316,7 +323,9 @@ export default function SchedulesView({ state, notify }) {
                   const lastRun = formatScheduleTime(s.lastRunAt)
                   const retry = s.enabled && s.retryAt > 0 ? `${translate('preview.retry')} ${formatScheduleTime(s.retryAt)}` : ''
                   const policy = s.retryAfter ? retryPolicyLabel(s.retryAfter) : ''
-                  const result = kernelText(rv.text)
+                  const compact = phone && expandedId !== s.id
+                  const last = s.recentRuns?.[0]
+                  const result = compact && last ? runResultLabel(last.result) : kernelText(rv.text)
                   const freqDesc = s.frequency === 'once'
                     ? translate('schedules.once2', { runAtIso: formatScheduleRunAt(s.runAtIso) })
                     : s.frequency === 'hourly'
@@ -325,12 +334,15 @@ export default function SchedulesView({ state, notify }) {
                         ? translate('schedules.every', { first: weekdays()[s.weekday] || weekdays()[1], second: String(s.hour).padStart(2, '0'), third: String(s.minute).padStart(2, '0') })
                         : translate('schedules.daily2', { first: String(s.hour).padStart(2, '0'), second: String(s.minute).padStart(2, '0') })
                   return (
-                    <tr key={s.id} data-testid={`schedule-row-${s.id}`}>
+                    <tr key={s.id} data-testid={`schedule-row-${s.id}`} data-compact={compact || undefined}>
                       <td data-label={translate('schedules.target')}>
-                        <div className="ic-sched-target">
+                        <Target className="ic-sched-target" type={phone ? 'button' : undefined}
+                          aria-expanded={phone ? !compact : undefined}
+                          onClick={phone ? () => setExpandedId(compact ? s.id : '') : undefined}>
                           <span className={`ic-badge ic-sched-kind ${tv.isTopic ? 'is-topic' : ''}`}>{tv.kind}</span>
                           <span className="ic-sched-target-name" title={tv.name}>{tv.name}</span>
-                        </div>
+                          {phone && <ChevronDown size={14} aria-hidden="true" />}
+                        </Target>
                         {tv.topicWarning && <div className="ic-sched-warn" data-testid="schedule-card-topic-warning" title={tv.topicWarning}>{tv.topicWarning}</div>}
                         {(tv.warning || rv.disabledReason) && (
                           <div className="ic-sched-warn" data-testid="schedule-target-warning">{kernelText(rv.disabledReason) || translate('schedules.scheduleDisabledAutomatically', { warning: tv.warning })}</div>
@@ -340,6 +352,7 @@ export default function SchedulesView({ state, notify }) {
                       <td data-label={translate('schedules.frequency')}>
                         <span className="ic-badge">{FREQ_LABELS[s.frequency] || s.frequency}</span>
                         <div className="ic-hint ic-mono" title={freqDesc}>{freqDesc}</div>
+                        {compact && <span className={`ic-sched-result tone-${rv.tone}`}>{result}</span>}
                         {policy && <div className="ic-hint" title={policy}>{policy}</div>}
                       </td>
                       <td className="ic-mono" data-label={translate('schedules.nextRun')}>
@@ -360,9 +373,10 @@ export default function SchedulesView({ state, notify }) {
                       </td>
                       <td className="ic-sched-actions" data-label={translate('common.actions')}>
                         <div className="ic-row" style={{ gap: '6px' }}>
-                          <button type="button" className="ic-btn sm" onClick={() => triggerNow(s.id)}>
+                          <button type="button" className={phone ? 'ic-btn icon ghost' : 'ic-btn sm'} onClick={() => triggerNow(s.id)}
+                            aria-label={translate('schedules.runNow')} title={translate('schedules.runNow')}>
                             <Play size={12} />
-                            {translate('schedules.runNow')}
+                            {!phone && translate('schedules.runNow')}
                           </button>
                           <button type="button" className="ic-btn icon ghost" onClick={() => openEdit(s)} title={translate('common.edit')} aria-label={translate('schedules.editSchedule')} data-testid={`btn-edit-schedule-${s.id}`}>
                             <Pencil size={13} />
@@ -430,9 +444,10 @@ export default function SchedulesView({ state, notify }) {
           className={`ic-backdrop${modalPresence.closing ? ' is-closing' : ''}`}
           data-presence={modalPresence.closing ? 'closing' : 'open'}
           inert={modalPresence.closing ? true : undefined}
-          onClick={() => !saving && setModalOpen(false)}
+          onClick={requestClose}
         >
           <div
+            ref={dialogRef}
             className={`ic-modal${modalPresence.closing ? ' is-closing' : ''}`}
             role="dialog"
             aria-modal="true"
@@ -447,7 +462,7 @@ export default function SchedulesView({ state, notify }) {
                 <CalendarClock size={16} />
                 <span>{editingId ? translate('schedules.editSchedule2') : translate('schedules.createSchedule')}</span>
               </div>
-              <button type="button" className="ic-btn icon ghost" onClick={() => setModalOpen(false)}>
+              <button type="button" className="ic-btn icon ghost" disabled={saving} onClick={requestClose}>
                 <X size={16} />
               </button>
             </div>
@@ -505,8 +520,8 @@ export default function SchedulesView({ state, notify }) {
                   </div>
                 )}
 
-                <div className="ic-field">
-                  <label className="ic-label">{translate('schedules.presetsBeijing')}</label>
+                <Presets className="ic-field ic-sched-presets">
+                  {foldPresets ? <summary>{translate('schedules.presetsBeijing')}</summary> : <label className="ic-label">{translate('schedules.presetsBeijing')}</label>}
                   <div className="ic-preset-row" role="group" aria-label={translate('schedules.presets')} data-testid="schedule-presets">
                     {SCHEDULE_PRESETS.map(p => (
                       <button
@@ -522,7 +537,7 @@ export default function SchedulesView({ state, notify }) {
                       </button>
                     ))}
                   </div>
-                </div>
+                </Presets>
 
                 <div className="ic-grid-2">
                   <div className="ic-field">
@@ -619,7 +634,7 @@ export default function SchedulesView({ state, notify }) {
                 )}
               </div>
               <div className="ic-modal-foot">
-                <button type="button" className="ic-btn" onClick={() => setModalOpen(false)}>{translate('common.cancel')}</button>
+                <button type="button" className="ic-btn" disabled={saving} onClick={requestClose}>{translate('common.cancel')}</button>
                 <button type="submit" className="ic-btn primary" disabled={saving || (target === 'card' ? cardSel.options.length === 0 : topicSel.options.length === 0)}>{translate('schedules.saveRule')}</button>
               </div>
             </form>

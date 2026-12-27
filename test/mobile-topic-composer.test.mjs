@@ -234,11 +234,14 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
       })()`, `editor fits at ${height}`)
       await fits(640)
       // Emulate a panned visual viewport while innerHeight still describes the layout viewport.
-      await page.evaluate(`(() => {
-        const shell = document.querySelector('.ic-shell')
-        shell.style.setProperty('--chat-viewport-height', '340px')
-        shell.style.setProperty('--chat-viewport-top', '24px')
+      const panned = view => page.evaluate(`(() => {
+        for (const [key, value] of Object.entries(${JSON.stringify(view)})) {
+          if (value === null) delete visualViewport[key]
+          else Object.defineProperty(visualViewport, key, { configurable: true, get: () => value })
+        }
+        visualViewport.dispatchEvent(new Event('resize'))
       })()`)
+      await panned({ height: 340, offsetTop: 24 })
       assert.deepEqual(await page.evaluate('window.catalogInputs'), [{}])
       for (const [button, panel] of [
         ['topic-model-capsule', 'model-picker'], ['composer-effort-btn', 'composer-effort-menu'], ['topic-context-window', 'ctx-panel'],
@@ -247,12 +250,16 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
         await until(`(() => {
           const shell = document.querySelector('.ic-shell').getBoundingClientRect()
           const r = document.querySelector('[data-testid=${panel}]')?.getBoundingClientRect()
-          return shell.height === 340 && shell.height < innerHeight && r?.height > 0 &&
+          return shell.top === 24 && shell.height === 340 && shell.height < innerHeight && r?.height > 0 &&
             r.top >= shell.top && r.bottom <= shell.bottom && r.left >= shell.left && r.right <= shell.right
         })()`, panel)
         if (panel === 'model-picker') {
           await until("window.__icRpcLog.some(r => r.name === 'get-model-catalog' && r.ok)", 'catalog recovered on picker open')
           assert.deepEqual(await page.evaluate('window.catalogInputs'), [{}, {}])
+          await until("document.querySelector('.ic-model-select-backdrop.is-above-keyboard') && document.activeElement.matches('[data-testid=model-picker-search]')", 'shared keyboard layout and focus')
+          await click('[data-testid=model-picker-close]')
+          await until("!document.querySelector('[data-testid=model-picker]') && document.querySelector('[data-testid=composer-options]').ariaExpanded === 'true'", 'dismiss only the model dialog')
+          continue
         }
         if (panel === 'composer-effort-menu') {
           await until("!!document.querySelector('[data-testid=composer-effort-high]')", 'efforts from recovered catalog')
@@ -263,6 +270,7 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
         }
         await click(`[data-testid=${button}]`)
       }
+      await panned({ height: null, offsetTop: null })
       await resizeChat(340)
       await fits(340)
       await page.evaluate("document.querySelector('.ic-queue-send-btn').focus()")
@@ -397,8 +405,16 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
         await until(`window.touchClickVisible && document.querySelector('[data-testid=${panel}]')?.offsetHeight > 0`,
           control + ' remains visible through touch click and opens ' + panel)
         if (control === model) {
-          await tap(model)
+          // The picker is a modal dialog, so its scrim covers the capsule: a real touch on the scrim dismisses it,
+          // and the options underneath stay open.
+          const scrim = await waitFor(() => page.evaluate(`(() => {
+            const x = innerWidth / 2, y = 4
+            return document.elementFromPoint(x, y)?.matches('[data-testid=model-picker-backdrop]') ? { x, y } : null
+          })()`), 'reachable model picker scrim')
+          await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [scrim] })
+          await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
           await until("!document.querySelector('[data-testid=model-picker]')", 'dismiss model picker')
+          await until(expanded, 'options stay open after the model picker is dismissed')
         }
       }
     } finally {

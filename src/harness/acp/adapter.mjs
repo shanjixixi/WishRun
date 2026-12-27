@@ -21,6 +21,7 @@ import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
 import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
+import { SPEED_TIERS, judgeSpeed, normalizeSpeedMode, readSessionSpeed, readSpeedOptions, speedFailure, speedMismatch } from '../../shared/speed-mode.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
 import { hermesBinaryId } from '../hermes-version.mjs'
 import { parseCliVersion } from '../cli-version.mjs'
@@ -714,6 +715,16 @@ function createSingleAcpAdapter({
     if (effortOpt?.currentValue !== undefined) sess.currentEffort = String(effortOpt.currentValue || '')
   }
 
+  // A lost reply can still leave an override on the ACP session. Keep this with the resumable id.
+  const pinOf = entry => ({
+    ...(entry.effortPinned === undefined ? {} : { effortPinned: entry.effortPinned }),
+    ...(entry.resetMismatch ? { resetMismatch: entry.resetMismatch } : {}),
+  })
+  const effortOption = entry => entry.configOptions?.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thought_level' || o.category === 'thought_level'))
+  // Hermes omits default while a level is set. Every other engine must explicitly offer it.
+  const supportsDefault = opt => Boolean(opt && (gateway || flattenAcpConfigOptions(opt.options).some(o => o.value === 'default')))
+  const effortResettable = entry => entry.effortPinned && supportsDefault(effortOption(entry))
+
   function childEnv(prepared) {
     const picked = {}
     if (m.envAllowlist) for (const k of m.envAllowlist) if (process.env[k] !== undefined) picked[k] = process.env[k]
@@ -728,6 +739,7 @@ function createSingleAcpAdapter({
     sessionRole: entry.sessionRole || 'chief',
     prompting: entry.prompting > 0,
     ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+    ...pinOf(entry),
     ...(entry.readOnly ? { readOnly: true } : {}), // the lock goes along
   })
 
@@ -1578,6 +1590,7 @@ function createSingleAcpAdapter({
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         openedHow: opened.how,
         acpSessionId,
+        ...(prev?.acpSessionId === acpSessionId ? pinOf(prev) : {}),
         usedAt: Date.now(), // #417 opened, or the end of its last prompt
         processesAtOpen, // #417 before it was opened, and before its first prompt: together they tell its commands apart
         processesAtPrompt: undefined, // null = it was prompted, but they could not be read
@@ -1807,7 +1820,7 @@ function createSingleAcpAdapter({
         ? { ...prev, prompting: false }
         : {
             acpSessionId: resumable.acpId, cwd: entry.cwd, mcpServers: entry.mcpServers || [],
-            sessionRole: entry.sessionRole || 'chief', prompting: false, ...(entry.readOnly ? { readOnly: true } : {}),
+            sessionRole: entry.sessionRole || 'chief', prompting: false, ...pinOf(entry), ...(entry.readOnly ? { readOnly: true } : {}),
           })
     }
     return { acknowledged: held.length, pending: sessionStops(kernelId).length }
@@ -2272,7 +2285,50 @@ function createSingleAcpAdapter({
     return matchConfigOptionModelValue(modelOpt, rawModel, target).value
   }
 
-  async function setModel(sessionId, { provider = '', model = '', effort = '' } = {}) {
+  // #482 Set after model and effort: picking a model rebuilds the option list, and codex-acp takes a tier the new model
+  // does not have without an error, dropping the one that was on. So nothing goes out for an option that is not listed.
+  // As with effort (#132), only what the session reads back afterwards counts.
+  async function applySpeedMode(entry, mode) {
+    const before = judgeSpeed(mode, readSessionSpeed(m.engine, entry.configOptions))
+    if (before.status !== 'pending') return before
+    const enable = mode !== 'off'
+    try {
+      for (const tier of enable ? [mode] : SPEED_TIERS) {
+        const option = readSpeedOptions(entry.configOptions)[tier]
+        if (!option || (!enable && option.on === false)) continue
+        const updates = entry.configUpdates || 0
+        const res = await requestRpc(
+          'session/set_config_option',
+          {
+            sessionId: entry.acpSessionId,
+            configId: option.id,
+            // The ACP schema refuses a boolean value without its type.
+            ...(option.type === 'boolean' ? { type: 'boolean', value: enable } : { value: enable ? 'on' : 'off' }),
+          },
+          { timeoutMs: m.timeouts.sessionNewMs },
+        )
+        if (Array.isArray(res?.configOptions)) applyConfigOptions(entry, res.configOptions)
+        else if ((entry.configUpdates || 0) === updates) {
+          // Neither a list nor an update: the value from before the call must not stand in for the answer.
+          entry.configOptions = entry.configOptions.map(o => (o?.id === option.id ? { ...o, currentValue: undefined } : o))
+        }
+      }
+    } catch (err) {
+      if (err?.code === 'ACP_TIMEOUT') await cleanupTimedOutClient('setConfigOption timed out', entry.acpSessionId)
+      const unsupported = err?.code === -32601 || /unknown method|method not found|unsupported/i.test(String(err?.message || ''))
+      return {
+        status: unsupported ? 'unsupported' : 'rejected',
+        tier: before.tier,
+        reason: speedFailure(mode, unsupported
+          ? `${m.id} 不支持切换速度档`
+          : `设置失败：${String(err?.data?.details || err?.message || err).slice(0, 200)}`),
+      }
+    }
+    const after = judgeSpeed(mode, readSessionSpeed(m.engine, entry.configOptions))
+    return after.status === 'applied' ? after : { status: 'rejected', tier: after.tier, reason: speedMismatch(mode, after.tier) }
+  }
+
+  async function setModel(sessionId, { provider = '', model = '', effort = '', speedMode = '' } = {}) {
     const guard = cancellationGuard(sessionId)
     const kernelId = String(sessionId)
     const epochBefore = epochs.get(kernelId)
@@ -2296,7 +2352,7 @@ function createSingleAcpAdapter({
       // #132 What the session advertises decides which colon is a provider delimiter (resolveModelTarget).
       const choices = [...(entry.models?.length ? entry.models : lastModels), ...flattenAcpConfigOptions(modelOpt?.options)]
       const target = resolveModelTarget({ provider: cleanProvider, model: rawModel }, { choices })
-      const reqEffort = String(effort || '').trim() || variant?.effort || ''
+      let reqEffort = String(effort || '').trim() || variant?.effort || ''
       // Restrict slash `/model` strictly to Hermes ACP. Non-Hermes ACP engines (claude-acp, codex-acp, dsh-acp,
       // devin-acp) MUST use standard ACP `session/set_config_option` (or `session/set_model`), never `/model` chat!
       const useHermesSlashModel = Boolean(m.engine === 'hermes' || m.id === 'hermes-acp')
@@ -2802,19 +2858,28 @@ function createSingleAcpAdapter({
       value: entry.currentEffort || '',
     }
 
+    // A model switch can replace the option list. Decide on the reset only now, before applying speed.
+    const resetEffort = !reqEffort && effortResettable(entry)
+    if (resetEffort) reqEffort = 'default'
     if (reqEffort && !modelResult.rejected) {
       if (cancelled()) return stopped
-      const effortOpt = (entry.configOptions || []).find(
-        o => o && (o.id === 'reasoning_effort' || o.category === 'thought_level'),
-      )
-      if (!effortOpt) {
+      const effortOpt = effortOption(entry)
+      const toDefault = reqEffort.toLowerCase() === 'default'
+      if (toDefault && entry.effortPinned === false) {
+        // Already handed back. A speed change may still need this call, but there is no new effort readback.
+        effortResult = { ...effortResult, skipped: false }
+      } else if (!effortOpt || (toDefault && !supportsDefault(effortOpt))) {
         effortResult = {
           ok: false,
           skipped: false,
           unsupported: true,
-          reason: effortFailure(reqEffort, `${m.id} 未提供 reasoning_effort 控制面`),
+          reason: effortFailure(reqEffort, effortOpt ? `${m.id} 未提供 default 档位` : `${m.id} 未提供 reasoning_effort 控制面`),
           value: entry.currentEffort || '',
         }
+      } else if (toDefault && entry.resetMismatch && entry.resetMismatch.model === entry.currentModelId && entry.resetMismatch.value === entry.currentEffort) {
+        // A concrete level in place of default is not confirmation. Keep reporting the mismatch without
+        // writing again on every turn. A changed model or reading, or setting another override, allows a retry.
+        effortResult = entry.resetMismatch.result
       } else {
         // #132 Three values: the one requested, the one the session reads back, and the one the provider is sent. Only
         // a readback of this request confirms it: the option list in the reply, or a config_option_update that came
@@ -2824,6 +2889,9 @@ function createSingleAcpAdapter({
         // no model's level list is kept here. Hermes `default` hands the level back to the profile and reads back the
         // level then in force (acp_adapter/gateway_session_meta.py config_options), so any readback confirms it.
         const updates = entry.configUpdates || 0
+        const pinned = entry.effortPinned
+        if (!toDefault) entry.effortPinned = true
+        entry.resetMismatch = null
         try {
           const cfgRes = await requestRpc(
             'session/set_config_option',
@@ -2843,7 +2911,7 @@ function createSingleAcpAdapter({
             readback = readEffort(entry.configOptions || [])
           }
           entry.currentEffort = readback
-          const confirms = readback && (readback.toLowerCase() === reqEffort.toLowerCase() || (gateway && reqEffort.toLowerCase() === 'default'))
+          const confirms = readback && (readback.toLowerCase() === reqEffort.toLowerCase() || (gateway && toDefault))
           if (!readback) {
             effortResult = {
               ok: false,
@@ -2862,7 +2930,9 @@ function createSingleAcpAdapter({
               reason: effortFailure(reqEffort, `回读为 ${formatEffortLabel(readback)}`),
               value: readback,
             }
+            if (toDefault) entry.resetMismatch = { model: entry.currentModelId, value: readback, result: effortResult }
           } else {
+            if (toDefault) entry.effortPinned = false
             effortResult = {
               ok: true,
               skipped: false,
@@ -2877,6 +2947,7 @@ function createSingleAcpAdapter({
             await cleanupTimedOutClient('setConfigOption timed out', entry.acpSessionId)
           }
           const isUnsupported = err?.code === -32601 || /unknown method|method not found|unsupported/i.test(String(err?.message || ''))
+          if (isUnsupported) entry.effortPinned = pinned
           effortResult = {
             ok: false,
             skipped: false,
@@ -2890,8 +2961,15 @@ function createSingleAcpAdapter({
       }
     }
 
+    const reqSpeed = normalizeSpeedMode(speedMode)
+    let speedResult = {}
+    if (reqSpeed !== 'inherit' && !modelResult.rejected) {
+      if (cancelled()) return stopped
+      speedResult = { speed: await applySpeedMode(entry, reqSpeed) }
+    }
+
     // #132 No ACP engine reports the level its provider is actually sent; say so instead of implying the readback.
-    if (reqEffort && !effortResult.skipped) effortResult = { ...effortResult, requested: reqEffort, wireStatus: 'unknown' }
+    if (reqEffort && !effortResult.skipped) effortResult = { ...effortResult, requested: reqEffort, wireStatus: 'unknown', ...(resetEffort ? { reset: true } : {}) }
     if (!modelResult.rejected && cancelled()) return stopped
     const currentModelId = entry.currentModelId || modelResult.currentModelId || ''
     const currentEffort = entry.currentEffort || effortResult.value || ''
@@ -2911,13 +2989,14 @@ function createSingleAcpAdapter({
           contextWindow,
           model: modelResult,
           effort: effortResult,
+          ...speedResult,
         }
       }
       if (target.model && modelResult.unsupported) {
-        return { ok: false, unsupported: true, rejected: false, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
+        return { ok: false, unsupported: true, rejected: false, reason: modelResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult, ...speedResult }
       }
-      if (!target.model && reqEffort && effortResult.unsupported) {
-        return { ok: false, unsupported: true, rejected: false, reason: effortResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult }
+      if (!target.model && reqEffort && !resetEffort && effortResult.unsupported) {
+        return { ok: false, unsupported: true, rejected: false, reason: effortResult.reason, currentModelId, currentEffort, contextWindow, model: modelResult, effort: effortResult, ...speedResult }
       }
       return {
         ok: true,
@@ -2929,6 +3008,7 @@ function createSingleAcpAdapter({
         contextWindow,
         model: modelResult,
         effort: effortResult,
+        ...speedResult,
       }
     } finally {
       activeSetModel--
@@ -3009,9 +3089,12 @@ function createSingleAcpAdapter({
       if (!entry) return null
       const modelPool = entry.models?.length ? entry.models : lastModels
       const contextWindow = parseContextWindow(entry.contextWindow) ?? resolveModelContextWindow(modelPool, entry.currentModelId)
+      const speed = readSessionSpeed(m.engine, entry.configOptions)
       return {
         currentModelId: entry.currentModelId || '',
         currentEffort: entry.currentEffort || '',
+        ...(speed ? { speed } : {}),
+        ...(effortResettable(entry) ? { effortPin: 'set' } : entry.effortPinned === false ? { effortPin: 'default' } : {}),
         models: modelPool || [],
         contextWindow,
       }

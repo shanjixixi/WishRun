@@ -1,8 +1,10 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { CheckCircle2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, LoaderCircle, Wrench, XCircle } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, LoaderCircle, Wrench, XCircle } from 'lucide-react'
 import { OrbitThinkingIcon } from './Icons.jsx'
 import { AgentAvatar } from './AgentAvatar.jsx'
+import CopyMark from './CopyMark.jsx'
+import Swap from './Swap.jsx'
 import {
   MESSAGE_CLAMP_PX,
   MESSAGE_CLAMP_SLACK_PX,
@@ -15,6 +17,8 @@ import {
 } from '../lib/chat-stream.js'
 import { formatToolPayload, toolArgSummary } from '../lib/context-ring.js'
 import { initialMotion, isMotionRunning, motionBounds, nextMotion, parseCssDurationMs } from '../lib/expand-motion.js'
+import { isReducedMotion } from '../lib/motion.js'
+import { createPhaseRoll } from '../lib/phase-roll.js'
 
 const rafOr = fn => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 0))
 
@@ -28,11 +32,6 @@ export function ChatHistory({ historyRef, children }) {
   )
 }
 
-function prefersReducedMotion() {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
-
 /**
  * #68 Height transition for a one-shot expand / collapse box. CSS cannot interpolate max-height to/from `none`, so
  * the start is the box's current rendered height and the end the measured `scrollHeight` (open) or `collapsedPx`
@@ -40,8 +39,9 @@ function prefersReducedMotion() {
  * cut. A second toggle mid-animation re-targets from the current height; the stale end is ignored by token
  * (lib/expand-motion.js). Reduced motion = instant switch. Style and `data-motion` are written on the element
  * directly (React does not manage them), so a re-render during the animation cannot reset it.
+ * `appear` (#462): a box that mounts open grows from `collapsedPx` instead of standing there at full height.
  */
-function useHeightMotion(ref, { open, active = true, collapsedPx = 0, onSettled = null }) {
+function useHeightMotion(ref, { open, active = true, collapsedPx = 0, appear = false, onSettled = null }) {
   const stateRef = useRef(null)
   const prevRef = useRef(null)
   const pendingRef = useRef(null)
@@ -50,7 +50,8 @@ function useHeightMotion(ref, { open, active = true, collapsedPx = 0, onSettled 
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
-    const prev = prevRef.current
+    const appearing = appear && !prevRef.current
+    const prev = appearing ? { open: false, active, collapsedPx } : prevRef.current
     prevRef.current = { open, active, collapsedPx }
     pendingRef.current?.()
     pendingRef.current = null
@@ -65,7 +66,7 @@ function useHeightMotion(ref, { open, active = true, collapsedPx = 0, onSettled 
       return
     }
     const animate = prev && prev.active && prev.open !== open && prev.collapsedPx === collapsedPx
-    if (!animate || prefersReducedMotion()) {
+    if (!animate || isReducedMotion()) {
       stateRef.current = nextMotion(stateRef.current || initialMotion(open), { type: 'instant', open })
       settle(open)
       if (animate) settledRef.current?.(open)
@@ -74,6 +75,7 @@ function useHeightMotion(ref, { open, active = true, collapsedPx = 0, onSettled 
     const next = nextMotion(stateRef.current || initialMotion(prev.open), { type: 'toggle', open })
     stateRef.current = next
     const { token } = next
+    if (appearing) el.style.maxHeight = `${collapsedPx}px`
     const { from, to } = motionBounds({ open, currentPx: el.getBoundingClientRect().height, naturalPx: el.scrollHeight, collapsedPx })
     el.dataset.motion = open ? 'expanding' : 'collapsing'
     el.dataset.motionToken = String(token)
@@ -115,10 +117,38 @@ function scrollParentOf(el) {
   return null
 }
 
+/**
+ * #462 A panel that grows out from under its head and shrinks back; toggled half-way it turns round where it is. The
+ * parent holds three states per panel: absent, `true` (open) and `false` (closing). `onClosed` says when it can go.
+ */
+function Reveal({ open, onClosed, children }) {
+  const ref = useRef(null)
+  useHeightMotion(ref, { open, appear: true, onSettled: isOpen => { if (!isOpen) onClosed() } })
+  return (
+    <div ref={ref} className="ic-reveal" inert={open ? undefined : true} aria-hidden={open ? undefined : 'true'}>
+      {children}
+    </div>
+  )
+}
+
+/** What the run is doing now. Every line stays long enough to be read (lib/phase-roll.js), then the newest rolls in. */
+function LiveStatusText({ text }) {
+  const [shown, setShown] = useState(text)
+  const rollRef = useRef(null)
+  if (!rollRef.current) rollRef.current = createPhaseRoll({ onShow: setShown })
+  useLayoutEffect(() => { rollRef.current.push(text, { now: isReducedMotion() }) }, [text])
+  useEffect(() => () => rollRef.current.dispose(), [])
+  return <Swap value={shown} className="ic-live-status-text ic-roll" />
+}
+
+const TOOL_STATUS_ICON = {
+  running: <LoaderCircle size={12} className="ic-spin" aria-hidden="true" />,
+  failed: <XCircle size={12} aria-hidden="true" />,
+  done: <CheckCircle2 size={12} aria-hidden="true" />,
+}
+
 function ToolStatusIcon({ status }) {
-  if (status === 'running') return <LoaderCircle size={12} className="ic-spin" aria-hidden="true" />
-  if (status === 'failed') return <XCircle size={12} aria-hidden="true" />
-  return <CheckCircle2 size={12} aria-hidden="true" />
+  return <Swap value={status} className="ic-icon-swap" draw={s => TOOL_STATUS_ICON[s]} />
 }
 
 const TOOL_STATUS_LABEL = { get running() { return translate('common.running') }, get done() { return translate('common.done') }, get failed() { return translate('common.failed') } }
@@ -201,7 +231,8 @@ export function ToolStrip({ tools, details = null }) {
   const list = Array.isArray(tools) ? tools : []
   const detailMap = details && typeof details === 'object' ? details : {}
   const [expanded, setExpanded] = useState(false)
-  const [openIds, setOpenIds] = useState(() => new Set())
+  const [panels, setPanels] = useState(() => new Map()) // call id → true (open) / false (closing), see Reveal
+  const isOpen = id => panels.get(id) === true
   const [fit, setFit] = useState(TOOL_STRIP_LIMIT)
   const stripRef = useRef(null)
   const measureRef = useRef(null)
@@ -239,22 +270,21 @@ export function ToolStrip({ tools, details = null }) {
     setExpanded(true)
     scrollIntoViewSoon()
   }
-  const toggleOne = id => {
-    setOpenIds(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-  const allOpen = expanded && list.every(t => openIds.has(t.id))
+  const toggleOne = id => setPanels(prev => new Map(prev).set(id, !prev.get(id)))
+  const dropClosed = id => setPanels(prev => {
+    if (prev.get(id) !== false) return prev
+    const next = new Map(prev)
+    next.delete(id)
+    return next
+  })
+  const allOpen = expanded && list.every(t => isOpen(t.id))
   const toggleAll = () => {
     if (allOpen) {
-      setOpenIds(new Set())
+      setPanels(prev => new Map([...prev.keys()].map(id => [id, false])))
       setExpanded(false)
       return
     }
-    setOpenIds(new Set(list.map(t => t.id)))
+    setPanels(new Map(list.map(t => [t.id, true])))
     setExpanded(true)
     scrollIntoViewSoon()
   }
@@ -272,10 +302,14 @@ export function ToolStrip({ tools, details = null }) {
       <span>{allOpen ? translate('chat.collapseAll') : translate('chat.expandAll')}</span>
     </button>
   )
-  const openList = list.filter(t => openIds.has(t.id))
-  const detailRows = openList.length > 0 && (
+  const panelList = list.filter(t => panels.has(t.id))
+  const detailRows = panelList.length > 0 && (
     <div className="ic-tool-details" data-testid="tool-details">
-      {openList.map(t => <ToolDetail key={t.id} tool={t} detail={detailMap[t.id]} />)}
+      {panelList.map(t => (
+        <Reveal key={t.id} open={isOpen(t.id)} onClosed={() => dropClosed(t.id)}>
+          <ToolDetail tool={t} detail={detailMap[t.id]} />
+        </Reveal>
+      ))}
     </div>
   )
 
@@ -283,7 +317,7 @@ export function ToolStrip({ tools, details = null }) {
     return (
       <div className="ic-tool-strip-wrap" ref={expandedRef}>
         <div className="ic-tool-strip is-expanded" data-testid="tool-strip">
-          {list.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={openIds.has(t.id)} onToggle={toggleOne} />)}
+          {list.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={isOpen(t.id)} onToggle={toggleOne} />)}
           <button
             type="button"
             className="ic-tool-pill is-more"
@@ -306,7 +340,7 @@ export function ToolStrip({ tools, details = null }) {
   return (
     <div className="ic-tool-strip-wrap" ref={expandedRef}>
       <div className="ic-tool-strip" ref={stripRef} data-testid="tool-strip">
-        {shown.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={openIds.has(t.id)} onToggle={toggleOne} />)}
+        {shown.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={isOpen(t.id)} onToggle={toggleOne} />)}
         {hidden.length > 0 && (
           <button
             type="button"
@@ -361,9 +395,10 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
   }, [running])
   const startedAt = live?.startedAt || fallbackStartedAt || 0
   const [now, setNow] = useState(() => Date.now())
-  const [thinkingOpen, setThinkingOpen] = useState(false)
+  const [thinkingPanel, setThinkingPanel] = useState(null) // null / true (open) / false (closing), see Reveal
+  const thinkingOpen = thinkingPanel === true
   useEffect(() => {
-    setThinkingOpen(false)
+    setThinkingPanel(null)
   }, [live?.runId])
   useEffect(() => {
     if (!running || !startedAt) return undefined
@@ -433,7 +468,7 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
               <button
                 type="button"
                 className="ic-thinking-trigger"
-                onClick={() => setThinkingOpen(v => !v)}
+                onClick={() => setThinkingPanel(v => !v)}
                 aria-expanded={thinkingOpen}
                 data-testid="live-thinking-toggle"
               >
@@ -446,8 +481,10 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
                   {thinkingOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 </span>
               </button>
-              {thinkingOpen && (
-                <pre className="ic-thinking-pre" data-testid="live-thinking-content">{reasoning}</pre>
+              {thinkingPanel !== null && (
+                <Reveal open={thinkingOpen} onClosed={() => setThinkingPanel(v => (v === false ? null : v))}>
+                  <pre className="ic-thinking-pre" data-testid="live-thinking-content">{reasoning}</pre>
+                </Reveal>
               )}
             </div>
           )}
@@ -459,12 +496,7 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
                 <span className="ic-thinking-orbit-ring" />
                 <span className="ic-thinking-orbit-core" />
               </span>
-              <span className="ic-live-status-text">{statusLine}</span>
-              <span className="ic-thinking-cadence" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
+              <LiveStatusText text={statusLine} />
             </div>
           )}
         </div>
@@ -541,7 +573,7 @@ export function AssistantMessage({ chatId, initiallyExpanded = false, showLabel 
           aria-label={translate('chat.copyMessage')}
           onClick={onCopy}
         >
-          {copied ? <CheckCircle2 size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+          <CopyMark copied={copied} doneIcon={CheckCircle2} />
         </button>
         {isLong && (
           <button

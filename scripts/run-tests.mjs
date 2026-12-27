@@ -24,7 +24,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,8 @@ import { renderLockDir, renderQuotaRoot, shutdownSharedBrowser, sweepRenderLocks
 import { TRACE_URL, VERIFY_HITS, openTestCache, sample } from './test-cache.mjs'
 import { SMOKE_TESTS, TIERS, tierOfSource } from './test-tiers.mjs'
 import {
-  cacheLines, detailLines, fullRunRenderSlots, planTracks, problemLines, readTrack, runLine, runsInParallel, trackLine, trackProblems, withEvents,
+  PROGRESS_REPORTER_URL, cacheLines, detailLines, flagValues, fullRunRenderSlots, planTracks, problemLines, readTrack, runLine,
+  runsInParallel, trackLine, trackProblems, withEvents, withProgress,
 } from './test-tracks.mjs'
 
 export const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -372,6 +373,18 @@ export async function acquireFullRunLock({
   }
 }
 
+/** Replaces the file in one step: the gate reads it at any moment and must never find it empty. A failed report is
+ *  skipped, the next one follows a second later. */
+function reportQueued(file, waitedMs) {
+  const draft = `${file}.${process.pid}.tmp`
+  try {
+    writeFileSync(draft, String(Math.round(waitedMs)))
+    renameSync(draft, file)
+  } catch {
+    try { rmSync(draft, { force: true }) } catch {}
+  }
+}
+
 /** Queue one full run and tell both the reader of the log and the gate that it is waiting, not hanging. */
 async function enterFullRun(repoRoot, env) {
   let shown = ''
@@ -382,7 +395,7 @@ async function enterFullRun(repoRoot, env) {
     ...(configured > 0 ? { timeoutMs: configured } : {}),
     onWait({ holderPid, ahead, waitedMs }) {
       waited = waitedMs
-      if (env.IC_GATE_QUEUED_FILE) try { writeFileSync(env.IC_GATE_QUEUED_FILE, String(Math.round(waitedMs))) } catch {}
+      if (env.IC_GATE_QUEUED_FILE) reportQueued(env.IC_GATE_QUEUED_FILE, waitedMs)
       const line = `正在跑的是 pid ${holderPid ?? '未知'}，前面还有 ${ahead} 场排队`
       if (line !== shown) process.stderr.write(`[run-tests] 同仓已有一场全量测试，排队等待：${line}\n`)
       shown = line
@@ -437,6 +450,28 @@ function reportCoverage(path, tracks, kept) {
   try { writeFileSync(path, JSON.stringify({ executed, cacheHits: count('cached'), uncachedRuns: executed - (kept?.stored ?? 0) })) } catch {}
 }
 
+/**
+ * #466 Let a waiting gate watch this run. `plan.json` says how many files it has, every `node --test` gets a file of its
+ * own for its reporter. Returns the path for a track ('all': the run is a single process), '' when there is no reporter
+ * or its file cannot be written: Node ends a run over either, and progress is only shown, so it must never decide a run.
+ */
+function openGateProgress(dir, totalFiles) {
+  const pathOf = name => join(dir, `${name}.ndjson`)
+  if (!existsSync(fileURLToPath(PROGRESS_REPORTER_URL))) return () => ''
+  try {
+    mkdirSync(dir, { recursive: true })
+    // Left by an earlier run of the same gate command.
+    for (const name of [...TIERS, 'all']) rmSync(pathOf(name), { force: true })
+    writeFileSync(join(dir, 'plan.json'), JSON.stringify({ totalFiles, createdAt: Date.now() }))
+  } catch { return () => '' }
+  return name => {
+    try {
+      writeFileSync(pathOf(name), '')
+      return pathOf(name)
+    } catch { return '' }
+  }
+}
+
 // 画像与普通运行共用同一执行路径，画像核对的文件清单就是实际启动的那一份。`eventsPath` 收下全部轨道的文件级事件。
 export async function runTestPlan(plan, {
   repoRoot = REPO_ROOT,
@@ -444,6 +479,7 @@ export async function runTestPlan(plan, {
   stdio = 'inherit',
   lockDir = renderLockDir(),
   eventsPath = '',
+  progressDir = env.IC_GATE_PROGRESS_DIR || '',
 } = {}) {
   const say = (stream, line) => { if (stdio === 'inherit') stream.write(`[run-tests] ${line}\n`) }
   if (plan.excluded.length > 0) {
@@ -463,7 +499,7 @@ export async function runTestPlan(plan, {
     childEnv.IC_RENDER_LOCK_WAIT_MS ||= String(FULL_RENDER_WAIT_MS)
     childEnv.IC_RENDER_SLOTS = String(fullRunRenderSlots({ env }))
   }
-  for (const name of ['IC_GATE_QUEUED_FILE', 'IC_GATE_COVERAGE_FILE', 'IC_TEST_TIER', 'IC_TEST_TRACE_DIR', 'IC_TEST_CACHE']) delete childEnv[name]
+  for (const name of ['IC_GATE_QUEUED_FILE', 'IC_GATE_COVERAGE_FILE', 'IC_GATE_PROGRESS_DIR', 'IC_TEST_TIER', 'IC_TEST_TRACE_DIR', 'IC_TEST_CACHE']) delete childEnv[name]
   const ownSharedScope = childEnv.IC_RENDER_ISOLATED_BROWSER !== '1' && !childEnv.IC_RENDER_SHARED_OWNER_PID
   if (ownSharedScope) childEnv.IC_RENDER_SHARED_OWNER_PID = String(process.pid)
 
@@ -480,6 +516,14 @@ export async function runTestPlan(plan, {
   const cache = tracks && !eventsPath && (plan.cache?.enabled ?? env.IC_TEST_CACHE === '1')
     ? useCache({ tracks, plan, repoRoot, env, childEnv, traceDir: join(work, 'trace'), say })
     : null
+  // Files that are only patterns cannot be counted. With a shard Node picks the files, so their number is left out.
+  const selected = tracks ? tracks.flatMap(track => track.files) : plan.files
+  const totalFiles = flagValues(plan.flags, '--test-shard').length ? undefined : new Set(selected).size
+  const progressPath = progressDir && selected ? openGateProgress(progressDir, totalFiles) : () => ''
+  const watched = (flags, name) => {
+    const path = progressPath(name)
+    return path ? withProgress(flags, path) : flags
+  }
 
   const running = new Set()
   const exits = []
@@ -564,7 +608,7 @@ export async function runTestPlan(plan, {
     const events = join(work, `${track.tier}.jsonl`)
     const from = performance.now()
     const observed = cache?.covers(track.tier) ? ['--import', TRACE_URL] : []
-    const exit = await start([...track.args, ...observed, ...withEvents(plan.flags, events), ...track.files],
+    const exit = await start([...track.args, ...observed, ...watched(withEvents(plan.flags, events), track.tier), ...track.files],
       { tier: track.tier, output: track === front || stdio !== 'inherit' ? stdio : ['inherit', 'pipe', 'pipe'] })
     const seen = readTrack(events, { files: track.files, roots })
     // A file that was asked for and never reported did not run. An exit code of 0 does not make up for that.
@@ -590,11 +634,12 @@ export async function runTestPlan(plan, {
     return done.find(({ exit }) => exit.code !== 0)?.exit ?? { code: 0, signal: null }
   }
 
-  const result = tracks
-    ? await runTracks()
-    : await start(eventsPath && plan.files
-      ? ['--test', ...withEvents(plan.flags, eventsPath), ...plan.files]
-      : eventsPath ? withEvents(plan.nodeArgs, eventsPath) : plan.nodeArgs)
+  const single = () => {
+    if (!plan.files) return eventsPath ? withEvents(plan.nodeArgs, eventsPath) : plan.nodeArgs
+    const flags = watched(eventsPath ? withEvents(plan.flags, eventsPath) : plan.flags, 'all')
+    return flags === plan.flags ? plan.nodeArgs : ['--test', ...flags, ...plan.files]
+  }
+  const result = tracks ? await runTracks() : await start(single())
   for (const sig of SHUTDOWN_SIGNALS) process.off(sig, onSignal)
   await teardownShared(false)
   if (ownSharedScope) {

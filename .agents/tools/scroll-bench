@@ -1,0 +1,469 @@
+#!/usr/bin/env node
+// 用进程内真内核与 Chromium 手机仿真（390×844 DPR3、真触摸手势）量滚动：帧耗时 p50/p95/p99/最大、掉帧、离屏光栅与图层面积、手势期间的样式写入与 scrollTop 写入、松手后的惯性曲线；--repo 指向另一棵已构建 web/dist 的源码树即可做改前改后对比，--css 注入样式做逐项归因。
+// usage: .agents/tools/scroll-bench [--repo <srcTree>] [--label <name>] [--rounds 5] [--scenes board-up-slow,board-up-fling,...] [--size 390x844] [--gpu on|off] [--cpu 4] [--css '<rules>'] [--out <file.json>] [--shots <dir>] [--dump <trace.json>]
+//        .agents/tools/scroll-bench --compare <before.json> <after.json>
+//   before/after: mkdir <tmp>/base && git archive main | tar -x -C <tmp>/base
+//                 ln -s <repo>/frontend/node_modules <tmp>/base/frontend/node_modules && node <tmp>/base/frontend/build.mjs
+//   Both trees get the same data (seeded PRNG), the same gestures and the same background events. The kernel (src/) and
+//   the web bundle (web/dist) come from --repo. Data lives in a registered temp dir that is removed on exit.
+//   --gpu on composites with the real GPU, off with the software compositor (what the render tests use: every layer's
+//   pixels cost CPU time there, which is closer to a phone whose GPU is short of memory or fill rate).
+//   --cpu slows the page's main thread down. Raster and compositor threads are never throttled.
+//   On macOS start it through .agents/tools/run-interactive. Under a daemon, timers are coalesced and nothing gets past 15 fps.
+//   --shots writes pictures of the running cards and the chat instead of numbers (with --scenes none), for a before/after sheet.
+//   This is a desktop Chromium that emulates a phone. The fling curve is Chromium's own; iOS Safari has another one.
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { analyse, r1, summarise } from '../../scripts/scroll-analysis.mjs'
+import { makeRegisteredTemp } from '../../src/shared/temp-registry.mjs'
+import { findChromium, readDevToolsPort, registerRenderRoot, sleep, stop, waitFor } from '../../test/helpers/real-render.mjs'
+
+for (const key of ['INFINITE_CODE_DATA_DIR', 'INFINITE_CODE_HOME', 'INFINITE_CODE_WORKSPACE']) delete process.env[key]
+const self = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const argv = process.argv.slice(2)
+const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : fallback }
+
+const LOWER_IS_BETTER = [
+  ['frameP50', 'frame p50 ms'], ['frameP95', 'frame p95 ms'], ['frameP99', 'frame p99 ms'], ['frameMax', 'frame max ms'],
+  ['over16', 'frames > 16.7 ms'], ['over16Pct', 'frames > 16.7 ms %'], ['over33', 'frames > 33 ms'], ['over33Pct', 'frames > 33 ms %'], ['over50', 'frames > 50 ms'], ['droppedPct', 'dropped frames %'], ['blankFrames', 'frames with content not drawn yet'],
+  ['mainMaxGap', 'main-thread longest gap ms'], ['longTasks', 'long tasks'], ['longTaskMs', 'long task ms'],
+  ['styleMs', 'style ms'], ['layoutMs', 'layout ms'], ['paintMs', 'paint ms'], ['layerizeMs', 'layerize+commit ms'], ['mainMsPerFrame', 'main thread ms per frame'], ['drawP50', 'display compositor draw p50 ms'], ['drawP95', 'display compositor draw p95 ms'], ['rasterTasks', 'raster tasks'], ['rasterMs', 'raster ms'], ['rasterBurst', 'raster ms in the busiest 100 ms'],
+  ['layers', 'composited layers'], ['layerMpx', 'composited layers Mpx'], ['tileMB', 'cc tile memory MB'],
+  ['styleWrites', 'shell/scroller attr writes'], ['scrollWrites', 'scrollTop writes while moving'], ['offscreenFlips', 'data-offscreen flips while moving'],
+  ['fxNodes', 'fx nodes added/removed'], ['ghosts', 'flight ghosts'], ['ghostScrollMs', 'ghost + scroll overlap ms'], ['spikesAfterFlip', 'spikes < 2 frames after flip'], ['reversals', 'scroll reversals'],
+  ['outsideTouches', 'touches that began outside the box'], ['windowWrites', 'scrollTop writes in the feed window'], ['windowReversals', 'scroll reversals in the feed window'],
+]
+const HIGHER_IS_BETTER = [['fps', 'frames per second'], ['glidePx', 'glide after release px'], ['glideMs', 'glide after release ms']]
+
+if (argv[0] === '--compare') {
+  const [a, b] = [argv[1], argv[2]].map(f => JSON.parse(readFileSync(resolve(f), 'utf8')))
+  console.log(`# ${a.label} → ${b.label}; ${b.size} DPR ${b.dpr}, gpu ${b.gpu}, cpu ${b.cpu}×, median of ${b.rounds} rounds; late and undrawn frames: all rounds together; longest frame, gap, burst and reversals: worst round`)
+  for (const scene of Object.keys(b.scenes)) {
+    const x = a.scenes[scene]?.summary, y = b.scenes[scene].summary
+    if (!x) continue
+    console.log(`\n## ${scene}\n\n| metric | ${a.label} | ${b.label} |\n|---|---:|---:|`)
+    for (const [k, name] of [...LOWER_IS_BETTER, ...HIGHER_IS_BETTER]) {
+      if (x[k] === undefined && y[k] === undefined) continue
+      if (!x[k] && !y[k]) continue
+      console.log(`| ${name} | ${x[k] ?? '—'} | ${y[k] ?? '—'} |`)
+    }
+  }
+  process.exit(0)
+}
+
+const repo = resolve(opt('repo', self))
+const label = opt('label', 'bench')
+const ROUNDS = Math.max(1, Number(opt('rounds', 5)) || 5)
+const [WIDTH, HEIGHT] = String(opt('size', '390x844')).split('x').map(Number)
+const DPR = Number(opt('dpr', 3)) || 3
+const GPU = opt('gpu', 'on') === 'on'
+const CPU = Math.max(1, Number(opt('cpu', 4)) || 4)
+const css = opt('css', '')
+const outFile = opt('out', '')
+const shots = opt('shots', '')
+const theme = opt('theme', 'light')
+const binary = opt('chromium', '') || findChromium()
+if (!binary) { console.error('scroll-bench: no Chromium / Chrome found (set INFINITE_CODE_CHROMIUM)'); process.exit(2) }
+const distDir = join(repo, 'web', 'dist')
+if (!existsSync(join(distDir, 'app.js'))) { console.error(`scroll-bench: ${distDir}/app.js is missing — build the web bundle of that tree first`); process.exit(2) }
+
+const load = rel => import(pathToFileURL(join(repo, rel)).href)
+const { createOrchestrator } = await load('src/core/index.mjs')
+const { createStandaloneServer } = await load('src/server.mjs')
+const { createSessionRuntime } = await load('src/session-runtime.mjs')
+
+// ── data: identical in both trees
+let seedState = 475
+const rnd = () => { seedState |= 0; seedState = seedState + 0x6D2B79F5 | 0; let t = Math.imul(seedState ^ seedState >>> 15, 1 | seedState); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+const WORDS = '调度 队列 审查 合入 工作树 会话 适配器 事件 快照 索引 时间线 差异 门禁 星图 图块 缓存 缩放 搜索 同步 看板 worktree session adapter timeline'.split(' ')
+const text = n => { let s = ''; while (s.length < n) s += WORDS[Math.floor(rnd() * WORDS.length)] + (rnd() < 0.2 ? '，' : ''); return s.slice(0, n) }
+const code = n => Array.from({ length: n }, (_, i) => `  const ${'abcdefgh'[i % 8]}${i} = await load('${text(6)}', { retry: ${i} })`).join('\n')
+const reply = i => [
+  `## 第 ${i} 轮结论\n\n${text(180)}。`,
+  `- ${text(40)}\n- ${text(56)}\n- \`${text(12)}\` ${text(30)}`,
+  i % 3 === 0 ? `\`\`\`js\n${code(10)}\n\`\`\`` : '',
+  i % 4 === 0 ? `| 项目 | 改前 | 改后 |\n|---|---|---|\n| ${text(6)} | ${i} | ${i + 1} |\n| ${text(6)} | ${i * 2} | ${i} |` : '',
+  text(260),
+].filter(Boolean).join('\n\n')
+
+const root = makeRegisteredTemp('ic-k475-scroll-bench-', { worktree: self })
+const quiet = { info() {}, warn() {}, error() {}, debug() {} }
+const handlers = new Set()
+const turns = []
+let core = null
+let web = null
+let chrome = null
+let cdp = null
+
+/** CDP over one socket, with events (the shared test client has none). */
+async function connect(port) {
+  const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page')
+  const ws = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = () => fail(new Error('CDP socket')) })
+  const pending = new Map()
+  const listeners = new Set()
+  let seq = 0
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data)
+    if (msg.id) { const p = pending.get(msg.id); pending.delete(msg.id); if (msg.error) p?.reject(new Error(`${p.method}: ${msg.error.message}`)); else p?.resolve(msg.result) }
+    else for (const fn of listeners) fn(msg)
+  }
+  const send = (method, params = {}) => new Promise((ok, fail) => { const id = ++seq; pending.set(id, { resolve: ok, reject: fail, method }); ws.send(JSON.stringify({ id, method, params })) })
+  const evaluate = async expression => {
+    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
+    return r.result.value
+  }
+  return { send, evaluate, on: fn => { listeners.add(fn); return () => listeners.delete(fn) }, close: () => ws.close() }
+}
+
+/** Runs in the page. `probe.start(sel)` … `probe.stop()` brackets one gesture. */
+function pageProbe() {
+  const p = window.probe = { on: false }
+  const blank = () => ({ frames: [], touchEnd: 0, touchStart: 0, outside: [], styleWrites: 0, scrollWrites: [], offscreen: [], fx: [], ghosts: [], ghostGone: [], long: [], scrollEvents: 0, viewportEvents: 0 })
+  let d = blank()
+  let box = null
+  const tick = t => { if (p.on) d.frames.push([t, box.scrollTop]); requestAnimationFrame(tick) }
+  requestAnimationFrame(tick)
+  addEventListener('touchstart', e => { if (p.on) { d.touchStart ||= performance.now(); d.touchEnd = 0; if (!box.contains(e.target)) d.outside.push(e.target.closest('[class]')?.getAttribute('class') || e.target.nodeName) } }, { capture: true, passive: true })
+  for (const type of ['touchend', 'touchcancel']) addEventListener(type, () => { if (p.on) d.touchEnd = performance.now() }, { capture: true, passive: true })
+  addEventListener('scroll', () => { if (p.on) d.scrollEvents += 1 }, true)
+  for (const type of ['scroll', 'resize']) visualViewport.addEventListener(type, () => { if (p.on) d.viewportEvents += 1 })
+  // Programmatic scrolling of the box under the finger.
+  const note = (el, how, to) => { if (p.on && el === box) d.scrollWrites.push([performance.now(), how, to, box.scrollTop]) }
+  const top = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+  Object.defineProperty(Element.prototype, 'scrollTop', { ...top, set(v) { note(this, 'scrollTop', v); top.set.call(this, v) } })
+  for (const name of ['scrollTo', 'scrollBy', 'scroll']) {
+    const own = Element.prototype[name]
+    Element.prototype[name] = function (...args) { note(this, name, args[0]?.top ?? args[1]); return own.apply(this, args) }
+  }
+  const isFx = n => n.nodeType === 1 && (n.matches('.ic-card-beam, .ic-card-orb') || n.querySelector('.ic-card-beam, .ic-card-orb'))
+  const seen = list => {
+    const now = performance.now()
+    for (const m of list) {
+      if (m.type === 'attributes') {
+        if (m.attributeName === 'data-offscreen') d.offscreen.push(now)
+        else if (m.target === box || m.target.matches('.ic-shell')) d.styleWrites += 1
+        continue
+      }
+      for (const n of m.addedNodes) { if (n.nodeType === 1 && n.matches('.ic-flip-ghost')) d.ghosts.push(now); else if (isFx(n)) d.fx.push(now) }
+      for (const n of m.removedNodes) { if (n.nodeType === 1 && n.matches('.ic-flip-ghost')) d.ghostGone.push(now); else if (isFx(n)) d.fx.push(now) }
+    }
+  }
+  const mo = new MutationObserver(list => { if (p.on) seen(list) })
+  addEventListener('DOMContentLoaded', () => mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'data-keyboard', 'data-offscreen'] }))
+  new PerformanceObserver(list => { if (p.on) for (const e of list.getEntries()) d.long.push([e.startTime, e.duration]) }).observe({ entryTypes: ['longtask'] })
+  p.start = sel => { d = blank(); box = document.querySelector(sel); d.origin = performance.timeOrigin; d.at = performance.now(); p.on = true; console.timeStamp('probe-start'); performance.mark('probe-start') }
+  p.stop = () => { seen(mo.takeRecords()); p.on = false; performance.mark('probe-stop'); d.scrollTop = box.scrollTop; d.max = box.scrollHeight - box.clientHeight; return JSON.stringify(d) }
+}
+
+const TRACE = ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'disabled-by-default-devtools.timeline.frame', 'cc,benchmark', 'viz', 'blink.user_timing', 'toplevel'].join(',')
+async function traced(body) {
+  const events = []
+  let done
+  const ended = new Promise(ok => { done = ok })
+  const off = cdp.on(msg => {
+    if (msg.method === 'Tracing.dataCollected') events.push(...msg.params.value)
+    else if (msg.method === 'Tracing.tracingComplete') done()
+  })
+  await cdp.send('Tracing.start', { transferMode: 'ReportEvents', traceConfig: { recordMode: 'recordAsMuchAsPossible', includedCategories: TRACE.split(','), excludedCategories: ['*'] } })
+  try { await body() } finally { await cdp.send('Tracing.end'); await ended; off() }
+  return events
+}
+
+// Ended from outside (run-interactive, a stopped shell): the browser is a group of its own and has to go as well.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.once(signal, async () => {
+    if (chrome) await stop(chrome).catch(() => {})
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    process.exit(130)
+  })
+}
+
+try {
+  const runtime = createSessionRuntime({
+    dataDir: join(root, 'data'), log: quiet, emitPluginEvent: (type, data) => core.handleRuntimeEvent({ type, data }),
+    adapter: {
+      onUpdate(fn) { handlers.add(fn); return () => handlers.delete(fn) },
+      async createSession({ sessionId }) { return { sessionId } },
+      prompt() { const turn = Promise.withResolvers(); turns.push(turn); return turn.promise },
+      async cancel() { turns.at(-1)?.resolve({ stopReason: 'cancelled' }) },
+    },
+  })
+  core = createOrchestrator({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), runtime, log: quiet, emitEvent: (type, data) => web?.broadcast({ type, data }) })
+  await core.startupRecovery
+  const { db } = core
+  db.updateSettings({ onboardingCompleted: true })
+  const project = db.createProject({ name: 'star-atlas', displayName: '星图手册', autoDispatch: false })
+  db.saveAgent({ id: 'agent-builder', name: '织光', role: 'builder' })
+  db.saveAgent({ id: 'agent-reviewer', name: '观澜', role: 'reviewer' })
+  for (let i = 10; i > 0; i -= 1) {
+    db.openQuotaPause({ agentId: 'agent-builder', reason: `demo-model: ${text(30)}`, configCount: 2, pausedAt: Date.now() - i * 7_200_000 })
+    db.closeQuotaPause('agent-builder', { by: 'timer', note: text(24), at: Date.now() - i * 7_200_000 + 1_800_000 })
+  }
+  const topic = db.createTopic({ title: '离线星图第一版', projectId: project.id, autopilot: false })
+  const chat = db.createTopic({ title: '滚动专项讨论', projectId: project.id, autopilot: false })
+  for (let i = 0; i < 80; i += 1) db.appendTopicMessage(chat.id, { role: i % 2 ? 'assistant' : 'user', content: i % 2 ? reply(i) : text(30 + Math.floor(rnd() * 60)) })
+  const card = (id, phase, rest = {}) => {
+    const { id: made } = db.createTodo({ id, projectId: project.id, topicId: topic.id, kind: 'code', agentId: 'agent-builder', reviewerAgentId: 'agent-reviewer', title: text(24 + Math.floor(rnd() * 40)), spec: text(200) })
+    db.updateTodo(made, { phase, ...rest })
+    return made
+  }
+  const GATE = { executed: true, exitCode: 0, summary: '126 项测试全部通过', at: Date.now() }
+  const APPROVED = { verdict: 'APPROVED', summary: '通过', reviewedAt: Date.now() }
+  card('td-review-1', 'review', { testGate: GATE, review: APPROVED })
+  for (let i = 0; i < 2; i += 1) card(`td-todo-${i}`, 'todo')
+  const running = []
+  for (let i = 0; i < 8; i += 1) {
+    running.push(card(`td-run-${i}`, i === 2 ? 'reviewing' : 'building', {
+      progress: text(60), agentTodos: i % 2 ? Array.from({ length: 7 }, (_, k) => ({ content: text(18), status: k < 3 ? 'completed' : k === 3 ? 'in_progress' : 'pending' })) : [],
+      modelState: { configId: 'cfg', modelId: 'demo-model', actualModelId: 'demo-model', effort: 'high' },
+    }))
+  }
+  for (let i = 0; i < 70; i += 1) card(`td-done-${i}`, 'done', { testGate: GATE, review: APPROVED, diffStat: { files: 6, additions: 240, deletions: 72 } })
+  // What the engines are doing: a running card always has it, so the snapshot carries it too.
+  let step = 0
+  const activity = i => ({ startedAt: Date.now() - 1000 * (90 + i * 37), toolCalls: 12 + step, currentTool: 'Bash', currentCommand: `node --test ${step % 5}`, stage: 'tool' })
+  const dispatch = core.dispatchRpc
+  core.dispatchRpc = async (name, input, opts) => {
+    const res = await dispatch(name, input, opts)
+    if (name === 'get-state') for (const t of [...res?.todos || [], ...res?.delta?.todos?.changed || [], ...res?.delta?.todos || []].filter(t => t?.id)) { const i = running.indexOf(t.id); if (i >= 0 && ['building', 'reviewing'].includes(t.phase)) t.liveActivity = activity(i) }
+    return res
+  }
+  web = createStandaloneServer({ core, runtime, log: quiet, webDistDir: distDir })
+  const { port } = await web.listen(0)
+  const base = `http://127.0.0.1:${port}`
+  // Two events a second, like a few agents at work: a card's activity, now and then a card that is written.
+  const beat = () => {
+    step += 1
+    const i = step % running.length
+    web.broadcast({ type: 'core.todo.activity', data: { todoId: running[i], liveActivity: activity(i), timestamp: Date.now() } })
+    if (step % 3) return
+    const id = running[i], modelState = { ...db.getTodo(id).modelState, contextUsed: 40000 + step * 137, contextWindow: 200000 }
+    db.updateTodo(id, { modelState })
+    web.broadcast({ type: 'core.todo.model.applied', data: { todoId: id, role: 'build', modelState, timestamp: Date.now() } })
+  }
+  // A card changes lanes and comes back, as cards do while one reads the board.
+  const move = phase => {
+    db.updateTodo(running[7], { phase })
+    web.broadcast({ type: 'core.todo.updated', data: { todoId: running[7], timestamp: Date.now() } })
+  }
+  const emit = event => { for (const fn of handlers) fn({ sessionId: db.getTopic(chat.id).sessionId, ...event }) }
+
+  const chromeDir = join(root, 'chrome')
+  chrome = spawn(binary, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${chromeDir}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+    ...(GPU ? ['--enable-gpu', '--ignore-gpu-blocklist', '--enable-gpu-rasterization', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])] : ['--disable-gpu']),
+    '--mute-audio', '--use-mock-keychain', '--password-store=basic', '--hide-scrollbars', '--touch-events=enabled', 'about:blank'], { stdio: 'ignore', detached: true })
+  chrome.processGroup = true
+  chrome.gracefulStop = true
+  registerRenderRoot(chromeDir, undefined, [{ pid: chrome.pid, group: true }])
+  const debugPort = await waitFor(() => readDevToolsPort(chromeDir), 'Chromium')
+  cdp = await waitFor(() => connect(debugPort), 'page target')
+  const { send, evaluate } = cdp
+  await send('Page.enable')
+  await send('Emulation.setDeviceMetricsOverride', { width: WIDTH, height: HEIGHT, deviceScaleFactor: DPR, mobile: true })
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('infinite-code:locale', 'zh');(${pageProbe})()` })
+  if (css) await send('Page.addScriptToEvaluateOnNewDocument', { source: `addEventListener('DOMContentLoaded', () => { const s = document.createElement('style'); s.textContent = ${JSON.stringify(css)}; document.head.append(s) })` })
+
+  const open = async query => {
+    await send('Emulation.setCPUThrottlingRate', { rate: 1 })
+    await send('Page.navigate', { url: `${base}/?theme=${theme}&welcome=0&mark=${Date.now()}${query}` })
+    await waitFor(() => evaluate("!!document.querySelector('.ic-shell[data-ic-ready=true]')"), 'page')
+  }
+  const wheel = async sel => { // the box is laid out, its images and fonts are in, nothing is animating a height
+    await waitFor(() => evaluate(`(b => b && b.clientHeight > 300 && b.scrollHeight > b.clientHeight + 400)(document.querySelector('${sel}'))`), `${sel} scrolls`)
+    await sleep(900)
+    await send('Emulation.setCPUThrottlingRate', { rate: CPU })
+  }
+  const put = (sel, at) => evaluate(`(b => { b.scrollTop = ${at}; return new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => ok(b.scrollTop)))) })(document.querySelector('${sel}'))`)
+  /** The finger travels `distance` px; > 0 scrolls up (content moves down). Speed in px/s. With `fling` it leaves moving. */
+  const swipe = (distance, speed, fling = true) => send('Input.synthesizeScrollGesture', { x: WIDTH / 2, y: distance > 0 ? HEIGHT * 0.3 : HEIGHT * 0.72, yDistance: distance, speed, preventFling: !fling, gestureSourceType: 'touch' })
+  const still = sel => evaluate(`new Promise(ok => { const b = document.querySelector('${sel}'); let last = b.scrollTop, same = 0, until = performance.now() + 2500; const go = () => { same = b.scrollTop === last ? same + 1 : 0; last = b.scrollTop; same > 12 || performance.now() > until ? ok(last) : requestAnimationFrame(go) }; go() })`)
+
+  const BOARD = '.ic-workbench[data-phone-panel=board] .ic-board-pane'
+  const CHAT = '[data-testid=chat-messages]'
+  const board = () => open('&panel=board').then(async () => {
+    if (!await evaluate(`!!document.querySelector('${BOARD}')`)) await evaluate("document.querySelector('[data-testid=mobile-tab-board]').click()")
+    await wheel(BOARD)
+  })
+  const inChat = () => open(`&topic=${chat.id}`).then(() => wheel(CHAT))
+  const page = (tab, sel) => async () => {
+    await open('')
+    await evaluate(`(document.querySelector('[data-testid=mobile-tab-${tab}]') || document.querySelector('[data-testid=mobile-tab-more]')).click()`)
+    if (!await evaluate(`!!document.querySelector('[data-testid=mobile-tab-${tab}]')`)) { await waitFor(() => evaluate(`!!document.querySelector('[data-testid=more-${tab}]')`), 'more'); await evaluate(`document.querySelector('[data-testid=more-${tab}]').click()`) }
+    await wheel(sel)
+  }
+  const BAR = `new Promise(ok => {
+    let n = 0
+    const full = visualViewport.height
+    const step = () => {
+      n += 1
+      Object.defineProperty(visualViewport, 'height', { configurable: true, get: () => full - 56 * (1 - n / 30) + 0.4 })
+      for (const type of ['resize', 'scroll']) visualViewport.dispatchEvent(new Event(type))
+      if (n < 30) requestAnimationFrame(step)
+      else { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); ok() }
+    }
+    addEventListener('touchmove', step, { once: true, capture: true, passive: true })
+  })`
+  // The answer that is written while a finger reads: the same number of pieces at the same pace in every round, whatever
+  // the list does. Writes and reversals are counted in a window that begins with the finger and ends before the feed does.
+  const FEED = { every: 50, count: 80, lead: 500, window: 2500 }
+  const feed = async () => {
+    const at = []
+    for (const start = Date.now(); at.length < FEED.count;) {
+      await sleep(Math.max(0, start + at.length * FEED.every - Date.now()))
+      at.push(Date.now())
+      emit({ type: 'text.delta', text: `${text(14)}。${rnd() < 0.2 ? '\n\n' : ''}` })
+    }
+    return at
+  }
+  const SCENES = {
+    // Up into the running cards by finger, no fling.
+    'board-up-slow': { open: board, sel: BOARD, from: 2600, run: () => swipe(2600, 900, false) },
+    // Three flings up, the last one ends among the running cards.
+    'board-up-fling': { open: board, sel: BOARD, from: 5200, run: async () => { for (let i = 0; i < 3; i += 1) { await swipe(420, 2600); await sleep(420) } } },
+    // The same, while a card changes lanes under way.
+    'board-up-move': { open: board, sel: BOARD, from: 3400, during: async () => { await sleep(200); move('done'); await sleep(900); move('building') }, run: async () => { for (let i = 0; i < 2; i += 1) { await swipe(420, 2200); await sleep(520) } } },
+    'board-down-fling': { open: board, sel: BOARD, from: 0, run: async () => { for (let i = 0; i < 3; i += 1) { await swipe(-420, 2600); await sleep(420) } } },
+    'chat-up-fling': { open: inChat, sel: CHAT, from: 'end', run: async () => { for (let i = 0; i < 2; i += 1) { await swipe(420, 2600); await sleep(420) } } },
+    // Reading back while the answer is being written.
+    // A small drag from the end, let go at once: the text must stay where the finger has put it.
+    'chat-nudge-stream': { open: inChat, sel: CHAT, from: 'end', stream: true, run: async () => { await swipe(60, 240, false); await sleep(500) } },
+    'chat-up-stream': { open: inChat, sel: CHAT, from: 'end', stream: true, run: async () => { for (let i = 0; i < 2; i += 1) { await swipe(420, 2600); await sleep(420) } } },
+    // Back down to the end: the last 40px used to be taken from the fling.
+    'chat-down-end': { open: inChat, sel: CHAT, from: 'end-900', run: () => swipe(-420, 2600) },
+    'chat-down-stream': { open: inChat, sel: CHAT, from: 'end-900', stream: true, run: () => swipe(-420, 2600) },
+    // A browser bar slides away under the finger: the visual viewport gets 56px taller in fractions of a pixel. No keyboard.
+    'chat-up-bar': { open: inChat, sel: CHAT, from: 'end', during: () => evaluate(BAR), run: () => swipe(420, 1200) },
+    'settings-down': { open: page('settings', '.ic-page-scroll'), sel: '.ic-page-scroll', from: 0, run: () => swipe(-300, 1800) },
+    'quota-down': { open: page('quota', '.ic-page-scroll'), sel: '.ic-page-scroll', from: 0, run: () => swipe(-300, 1800) },
+  }
+  const wanted = opt('scenes', '') === 'none' ? [] : String(opt('scenes', 'board-up-slow,board-up-fling,board-up-move,board-down-fling,chat-up-fling,chat-nudge-stream,chat-up-stream,chat-down-end,chat-up-bar,settings-down,quota-down')).split(',').filter(s => SCENES[s])
+  const out = { label, repo: repo === self ? 'worktree' : 'base', css, node: process.version, chromium: (await send('Browser.getVersion')).product, size: `${WIDTH}x${HEIGHT}`, dpr: DPR, gpu: GPU ? 'on' : 'off', cpu: CPU, rounds: ROUNDS, scenes: {} }
+
+  for (const name of wanted) {
+    const scene = SCENES[name]
+    await scene.open()
+    if (scene.stream) {
+      await core.dispatchRpc('send-topic-message', { topicId: chat.id, content: '把滚动专项的结论写成报告' })
+      await waitFor(() => turns.length > 0, 'the engine has the turn')
+      emit({ type: 'text.delta', text: reply(1) })
+      await sleep(600)
+    }
+    const rounds = []
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const max = await evaluate(`(b => b.scrollHeight - b.clientHeight)(document.querySelector('${scene.sel}'))`)
+      const from = scene.from === 'end' ? max : typeof scene.from === 'string' ? max + Number(scene.from.slice(3)) : Math.min(scene.from, max)
+      // Down first and back, so that every round starts with the same tiles near the start.
+      await put(scene.sel, from)
+      await sleep(500)
+      let d
+      const events = await traced(async () => {
+        await evaluate(`probe.start('${scene.sel}')`)
+        const beats = setInterval(beat, 500)
+        const fed = scene.stream ? feed() : null
+        if (fed) await sleep(FEED.lead) // the text is already flowing when the finger comes down
+        const during = scene.during?.()
+        await scene.run()
+        const at = await fed
+        await still(scene.sel)
+        await sleep(120)
+        clearInterval(beats)
+        d = JSON.parse(await evaluate('probe.stop()'))
+        if (at) d.feed = { window: FEED.window, at }
+        await during
+      })
+      rounds.push(analyse(events, d, name.includes('down') ? 1 : -1))
+      if (opt('dump', '')) writeFileSync(resolve(opt('dump')), JSON.stringify(events))
+    }
+    const mem = await layers(scene.sel)
+    const summary = summarise(rounds)
+    Object.assign(summary, mem)
+    out.scenes[name] = { summary, rounds }
+    console.log(`${name.padEnd(18)} fps ${summary.fps}  p50 ${summary.frameP50}  p95 ${summary.frameP95}  p99 ${summary.frameP99}  max ${summary.frameMax}  >16.7 ${summary.over16}/${summary.frames}  >33 ${summary.over33}/${summary.frames} (${summary.over33Pct}%)  >50 ${summary.over50}  dropped ${summary.droppedPct}% blank ${summary.blankFrames}  main ${summary.mainMaxGap}  long ${summary.longTasks}/${summary.longTaskMs}ms  style ${summary.styleMs} layout ${summary.layoutMs} paint ${summary.paintMs} commit ${summary.layerizeMs}  main/f ${summary.mainMsPerFrame} draw ${summary.drawP50}/${summary.drawP95}  raster ${summary.rasterTasks}/${summary.rasterMs}ms burst ${summary.rasterBurst}  layers ${summary.layerMpx}Mpx tiles ${summary.tileMB}MB  writes ${summary.styleWrites}/${summary.scrollWrites}  io ${summary.offscreenFlips} fx ${summary.fxNodes} ghost ${summary.ghosts}/${summary.ghostScrollMs}ms  glide ${summary.glidePx}px/${summary.glideMs}ms rev ${summary.reversals}${scene.stream ? `  feed ${summary.windowFed} in ${summary.windowMs}ms: writes ${summary.windowWrites} rev ${summary.windowReversals}` : ''}  ${summary.from}→${summary.to}`)
+    if (scene.stream) { turns.at(-1).resolve({ stopReason: 'end_turn' }); await sleep(400) }
+  }
+  if (outFile) writeFileSync(resolve(outFile), JSON.stringify(out, null, 1) + '\n')
+
+  // Pictures for a before / after sheet: the running cards and the chat, with every endless effect stopped at one time.
+  if (shots) {
+    mkdirSync(resolve(shots), { recursive: true })
+    const shoot = async (name, clip) => {
+      const { data } = await send('Page.captureScreenshot', { format: 'png', ...(clip && { clip: { ...clip, scale: 1 } }) })
+      writeFileSync(join(resolve(shots), `${label}-${name}.png`), Buffer.from(data, 'base64'))
+    }
+    const seek = ms => evaluate(`(for (const a of document.getAnimations()) if (a.effect.getComputedTiming().iterations === Infinity) { a.pause(); a.currentTime = ${ms} })`.replace(/^\(|\)$/g, ''))
+    const frames = () => evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
+    for (const look of ['light', 'dark']) {
+      await open(`&panel=board&look=${look}`)
+      await evaluate(`localStorage.setItem('infinite-code:theme', '${look}')`)
+      await send('Page.navigate', { url: `${base}/?theme=${look}&welcome=0&panel=board&mark=${Date.now()}` })
+      await waitFor(() => evaluate("!!document.querySelector('.ic-shell[data-ic-ready=true]')"), 'page')
+      if (!await evaluate(`!!document.querySelector('${BOARD}')`)) await evaluate("document.querySelector('[data-testid=mobile-tab-board]').click()")
+      await wheel(BOARD)
+      await send('Emulation.setCPUThrottlingRate', { rate: 1 })
+      const first = `[data-testid=todo-card-${running[0]}]`
+      await evaluate(`(b => { b.scrollTop += document.querySelector('${first}').getBoundingClientRect().top - 150 })(document.querySelector('${BOARD}'))`)
+      await sleep(500)
+      // The whole screen first: a clipped picture resizes the page for a moment, and layers are still blurred right after.
+      await seek(1300)
+      await frames()
+      await shoot(`board-${look}`)
+      for (const at of [500, 1300, 2100]) {
+        await seek(at)
+        await frames()
+        const r = await evaluate(`(r => ({ x: 0, y: r.y - 14, width: innerWidth, height: 150 }))(document.querySelector('${first}').getBoundingClientRect())`)
+        await shoot(`card-${look}-${at}`, r)
+      }
+    }
+    await inChat()
+    await send('Emulation.setCPUThrottlingRate', { rate: 1 })
+    await seek(4500)
+    await frames()
+    await shoot('chat')
+  }
+
+  /** What the page keeps on the compositor at the top of the box: layer area in device pixels, and tile memory. */
+  async function layers(sel) {
+    await send('Emulation.setCPUThrottlingRate', { rate: 1 })
+    await put(sel, 0)
+    await sleep(400)
+    const seen = new Promise(ok => { const off = cdp.on(msg => { if (msg.method === 'LayerTree.layerTreeDidChange' && msg.params.layers) { off(); ok(msg.params.layers) } }) })
+    await send('LayerTree.enable')
+    const list = await Promise.race([seen, sleep(4000).then(() => [])])
+    await send('LayerTree.disable')
+    const drawn = list.filter(l => l.drawsContent)
+    let tileMB = null
+    try { tileMB = await tiles() } catch { /* not every build answers a memory dump */ }
+    return { layers: drawn.length, layerMpx: r1(drawn.reduce((n, l) => n + l.width * l.height, 0) * DPR * DPR / 1e6), tileMB }
+  }
+  async function tiles() {
+    const events = []
+    let done
+    const ended = new Promise(ok => { done = ok })
+    const off = cdp.on(msg => { if (msg.method === 'Tracing.dataCollected') events.push(...msg.params.value); else if (msg.method === 'Tracing.tracingComplete') done() })
+    await send('Tracing.start', { transferMode: 'ReportEvents', traceConfig: { includedCategories: ['disabled-by-default-memory-infra'], excludedCategories: ['*'], memoryDumpConfig: { triggers: [] } } })
+    await send('Tracing.requestMemoryDump', { deterministic: false, levelOfDetail: 'detailed' })
+    await send('Tracing.end')
+    await ended
+    off()
+    let bytes = 0
+    for (const e of events) {
+      const all = e.args?.dumps?.allocators
+      if (!all) continue
+      for (const [key, v] of Object.entries(all)) if (/^cc\/tile_memory\/provider_0x[0-9a-f]+\/resource_\d+$|^cc\/tile_memory\/provider_\d+\/resource_\d+$/.test(key)) bytes += parseInt(v.attrs?.size?.value || '0', 16)
+    }
+    return r1(bytes / 1048576)
+  }
+} finally {
+  cdp?.close()
+  for (const turn of turns) turn.resolve({ stopReason: 'cancelled' })
+  if (chrome) await stop(chrome).catch(() => {})
+  if (web) await web.close().catch(() => {})
+  if (core) await Promise.resolve(core.dispose?.()).catch(() => {})
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+}
+process.exit(0)

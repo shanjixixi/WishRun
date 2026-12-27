@@ -1,6 +1,6 @@
 import { kernelText, quotaName } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -20,6 +20,7 @@ import {
   Zap,
   Gauge,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -42,16 +43,62 @@ import {
 } from '../lib/quota-view.js'
 import { mergeQuotaRows } from '../lib/quota-auto-refresh.js'
 import TokenUsageDashboard from './TokenUsageDashboard.jsx'
-import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { isReducedMotion, usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
+import { useConfirm } from './ConfirmDialog.jsx'
+import useHoldPage, { isChanged } from './useHoldPage.js'
+import useLiveRefresh from './useLiveRefresh.js'
+import useDialogFocus from './useDialogFocus.js'
 
 const TONE_BADGE = { ok: 'success', warn: 'warn', danger: 'danger', muted: '' }
 
+/** Why the Agent was paused: three lines on a phone, a longer text opens on a tap (#472). */
+function PauseReason({ text }) {
+  const ref = useRef(null)
+  const [long, setLong] = useState(false)
+  const [open, setOpen] = useState(false)
+  useLayoutEffect(() => {
+    if (open) return undefined
+    const watch = new ResizeObserver(() => setLong(ref.current?.scrollHeight > ref.current?.clientHeight + 1))
+    watch.observe(ref.current)
+    return () => watch.disconnect()
+  }, [text, long, open])
+  const lines = <span ref={ref} className={`ic-pause-reason${open ? ' is-open' : ''}`}>{text}</span>
+  if (!long) return lines
+  return (
+    <button type="button" className="ic-pause-reason-btn" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="quota-pause-reason">
+      {lines}
+      <span className="ic-pause-reason-more">{translate(open ? 'common.collapse' : 'common.expand')}</span>
+    </button>
+  )
+}
+
+/** One pause as a block of lines; the desktop has the same facts in a table row. */
+function PauseItem({ pause }) {
+  const at = ms => formatShanghaiTime(ms, { includeSeconds: true })
+  return (
+    <li className="ic-pause-item" data-testid="quota-pause-item">
+      <div className="ic-pause-item-head">
+        <span className="ic-mono">{at(pause.pausedAt)}</span>
+        <span className={`ic-badge ${pause.resumedAt ? '' : 'warn'}`}>{translate(pause.resumedAt ? 'quota.lifted' : 'quota.paused')}</span>
+      </div>
+      <strong>{pause.agentName}</strong>
+      <PauseReason text={kernelText(pause.reason)} />
+      {Boolean(pause.resumedAt) && (
+        <div className="ic-pause-item-lift" data-testid="quota-pause-lift">
+          {resumedByLabel(pause.resumedBy)} · <span className="ic-mono">{at(pause.resumedAt)}</span>
+        </div>
+      )}
+    </li>
+  )
+}
+
 // #75 quota pause gate: live state, settings and the pause history (audit of every lift).
 // Moved here from DiagnosticsQuotaView in #78 (quota is its own page now).
-function QuotaGateCard({ gate, onSaved, notify }) {
+function QuotaGateCard({ gate, phone, onResume, onSaved, notify }) {
   const [saving, setSaving] = useState(false)
+  const [resuming, setResuming] = useState('')
   if (!gate) return null
   const settings = gate.settings || {}
   const save = async patch => {
@@ -65,8 +112,16 @@ function QuotaGateCard({ gate, onSaved, notify }) {
       setSaving(false)
     }
   }
+  const resume = async agentId => {
+    setResuming(agentId)
+    try {
+      await onResume(agentId)
+    } finally {
+      setResuming('')
+    }
+  }
   return (
-    <div className="ic-card" data-testid="quota-gate-card">
+    <div className="ic-card ic-quota-gate" data-testid="quota-gate-card">
       <div className="ic-card-head">
         <div className="ic-card-title">
           <ShieldAlert size={15} strokeWidth={1.7} />
@@ -83,10 +138,23 @@ function QuotaGateCard({ gate, onSaved, notify }) {
         <div key={p.id} className="ic-queue-item" data-testid={`quota-gate-active-${p.agentId}`}>
           <span><strong>{p.agentName}</strong> · {p.configCount} {translate('quota.modelsCoolingDown')} {p.queuedCount} {translate('quota.queued')}</span>
           <span className="ic-mono">{p.untilMs ? translate('quota.expectedRecovery', { value: formatPauseEta(p.untilMs) }) : ''}</span>
+          {phone && (
+            <button
+              type="button"
+              className="ic-btn sm"
+              onClick={() => resume(p.agentId)}
+              disabled={Boolean(resuming)}
+              title={translate('quotaPauseBanner.clearThisAgentsQuotaCooldownAnd')}
+              data-testid="quota-gate-resume"
+            >
+              <Play size={13} strokeWidth={1.9} />
+              <span>{translate(resuming === p.agentId ? 'quotaPauseBanner.resuming' : 'quotaPauseBanner.resume')}</span>
+            </button>
+          )}
         </div>
       ))}
-      <div className="ic-row" style={{ gap: '16px', margin: '8px 0', flexWrap: 'wrap' }}>
-        <label className="ic-row" style={{ gap: '6px' }}>
+      <div className="ic-row ic-quota-gate-opts">
+        <label className="ic-row ic-quota-gate-auto" style={{ gap: '6px' }}>
           <input
             type="checkbox"
             checked={Boolean(settings.quotaAutoResume)}
@@ -120,9 +188,13 @@ function QuotaGateCard({ gate, onSaved, notify }) {
           {translate('quota.markedQuotaBlocked')}{gate.blockedTodos.map(t => `#${t.number}`).join(translate('punctuation.list'))}{translate('quota.retryOnTheCard')}
         </div>
       )}
-      <div className="ic-hint" style={{ margin: '10px 0 4px' }}>{translate('quota.pauseHistory')}</div>
+      <div className="ic-hint" style={{ margin: '10px 0 4px' }}>{translate(phone ? 'quota.pauseHistoryBeijing' : 'quota.pauseHistory')}</div>
       {!gate.history?.length ? (
         <div className="ic-hint">{translate('quota.noPausesYet')}</div>
+      ) : phone ? (
+        <ul className="ic-pause-list" data-testid="quota-gate-history">
+          {gate.history.slice(0, 10).map(h => <PauseItem key={h.id} pause={h} />)}
+        </ul>
       ) : (
         <div className="ic-quota-table-wrap">
           <table className="ic-table" data-testid="quota-gate-history">
@@ -254,8 +326,15 @@ function DetectedSources({ providers, saving, onAdd, onCustom }) {
   )
 }
 
-function QuotaProviderForm({ row, onSave, saving, onBack, onClose }) {
+function QuotaProviderForm({ row, onSave, saving, onBack, onClose, dirtyRef }) {
   const [form, setForm] = useState(() => ({ ...providerFormFromRow(row), apiKey: '', clearApiKey: false, extraHeaders: '' }))
+  const [opened] = useState(form)
+  const dirty = isChanged(form, opened)
+  useHoldPage(`quota-form:${row?.id || 'new'}`, dirty) // #481 the other method hides the fields of this one
+  useLayoutEffect(() => {
+    dirtyRef.current = dirty
+    return () => { dirtyRef.current = false }
+  }, [dirty, dirtyRef])
   const [fileMode, setFileMode] = useState(false)
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
   const handleSubmit = e => {
@@ -374,23 +453,19 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
   const shownRow = useRetainedValue(row, Boolean(open))
   const shownCustom = useRetainedValue(custom, Boolean(open))
-  useBackLayer(open, LAYER.dialog, () => { if (!saving) onClose() })
+  const dirtyRef = useRef(false)
+  const { confirmDiscard, dialog: discardDialog } = useConfirm()
+  const leaveForm = async exit => {
+    if (!saving && (!dirtyRef.current || await confirmDiscard())) exit()
+  }
+  const requestClose = () => leaveForm(onClose)
+  useBackLayer(open, LAYER.dialog, requestClose)
+  const dialogRef = useRef(null)
+  useDialogFocus(dialogRef, { open: Boolean(open), onEscape: requestClose })
 
   useEffect(() => {
     if (open) setCustom(false)
   }, [open, row?.id])
-
-  useEffect(() => {
-    if (!open) return undefined
-    const onKey = e => {
-      if (e.key !== 'Escape' || saving) return
-      e.preventDefault()
-      e.stopImmediatePropagation()
-      onClose?.()
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, saving, onClose])
 
   if (!mounted) return null
   const title = shownRow ? translate('quota.editQuotaMonitor') : shownCustom ? translate('quota.customMonitor') : translate('quota.addQuotaMonitor')
@@ -415,9 +490,10 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
       className={`ic-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={saving ? undefined : onClose}
+      onClick={requestClose}
     >
       <div
+        ref={dialogRef}
         className={`ic-modal ic-quota-modal${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
@@ -432,16 +508,18 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
             {shownRow ? <Pencil size={16} /> : <Plus size={16} />}
             <span>{title}</span>
           </div>
-          <button type="button" className="ic-btn icon ghost" disabled={saving} onClick={onClose} aria-label={translate('common.close')}>
+          <button type="button" className="ic-btn icon ghost" disabled={saving} onClick={requestClose} aria-label={translate('common.close')}>
             <X size={16} />
           </button>
         </div>
         {shownRow || shownCustom ? (
-          <QuotaProviderForm key={shownRow?.id || 'custom'} row={shownRow} onSave={save} saving={saving} onClose={onClose} onBack={() => setCustom(false)} />
+          <QuotaProviderForm key={shownRow?.id || 'custom'} row={shownRow} onSave={save} saving={saving}
+            dirtyRef={dirtyRef} onClose={requestClose} onBack={() => leaveForm(() => setCustom(false))} />
         ) : (
           <DetectedSources providers={providers} saving={saving} onAdd={save} onCustom={() => setCustom(true)} />
         )}
       </div>
+      {discardDialog}
     </div>
   )
 }
@@ -536,7 +614,7 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
         )}
       </dl>}
       <PolicyNotice notice={notice} testId={`quota-provider-notice-${d.id}`} />
-      {d.note && !d.problem && <div className="ic-hint" style={{ fontSize: '12px' }}>{d.note}</div>}
+      {d.note && !d.problem && <div className="ic-hint" style={{ fontSize: 'var(--fs-xs)' }}>{d.note}</div>}
       {d.problem && (
         <div className="ic-quota-problem" role="status" data-testid={`quota-provider-problem-${d.id}`}>
           <AlertTriangle size={13} strokeWidth={1.8} />
@@ -593,7 +671,7 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
  * Settings → 运行环境). Same RPCs as before: list-quota-providers, refresh-all-quotas,
  * refresh-quota-provider, save-quota-provider, delete-quota-provider, get-token-usage, get-diagnostics (quota gate).
  */
-export default function QuotaView({ state, notify, onStateUpdated, autoRefreshError, onQuotaResult }) {
+export default function QuotaView({ state, phone = false, focus = null, notify, onStateUpdated, autoRefreshError, onQuotaResult, onResumePause }) {
   const [listed, setListed] = useState([])
   const providers = listed.length ? mergeQuotaRows(listed, { providers: state?.quotaProviders }) : state?.quotaProviders || []
   const interval = state?.settings?.quotaAutoRefreshMin ?? 15
@@ -620,6 +698,26 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
   const mountedRef = useRef(true)
   const deleteTimerRef = useRef(null)
   const addedId = useRef(null)
+  const scrollRef = useRef(null)
+
+  // The banner's 「查看额度」 leads to the gate, the last card of the page. The cards above it can still change their
+  // height, so the page stays with it until the user takes over.
+  useEffect(() => {
+    const scroller = scrollRef.current
+    const card = loaded && focus && scroller.querySelector(`[data-testid="${focus.id}"]`)
+    if (!card) return undefined
+    const watch = new ResizeObserver(() => scroller.scrollTo({
+      top: scroller.scrollTop + card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8,
+      behavior: isReducedMotion() ? 'auto' : 'smooth',
+    }))
+    watch.observe(scroller.firstElementChild)
+    const release = () => watch.disconnect()
+    for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(type, release, { passive: true })
+    return () => {
+      release()
+      for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.removeEventListener(type, release)
+    }
+  }, [focus, loaded])
 
   useEffect(() => {
     if (modal.open || !addedId.current) return
@@ -673,13 +771,15 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
     } catch {}
   }, [onStateUpdated])
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async ({ quiet = false } = {}) => {
     const seq = ++loadSeqRef.current
     const uSeq = ++usageSeqRef.current
     const reqRange = usageRangeRef.current
-    setLoading(true)
-    setAllError('')
-    setRowErrors({})
+    if (!quiet) {
+      setLoading(true)
+      setAllError('')
+      setRowErrors({})
+    }
     try {
       const [qp, u, g] = await Promise.all([
         rpc('list-quota-providers', {}),
@@ -704,7 +804,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
       }
       const msg = String(err?.message || err)
       setLoadError(msg)
-      notify?.(msg, 'error')
+      if (!quiet) notify?.(msg, 'error')
     } finally {
       if (mountedRef.current) {
         if (uSeq === usageSeqRef.current) setUsageLoading(false)
@@ -740,6 +840,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
   useEffect(() => {
     loadAll()
   }, [loadAll])
+  useLiveRefresh(() => loadAll({ quiet: true }))
 
   const handleRefreshAll = async () => {
     setProbingAll(true)
@@ -831,7 +932,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
     ? translate('quota.autoPartial', { count: autoRefreshError }) : autoRefreshError
   const problem = allError || loadError || autoMessage
   return (
-    <div className="ic-page-scroll" data-testid="quota-view">
+    <div className="ic-page-scroll" data-testid="quota-view" ref={scrollRef}>
       <div className="ic-page-inner">
         <div className="ic-between ic-quota-page-head">
           <div>
@@ -869,9 +970,10 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
             </button>
             <button type="button" className="ic-btn primary" onClick={handleRefreshAll}
               disabled={probingAll || !providers.some(p => p.lastCheckedAt || !p.id.startsWith('qp-manual-'))}
+              aria-label={probingAll ? translate('quota.refreshing') : translate('quota.refreshAll')}
               title={translate('quota.bulkHint')} data-testid="quota-refresh-all">
               <Gauge size={14} className={probingAll ? 'ic-spin' : ''} />
-              {probingAll ? translate('quota.refreshing') : translate('quota.refreshAll')}
+              <span className="ic-quota-refresh-text">{probingAll ? translate('quota.refreshing') : translate('quota.refreshAll')}</span>
             </button>
           </div>
         </div>
@@ -934,6 +1036,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
         </div>
 
         <TokenUsageDashboard
+          phone={phone}
           usage={usage}
           range={usageRange}
           loading={usageLoading}
@@ -945,7 +1048,12 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
 
         <QuotaGateCard
           gate={gate}
+          phone={phone}
           notify={notify}
+          onResume={async agentId => {
+            await onResumePause(agentId)
+            await loadAll()
+          }}
           onSaved={async () => {
             await loadAll()
             await syncAppState()

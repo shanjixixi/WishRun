@@ -5,7 +5,6 @@ import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   ArrowLeft,
-  Check,
   Code2,
   Copy,
   Download,
@@ -25,7 +24,9 @@ import {
 import { copyText, formatFileSize } from '../lib/api.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
+import CopyMark, { useCopied } from './CopyMark.jsx'
 import useBackLayer from './useBackLayer.js'
+import useDialogFocus from './useDialogFocus.js'
 import { parseDelimitedPreview } from '../../../src/shared/local-file-kinds.mjs'
 
 function KindIcon({ kind, size = 16 }) {
@@ -120,23 +121,17 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
   const [state, setState] = useState({ status: 'loading', meta: null, error: '', reason: '' })
   const [viewMode, setViewMode] = useState('rendered') // 'rendered' | 'source'
   const [reloadTick, setReloadTick] = useState(0)
-  const [copiedPath, setCopiedPath] = useState(false)
-  const [copiedText, setCopiedText] = useState(false)
+  const [copiedPath, markPathCopied] = useCopied()
+  const [copiedText, markTextCopied] = useCopied()
   const [mediaFailed, setMediaFailed] = useState(false)
   const closeRef = useRef(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   const mountedRef = useRef(true)
-  const pathTimerRef = useRef(null)
-  const textTimerRef = useRef(null)
 
   useEffect(() => {
     mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      if (pathTimerRef.current) clearTimeout(pathTimerRef.current)
-      if (textTimerRef.current) clearTimeout(textTimerRef.current)
-    }
+    return () => { mountedRef.current = false }
   }, [])
 
   const targetKey = target ? `${target.url || ''}#${target.lineStart || 0}-${target.lineEnd || 0}` : ''
@@ -177,6 +172,8 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
   const shownCurrent = useRetainedValue(current, isOpen)
   const shownState = useRetainedValue(state, isOpen)
   useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
+  const drawerRef = useRef(null)
+  useDialogFocus(drawerRef, { open: isOpen })
 
   useEffect(() => {
     if (!isOpen) return undefined
@@ -212,10 +209,8 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
     const ok = await copyText(displayPath)
     if (!mountedRef.current) return
     if (ok) {
-      setCopiedPath(true)
+      markPathCopied()
       notify?.(translate('preview.pathCopied'), 'success')
-      if (pathTimerRef.current) clearTimeout(pathTimerRef.current)
-      pathTimerRef.current = setTimeout(() => { if (mountedRef.current) setCopiedPath(false) }, 1800)
     } else {
       notify?.(translate('preview.couldNotCopyPath'), 'error')
     }
@@ -226,10 +221,8 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
     const ok = await copyText(meta.text)
     if (!mountedRef.current) return
     if (ok) {
-      setCopiedText(true)
+      markTextCopied()
       notify?.(translate('preview.fileContentsCopied'), 'success')
-      if (textTimerRef.current) clearTimeout(textTimerRef.current)
-      textTimerRef.current = setTimeout(() => { if (mountedRef.current) setCopiedText(false) }, 1800)
     } else {
       notify?.(translate('preview.couldNotCopyContents'), 'error')
     }
@@ -248,6 +241,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
       onClick={onClose}
     >
       <aside
+        ref={drawerRef}
         className={`ic-file-preview-drawer${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
@@ -298,7 +292,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
                   title={translate('preview.copyPath', { displayPath })}
                 >
                   <span>{displayPath}</span>
-                  {copiedPath ? <Check size={11} /> : <Copy size={11} />}
+                  <CopyMark copied={copiedPath} size={11} />
                 </button>
               )}
             </div>
@@ -333,8 +327,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
             )}
             {canCopyText && (
               <button type="button" className="ic-btn sm ghost" onClick={handleCopyContent} title={translate('preview.copyText')}>
-                {copiedText ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedText ? translate('common.copied') : translate('common.copy')}</span>
+                <CopyMark copied={copiedText} size={13} label={translate('common.copy')} />
               </button>
             )}
             {canOpenTab && (

@@ -65,7 +65,8 @@ renderTest('#280 详情抽屉 · 分叉与等待、中英亮暗、窄屏、双�
   ` })
   const wait = expr => waitFor(() => evaluate(`Boolean(${expr})`), 12000, expr)
   const drawer = async number => {
-    await wait(`q('.ic-drawer-head-main .ic-badge')?.textContent === '#${number}' && q('[data-drawer-tab="overview"]')`)
+    // #459 On a phone the badges are on top of the content.
+    await wait(`q('.ic-drawer :is(.ic-drawer-head-main, .ic-drawer-flow) .ic-badge')?.textContent === '#${number}' && q('[data-drawer-tab="overview"]')`)
     await waitCssSettled(evaluate, '.ic-drawer')
     assert.deepEqual(await evaluate('errors'), [])
   }
@@ -111,8 +112,11 @@ renderTest('#280 详情抽屉 · 分叉与等待、中英亮暗、窄屏、双�
     })
     await send('Emulation.setDeviceMetricsOverride', { width, height: desktop ? 900 : 844, deviceScaleFactor: 1, mobile: !desktop })
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/?theme=${theme}&lang=${lang}&welcome=0` })
-    await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${lang}') && innerWidth === ${width} && q('[data-flip-id="map"]')`)
-    await evaluate(`q('[data-testid="mobile-tab-board"]')?.click()`)
+    await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${lang}') && innerWidth === ${width} && q('.ic-kanban-grid')`)
+    if (!desktop) {
+      await evaluate(`q('[data-testid="mobile-tab-board"]').click()`)
+      await evaluate(`q('[data-testid="lane-switch-todo"]').click()`)
+    }
     await waitCssSettled(evaluate, '[data-flip-id="map"]')
     await evaluate(`q('[data-flip-id="map"]').click()`)
     await drawer(2)

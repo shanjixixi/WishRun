@@ -24,6 +24,7 @@ import {
   fitTodoDetail,
   todoCardStub,
 } from './diff-budget.mjs'
+import { GATE_PROGRESS_FIELDS } from './gate-runner.mjs'
 import { REWORK_STREAK_THRESHOLD } from './prompts.mjs'
 import { quotaCredentialFlags } from './quota-engine.mjs'
 import { isTerminalPhase, TODO_PHASES } from './state-machine.mjs'
@@ -77,6 +78,7 @@ export function createStateViews({
       lastTool: a.lastTool || '',
       currentCommand: a.currentCommand,
       thinking: Boolean(a.thinking),
+      ...Object.fromEntries(GATE_PROGRESS_FIELDS.filter(field => Number.isFinite(a[field]) && a[field] >= 0).map(field => [field, a[field]])),
     }
   }
 
