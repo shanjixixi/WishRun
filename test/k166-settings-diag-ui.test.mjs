@@ -142,7 +142,7 @@ test('k166 静态守卫：CSS 块位于 reduced-motion 与 #81 之前、零硬�
   // JSX wiring checks: sticky nav uses anchor links (not buttons), DiagnosticsView is not wrapped in CollapsibleGroup
   assert.match(settingsJsx, /data-testid="settings-adv-nav"/)
   assert.match(settingsJsx, /<a[\s\S]{0,180}href=\{`#\$\{sec\.anchor\}`\}/)
-  assert.match(settingsJsx, /id="adv-diagnostics"[\s\S]{0,260}<DiagnosticsView embedded notify=\{notify\} \/>/)
+  assert.match(settingsJsx, /id="adv-diagnostics"[\s\S]{0,260}<DiagnosticsView embedded notify=\{notify\} onOpenSkills=\{id => onNavigate\('knowledge', \{ tab: 'skills', id, fromMore: phone \}\)\} \/>/)
   assert.match(diagJsx, /data-testid="diag-toggle-all-details"/)
   assert.match(diagJsx, /data-testid="diag-kpi-grid"/)
   assert.match(diagJsx, /testId="diag-group-runtime"/)

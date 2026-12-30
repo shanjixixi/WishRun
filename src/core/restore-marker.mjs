@@ -17,7 +17,22 @@ export function restorePending(dataDir) {
   }
 }
 
+export const MIGRATION_MARKER = 'migration-in-progress.json'
+// Only this process, under kernel.lock and after all replacement files have
+// been checked, may try opening the new generation before HTTP is healthy.
+const trial = new Set()
+export function migrationTrial(dataDir, on) {
+  if (on) trial.add(dataDir)
+  else trial.delete(dataDir)
+}
+
 export function assertNoPendingRestore(dataDir) {
+  if (!trial.has(dataDir)) {
+    try {
+      lstatSync(join(dataDir, MIGRATION_MARKER))
+      throw new Error('迁移尚未完成。请用原启动命令继续恢复，或停机运行 node scripts/restore-migration.mjs --resume --data-dir <目录>。')
+    } catch (err) { if (err.code !== 'ENOENT') throw err }
+  }
   if (!restorePending(dataDir)) return
   throw Object.assign(new Error(
     `KERNEL_RESTORE_INCOMPLETE: 上次原地恢复没有完成，${dataDir} 的两个数据库可能来自不同时刻，已拒绝打开。`

@@ -1,6 +1,7 @@
 // #359 Rows of published artifacts (files live in <dataDir>/artifacts, see artifacts.mjs). A version is written once
 // and never updated, except that deleting a card or project clears its id from the rows and leaves the files alone.
 import { randomUUID } from 'node:crypto'
+import { accountFilter, onlyAccount } from './accounts.mjs'
 
 export const ARTIFACT_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS artifacts (
@@ -64,7 +65,8 @@ export function createArtifactRows(db) {
    * Visible artifacts, newest first, each with its versions. `scope` is the caller's document read scope
    * (knowledge-scope.mjs, null = everything): artifacts follow the same visibility rules as documents.
    */
-  function list({ projectId = '', topicId = '', todoId = '', limit = 50 } = {}, scope = null) {
+  const OWNER = { project: 'project_id', topic: 'topic_id', todo: 'todo_id' }
+  function list({ projectId = '', topicId = '', todoId = '', limit = 50, accountId } = {}, scope = null) {
     const clauses = []
     const params = []
     if (scope) {
@@ -79,6 +81,7 @@ export function createArtifactRows(db) {
     for (const [column, value] of [['topic_id', topicId], ['todo_id', todoId]]) {
       if (value) { clauses.push(`${column} = ?`); params.push(String(value)) }
     }
+    onlyAccount(clauses, params, accountId, OWNER)
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const total = db.prepare(`SELECT COUNT(*) AS n FROM artifacts ${where}`).get(...params).n
     const artifacts = db.prepare(`SELECT * FROM artifacts ${where} ORDER BY updated_at DESC, id LIMIT ?`).all(...params, limit)
@@ -87,9 +90,13 @@ export function createArtifactRows(db) {
   }
 
   /** Topics that own artifacts, newest artifact first, for the filter of the workbench page. */
-  const topics = projectId => db.prepare(`SELECT t.id, t.title, t.number, MAX(a.updated_at) AS at
-    FROM artifacts a JOIN topics t ON t.id = a.topic_id ${projectId ? "WHERE a.project_id = ? OR (a.project_id = '' AND t.project_id = ?)" : ''} GROUP BY t.id ORDER BY at DESC`)
-    .all(...(projectId ? [projectId, projectId] : [])).map(({ id, title, number }) => ({ id, title, number }))
+  function topics(projectId, { accountId } = {}) {
+    const own = accountFilter(accountId, { own: 't.account_id' })
+    return db.prepare(`SELECT t.id, t.title, t.number, MAX(a.updated_at) AS at FROM artifacts a JOIN topics t ON t.id = a.topic_id
+      WHERE ${projectId ? "(a.project_id = ? OR (a.project_id = '' AND t.project_id = ?))" : '1'} ${own ? `AND ${own.sql}` : ''}
+      GROUP BY t.id ORDER BY at DESC`)
+      .all(...(projectId ? [projectId, projectId] : []), ...(own?.params || [])).map(({ id, title, number }) => ({ id, title, number }))
+  }
 
   const files = (id, version) => JSON.parse(db.prepare(
     'SELECT files_json FROM artifact_versions WHERE artifact_id = ? AND version = ?',

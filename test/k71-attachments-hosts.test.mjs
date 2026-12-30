@@ -26,7 +26,7 @@ import {
   splitAttachments,
   stepGalleryIndex,
 } from '../frontend/src/lib/attachments.js'
-import { allowedHostsNeedRestart, buildSettingsPatch, draftsFromSettings, DRAFT_SAVE_KEYS } from '../frontend/src/lib/settings-view.js'
+import { buildSettingsPatch, draftsFromSettings, DRAFT_SAVE_KEYS } from '../frontend/src/lib/settings-view.js'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const quietLog = () => ({ info() {}, warn() {}, error() {} })
@@ -163,10 +163,7 @@ test('#71 settings.allowedHosts: idempotent column, canonical storage, strict 40
   assert.ok(DRAFT_SAVE_KEYS.includes('allowedHosts'))
   assert.equal(draftsFromSettings({ allowedHosts: 'a.com' }).allowedHosts, 'a.com')
   assert.deepEqual(buildSettingsPatch({ allowedHosts: '  a.com  ' }, ['allowedHosts']), { allowedHosts: 'a.com' })
-  assert.equal(allowedHostsNeedRestart('a.com,b.com', ['b.com', 'a.com']), false)
-  assert.equal(allowedHostsNeedRestart('a.com', []), true)
-  assert.equal(allowedHostsNeedRestart('', []), false)
-  assert.equal(allowedHostsNeedRestart('a.com', null), false, 'unknown active list: no false alarm')
+
 })
 
 test('#71 real main.mjs: settings allowlist reaches the guard at start; /api/rpc + attachments 200 for it, 403 otherwise', { timeout: 60000 }, async () => {
@@ -226,6 +223,14 @@ test('#71 real main.mjs: settings allowlist reaches the guard at start; /api/rpc
     assert.deepEqual(before.public, { state: 403, attachment: 403 })
     assert.deepEqual(before.other, { state: 403, attachment: 403 })
     assert.deepEqual(before.loopback, { state: 200, attachment: 200 })
+    const remote = await rawHttp({ port: kernel.port, path: '/api/remote-access' })
+    assert.equal(JSON.parse(remote.text).tunnel.phase, 'disconnected')
+    const edit = value => rawHttp({ port: kernel.port, method: 'POST', path: '/api/rpc/save-settings',
+      headers: { 'content-type': 'application/json' }, body: rpcBody({ allowedHosts: value }) })
+    assert.equal((await edit('ic.example.com')).status, 200)
+    assert.deepEqual((await probe(kernel.port, attId)).public, { state: 200, attachment: 200 })
+    assert.equal((await edit('')).status, 200)
+    assert.deepEqual((await probe(kernel.port, attId)).public, { state: 403, attachment: 403 })
     await stopKernel(kernel.child)
     kernel = null
 

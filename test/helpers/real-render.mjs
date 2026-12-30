@@ -17,8 +17,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { killTree } from '../../src/harness/cli-process.mjs'
 import { makeProtection, safeRemove } from '../../src/shared/safe-remove.mjs'
 import {
-  EXCLUDED_TEMP_NAME, OWNED_TEMP_NAME, canonicalPath, findChromeSingletonDir, makeRegisteredTemp, processGroupAlive,
-  registerTemp, releaseGoneTemps, systemTempRoots, unregisterTemp,
+  EXCLUDED_TEMP_NAME, OWNED_TEMP_NAME, canonicalPath, entryHolders, findChromeSingletonDir, holderAlive, makeRegisteredTemp,
+  processGroupAlive, readTempRegistry, registerTemp, releaseGoneTemps, systemTempRoots, unregisterTemp,
 } from '../../src/shared/temp-registry.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -35,7 +35,7 @@ import { getCallSites, inspect } from 'node:util'
 import { compileFunction } from 'node:vm'
 import { isInstalledBrowser, tierForbidsBrowser } from './tier-guard.mjs'
 
-const T0 = Date.now()
+const T0 = performance.now()
 // #318: every step also lands in a small in-memory ring. A lock holder publishes it inside its claim marker, so a
 // waiter that times out can name which test, in which worktree, holds the slot and what it was doing last.
 const STEP_LIMIT = 12
@@ -49,7 +49,11 @@ export function trace(msg) {
   recordStep(msg)
   const mode = process.env.IC_RENDER_TRACE
   if (!mode || (mode === 'lock' && !msg.startsWith('lock '))) return
-  process.stderr.write(`[render ${new Date().toISOString()} +${Date.now() - T0}ms pid=${process.pid} ${basename(process.argv[1] || '')}] ${msg}\n`)
+  // A VM can step its wall clock backwards. Keep wall time for people and a common monotonic
+  // timestamp for comparing lock events from different processes on the same machine.
+  const tick = msg.startsWith('lock ') ? ` monoMs=${process.hrtime.bigint() / 1_000_000n}` : ''
+  const elapsed = Math.round(performance.now() - T0)
+  process.stderr.write(`[render ${new Date().toISOString()} +${elapsed}ms pid=${process.pid} ${basename(process.argv[1] || '')}] ${msg}${tick}\n`)
 }
 
 /** The last steps (trace messages) of this process, oldest first: `{ t: epoch ms, msg }`. Recorded whether or not
@@ -382,6 +386,21 @@ function pidGone(pid) {
   try { process.kill(pid, 0); return false } catch (err) { return err.code === 'ESRCH' }
 }
 
+// A killed worker cannot run afterStop. The singleton can live outside its TMPDIR (macOS).
+// Only reclaim a registration for the exact orphan we identified, with no remaining live holder.
+const orphanCleanups = new Set()
+async function removeOrphanSingleton(dir, pid) {
+  const root = dirname(dir)
+  if (!canonicalRoots(systemTempRoots()).includes(root) || !await waitPidOrGroupGone(pid, true, 1500)) return
+  const record = readTempRegistry(root).find(r => r.valid && r.entry.path === dir)?.entry
+  if (record?.kind !== 'chrome-singleton' || record.worktree !== canonicalPath(REPO_ROOT)) return
+  const holders = entryHolders(record)
+  if (!holders.some(h => h.pid === pid && h.group) || holders.some(h => holderAlive(h))) return
+  const result = await safeRemove(dir, { root, expect: 'dir', protect: SINGLETON_PROTECT })
+  if (result.removed || result.reason === 'gone') unregisterTemp(dir)
+  else trace(`orphan singleton retained: ${result.reason}`)
+}
+
 /** #365: end the Chromium that a killed test process left behind; true when it was signalled. The recorded pid alone
  *  proves nothing (it may be reused), the random profile path in the command line does. Records written before #365
  *  have no such path, and their browser is left alone. */
@@ -399,8 +418,15 @@ function reapOrphanBrowser(owner, { browserPid, userDataDir }) {
     return Number(pgid) === browserPid && `${command} `.includes(profile)
   })
   if (!ours) return false
+  const singleton = findChromeSingletonDir(userDataDir)
   trace(`lock quota reap orphan browser=${browserPid} owner=${owner}`)
   try { process.kill(-browserPid, 'SIGKILL') } catch {}
+  if (singleton) {
+    const cleanup = removeOrphanSingleton(singleton, browserPid)
+      .catch(err => trace(`orphan singleton cleanup failed: ${err.message}`))
+      .finally(() => orphanCleanups.delete(cleanup))
+    orphanCleanups.add(cleanup)
+  }
   return true
 }
 
@@ -979,6 +1005,7 @@ export function renderTest(name, { timeout = 120_000, isolatedBrowser = false, .
       signal.throwIfAborted()
     } finally {
       await disposeRenderLeases(leases)
+      if (orphanCleanups.size) await Promise.all(orphanCleanups)
       release()
       releaseGoneTemps()
     }
@@ -1433,6 +1460,8 @@ async function connectCdpWs(wsUrl, { signal, openTimeoutMs = 10_000 } = {}) {
   const failAll = err => {
     if (closed) return
     closed = true
+    // This client never reconnects. Polling it again would hide the disconnect behind a wait timeout.
+    err.fatal = true
     for (const { reject } of pending.values()) reject(err)
     pending.clear()
   }
@@ -1448,7 +1477,7 @@ async function connectCdpWs(wsUrl, { signal, openTimeoutMs = 10_000 } = {}) {
   ws.onerror = () => failAll(new Error('CDP WebSocket error'))
   const send = (method, params = {}, timeoutMs = 15_000) => new Promise((resolve, reject) => {
     if (closed || ws.readyState !== WebSocket.OPEN) {
-      reject(new Error(`CDP ${method} failed: WebSocket is not open`))
+      reject(Object.assign(new Error(`CDP ${method} failed: WebSocket is not open`), { fatal: true }))
       return
     }
     const id = ++seq
@@ -1540,6 +1569,8 @@ async function shutdownSingleSharedBrowserMeta(metaFile, {
     const killWait = signalMode ? Math.max(100, hardDeadlineMs - graceMs) : 1500
     await waitPidOrGroupGone(meta.browserPid, true, killWait)
     await waitPidOrGroupGone(meta.brokerPid, false, 300)
+    // Keep ownership metadata for the next cleanup attempt. A signal is not proof of exit.
+    if (!allGone()) throw new Error(`Shared Chromium still running after shutdown (broker=${meta.brokerPid}, browser=${meta.browserPid})`)
   }
   if (meta.tempRoot && (!validPid(meta.browserPid) || (pidGone(meta.browserPid) && !processGroupAlive(meta.browserPid)))) {
     const singleton = meta.chromeSingleton || findChromeSingletonDir(meta.userDataDir || join(meta.tempRoot, 'chrome'))
@@ -1648,6 +1679,7 @@ async function spawnSharedBrowserHost({ binary, extraArgs, lockDir, slot = 0, me
     slot,
     metaFile,
     handshakeFile,
+    workerPid: process.pid,
     ownerPid,
   })
   const child = spawn(process.execPath, [HELPER_FILE, '--shared-browser-host'], {
@@ -1694,7 +1726,7 @@ async function spawnSharedBrowserHost({ binary, extraArgs, lockDir, slot = 0, me
   } finally {
     child.off('exit', onExitChild)
     removeFile(handshakeFile)
-    removeFile(`${handshakeFile}.tmp`)
+    removeFile(`${handshakeFile}.${child.pid}.tmp`)
   }
 }
 
@@ -1947,7 +1979,7 @@ export function readDevToolsPort(userDataDir) {
  * can take the port in between (#395). With a port chosen beforehand that did happen: Chromium then listens on [::1]
  * without an error, and everybody who polls 127.0.0.1 waits in vain or talks to a stranger.
  */
-async function launchChromiumDirect({ binary, userDataDir, extraArgs = [], tempRoots = systemTempRoots(), host }) {
+async function launchChromiumDirect({ binary, userDataDir, extraArgs = [], tempRoots = systemTempRoots(), host, ownerPid }) {
   currentRenderSignal()?.throwIfAborted()
   let resident
   if (host) {
@@ -1994,6 +2026,9 @@ async function launchChromiumDirect({ binary, userDataDir, extraArgs = [], tempR
   let debugPort = 0
   try {
     await waitFor(async () => {
+      if (validPid(ownerPid) && pidGone(ownerPid)) {
+        throw Object.assign(new Error(`owner pid ${ownerPid} exited during startup`), { fatal: true })
+      }
       if (proc.exitCode !== null || proc.signalCode !== null) {
         throw Object.assign(new Error(`Chromium exited before DevTools came up (code=${proc.exitCode} signal=${proc.signalCode})`), { fatal: true })
       }
@@ -2160,15 +2195,19 @@ async function runSharedBrowserHost() {
   process.stdout.on('error', () => {})
   process.stderr.on('error', () => {})
   const cfg = JSON.parse(process.env.IC_SHARED_BROWSER_CONFIG || '{}')
-  const { binary, extraArgs = [], lockDir, slot = 0, metaFile, handshakeFile, ownerPid, host } = cfg
+  const { binary, extraArgs = [], lockDir, slot = 0, metaFile, handshakeFile, workerPid, ownerPid, host } = cfg
   const writeAtomic = (dest, payload) => {
     const tmp = `${dest}.${process.pid}.tmp`
     writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(tmp, dest)
   }
+  // The worker reads the handshake. The owner is the longer-lived test runner.
+  // A detached startup can outlive both, even after the runner has swept its temporary root.
+  const readerGone = () => validPid(workerPid) && pidGone(workerPid)
   const reply = payload => {
-    if (!handshakeFile) return
+    if (!handshakeFile || readerGone()) return
     try { writeAtomic(handshakeFile, payload) } catch {}
+    if (readerGone()) removeFile(handshakeFile)
   }
   if (!binary || !metaFile || !validPid(ownerPid)) {
     reply({ ok: false, error: 'invalid shared browser host config' })
@@ -2207,7 +2246,8 @@ async function runSharedBrowserHost() {
       try { rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 }) } catch {}
       if (!existsSync(tempRoot)) unregisterTemp(tempRoot)
     }
-    removeFile(metaFile)
+    if (readJsonQuiet(metaFile)?.brokerPid === process.pid) removeFile(metaFile)
+    if (handshakeFile && readerGone()) removeFile(handshakeFile)
     releaseGoneTemps()
     process.exit(0)
   }
@@ -2218,7 +2258,7 @@ async function runSharedBrowserHost() {
   try {
     tempRoot = makeRegisteredTemp('ic-shared-chrome-', { base: tmpdir(), worktree: REPO_ROOT, kind: 'render-root' })
     const userDataDir = join(tempRoot, 'chrome')
-    browser = await launchChromiumDirect({ binary, userDataDir, extraArgs, tempRoots: systemTempRoots(), host })
+    browser = await launchChromiumDirect({ binary, userDataDir, extraArgs, tempRoots: systemTempRoots(), host, ownerPid })
     const { debugPort } = browser
     const live = await probeSharedBrowser(debugPort, 5_000)
     if (!live) throw new Error('shared Chromium missing /json/version webSocketDebuggerUrl')

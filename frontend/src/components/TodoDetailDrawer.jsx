@@ -178,8 +178,7 @@ export default function TodoDetailDrawer({
   todoId,
   todos = [],
   onSelectTodo,
-  hasQuestion,
-  questionUpdatedAt,
+  snapshot,
   missingFromSnapshot,
   onRemoved,
   agents = [],
@@ -190,10 +189,13 @@ export default function TodoDetailDrawer({
   deckCards = [],
   onOpenDeck,
   onStateUpdated,
+  onRefreshState,
   notify,
   phone = false,
 }) {
-  const [todo, setTodo] = useState(null)
+  const [detail, setTodo] = useState(null)
+  // Keep the exit animation, but never render one card's controls under another card's id.
+  const todo = !todoId || detail?.id === todoId ? detail : null
   const [tab, setTab] = useState('overview')
   const placeRef = useRef(useKeepPlace('drawer', () => (todoId ? { todoId, tab } : null)))
   const [loading, setLoading] = useState(false)
@@ -219,47 +221,55 @@ export default function TodoDetailDrawer({
     tabTrackRef.current = { todoId, tab, switched: true }
   }
   const drawerTabAnim = tabTrackRef.current.switched
-  // When the task last changed, as known on opening, if it was asking something then.
-  const openedRef = useRef({ todoId: '', askedAt: 0 })
-  if (openedRef.current.todoId !== todoId) openedRef.current = { todoId, askedAt: questionUpdatedAt || 0 }
+  // Object identity distinguishes A → B → A and a second opening of A. An old callback must
+  // check its own opening *before* taking a new detail sequence number.
+  const opening = useMemo(() => ({ todoId }), [todoId])
+  const openedRef = useRef(null)
+  const isCurrent = useCallback(() => Boolean(opening.todoId) && openedRef.current === opening, [opening])
+  const refreshTimer = useRef(null)
   const lastTodoRef = useRef(null)
   if (todo && todo.id === todoId) lastTodoRef.current = todo
 
   const loadDetail = useCallback(async ({ quiet = false } = {}) => {
-    if (!todoId) return
+    if (!isCurrent()) return
+    clearTimeout(refreshTimer.current)
     const seq = ++detailSeqRef.current
+    const latest = () => isCurrent() && seq === detailSeqRef.current
     if (!quiet) setLoading(true)
     try {
       const res = await rpc('get-todo-detail', { todoId })
-      if (seq !== detailSeqRef.current) return
+      if (!latest() || (res.todo && res.todo.id !== todoId)) return
       setTodo(res.todo || null)
       setFailure(res.todo ? null : { todoId, missing: true })
     } catch (err) {
-      if (seq !== detailSeqRef.current) return
+      if (!latest()) return
       // The kernel names the card it does not have. Every other failure says nothing about whether the card exists.
       const missing = err?.status === 404 || err?.message === `Todo not found: ${todoId}`
       if (missing && lastTodoRef.current?.id === todoId) onRemoved?.(todoId)
       // A refresh nobody asked for that got no answer: the top bar says that the page is reconnecting, and reads again.
       else if (!quiet || err?.status) setFailure({ todoId, missing, message: String(err?.message || err) })
     } finally {
-      if (seq === detailSeqRef.current) setLoading(false)
+      if (latest()) setLoading(false)
     }
-  }, [todoId, onRemoved])
+  }, [todoId, onRemoved, isCurrent])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    openedRef.current = opening
     // #481 The page loaded a new frontend by itself with this drawer open: the tab it was on, this once.
     const place = placeRef.current
     placeRef.current = null
     setTab(place && place.todoId === todoId && TABS.includes(place.tab) ? place.tab : 'overview')
     setNote('')
+    setBusyAction('')
     setConfirmDelete(false)
     setDiffExpandSignal(null)
-    if (!todoId) return undefined
-    setFailure(null)
-    setTodo(prev => (prev?.id === todoId ? prev : null))
-    loadDetail()
-    return () => { detailSeqRef.current += 1 }
-  }, [todoId, loadDetail])
+    if (todoId) {
+      setFailure(null)
+      setTodo(null)
+      loadDetail()
+    }
+    return () => { openedRef.current = null }
+  }, [todoId, opening, loadDetail])
 
   // A snapshot can omit archived or paginated cards. Confirm disappearance with the detail RPC.
   const previouslyMissing = useRef(missingFromSnapshot)
@@ -268,22 +278,23 @@ export default function TodoDetailDrawer({
     previouslyMissing.current = missingFromSnapshot
   }, [missingFromSnapshot, loadDetail])
 
-  // A chief can ask or resume outside this drawer, including queue and plan transitions.
+  // The board may learn of a change only through a snapshot triggered by an unrelated event.
+  // Compare this card's values, not snapshot identity. A direct read can be ahead of the board.
+  const { phase: snapshotPhase, updatedAt: snapshotAt = 0, hasQuestion } = snapshot || {}
   const detailHasQuestion = Boolean(todo?.phase === 'confirm' && todo.question && !todo.question.answeredAt)
-  // Opened again, the drawer shows what it held last time until the answer comes. If the task has changed since, the
-  // question held may be an earlier one whose card is settled: it is not offered.
-  const heldFromBefore = openedRef.current.askedAt > (todo?.updatedAt || 0)
-  const openQuestion = todo?.id === todoId && hasQuestion !== false && detailHasQuestion && !heldFromBefore ? todo.question : null
+  const phaseChanged = Boolean(todo && snapshotPhase && snapshotAt >= todo.updatedAt && snapshotPhase !== todo.phase)
+  const behind = Boolean(todo && (snapshotAt > todo.updatedAt || phaseChanged ||
+    (snapshotAt === todo.updatedAt && hasQuestion !== undefined && hasQuestion !== detailHasQuestion)))
+  const openQuestion = todo?.id === todoId && hasQuestion !== false && detailHasQuestion && !behind ? todo.question : null
   useEffect(() => {
-    if (todoId && todo?.id === todoId && hasQuestion !== undefined &&
-      (hasQuestion !== detailHasQuestion || questionUpdatedAt > todo.updatedAt)) loadDetail()
-  }, [todoId, todo?.id, todo?.updatedAt, hasQuestion, questionUpdatedAt, detailHasQuestion, loadDetail])
+    if (behind && !busyAction) loadDetail({ quiet: true })
+  }, [behind, snapshotPhase, snapshotAt, hasQuestion, busyAction, loadDetail])
 
   // Keep drawer overview (stall banner, review model, gate progress, phase) live via workbench SSE.
   useEffect(() => {
     if (!todoId) return undefined
-    let timer = null
     const close = openWorkbenchStream(evt => {
+      if (!isCurrent()) return
       const t = String(evt?.type || '')
       if (t === 'core.todo.activity') {
         if (evt?.data?.todoId === todoId) {
@@ -305,21 +316,21 @@ export default function TodoDetailDrawer({
       if (!/^core\.(card|todo\.(build|review|merge|model|stall|gate|deploy|plan|ui))\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.completed' && t !== 'core.todo.question') return
       const id = evt?.data?.todo?.id || evt?.data?.todoId || evt?.data?.card?.todoId
       if (id !== todoId) return
-      clearTimeout(timer)
-      timer = setTimeout(() => { loadDetail() }, 180)
+      clearTimeout(refreshTimer.current)
+      refreshTimer.current = setTimeout(() => { loadDetail() }, 180)
     })
     return () => {
-      clearTimeout(timer)
+      clearTimeout(refreshTimer.current)
       close?.()
     }
-  }, [todoId, loadDetail])
+  }, [todoId, loadDetail, isCurrent])
 
   // #481 Events that never arrived: the card is read again in place, tab, scroll position and note stay.
   useLiveRefresh(() => loadDetail({ quiet: true }), isOpen)
 
   const requestClose = async () => {
     if (note.trim() && !await confirmDiscard(translate('card.discardInstruction'))) return
-    onClose?.()
+    if (isCurrent()) onClose?.()
   }
   useBackLayer(isOpen, LAYER.card, requestClose)
 
@@ -330,23 +341,38 @@ export default function TodoDetailDrawer({
     open: isOpen,
     onEscape: requestClose,
     behind: '.ic-shell > :is(.ic-topbar, .ic-body, .ic-tabbar)',
-    fallback: () => document.querySelector(`[data-testid="todo-card-${lastTodoRef.current?.id}"]`) || document.getElementById(BOARD_PANE_ID),
+    fallback: () => {
+      // A deep link can open above the phone's topic list. The hidden board
+      // and its card are still mounted, but neither can accept focus.
+      const card = document.querySelector(`[data-testid="todo-card-${lastTodoRef.current?.id}"]`)
+      if (card?.getClientRects().length) return card
+      const board = document.getElementById(BOARD_PANE_ID)
+      if (board?.getClientRects().length) return board
+      return document.querySelector('.ic-tabbar [aria-current="page"]')
+    },
   })
   useAboveKeyboard(drawerSize.ref, phone && isOpen)
 
   if (!mounted) return null
 
   const runAction = async (action, extra = {}) => {
+    if (!isCurrent() || todo?.id !== todoId) return
     setBusyAction(action)
     try {
       let state
       if (action === 'refresh_diff_direct') {
         await rpc('get-todo-diffs', { todoId })
+        if (!isCurrent()) return
         await loadDetail()
-        notify?.(translate('card.worktreeDiffRefreshed'), 'success')
+        if (isCurrent()) notify?.(translate('card.worktreeDiffRefreshed'), 'success')
         return
       } else {
         state = await rpc('todo-action', { todoId, action, ...extra })
+      }
+      if (!isCurrent()) {
+        // Close/reopen may emit no event. Let the board read its current view, never apply the old view.
+        onRefreshState?.()
+        return
       }
       if (action === 'delete') {
         const { todoDelete, ...nextState } = state || {}
@@ -357,10 +383,11 @@ export default function TodoDetailDrawer({
         return
       }
       if (state) onStateUpdated?.(state)
-      setNote('')
+      setNote(text => text === note ? '' : text)
       await loadDetail()
-      notify?.(translate(ACTION_DONE_KEY[action] || 'card.actionComplete'), 'success')
+      if (isCurrent()) notify?.(translate(ACTION_DONE_KEY[action] || 'card.actionComplete'), 'success')
     } catch (err) {
+      if (!isCurrent()) return
       // #346 An instruction to a card that still waits for an answer gives that decision up: only on an explicit yes.
       if (err?.code === 'CARD_DECISION_PENDING' && err.cardId) {
         const title = deckCards.find(c => c.id === err.cardId)?.title || todo?.question?.title || ''
@@ -382,7 +409,7 @@ export default function TodoDetailDrawer({
       // A refused stop leaves the card held; show why and the confirm_stopped entry without reopening.
       if (action === 'cancel_build' || action === 'confirm_stopped') await loadDetail()
     } finally {
-      setBusyAction('')
+      if (isCurrent()) setBusyAction('')
     }
   }
 
@@ -399,18 +426,20 @@ export default function TodoDetailDrawer({
 
   // The card is written on the first click, or reused, so a gate that nobody was asked about still has a way through.
   const openGate = async () => {
+    if (!isCurrent() || todo?.id !== todoId) return
     setBusyAction('open_gate')
     try {
       const { card } = await rpc('open-gate-card', { todoId })
+      if (!isCurrent()) return
       if (card) onOpenDeck?.(card.id)
       else {
         notify?.(translate('card.gateGone'), 'info')
         await loadDetail()
       }
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      if (isCurrent()) notify?.(String(err?.message || err), 'error')
     } finally {
-      setBusyAction('')
+      if (isCurrent()) setBusyAction('')
     }
   }
 
@@ -537,7 +566,7 @@ export default function TodoDetailDrawer({
     </>
   )
   const deleteLabel = isRunning ? translate('card.deleteCardAndStopItsRun') : translate('card.deleteCard')
-  const actions = todo && (
+  const actions = todo && (!phaseChanged || busyAction) && (
     <>
       {gateLabelKey && (
         <button

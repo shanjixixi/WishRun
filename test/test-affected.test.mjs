@@ -11,7 +11,9 @@ const cli = fileURLToPath(new URL('../scripts/test-affected.mjs', import.meta.ur
 const direct = 'test/direct.test.mjs'
 const contract = 'test/contracts/indirect.test.mjs'
 const other = 'test/unrelated.test.mjs'
-const all = [direct, other, contract]
+// #568 改动 test/ 时必带，见 REQUIRED_TESTS。
+const privacy = 'test/privacy-scan.test.mjs'
+const all = [direct, privacy, other, contract]
 
 function fixture(t) {
   const { root } = tempDir(t, 'ic-k319-affected-')
@@ -39,9 +41,10 @@ function fixture(t) {
   write('src/entry.mjs', "export * from './leaf.mjs'")
   write('test/helpers/load.mjs', "import '../../src/entry.mjs'")
   write('test/contracts/helpers.mjs', "import '../helpers/load.mjs'")
-  write(direct, "import '../src/leaf.mjs'\nconsole.log('owner', process.env.IC_RENDER_SHARED_OWNER_PID)")
-  write(contract, "import './helpers.mjs'")
+  write(direct, "import '../src/leaf.mjs'\nimport test from 'node:test'\ntest('owner', () => console.log('owner', process.env.IC_RENDER_SHARED_OWNER_PID))")
+  write(contract, "import './helpers.mjs'\nimport test from 'node:test'\ntest('contract loads', () => {})")
   write(other, "throw Error('unrelated-failure')")
+  write(privacy, "import test from 'node:test'\ntest('privacy', () => {})")
   git('add', '.')
   git('commit', '-qm', 'initial')
   return { root, write, git, run, report }
@@ -63,19 +66,19 @@ test('#319 默认 merge-base 排除 main 新提交，保留本分支提交、暂
   assert.deepEqual(selected.changed, ['src/leaf.mjs'])
   assert.deepEqual(selected.files, [direct, contract])
   assert.equal(selected.fallback, false)
-  assert.equal(selected.total, 3)
+  assert.equal(selected.total, 4)
   assert.equal(run(0, '--list').stdout, [direct, contract, ''].join('\n'))
   assert.equal(run(0, '--json').stdout, run(0, '--list', '--json', '--base', base).stdout)
 
   write('test/contracts/helpers.mjs', "export * from '../helpers/load.mjs'")
   git('add', 'test/contracts/helpers.mjs')
-  assert.deepEqual(report('--base', 'HEAD').files, [contract])
+  assert.deepEqual(report('--base', 'HEAD').files, [privacy, contract])
   write(direct, "import '../src/entry.mjs'")
   write('test/新增 test.test.mjs', 'export {}')
   write('log.ignored', 'ignored')
   const local = report('--base=HEAD')
   assert.deepEqual(local.changed, ['test/contracts/helpers.mjs', direct, 'test/新增 test.test.mjs'])
-  assert.deepEqual(local.files, [direct, 'test/新增 test.test.mjs', contract])
+  assert.deepEqual(local.files, [direct, privacy, 'test/新增 test.test.mjs', contract])
   assert.equal(local.fallback, false)
 })
 
@@ -139,7 +142,7 @@ test('#319 混入未知文件、重命名或基准不可用都跑全量，全局
   fallback('--base', 'missing-ref')
   // 共用的测试辅助模块按依赖图选用到它的测试（#367），没人用的仍是未知文件。
   write('test/helpers/load.mjs', 'export {}')
-  assert.deepEqual(report().files, [contract])
+  assert.deepEqual(report().files, [privacy, contract])
   write('test/helpers/load.mjs', "import '../../src/entry.mjs'")
   write('test/helpers/unused.mjs', 'export {}')
   fallback()
@@ -160,7 +163,7 @@ test('#319 混入未知文件、重命名或基准不可用都跑全量，全局
   const renamed = report()
   assert.equal(renamed.fallback, true)
   assert.ok(renamed.changed.includes(other))
-  assert.deepEqual(renamed.files, [direct, 'test/renamed.test.mjs', contract])
+  assert.deepEqual(renamed.files, [direct, privacy, 'test/renamed.test.mjs', contract])
 })
 
 test('#319 空差异只读预览，实际执行拒绝空清单，--all 强制全量', t => {
@@ -188,4 +191,17 @@ test('#319 npm 入口使用原 runner 的共享属主，只运行选中文件并
   assert.match(run(1, '--all').stdout, /unrelated-failure/)
   write('src/leaf.mjs', "throw Error('selected-failure')")
   assert.match(run(1, '--base', 'HEAD').stdout, /selected-failure/)
+  write('src/leaf.mjs', 'export const leaf = 2')
+  write(direct, "import '../src/leaf.mjs'\nimport test from 'node:test'\ntest('aborted', () => process.exit(0))")
+  assert.match(run(1, '--base', 'HEAD').stdout, /没有测试汇总/)
+})
+
+test('#568 追加的必测真正执行，它失败时选测照样报红', t => {
+  const { write, git, run } = fixture(t)
+  write(privacy, "import test from 'node:test'\ntest('privacy', () => { throw Error('privacy-failure') })")
+  git('commit', '-qam', 'red privacy')
+  write('src/leaf.mjs', 'export const leaf = 2')
+  assert.doesNotMatch(run(0).stdout, /privacy-failure/)
+  write('test/helpers/load.mjs', "import '../../src/entry.mjs'\n")
+  assert.match(run(1).stdout, /privacy-failure/)
 })

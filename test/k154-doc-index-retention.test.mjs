@@ -651,10 +651,21 @@ renderTest('#154 真渲染：知识库新提示文案、设置页文档计数与
     }
     const report = { cases: [] }
 
+    const zh = {
+      locale: 'zh', kbNav: '知识库', setNav: '设置', storageHeading: '容量与负载',
+      kbExpect: '总管和主程会自动读取生效记忆。文档默认只提供限长摘要，可按需读取全文。',
+      retExpect: '3 篇文档', maintExpect: '清理 3 篇过期文档',
+    }
+    const en = {
+      locale: 'en', kbNav: 'Knowledge', setNav: 'Settings', storageHeading: 'Storage & load',
+      kbExpect: 'The lead and developer automatically receive active memories. Documents start with a limited summary. Full text is available on request.',
+      retExpect: '3 documents', maintExpect: '3 expired documents removed',
+    }
     const combos = [
-      { locale: 'zh', theme: 'light', width: 1440, height: 900, kbNav: '知识库', setNav: '设置', storageHeading: '容量与负载', kbExpect: '索引摘要（不含全文）', retExpect: '3 篇文档', maintExpect: '清理 3 篇过期文档' },
-      { locale: 'en', theme: 'dark', width: 1440, height: 900, kbNav: 'Knowledge', setNav: 'Settings', storageHeading: 'Storage & load', kbExpect: 'budgeted index summary (without full text)', retExpect: '3 documents', maintExpect: '3 expired documents removed' },
-      { locale: 'zh', theme: 'dark', width: 390, height: 844, kbNav: '知识库', setNav: '设置', storageHeading: '容量与负载', kbExpect: '索引摘要（不含全文）', retExpect: '3 篇文档', maintExpect: '清理 3 篇过期文档' },
+      { ...zh, theme: 'light', width: 1440, height: 900 },
+      { ...en, theme: 'dark', width: 1440, height: 900 },
+      { ...en, theme: 'light', width: 390, height: 844 },
+      { ...zh, theme: 'dark', width: 390, height: 844 },
     ]
 
     for (const c of combos) {
@@ -680,7 +691,8 @@ renderTest('#154 真渲染：知识库新提示文案、设置页文档计数与
         await evaluate(`if (${toggle}.getAttribute('aria-expanded') !== 'true') ${toggle}.click(); true`)
         await waitFor(() => evaluate(`${toggle}?.getAttribute('aria-expanded') === 'true'`), 10000, 'kb filters expanded')
       }
-      await waitFor(() => evaluate(`document.body.innerText.includes(${JSON.stringify(c.kbExpect)})`), 10000, `kb hint ${c.locale}`)
+      await waitFor(() => evaluate(`document.querySelector('.ic-kb-subtitle')?.innerText === ${JSON.stringify(c.kbExpect)}
+        && document.body.innerText.includes(${JSON.stringify(c.kbExpect)})`), 10000, `kb hint ${c.locale} ${c.width} ${c.theme}`)
       const kbOverflow = await evaluate('document.documentElement.scrollWidth - window.innerWidth')
       assert.ok(kbOverflow <= 1, `KB overflow ${c.locale} ${c.width}: ${kbOverflow}`)
       await shot(`knowledge-${c.width}-${c.locale}-${c.theme}`)

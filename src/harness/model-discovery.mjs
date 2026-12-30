@@ -737,7 +737,7 @@ export async function probeHarnessCatalog(manifest, {
       if (signal?.aborted) throw new Error('discovery aborted')
       const base = hermesHome === undefined ? resolveHermesDiscoveryHome({ env, home, cwd, args: l.args }) : hermesHome
       const local = { ok: Boolean(base), state: 'unknown', stage: 'local', binaryPath: native.path }
-      if (!base) return { ...local, models, reason: '所选 Hermes profile 无效或不存在，未读取模型目录' }
+      if (!base) return { ...local, models, reason: '指定的 Hermes 环境无效或不存在，未读取模型目录。' }
       const snapshot = hermesRows === undefined
         ? authSnapshotFor(manifest, { env, home, cwd, hermesHome: base }) : { selectCustom, readDefault, readRows }
       const catalog = await discoverHermesLocal(meta, native.path, base, snapshot, { cwd: probeCwd, env, timeoutMs, signal, now, clock, confirmed })
@@ -808,7 +808,7 @@ export async function probeHarnessCatalog(manifest, {
       const versionArgs = Array.isArray(metaInfo.streamJson?.versionArgs) ? metaInfo.streamJson.versionArgs : ['--version']
       await execText(native.path, versionArgs, { cwd: probeCwd, env, timeoutMs: Math.min(timeoutMs, 6000), signal })
       // #58: `--version` confirms the CLI binary runs, not login/session readiness; keep state `unknown`.
-      return { ok: true, state: 'unknown', reason: '已检测到本机 CLI，待首次会话或手动探活验证登录', stage: 'version', models: [], binaryPath: native.path }
+      return { ok: true, state: 'unknown', reason: '已找到本机 CLI。首次会话或手动检测时验证登录。', stage: 'version', models: [], binaryPath: native.path }
     }
     return { ok: true, state: 'available', reason: '', stage: 'discovery', models, binaryPath: native.path }
   } catch (err) {

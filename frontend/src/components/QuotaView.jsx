@@ -96,7 +96,7 @@ function PauseItem({ pause }) {
 
 // #75 quota pause gate: live state, settings and the pause history (audit of every lift).
 // Moved here from DiagnosticsQuotaView in #78 (quota is its own page now).
-function QuotaGateCard({ gate, phone, onResume, onSaved, notify }) {
+function QuotaGateCard({ gate, readOnly, phone, onResume, onSaved, notify }) {
   const [saving, setSaving] = useState(false)
   const [resuming, setResuming] = useState('')
   if (!gate) return null
@@ -153,7 +153,7 @@ function QuotaGateCard({ gate, phone, onResume, onSaved, notify }) {
           )}
         </div>
       ))}
-      <div className="ic-row ic-quota-gate-opts">
+      {!readOnly && <div className="ic-row ic-quota-gate-opts">
         <label className="ic-row ic-quota-gate-auto" style={{ gap: '6px' }}>
           <input
             type="checkbox"
@@ -177,7 +177,7 @@ function QuotaGateCard({ gate, phone, onResume, onSaved, notify }) {
             {[1, 2, 3, 4, 5, 8, 10].map(n => <option key={n} value={n}>{translate('quota.failureCount', { count: n })}</option>)}
           </select>
         </label>
-      </div>
+      </div>}
       {gate.lastResume && (
         <div className="ic-hint" data-testid="quota-gate-last-resume">
           {translate('quota.lastResumed')}{gate.lastResume.agentName} · {resumedByLabel(gate.lastResume.by)} · {formatShanghaiTime(gate.lastResume.at, { includeSeconds: true })}
@@ -524,7 +524,7 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
   )
 }
 
-function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe, onEdit, onToggle, onDelete }) {
+function ProviderCard({ row, readOnly, rpcError, probing, confirmingDelete, nowMs, onProbe, onEdit, onToggle, onDelete }) {
   const d = describeQuotaProvider(row, null, rpcError)
   const unchecked = !d.checkedAt && !rpcError && !row.status?.status
   const deletable = !isBuiltinQuotaProvider(row)
@@ -637,6 +637,7 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
             {notice ? notice.probe : translate('quota.probeWarning')}
           </span>
         </div>
+        {!readOnly && <>
         <button
           type="button"
           className={`ic-btn sm ic-quota-toggle-btn ${row.enabled ? 'is-on' : ''}`}
@@ -661,6 +662,7 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
             {confirmingDelete ? translate('common.confirmDelete') : <Trash2 size={13} style={{ color: 'var(--status-danger)' }} />}
           </button>
         )}
+        </>}
       </div>
     </div>
   )
@@ -671,7 +673,7 @@ function ProviderCard({ row, rpcError, probing, confirmingDelete, nowMs, onProbe
  * Settings → 运行环境). Same RPCs as before: list-quota-providers, refresh-all-quotas,
  * refresh-quota-provider, save-quota-provider, delete-quota-provider, get-token-usage, get-diagnostics (quota gate).
  */
-export default function QuotaView({ state, phone = false, focus = null, notify, onStateUpdated, autoRefreshError, onQuotaResult, onResumePause }) {
+export default function QuotaView({ state, readOnly = false, phone = false, focus = null, notify, onStateUpdated, autoRefreshError, onQuotaResult, onResumePause }) {
   const [listed, setListed] = useState([])
   const providers = listed.length ? mergeQuotaRows(listed, { providers: state?.quotaProviders }) : state?.quotaProviders || []
   const interval = state?.settings?.quotaAutoRefreshMin ?? 15
@@ -941,7 +943,7 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
               <h1 className="ic-page-title">{translate('nav.quota')}</h1>
               <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
             </div>
-            <label className="ic-row ic-quota-auto">
+            {!readOnly && <label className="ic-row ic-quota-auto">
               <span>{translate('quota.autoRefresh')}</span>
               <select className="ic-select sm" style={{ width: 'auto' }} data-testid="quota-auto-refresh"
                 title={translate('quota.autoRefreshVisibleOnly')} disabled={savingInterval} value={interval} onChange={async e => {
@@ -960,7 +962,7 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
                 {options.map(n => <option key={n} value={n}>{n ? translate('quota.autoRefreshMinutes', { count: n }) : translate('quota.autoRefreshOff')}</option>)}
               </select>
               <span className="ic-hint">{translate('quota.autoRefreshVisibleOnly')}</span>
-            </label>
+            </label>}
           </div>
           <div className="ic-row ic-quota-page-acts">
             <button type="button" className="ic-btn" onClick={loadAll} disabled={loading} data-testid="quota-reload"
@@ -994,7 +996,7 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
               <Gauge size={16} style={{ color: 'var(--text-heading)' }} />
               {translate('quota.quotaMonitors')} {providers.length > 0 && <span className="ic-badge">{providers.length}</span>}
             </div>
-            {providers.length > 0 && (
+            {!readOnly && providers.length > 0 && (
               <button type="button" className="ic-btn sm" onClick={() => setModal({ open: true, row: null })} data-testid="quota-add-provider">
                 <Plus size={13} />
                 {translate('quota.addProvider')}
@@ -1007,13 +1009,13 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
             <div className="ic-dashed-card compact ic-empty-state" data-testid="quota-empty">
               <NoQuotaIllustration size={72} />
               <div className="ic-dashed-title">{translate('quota.noQuotaMonitorsYet')}</div>
-              <p className="ic-dashed-desc">{translate('quota.startLocal')}</p>
+              {!readOnly && <><p className="ic-dashed-desc">{translate('quota.startLocal')}</p>
               <div className="ic-empty-actions">
                 <button type="button" className="ic-btn primary" onClick={() => setModal({ open: true, row: null })} data-testid="quota-add-first">
                   <Plus size={14} />
                   {translate('quota.addFirstMonitor')}
                 </button>
-              </div>
+              </div></>}
             </div>
           ) : (
             <div className="ic-quota-provider-grid">
@@ -1021,6 +1023,7 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
                 <ProviderCard
                   key={p.id}
                   row={p}
+                  readOnly={readOnly}
                   rpcError={rowErrors[p.id] || ''}
                   probing={Boolean(probingIds[p.id]) || probingAll}
                   confirmingDelete={confirmDeleteId === p.id}
@@ -1048,6 +1051,7 @@ export default function QuotaView({ state, phone = false, focus = null, notify, 
 
         <QuotaGateCard
           gate={gate}
+          readOnly={readOnly}
           phone={phone}
           notify={notify}
           onResume={async agentId => {

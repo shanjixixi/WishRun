@@ -48,7 +48,7 @@ export const HARNESS_FAILURE_RULES = Object.freeze([
     id: 'R03_codex_provider_mismatch',
     code: 'codex_provider_mismatch',
     pattern: /This chat uses .+, but your current provider is /i,
-    remedy: '当前会话与 Codex 活跃 provider 不一致，请切回原 provider 或新建会话重跑',
+    remedy: '当前会话与 Codex 使用的供应商不同。请切回原供应商或新建会话重跑。',
   }),
   Object.freeze({
     id: 'R04_claude_code_signed_out',
@@ -104,7 +104,7 @@ export const HARNESS_FAILURE_RULES = Object.freeze([
     id: 'R12_model_not_found',
     code: 'model_not_found',
     pattern: /model not (?:found|exist)|no such model|unknown model|invalid model|unsupported model|knows no model\b|HTTP 404\b[^.\n]{0,80}\bmodel\b|NotFoundError[^.\n]{0,80}\bmodel\b|model.{0,40}does not exist|is not available under provider|Model unavailable:|Cannot use this model|model_disabled|Model "[^"]+" is not supported|\bModelRejected\b|模型切换(?:失败|被拒|回读不一致)/i,
-    remedy: '在 Agent 模型设置中核对模型名与 provider，更换为服务商支持的模型',
+    remedy: '请在 Agent 模型设置中核对模型名和供应商，选择受支持的模型。',
   }),
   Object.freeze({
     id: 'R13_provider_quota_exceeded',
@@ -142,7 +142,7 @@ export const HARNESS_FAILURE_RULES = Object.freeze([
     id: 'R18_provider_auth_invalid',
     code: 'provider_auth_invalid',
     pattern: /^401\b|\(401\)|API Error: 401\b|invalid[_ ]api[_ ]key|Incorrect API key|API Key 无效|authentication token has expired|\bUnauthorized\b|Authentication Fail(?:s|ed)\b|api key:? \S{0,40} is invalid/i,
-    remedy: '检查对应 provider 的 API Key 与 Base URL 配置，更新有效密钥后重试',
+    remedy: '请检查供应商的 API Key 和 Base URL，更新密钥后重试。',
   }),
   Object.freeze({
     id: 'R19_provider_account_refused',

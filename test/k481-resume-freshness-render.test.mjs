@@ -7,6 +7,8 @@
 // 3. 新的前端构建：没有未保存输入时自动换上并回到原处；有草稿时先更新数据、提示一次，清空后才换；同一构建不重复刷新。
 // 4. 草稿的输入框切走、收起、换格，或同页别的设置先保存了，草稿还在组件里：同样不刷新；提交、清空、放弃之后才换。
 //    聊天发送途中、丢失后补查时的正文见 test/k349-local-echo-render.test.mjs。
+//    页面每秒看一次还有没有没保存的内容。第 4 组不等这一秒：`passTime` 让页面自己的定时器按到期顺序立刻执行（第 3 组仍走真时钟）。
+//    判断本身的组合（占位、输入框、弹窗里的勾选、搜索词、附件、在途写入）在 test/k481-live-stream.test.mjs 的矩阵里。
 // 5. 换上之后回到同一个抽屉页签、读到一半的那条消息；重新打开抽屉或话题时不再沿用。
 // IC_K481_EVIDENCE=1 时把画面写到 evidence/k481-resume-freshness 与 evidence/k481-visual。
 import assert from 'node:assert/strict'
@@ -45,6 +47,38 @@ const PROBE = `
   let slept = 0
   Date.now = () => now() + slept
   window.sleepFor = ms => { slept += ms }
+  // Time that goes by while the page is open: the timeouts that fall due run at once, in their order, each at its own
+  // time (intervals do not). Returns how many looks at what is unsaved were among them: that one waits a second and then
+  // sets itself again (RECHECK_MS in lib/page-build.js), as nothing else does.
+  const timeouts = new Map()
+  const setReal = window.setTimeout.bind(window), clearReal = window.clearTimeout.bind(window)
+  let running = null
+  window.setTimeout = (fn, ms = 0, ...args) => {
+    if (running?.fn === fn && running.ms === 1000 && ms === 1000) running.again = true
+    const id = setReal(() => { timeouts.delete(id); fn(...args) }, ms)
+    timeouts.set(id, { fn, args, ms, due: Date.now() + Math.max(1, ms || 0) })
+    return id
+  }
+  window.clearTimeout = id => { timeouts.delete(id); clearReal(id) }
+  window.passTime = ms => {
+    const end = Date.now() + ms
+    let looks = 0
+    for (;;) {
+      const [id, next] = [...timeouts].filter(([, t]) => t.due <= end).sort(([, a], [, b]) => a.due - b.due)[0] || []
+      if (!next) break
+      window.clearTimeout(id)
+      slept += Math.max(0, next.due - Date.now())
+      running = next
+      try { next.fn(...next.args) } finally { running = null }
+      if (next.again) looks += 1
+    }
+    slept += Math.max(0, end - Date.now())
+    return looks
+  }
+  // How often this tab has loaded the page, and the build it last took by itself (lib/page-build.js).
+  if (window === top) sessionStorage.setItem('loads', Number(sessionStorage.getItem('loads')) + 1)
+  window.tookBuild = () => sessionStorage.getItem('infinite-code:reloaded-for-build')
+  window.unanswered = 0
   window.snapshots = []
   const send = window.fetch
   window.fetch = (url, init) => {
@@ -52,7 +86,8 @@ const PROBE = `
     if (/\\/api\\/rpc\\/(list-github-repos|list-detected-quota-sources)$/.test(url)) return Promise.resolve(Response.json({ error: 'not in a test' }, { status: 503 }))
     if (window.refuse && String(url).endsWith('/api/rpc/' + refuse)) return Promise.resolve(Response.json({ ok: false, error: 'not now' }, { status: 503 }))
     if (String(url).endsWith('/api/rpc/get-state')) snapshots.push({ at: now(), full: !JSON.parse(init.body).input?.delta })
-    return send(url, init)
+    window.unanswered += 1
+    return send(url, init).finally(() => { window.unanswered -= 1 })
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) window.visibleAt = now() })
   window.at = id => document.querySelector('[data-testid="' + id + '"]')
@@ -319,9 +354,9 @@ function replaceableKernel(root) {
 }
 const BUILD = `document.querySelector('meta[name="infinite-code:web-build"]').content`
 const REPLACED = build => `window.samePage === undefined && !!document.querySelector('[data-ic-ready="true"]') && ${BUILD} === '${build}'`
-const WAITS = `[...document.querySelectorAll('.ic-toast')].some(el => el.textContent.includes('新版界面会在发送、保存或清空后自动换上'))`
+const WAITS = `[...document.querySelectorAll('.ic-toast')].some(el => el.textContent.includes('有未发送或未保存的内容。发送、保存或清空后，页面会自动刷新。'))`
 
-renderTest('#481 内核带着新前端回来：没有未保存输入时自动换上并回到原处，有草稿先更新数据、清空后才换', options, async signal => {
+renderTest('#481 内核带着新前端回来：没有未保存输入时自动换上并回到原处，有草稿先更新数据、清空后才换', options, async (signal, t) => {
   const root = makeTempRoot('ic-k481-build-')
   const kernel = replaceableKernel(root)
   let browser, page
@@ -358,8 +393,13 @@ renderTest('#481 内核带着新前端回来：没有未保存输入时自动换
     await page.until(`inMessages('同一构建再重启')`, 'the state after the second restart')
     assert.deepEqual(await page.evaluate(`[samePage, at('chat-composer-input').value, ${BUILD}]`), [true, DRAFT, 'bbbb'])
 
+    // The page notes when it leaves: after the reload nothing else of it is left.
+    await page.evaluate(`addEventListener('pagehide', () => sessionStorage.setItem('leftAt', Date.now())), sessionStorage.setItem('settledAt', Date.now())`)
     await page.clear(`at('chat-composer-input')`)
     await page.until(REPLACED('cccc'), 'the new frontend once the draft is gone')
+    const ms = await page.evaluate(`sessionStorage.getItem('leftAt') - sessionStorage.getItem('settledAt')`)
+    t.diagnostic(`cleared -> reload: ${ms} ms`)
+    assert.ok(ms < 3000, `${ms} ms`)
     await page.until(`inMessages('同一构建再重启')`, 'the same topic')
 
     // The same frontend again: a kernel restart alone never reloads the page.
@@ -376,15 +416,20 @@ renderTest('#481 内核带着新前端回来：没有未保存输入时自动换
   }
 })
 
+const HEARD = `(window.samePage === undefined || ${WAITS})`
+
 /**
  * Drafts that are not on the screen when the kernel comes back with another frontend. Every step: `open` the place,
  * type into `field`, `hide` the field while the text stays in the state of its view. The page must then wait for as long
- * as the draft exists, and load the new frontend by itself once it was `settle`d.
+ * as the draft exists, and load the new frontend by itself, once, when it was `settle`d. Every restart, connection and
+ * reload is real; the seconds between two attempts or two looks go by with `passTime`.
  *   write   what else than typing makes the draft      kept    where it is found again, when not in `field`
  *   stays   `hide` does not take the field away, but whatever the page has noted about it
  */
 async function keepsHiddenDrafts(page, t, kernel, steps) {
   const run = expr => page.evaluate(`void (${expr})`)
+  const loads = () => page.evaluate(`Number(sessionStorage.getItem('loads'))`)
+  const before = await loads()
   for (const [i, { what, open, write, field, text, hide, stays, show, kept, settle }] of steps.entries()) {
     const build = `b${i + 1}`
     await open?.(run)
@@ -394,20 +439,34 @@ async function keepsHiddenDrafts(page, t, kernel, steps) {
     await page.evaluate('window.samePage = true')
     await kernel.stop()
     await kernel.start(build)
-    await page.until(`window.samePage === undefined || ${WAITS}`, `${what}: the page has heard of the new frontend`)
-    // Longer than one look at what is unsaved.
-    await page.evaluate('new Promise(resolve => setTimeout(resolve, 1300))').catch(() => {})
-    assert.equal(await page.evaluate('window.samePage'), true, `${what}: the page was reloaded over a draft`)
+    // Down, it waits up to a second for the next attempt to connect.
+    await page.until(`${HEARD} || streams.every(s => s.readyState === 2)`, `${what}: the streams are down`)
+    await page.evaluate('passTime(1000)')
+    await page.until(HEARD, `${what}: the page has heard of the new frontend`)
+    // It looks once a second at what is unsaved. A look that finds nothing notes the build, then loads it.
+    const waiting = await page.evaluate(`({ looks: passTime(2000), took: tookBuild() === ${js(build)}, samePage: window.samePage })`)
+    assert.ok(waiting.samePage && !waiting.took, `${what}: the page was reloaded over a draft`)
+    assert.ok(waiting.looks >= 2, `${what}: ${waiting.looks} looks in two seconds`)
     if (show) await run(show)
     await page.until(kept ?? `${field}?.value === ${js(text)}`, `${what}: the draft is still there`)
-    // The page notes when it leaves: after the reload nothing else of it is left.
-    await page.evaluate(`addEventListener('pagehide', () => sessionStorage.setItem('leftAt', Date.now())), sessionStorage.setItem('settledAt', Date.now())`)
     await settle(run)
+    await page.until(`!unanswered && document.getAnimations().every(a => a.playState !== 'running' || a.effect.getTiming().iterations === Infinity)`, `${what}: the kernel has answered, what closes is closed`)
+    // Three looks at most. The page may leave while it is asked.
+    const looks = await page.evaluate(`(async () => {
+      let looks = 0
+      for (; tookBuild() !== ${js(build)} && looks < 3; looks += 1) {
+        if (looks) await new Promise(requestAnimationFrame)
+        passTime(1000)
+      }
+      return tookBuild() === ${js(build)} && looks
+    })()`).catch(() => 'the last')
+    t.diagnostic(`${what}: ${waiting.looks} looks with the draft, reloaded by look ${looks} without it`)
+    assert.notEqual(looks, false, `${what}: three seconds later still the old frontend`)
     await page.until(REPLACED(build), `${what}: the new frontend once nothing is unsaved`)
-    const ms = await page.evaluate(`sessionStorage.getItem('leftAt') - sessionStorage.getItem('settledAt')`)
-    t.diagnostic(`${what}: settled -> reload: ${ms} ms`)
-    assert.ok(ms < 3000, `${what}: ${ms} ms`)
+    assert.equal(await loads(), before + i + 1, `${what}: loaded once`)
   }
+  await page.evaluate('passTime(3000)')
+  assert.equal(await loads(), before + steps.length, 'and never again')
 }
 const button = (scope, text) => `[...document.querySelectorAll(${js(`${scope} button`)})].find(el => el.textContent.trim().startsWith(${js(text)}))`
 const visit = label => `document.querySelector('.ic-sb-foot button[aria-label="${label}"]').click()`
@@ -724,6 +783,7 @@ renderTest('#481 项目表单与打开时逐项比较：原样打开直接关，
     await page.until(asks)
     assert.equal(await page.evaluate(`${dialog}.dataset.presence`), 'open', 'not over a change')
     await page.clear(field('test'))
+    await page.evaluate('passTime(5000)')
     await page.until(`!(${asks})`, 'the notice is gone')
     await closes('back to what it was')
 

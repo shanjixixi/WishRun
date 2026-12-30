@@ -3,6 +3,9 @@
  * Editorial Botanical Contrast Architecture — 100% Token-Driven (Zero Hardcoded Colors)
  * ========================================================================== */
 @import "./tokens.css";
+@import "./remote-access.css";
+@import "./migration.css";
+@import "./engine-logos.css";
 
 *, *::before, *::after {
   box-sizing: border-box;
@@ -15,7 +18,7 @@ html, body, #root {
 }
 
 body {
-  font-family: var(--font-sans);
+  font-family: var(--font-ui);
   font-size: var(--fs-md);
   line-height: 1.5;
   color: var(--text-primary);
@@ -68,10 +71,14 @@ code, pre, .ic-mono {
 
 .ic-eyebrow {
   font-size: var(--fs-xs);
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-secondary);
+}
+
+html:lang(zh) .ic-sidebar .ic-section-head {
+  letter-spacing: normal;
 }
 
 .ic-prose-measure {
@@ -80,17 +87,17 @@ code, pre, .ic-mono {
 
 .ic-page-title {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-display);
   font-size: var(--fs-2xl);
-  line-height: 1.24;
+  line-height: var(--line-title);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
   color: var(--text-heading);
 }
 
 .ic-section-title {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-display);
   font-size: var(--fs-xl);
   line-height: 1.3;
   font-weight: 600;
@@ -138,8 +145,8 @@ code, pre, .ic-mono {
 .ic-topbar-brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding-right: var(--space-3);
+  gap: var(--space-2);
+  padding-right: var(--space-4);
   border-right: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -197,10 +204,10 @@ code, pre, .ic-mono {
 }
 
 .ic-topbar-title {
-  font-family: var(--font-sans);
+  font-family: var(--font-ui);
   font-size: var(--fs-md);
-  font-weight: 550;
-  color: var(--text-primary);
+  font-weight: 600;
+  color: var(--text-heading);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -235,8 +242,8 @@ code, pre, .ic-mono {
   height: 34px;
   padding: 0 var(--space-3);
   border-radius: var(--radius-md);
-  border: 1px solid transparent;
-  background: var(--surface-control);
+  border: 1px solid var(--border-default);
+  background: var(--surface-header-band);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
@@ -285,7 +292,6 @@ code, pre, .ic-mono {
   overflow: hidden;
   position: relative;
   z-index: 25;
-  transition: width var(--motion-normal) var(--ease-standard);
 }
 
 .ic-sidebar.is-rail {
@@ -339,11 +345,11 @@ code, pre, .ic-mono {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 10px;
+  gap: var(--space-2);
   overflow: hidden;
   white-space: nowrap;
   font-size: var(--fs-sm);
-  line-height: 1;
+  line-height: var(--line-label);
   text-align: left;
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
@@ -351,6 +357,26 @@ code, pre, .ic-mono {
 
 .ic-sb-row svg {
   flex: none;
+}
+
+.ic-sb-foot .ic-sb-row {
+  padding-inline: calc(var(--sidebar-row-pad) - (var(--icon-nav) - var(--icon-tool)) / 2);
+}
+
+.ic-sb-foot .ic-sb-row > svg:first-child,
+.ic-tabbar-icon > svg {
+  width: var(--icon-nav);
+  height: var(--icon-nav);
+}
+
+.ic-topbar-right > .ic-btn.icon > svg,
+.ic-search-pill > svg,
+.ic-kb-search > svg,
+.ic-kb-core-actions .ic-btn > svg,
+.ic-kb-primary-sizer > svg {
+  flex: none;
+  width: var(--icon-tool);
+  height: var(--icon-tool);
 }
 
 .ic-sb-update {
@@ -367,7 +393,7 @@ code, pre, .ic-mono {
 
 .ic-sb-row.active {
   background: var(--accent-soft);
-  color: var(--text-heading);
+  color: var(--text-accent);
   border-color: transparent;
   font-weight: 600;
 }
@@ -384,8 +410,9 @@ code, pre, .ic-mono {
 }
 
 .ic-sb-row.active:hover {
-  background: var(--surface-control-hover);
+  background: var(--accent-soft);
   color: var(--text-primary);
+  border-color: var(--accent-border);
 }
 
 .ic-sidebar.is-rail .ic-sb-row.active {
@@ -400,6 +427,20 @@ code, pre, .ic-mono {
 .ic-sb-toggle {
   width: calc(var(--sidebar-rail-w) - var(--sidebar-pad-left) * 2 + 1px);
   flex: none;
+  display: grid;
+  grid-template-columns: var(--icon-tool);
+  gap: 0;
+}
+
+.ic-sb-toggle svg {
+  grid-area: 1 / 1;
+  transition: opacity 100ms linear;
+}
+
+.ic-sb-toggle[aria-expanded="true"] svg:last-child,
+.ic-sb-toggle[aria-expanded="false"] svg:first-child,
+.ic-sidebar.is-rail .ic-sb-new-caret {
+  opacity: 0;
 }
 
 /* Labels and trailing extras fade while the aside clips them; icons never move. */
@@ -407,13 +448,11 @@ code, pre, .ic-mono {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: opacity var(--motion-fast) ease;
 }
 
 .ic-sb-extra {
   margin-left: auto;
   flex: none;
-  transition: opacity var(--motion-fast) ease;
 }
 
 .ic-sidebar.is-rail .ic-sb-label,
@@ -421,8 +460,8 @@ code, pre, .ic-mono {
   opacity: 0;
 }
 
-/* Middle: project / topic lists (expanded) and their two rail entries (folded) share one box. The list keeps
-   the expanded width so folding clips it instead of re-wrapping every row. */
+/* Project / topic lists and their rail entries share one box. Only timed folds
+   freeze the list width. Pointer resizing reflows the rows with the sidebar. */
 .ic-sb-mid {
   position: relative;
   flex: 1;
@@ -439,7 +478,6 @@ code, pre, .ic-mono {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  transition: opacity var(--motion-fast) ease, visibility 0s linear 0s;
 }
 
 .ic-sr-only {
@@ -591,7 +629,6 @@ code, pre, .ic-mono {
 .ic-sidebar.is-rail .ic-sb-scroll {
   opacity: 0;
   visibility: hidden;
-  transition: opacity var(--motion-fast) ease, visibility 0s linear var(--motion-fast);
 }
 
 .ic-sb-railmid {
@@ -612,7 +649,6 @@ code, pre, .ic-mono {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transition: opacity var(--motion-fast) ease 60ms;
 }
 
 .ic-sb-rail-dot {
@@ -669,11 +705,11 @@ code, pre, .ic-mono {
   padding: 0 4px 0 var(--sidebar-row-pad);
   gap: var(--space-2);
   font-size: var(--fs-sm);
-  line-height: 1;
+  line-height: var(--line-label);
 }
 
 .ic-sidebar .ic-nav-item-left {
-  gap: 10px;
+  gap: var(--space-2);
 }
 
 .ic-sidebar .ic-nav-item-label {
@@ -691,8 +727,8 @@ code, pre, .ic-mono {
 }
 
 .ic-sb-icon {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-tool);
+  height: var(--icon-tool);
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -787,14 +823,9 @@ code, pre, .ic-mono {
   position: relative;
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--border-default) 72%, transparent);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-group);
   padding: var(--space-8) var(--space-6);
-  background-color: color-mix(in srgb, var(--surface-header-band) 68%, var(--surface-base));
-  background-image:
-    radial-gradient(64% 58% at 50% 0%, color-mix(in srgb, var(--brand-core) 8%, transparent) 0%, transparent 74%),
-    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--illust-ink) 4.5%, transparent) 1px, transparent 0);
-  background-size: 100% 100%, 20px 20px;
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface-raised) 62%, transparent);
+  background: var(--surface-header-band);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -803,17 +834,6 @@ code, pre, .ic-mono {
   gap: var(--space-3);
   max-width: 100%;
   min-width: 0;
-}
-
-:root[data-theme="dark"] .ic-dashed-card,
-:root.dark .ic-dashed-card,
-:root[data-theme="dark"] .ic-empty-state,
-:root.dark .ic-empty-state {
-  border-color: var(--border-subtle);
-  background-color: color-mix(in srgb, var(--surface-raised) 76%, var(--surface-base));
-  background-image:
-    radial-gradient(64% 58% at 50% 0%, color-mix(in srgb, var(--brand-core) 12%, transparent) 0%, transparent 74%),
-    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--illust-ink) 5%, transparent) 1px, transparent 0);
 }
 
 .ic-dashed-card.tall {
@@ -962,7 +982,8 @@ code, pre, .ic-mono {
 }
 
 .ic-nav-item.active:hover {
-  background: var(--surface-control-hover);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 /* k309 A project row already starts with its square avatar, and the 3px bar sat right on the avatar's edge. A selected
@@ -1276,7 +1297,7 @@ code, pre, .ic-mono {
 }
 
 /* ==========================================================================
- * Buttons (Bold Leaf Green Primary + Warm Cream Secondary + Tactile States)
+ * Actions: solid primary, quiet secondary, transparent tools
  * ========================================================================== */
 .ic-btn {
   appearance: none;
@@ -1296,6 +1317,7 @@ code, pre, .ic-mono {
   white-space: nowrap;
   box-shadow: var(--shadow-control);
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+  line-height: var(--line-label);
 }
 
 .ic-btn:hover:not(:disabled, [aria-disabled="true"]) {
@@ -1336,14 +1358,14 @@ code, pre, .ic-mono {
 
 .ic-btn.primary {
   background: var(--action-primary);
-  border-color: var(--border-strong);
+  border-color: var(--action-primary);
   color: var(--action-primary-text);
   box-shadow: var(--shadow-primary-button);
 }
 
 .ic-btn.primary:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--action-primary-hover);
-  border-color: var(--border-strong);
+  border-color: var(--action-primary-hover);
 }
 
 .ic-btn.primary:disabled {
@@ -1380,7 +1402,7 @@ code, pre, .ic-mono {
 
 .ic-btn.sm {
   height: 28px;
-  padding: 0 10px;
+  padding: 0 var(--space-2);
   font-size: var(--fs-xs);
   border-radius: var(--radius-sm);
 }
@@ -1419,7 +1441,7 @@ code, pre, .ic-mono {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-8) var(--space-12);
+  padding: var(--space-6) var(--page-gutter) var(--space-12);
 }
 
 .ic-page-inner {
@@ -1920,10 +1942,13 @@ code, pre, .ic-mono {
   grid-template-columns: 1fr;
 }
 
-/* #41 Split view: chat | 6px drag handle | board. The dragged width lives in --ic-chat-w and is clamped
- * so the chat keeps >= 360px and the board >= 420px even after the window shrinks. */
+/* #41 Split view: chat | drag handle | board. The dragged width lives in --ic-chat-w. It is clamped again here, so
+ * both panes keep their minimum when the window shrinks. The limits are SPLIT_CSS_VARS in board-view.js. */
 .ic-workbench.is-split {
-  grid-template-columns: clamp(360px, var(--ic-chat-w, clamp(360px, 34%, 410px)), calc(100% - 426px)) 6px minmax(0, 1fr);
+  grid-template-columns:
+    clamp(var(--split-chat-min), var(--ic-chat-w, clamp(var(--split-chat-min), 34%, 410px)), calc(100% - var(--split-handle-w) - var(--split-board-min)))
+    var(--split-handle-w)
+    minmax(0, 1fr);
 }
 
 .ic-workbench.is-split .ic-chat-pane {
@@ -1938,7 +1963,7 @@ code, pre, .ic-mono {
 
 .ic-split-handle {
   position: relative;
-  width: 6px;
+  width: var(--split-handle-w);
   min-height: 0;
   cursor: col-resize;
   background: var(--surface-base);
@@ -2270,26 +2295,24 @@ code, pre, .ic-mono {
 }
 
 .ic-msg-bubble {
-  padding: 10px 14px;
-  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-record);
   border: 1px solid var(--border-default);
   background: var(--surface-raised);
   color: var(--text-primary);
   word-break: break-word;
   overflow-wrap: anywhere;
   font-size: var(--fs-md);
-  line-height: 1.6;
-  box-shadow: var(--shadow-card);
+  line-height: var(--line-reading);
   max-width: 100%;
   min-width: 0;
 }
 
-/* Bold Contrast: User message sits in Fresh Leaf Green with Deep Forest Ink */
+/* User text and its solid fill are a paired colour in every palette. */
 .ic-msg.user .ic-msg-bubble {
   background: var(--accent-block);
-  border-color: var(--border-strong);
+  border-color: var(--accent-block);
   color: var(--text-on-accent);
-  box-shadow: var(--shadow-control);
 }
 
 .ic-msg.user .ic-msg-bubble .ic-md-h,
@@ -2694,9 +2717,29 @@ code, pre, .ic-mono {
   to { opacity: 0; transform: scale(var(--motion-scale-enter)); }
 }
 
-.ic-live-run {
-  min-width: 0;
-  width: 98%;
+/* The running summary shares the sender line. Its status and the saved
+   reply's actions take the same space below the text. */
+.ic-msg.assistant {
+  --reply-control-height: 22px;
+}
+
+.ic-live-run > .ic-msg-meta,
+.ic-reply-row > .ic-msg-meta,
+.ic-msg.assistant .ic-live-status,
+.ic-msg.assistant .ic-msg-actions {
+  min-height: var(--reply-control-height);
+}
+
+.ic-reply-name {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-reply-wrap,
+.ic-reply-body {
+  display: contents;
 }
 
 .ic-live-head {
@@ -2705,7 +2748,7 @@ code, pre, .ic-mono {
   gap: 6px;
   max-width: 100%;
   min-width: 0;
-  padding: 2px;
+  padding: 0 2px;
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -2741,11 +2784,12 @@ code, pre, .ic-mono {
 .ic-live-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
-.ic-live-body > .ic-msg-bubble {
+.ic-live-body > .ic-msg-bubble,
+.ic-reply-body > .ic-msg-bubble {
   align-self: flex-start;
 }
 
@@ -3355,7 +3399,7 @@ code, pre, .ic-mono {
 }
 
 .ic-composer {
-  padding: var(--space-2) var(--space-3) var(--space-3);
+  padding: var(--space-2) var(--space-4) var(--space-3);
   border-top: 1px solid var(--border-default);
   background: var(--surface-base);
   display: flex;
@@ -3390,12 +3434,13 @@ code, pre, .ic-mono {
 /* Three-tier composer card in normal document flow (never overlaps the message stream above):
  * slim model/effort bar + full-width textarea + uncluttered bottom toolbar with ring-only context trigger. */
 .ic-composer-box {
+  --composer-tool-size: 24px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 15px;
-  border: 1px solid var(--border-strong);
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-group);
+  border: 1px solid var(--border-field);
   background: var(--surface-raised);
   min-width: 0;
   transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
@@ -3435,14 +3480,14 @@ code, pre, .ic-mono {
   color: var(--text-primary);
   font-family: inherit;
   font-size: var(--fs-md);
-  line-height: 1.5;
+  line-height: var(--line-label);
   resize: none;
   outline: none;
   overflow-y: auto;
 }
 
 .ic-composer-box.is-expanded {
-  border-color: var(--border-strong);
+  border-color: var(--border-field);
   box-shadow: var(--shadow-floating);
 }
 
@@ -3462,11 +3507,6 @@ code, pre, .ic-mono {
   .ic-composer-box.is-expanded .ic-composer-textarea {
     transition: min-height var(--motion-normal) var(--ease-standard);
   }
-}
-
-.ic-composer-textarea::placeholder {
-  color: var(--text-secondary);
-  opacity: 0.82;
 }
 
 .ic-composer-bar {
@@ -3491,7 +3531,7 @@ code, pre, .ic-mono {
   align-items: center;
   flex-wrap: nowrap;
   row-gap: 4px;
-  column-gap: 4px;
+  column-gap: var(--space-1);
   min-width: 0;
   min-height: 28px;
   flex: 1 1 0;
@@ -3503,9 +3543,9 @@ code, pre, .ic-mono {
 
 .ic-composer-tool-btn {
   appearance: none;
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
+  width: var(--composer-tool-size);
+  height: var(--composer-tool-size);
+  min-width: var(--composer-tool-size);
   padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -3594,7 +3634,6 @@ code, pre, .ic-mono {
   align-items: center;
   flex-wrap: nowrap;
   gap: 4px;
-  margin-left: auto;
   min-width: 0;
   max-width: 100%;
   flex: 0 1 auto;
@@ -3664,8 +3703,7 @@ code, pre, .ic-mono {
   .ic-composer-bar.is-running {
     flex-wrap: wrap;
     align-items: center;
-    row-gap: 6px;
-    column-gap: 4px;
+    column-gap: var(--space-1);
   }
 
   .ic-composer-bar.is-running .ic-composer-tools {
@@ -3694,7 +3732,22 @@ code, pre, .ic-mono {
 
   .ic-composer-bar.is-running .ic-composer-meta {
     order: 5;
-    margin-left: auto;
+  }
+
+  /* On the second line keep Auto and the ring under their single-line positions.
+     Upload and mention still share the first line with the full-size actions. */
+  @media (min-width: 861px) {
+    .ic-composer-bar.is-running {
+      justify-content: flex-start;
+    }
+
+    .ic-composer-bar.is-running .ic-composer-tools > .ic-auto-pill {
+      margin-left: calc(2 * (var(--composer-tool-size) + var(--space-1)));
+    }
+
+    .ic-composer-bar.is-running .ic-composer-meta {
+      min-height: 28px;
+    }
   }
 }
 
@@ -3926,8 +3979,8 @@ code, pre, .ic-mono {
   flex-shrink: 0;
   gap: 3px;
   padding: 3px;
-  border-radius: var(--radius-md);
-  background: var(--surface-row);
+  border-radius: var(--radius-record);
+  background: var(--surface-header-band);
   border: 1px solid var(--border-default);
   max-width: 100%;
   overflow-x: auto;
@@ -3946,7 +3999,7 @@ code, pre, .ic-mono {
   padding: 5px 12px;
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -3965,10 +4018,10 @@ code, pre, .ic-mono {
 }
 
 .ic-tab-btn.active {
-  background: var(--surface-raised);
-  color: var(--text-heading);
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-control);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  border-color: var(--accent-border);
+  font-weight: 600;
 }
 
 .ic-subtabs .ic-tab-group {
@@ -3981,7 +4034,7 @@ code, pre, .ic-mono {
 
 .ic-subtabs .ic-tab-btn {
   font-weight: 500;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
 }
 
 .ic-board-pane > .ic-subtabs .ic-tab-btn {
@@ -3992,11 +4045,6 @@ code, pre, .ic-mono {
 .ic-subtabs .ic-tab-btn.active {
   border-color: transparent;
   font-weight: 600;
-}
-
-.ic-subtabs .ic-tab-group:not(.ic-view-switch) .ic-tab-btn.active {
-  background: var(--accent-soft);
-  color: var(--text-accent);
 }
 
 .ic-subtabs .ic-btn:not(:hover, :focus-visible, .ic-btn-soft-active),
@@ -4069,12 +4117,12 @@ code, pre, .ic-mono {
 
 .ic-kanban-col {
   background: var(--surface-header-band);
-  border: 1px solid var(--border-subtle);
-  border-radius: 14px;
-  padding: 9px 6px 9px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-group);
+  padding: var(--space-2) 6px var(--space-2) var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--space-2);
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -4086,7 +4134,7 @@ code, pre, .ic-mono {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--gap-card);
   padding-right: 2px;
   scrollbar-width: thin;
 }
@@ -4102,8 +4150,8 @@ code, pre, .ic-mono {
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-group);
   background: var(--surface-header-band);
   color: var(--text-heading);
   cursor: pointer;
@@ -4147,7 +4195,7 @@ code, pre, .ic-mono {
 }
 
 .ic-lane-dot.lane-active {
-  background: var(--accent-block);
+  background: var(--status-current);
 }
 
 .ic-lane-dot.lane-review {
@@ -4247,6 +4295,7 @@ code, pre, .ic-mono {
 /* Four cards fit in 609px (4 × 143 + 3 × 7 + 2 × 8). Below that, scroll the board only. */
 @container lanes (max-width: 774px) {
   .ic-kanban-grid {
+    --gap-card: var(--space-2);
     grid-template-columns: repeat(4, minmax(143px, 1fr));
     gap: 7px;
     padding: 8px;
@@ -4256,7 +4305,7 @@ code, pre, .ic-mono {
   .ic-kanban-col-title { gap: 4px; }
   .ic-kanban-col-actions { gap: 1px; }
   .ic-lane-window-btn { padding-inline: 1px; }
-  .ic-kanban-col .ic-todo-card { padding: 10px 8px; gap: 7px; }
+  .ic-kanban-col .ic-todo-card { padding: var(--space-2); }
   .ic-kanban-col .ic-todo-card-title { font-size: var(--fs-sm); }
   .ic-kanban-col .ic-todo-card-head { gap: 4px; }
   .ic-kanban-col .ic-todo-card-kind { padding-inline: 5px; }
@@ -4265,9 +4314,9 @@ code, pre, .ic-mono {
 
 .ic-kanban-empty-slot {
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-record);
   padding: var(--space-4) var(--space-3);
-  background: color-mix(in srgb, var(--surface-raised) 62%, transparent);
+  background: var(--surface-base);
   text-align: center;
   text-wrap: balance;
   color: var(--text-secondary);
@@ -4318,11 +4367,11 @@ code, pre, .ic-mono {
   appearance: none;
   background: var(--surface-raised);
   border: 1px solid var(--border-default);
-  border-radius: 12px;
+  border-radius: var(--radius-record);
   padding: var(--space-3);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--space-2);
   cursor: pointer;
   transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
   flex-shrink: 0;
@@ -4333,20 +4382,20 @@ code, pre, .ic-mono {
 }
 
 .ic-todo-card[data-lane="review"]:has(.ic-todo-card-phase.warn):not(:hover) {
-  border-color: var(--status-warn-border);
-  background: color-mix(in srgb, var(--status-warn) 6%, var(--surface-raised));
+  border-color: var(--border-review);
+  background: var(--surface-review);
 }
 
 .ic-todo-card:hover {
   border-color: var(--border-strong);
-  background: var(--surface-control-hover);
+  background: var(--surface-record-hover);
 }
 
 .ic-todo-card-title {
   font-size: var(--fs-md);
   font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.55;
+  color: var(--text-heading);
+  line-height: var(--line-label);
   overflow-wrap: anywhere;
   text-wrap: pretty;
   display: -webkit-box;
@@ -4380,9 +4429,10 @@ code, pre, .ic-mono {
 .ic-todo-card-num {
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
-  font-weight: 450;
+  font-weight: 500;
   color: var(--text-secondary);
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .ic-todo-card-kind {
@@ -4397,21 +4447,21 @@ code, pre, .ic-mono {
   margin-left: auto;
   flex-shrink: 0;
   line-height: 1.25;
-  padding: 4px 7px;
-  font-weight: 550;
+  padding: var(--space-1) var(--space-2);
+  font-weight: 600;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius-xs);
 }
 
 .ic-todo-card-phase.ic-badge.accent {
-  background: var(--accent-soft);
-  color: var(--text-accent);
+  background: var(--status-current-bg);
+  color: var(--status-current);
 }
 
 .ic-todo-card-phase.ic-badge.neutral,
 .ic-todo-card-phase.ic-badge.success {
-  background: var(--surface-row);
-  color: var(--text-secondary);
+  background: var(--status-todo-bg);
+  color: var(--status-todo);
 }
 
 .ic-todo-card-alerts {
@@ -4426,7 +4476,7 @@ code, pre, .ic-mono {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
-  padding-top: 10px;
+  padding-top: var(--space-2);
   border-top: 1px solid var(--border-subtle);
   font-size: var(--fs-xs);
   color: var(--text-secondary);
@@ -4771,16 +4821,18 @@ code, pre, .ic-mono {
   gap: 6px;
   padding: 0 10px;
   height: 32px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-field);
   border-radius: var(--radius-md);
-  background: var(--surface-base);
+  background: var(--surface-raised);
   color: var(--text-secondary);
 }
 
-/* The input fills its frame, so the frame carries the ring. */
+/* Keep both pixels of the ring outside the field edge. Painting over that edge loses
+ * half of the contrast change between the resting and focused states. */
 :is(.ic-filter-search, .ic-kb-search, .ic-num-field, .ic-model-picker-search):has(input:focus-visible) {
   outline: 2px solid var(--text-accent);
-  outline-offset: -1px;
+  outline-offset: 0;
+  border-color: transparent;
 }
 
 .ic-filter-search svg {
@@ -4798,10 +4850,6 @@ code, pre, .ic-mono {
   background: transparent;
   color: var(--text-primary);
   font-size: var(--fs-sm);
-}
-
-.ic-filter-search-input::placeholder {
-  color: var(--text-secondary);
 }
 
 .ic-filter-row {
@@ -4894,6 +4942,7 @@ code, pre, .ic-mono {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 
 .ic-badge.accent {
@@ -4932,12 +4981,12 @@ code, pre, .ic-mono {
 .ic-card {
   background: var(--surface-raised);
   border: 1px solid var(--border-default);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-group);
   padding: var(--space-5);
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--gap-card);
   min-width: 0;
 }
 
@@ -4966,7 +5015,7 @@ code, pre, .ic-mono {
 }
 
 .ic-card-title {
-  font-family: var(--font-serif);
+  font-family: var(--font-ui);
   font-size: var(--fs-lg);
   font-weight: 600;
   color: var(--text-heading);
@@ -5060,18 +5109,17 @@ code, pre, .ic-mono {
 .ic-textarea {
   width: 100%;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-field);
   background: var(--surface-raised);
   color: var(--text-primary);
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
   font-size: var(--fs-sm);
   transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
 }
 
-.ic-input::placeholder,
-.ic-textarea::placeholder {
-  color: var(--text-secondary);
-  opacity: 0.78;
+:is(input, textarea)::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
 }
 
 .ic-textarea {
@@ -5083,7 +5131,8 @@ code, pre, .ic-mono {
 .ic-input:focus-visible,
 .ic-select:focus-visible,
 .ic-textarea:focus-visible {
-  outline-offset: -1px; /* over the field's own border */
+  outline-offset: 0;
+  border-color: transparent;
 }
 
 .ic-input-row {
@@ -5135,8 +5184,8 @@ code, pre, .ic-mono {
   width: min(560px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
   background: var(--surface-raised);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
@@ -5170,7 +5219,7 @@ code, pre, .ic-mono {
 }
 
 .ic-modal-title {
-  font-family: var(--font-serif);
+  font-family: var(--font-ui);
   font-size: var(--fs-xl);
   font-weight: 600;
   color: var(--text-heading);
@@ -5451,6 +5500,27 @@ code, pre, .ic-mono {
   align-self: flex-end;
 }
 
+/* A pane as wide as one lane (a phone, or a narrow split) has no room for two columns: the files go on top. */
+.ic-board-pane.is-one-lane .ic-repo-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ic-board-pane.is-one-lane .ic-repo-tree {
+  border-right: none;
+  border-bottom: 1px solid var(--border-default);
+  max-height: 220px;
+}
+
+@media (min-width: 861px) {
+  .ic-board-pane.is-one-lane .ic-subtabs > .ic-row {
+    min-width: 0;
+  }
+
+  .ic-board-pane.is-one-lane .ic-subtabs > .ic-row .ic-tab-btn {
+    padding-inline: 7px;
+  }
+}
+
 /* ==========================================================================
  * Rich Markdown, Media Thumbnails & Image Lightbox
  * ========================================================================== */
@@ -5538,6 +5608,134 @@ code, pre, .ic-mono {
 }
 
 /* Knowledge base: fixed header/tab/action slots + compact summary rows + read-only detail drawer */
+/* Skill coverage and the read-only version ledger. */
+.ic-skill-ledger,
+.ic-skill-health,
+.ic-skill-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.ic-skill-ledger { margin-top: var(--space-4); }
+.ic-skill-health {
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-record);
+  background: var(--surface-raised);
+}
+
+.ic-diag-disclosure .ic-skill-health {
+  background: transparent;
+  border: 0;
+  padding: 0 0 var(--space-3);
+}
+
+.ic-skill-health p, .ic-skill-detail p { margin: 0; }
+.ic-skill-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--space-2);
+}
+.ic-skill-scope .ic-select { min-width: 0; width: 100%; }
+.ic-skill-line, .ic-skill-coverage, .ic-skill-status, .ic-skill-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ic-skill-line { justify-content: space-between; }
+.ic-skill-filter { cursor: pointer; }
+.ic-skill-filter input { accent-color: var(--text-accent); }
+.ic-skill-coverage {
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ic-skill-coverage strong { font-weight: 600; color: var(--text-primary); }
+.ic-skill-evidence {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+  padding-block: var(--space-3);
+  border-block: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.ic-skill-evidence > div { padding-inline: var(--space-3); }
+.ic-skill-evidence > div:first-child { padding-left: 0; }
+.ic-skill-evidence > div + div { border-left: 1px solid var(--border-default); }
+.ic-skill-evidence dt { font-weight: 500; font-size: var(--fs-sm); }
+.ic-skill-evidence dd {
+  font-size: var(--fs-xs);
+  margin: 0;
+  color: var(--text-secondary);
+}
+.ic-skill-evidence strong {
+  font-size: var(--fs-lg);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ic-skill-evidence > div:nth-child(-n+2) strong { color: var(--text-accent-large); }
+.ic-skill-list {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-record);
+  background: var(--surface-raised);
+}
+.ic-skill-row + .ic-skill-row { border-top: 1px solid var(--border-subtle); }
+.ic-skill-row summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-2);
+  align-items: center;
+  padding: var(--space-3) var(--space-4);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-record);
+}
+.ic-skill-row summary::-webkit-details-marker { display: none; }
+.ic-skill-row summary:hover { background: var(--surface-control); }
+.ic-skill-row[open] summary svg { transform: rotate(90deg); }
+.ic-skill-copy { gap: 0; }
+.ic-skill-copy strong { font-size: var(--fs-sm); font-weight: 600; }
+.ic-skill-copy .ic-muted { font-size: var(--fs-xs); }
+.ic-skill-detail {
+  padding: 0 var(--space-4) var(--space-4);
+  font-size: var(--fs-sm);
+}
+.ic-skill-detail dl {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-xs);
+}
+.ic-skill-detail dt { color: var(--text-secondary); }
+.ic-skill-detail dd { margin: 0; font-family: var(--font-mono); }
+@media (max-width: 860px) {
+  .ic-skill-health { padding: var(--space-3); }
+  .ic-skill-evidence { gap: var(--space-1); grid-template-columns: 1fr; padding-block: var(--space-2); }
+  .ic-skill-evidence > div {
+    padding: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(76px, 25%);
+    gap: var(--space-1);
+    align-items: center;
+  }
+  .ic-skill-evidence > div + div { border-left: 0; }
+  .ic-skill-evidence dd { text-align: right; }
+  .ic-skill-evidence strong { font-size: var(--fs-sm); }
+  .ic-skill-row summary { grid-template-columns: auto minmax(0, 1fr); padding: var(--space-3); }
+  .ic-skill-status { grid-column: 2; }
+  .ic-skill-line .ic-tab-btn { padding-inline: var(--space-2); font-size: var(--fs-xs); }
+  .ic-skill-scope .ic-select { min-height: 40px; }
+}
+@media (max-width: 500px) {
+  .ic-kb-primary-tabs .ic-tab-btn svg { display: none; }
+  html:lang(en) .ic-kb-primary-tabs .ic-tab-btn { padding-inline: 3px; gap: 2px; }
+}
+
 .ic-kb-page {
   scrollbar-gutter: stable;
 }
@@ -5630,6 +5828,8 @@ code, pre, .ic-mono {
 }
 
 :where(.ic-kb-primary-tabs) .ic-tab-btn {
+  /* Selection changes colour, never the intrinsic width of a translated label. */
+  font-weight: 600;
   justify-content: center;
   min-height: 30px;
 }
@@ -5653,11 +5853,11 @@ code, pre, .ic-mono {
 }
 
 .ic-kb-primary-tabs .ic-tab-btn.active .ic-kb-tab-count {
-  background: var(--accent-soft);
+  background: var(--surface-raised);
   color: var(--text-accent);
 }
 
-.ic-kb-subtitle {
+.ic-kb-hints {
   grid-area: hint;
   margin-top: var(--space-2);
 }
@@ -5679,10 +5879,10 @@ code, pre, .ic-mono {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 0 12px;
+  padding: 0 var(--space-3);
   height: 36px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-field);
   background: var(--surface-raised);
   color: var(--text-secondary);
 }
@@ -5701,20 +5901,14 @@ code, pre, .ic-mono {
   font-size: var(--fs-sm);
 }
 
-.ic-kb-search input::placeholder {
-  color: var(--text-secondary);
-  opacity: 0.78;
-}
-
 .ic-kb-count {
   font-variant-numeric: tabular-nums;
-  opacity: 0.85;
 }
 
 .ic-kb-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
-  gap: var(--space-2) var(--space-3);
+  gap: var(--gap-card);
 }
 
 .ic-artifact-section {
@@ -5787,9 +5981,9 @@ code, pre, .ic-mono {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 12px 14px;
-  border-radius: var(--radius-lg);
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-record);
   border: 1px solid var(--border-default);
   background: var(--surface-raised);
   color: var(--text-primary);
@@ -5799,7 +5993,7 @@ code, pre, .ic-mono {
 
 .ic-kb-row:hover {
   border-color: var(--border-strong);
-  background: var(--surface-control-hover);
+  background: var(--surface-record-hover);
 }
 
 .ic-kb-row-head {
@@ -5814,10 +6008,11 @@ code, pre, .ic-mono {
   min-width: 0;
   font-size: var(--fs-md);
   font-weight: 600;
-  color: var(--text-primary);
+  color: var(--text-heading);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: var(--line-label);
 }
 
 .ic-kb-row-head .ic-badge {
@@ -5826,7 +6021,7 @@ code, pre, .ic-mono {
 
 .ic-kb-row-summary {
   font-size: var(--fs-sm);
-  line-height: 1.5;
+  line-height: var(--line-reading);
   color: var(--text-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -7108,6 +7303,14 @@ code, pre, .ic-mono {
 
 .ic-harness-note .ic-hint {
   overflow-wrap: anywhere;
+}
+
+.ic-harness-note .ic-badge {
+  white-space: normal;
+}
+
+/* Only shorten command notes. Status messages include counts and unconfirmed stops. */
+.ic-harness-note .ic-harness-cmd-note {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -7185,12 +7388,19 @@ code, pre, .ic-mono {
   pointer-events: none;
 }
 
+/* Keep the live region mounted. Only actual notifications need shadow
+   gutters, otherwise the empty box moves across the page on first use. */
+.ic-toasts:empty {
+  padding: 0;
+}
+
 .ic-toast {
   pointer-events: auto;
+  /* The toast height plus the stack gap is the distance travelled on dismissal. */
   padding: 10px 14px;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-record);
   background: var(--surface-raised);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-default);
   box-shadow: var(--shadow-floating);
   color: var(--text-primary);
   font-size: var(--fs-sm);
@@ -7435,12 +7645,15 @@ code, pre, .ic-mono {
   gap: var(--space-2);
 }
 
+.ic-settings-inner:not(.is-advanced) .ic-set-section + .ic-set-section {
+  margin-top: var(--gap-section);
+}
+
 .ic-set-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: 0 2px;
 }
 
 .ic-set-section-titles {
@@ -7449,10 +7662,11 @@ code, pre, .ic-mono {
 
 .ic-set-section-title {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-ui);
   font-size: var(--fs-lg);
   font-weight: 600;
   color: var(--text-heading);
+  line-height: var(--line-label);
 }
 
 .ic-set-section-desc {
@@ -7469,7 +7683,7 @@ code, pre, .ic-mono {
 .ic-set-list {
   background: var(--surface-raised);
   border: 1px solid var(--border-default);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-group);
   overflow: hidden;
 }
 
@@ -7478,7 +7692,7 @@ code, pre, .ic-mono {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: 12px var(--space-4);
+  padding: var(--space-3) var(--space-4);
   min-height: 56px;
 }
 
@@ -7505,7 +7719,7 @@ code, pre, .ic-mono {
 }
 
 .ic-set-row-desc {
-  margin-top: 2px;
+  margin-top: var(--space-1);
   font-size: var(--fs-xs);
   color: var(--text-secondary);
   line-height: 1.5;
@@ -7583,6 +7797,65 @@ code, pre, .ic-mono {
   .ic-retention-summary dd { font-size: var(--fs-sm); }
 }
 
+.ic-maintenance-status,
+.ic-maintenance-total {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-weight: 600;
+}
+
+.ic-maintenance-status[data-status="ok"],
+.ic-maintenance-clear { color: var(--status-current); }
+.ic-maintenance-status[data-status="error"],
+.ic-maintenance-error { color: var(--status-danger); }
+
+.ic-maintenance-total {
+  background: var(--surface-control);
+  border-radius: var(--radius-sm);
+  padding: 10px var(--space-3);
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-weight: 400;
+}
+
+.ic-maintenance-total strong { color: var(--text-primary); font-size: var(--fs-sm); }
+.ic-maintenance-steps { display: grid; line-height: 1.6; }
+.ic-maintenance-step {
+  display: grid;
+  grid-template-columns: minmax(100px, 22%) 1fr;
+  gap: 2px var(--space-2);
+  padding: 6px 0;
+}
+.ic-maintenance-step + .ic-maintenance-step { border-top: 1px solid var(--border-subtle); }
+.ic-maintenance-step > :first-child,
+.ic-maintenance-space tbody th { font-weight: 500; color: var(--text-primary); }
+
+.ic-maintenance-space {
+  border-collapse: collapse;
+  table-layout: fixed;
+  text-align: right;
+  line-height: 1.45;
+}
+
+.ic-maintenance-space :is(td, th) {
+  padding: 5px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-weight: 400;
+}
+
+.ic-maintenance-space td { color: var(--text-primary); }
+.ic-maintenance-space th:first-child { text-align: left; width: 24%; padding-left: 0; }
+.ic-maintenance-space tr > :last-child { width: 26%; padding-right: 0; }
+.ic-maintenance-space thead th:nth-child(4) { width: 11%; }
+@media (max-width: 600px) {
+  .ic-maintenance-step { grid-template-columns: minmax(0, 1fr); }
+  .ic-maintenance-space :is(td, th) { padding-inline: 2px; }
+  .ic-maintenance-space th:first-child { width: 21%; }
+  .ic-maintenance-space tr > :last-child { width: 23%; }
+  .ic-maintenance-space thead th:nth-child(4) { width: 13%; }
+}
+
 .ic-set-select {
   width: 220px;
   max-width: 100%;
@@ -7616,9 +7889,9 @@ code, pre, .ic-mono {
   display: inline-flex;
   align-items: center;
   height: 32px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-field);
   border-radius: var(--radius-md);
-  background: var(--surface-base);
+  background: var(--surface-raised);
   overflow: hidden;
 }
 
@@ -7650,8 +7923,8 @@ code, pre, .ic-mono {
   flex-shrink: 0;
   padding: 0;
   border-radius: var(--radius-full);
-  border: 1px solid var(--border-strong);
-  background: var(--border-strong);
+  border: 1px solid var(--border-indicator);
+  background: var(--border-indicator);
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
@@ -7680,6 +7953,7 @@ code, pre, .ic-mono {
 
 .ic-switch-btn.is-on .ic-switch-thumb {
   transform: translateX(16px);
+  background: var(--text-on-accent);
 }
 
 .ic-set-savebar {
@@ -8026,6 +8300,7 @@ code, pre, .ic-mono {
     gap: 4px;
     padding: 0;
     font-size: var(--fs-xs);
+    line-height: var(--line-title);
   }
 
   .ic-sb-foot .ic-sb-label {
@@ -8131,6 +8406,8 @@ code, pre, .ic-mono {
   }
 
   .ic-kanban-grid {
+    --gap-card: var(--space-2);
+    padding: var(--space-2) var(--page-gutter) var(--space-4);
     grid-template-rows: none;
     grid-auto-rows: auto;
     overflow: visible;
@@ -8212,15 +8489,8 @@ code, pre, .ic-mono {
   .ic-grid-3,
   .ic-grid-4,
   .ic-doc-layout,
-  .ic-kanban-grid,
-  .ic-repo-layout {
+  .ic-kanban-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .ic-repo-tree {
-    border-right: none;
-    border-bottom: 1px solid var(--border-default);
-    max-height: 220px;
   }
 
   .ic-modal,
@@ -9968,6 +10238,11 @@ button.ic-drawer-dependency-chip:hover {
   min-width: 0;
 }
 
+/* Keep the single-line baseline and row height, but let glyphs extend past the 1em line inside the ellipsis clip. */
+.ic-topic-row .ic-nav-item-label {
+  padding-block: 0.25em;
+}
+
 /* Static tail: always visible, in flow, so its width (not hover) decides where the title truncates. */
 .ic-topic-tail {
   position: relative;
@@ -10190,6 +10465,8 @@ button.ic-drawer-dependency-chip:hover {
 
 .ic-todo-card-topic > svg {
   flex: none;
+  width: var(--icon-detail);
+  height: var(--icon-detail);
 }
 
 .ic-todo-card-topic-text {
@@ -11045,11 +11322,11 @@ button.ic-drawer-dependency-chip:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 14px;
-  padding: 8px 12px;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  background: var(--surface-header-band);
   font-size: var(--fs-xs);
   color: var(--text-secondary);
 }
@@ -11065,7 +11342,7 @@ button.ic-drawer-dependency-chip:hover {
 
 .ic-kb-overview-budget {
   margin-left: auto;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .ic-kb-batch {
@@ -11097,12 +11374,12 @@ button.ic-drawer-dependency-chip:hover {
 }
 
 .ic-kb-item.is-picked > .ic-kb-row {
-  border-color: var(--text-heading);
+  border-color: var(--text-accent);
+  background: var(--accent-soft);
 }
 
 .ic-kb-item.is-archived > .ic-kb-row {
-  border-style: dashed;
-  background: var(--surface-panel);
+  background: var(--surface-header-band);
 }
 
 .ic-kb-pick {
@@ -12173,7 +12450,12 @@ button.ic-drawer-dependency-chip:hover {
     min-height: 40px;
   }
 
-  .ic-live-run :is(.ic-live-head, .ic-thinking-trigger, .ic-tool-pill) {
+  .ic-msg.assistant {
+    --reply-control-height: var(--space-10);
+  }
+
+  .ic-live-run :is(.ic-live-head, .ic-thinking-trigger, .ic-tool-pill),
+  .ic-msg[data-has-activity] :is(.ic-thinking-trigger, .ic-tool-pill) {
     min-height: 40px;
     min-width: 40px;
   }
@@ -12340,10 +12622,10 @@ button.ic-drawer-dependency-chip:hover {
   gap: 6px;
   height: 40px;
   padding: 0 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--surface-base);
-  color: var(--text-muted);
+  border: 1px solid var(--border-field);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
 }
 
 .ic-model-picker-list {
@@ -12621,6 +12903,9 @@ button.ic-drawer-dependency-chip:hover {
   animation: ic-aurora-drift 18s ease-in-out infinite;
   transition: opacity 0.35s ease, background 0.35s ease;
 }
+.ic-chat-messages-wrap:not(:has(> .ic-chat-messages > .ic-hero-stage)) .ic-chief-aurora[data-state="idle"] {
+  display: none;
+}
 .ic-chief-aurora[data-state="running"] {
   animation-duration: 7.5s;
   opacity: 1;
@@ -12644,15 +12929,15 @@ button.ic-drawer-dependency-chip:hover {
 }
 .ic-hero-title {
   margin: 0;
-  font-family: var(--font-sans);
+  font-family: var(--font-display);
   font-size: var(--fs-2xl);
   font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-primary);
-  line-height: 1.42;
+  letter-spacing: normal;
+  color: var(--text-heading);
+  line-height: var(--line-title);
 }
 .ic-hero-sub {
-  margin: 9px 0 0;
+  margin: var(--space-2) 0 0;
   max-width: 440px;
   font-size: var(--fs-sm);
   line-height: 1.65;
@@ -12660,10 +12945,10 @@ button.ic-drawer-dependency-chip:hover {
   color: var(--text-secondary);
 }
 .ic-hero-starters {
-  margin-top: 25px;
+  margin-top: var(--space-6);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 9px;
+  gap: var(--space-2);
   width: 100%;
   max-width: 340px;
 }
@@ -12671,9 +12956,9 @@ button.ic-drawer-dependency-chip:hover {
   appearance: none;
   text-align: center;
   padding: 10px 4px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
-  background: var(--surface-header-band);
+  background: var(--surface-raised);
   color: var(--text-primary);
   font-size: var(--fs-sm);
   line-height: 1.4;
@@ -12691,28 +12976,27 @@ button.ic-drawer-dependency-chip:hover {
   color: var(--text-accent);
 }
 .ic-hero-footnote {
-  margin-top: 17px;
+  margin-top: var(--space-4);
   font-size: var(--fs-xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 @media (max-width: 560px) {
   .ic-hero-stage {
     padding: 10px 2px;
   }
   .ic-hero-stage > svg {
-    width: 78px;
-    height: 78px;
+    width: 84px;
+    height: 84px;
   }
   .ic-hero-title {
-    margin-top: 2px;
-    font-size: var(--fs-xl);
+    margin-top: var(--space-1);
   }
   .ic-hero-sub {
     font-size: var(--fs-xs);
     line-height: 1.4;
   }
   .ic-hero-starters {
-    margin-top: 19px;
+    margin-top: var(--space-4);
   }
   .ic-hero-chip {
     font-size: var(--fs-xs);
@@ -12746,16 +13030,12 @@ button.ic-drawer-dependency-chip:hover {
  * Command Palette & Steering Queue Strip (strictly semantic tokens only).
  * ========================================================================== */
 
-.ic-settings-minimal {
-  max-width: 760px;
-}
 .ic-settings-nav-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-2);
   flex-wrap: wrap;
-  margin-bottom: 20px;
 }
 .ic-settings-nav-bar .ic-settings-tabs {
   margin-bottom: 0;
@@ -12879,10 +13159,10 @@ button.ic-drawer-dependency-chip:hover {
 
 /* Minimal collapsible group */
 .ic-set-disclosure {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--surface-panel);
-  margin-bottom: 14px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-group);
+  background: var(--surface-raised);
+  margin-bottom: var(--space-4);
   overflow: hidden;
 }
 .ic-set-disclosure-head {
@@ -12890,13 +13170,13 @@ button.ic-drawer-dependency-chip:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   border: none;
   background: transparent;
   color: var(--text-primary);
   font-size: var(--fs-sm);
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   text-align: left;
   transition: background var(--motion-fast) ease;
@@ -12912,7 +13192,7 @@ button.ic-drawer-dependency-chip:hover {
 .ic-set-disclosure-summary {
   font-size: var(--fs-xs);
   font-weight: 400;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 .ic-set-disclosure-body {
   border-top: 1px solid var(--border-subtle);
@@ -12990,8 +13270,17 @@ button.ic-drawer-dependency-chip:hover {
 .ic-engine-row:last-child {
   border-bottom: none;
 }
-.ic-engine-row.is-missing,
-.ic-harness-table tr.is-missing {
+/* Dim the same row details as before while keeping the brand artwork at full opacity. */
+.ic-engine-row.is-missing {
+  border-bottom-color: color-mix(in srgb, var(--border-subtle) 56%, transparent);
+}
+.ic-engine-row.is-missing > .ic-engine-dot {
+  opacity: calc(0.45 * 0.56);
+}
+.ic-engine-row.is-missing > :is(.ic-engine-main, .ic-engine-actions),
+.ic-harness-table tr.is-missing > td:not(:first-child),
+.ic-harness-table tr.is-missing > td:first-child > :not(.ic-harness-head),
+.ic-harness-table tr.is-missing .ic-harness-name {
   opacity: 0.56;
 }
 .ic-engine-main {
@@ -13034,24 +13323,7 @@ button.ic-drawer-dependency-chip:hover {
   white-space: nowrap;
 }
 
-/* Engine logo emblem & update controls (k242; strictly token-only, zero color literals) */
-.ic-engine-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  border-radius: var(--radius-xs);
-  background: var(--engine-plate);
-  border: 1px solid var(--engine-plate-border);
-  color: var(--engine-ink);
-}
-.ic-engine-logo.is-missing {
-  opacity: 0.72;
-}
-.ic-engine-logo-svg {
-  display: block;
-  flex-shrink: 0;
-}
+/* Engine update controls */
 .ic-engine-toolbar-actions {
   display: inline-flex;
   align-items: center;
@@ -13086,9 +13358,6 @@ button.ic-drawer-dependency-chip:hover {
   color: var(--status-info);
 }
 .ic-harness-note .ic-harness-update-detail {
-  display: block;
-  -webkit-line-clamp: unset;
-  overflow: visible;
   margin-top: 2px;
 }
 .ic-engine-update-log {
@@ -13554,6 +13823,170 @@ button.ic-drawer-dependency-chip:hover {
 .ic-kb-gov-time {
   flex: none;
   font-variant-numeric: tabular-nums;
+}
+.ic-tidy, .ic-tidy-history {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-sm);
+}
+.ic-tidy .ic-kb-gov-head { flex-wrap: wrap; }
+.ic-tidy-line, .ic-tidy-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+.ic-tidy-line strong, .ic-tidy-line .ic-spin { color: var(--text-accent); }
+.ic-tidy-info, .ic-tidy-op .ic-mono {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ic-tidy-info { gap: 4px 18px; line-height: 1.6; }
+.ic-tidy-bar {
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+.ic-tidy-bar label { font-weight: 600; }
+.ic-tidy-bar .ic-select, .ic-tidy-history .ic-select {
+  width: auto;
+  max-width: min(100%, 18rem);
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.ic-tidy-coverage dl {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin: 0 0 6px;
+  padding: var(--space-3);
+  border-radius: var(--radius-record);
+  background: var(--surface-raised);
+}
+.ic-tidy-coverage dt { font-size: var(--fs-xs); color: var(--text-secondary); }
+.ic-tidy-coverage dd {
+  margin: 4px 0 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ic-tidy-coverage [data-count="checked"] dd { color: var(--text-accent); }
+.ic-tidy .ic-kb-gov-head > .ic-hint { flex: 1 1 200px; }
+.ic-tidy summary, .ic-tidy-history summary {
+  color: var(--text-accent);
+  cursor: pointer;
+  padding-block: 4px;
+  line-height: 1.55;
+}
+.ic-tidy-history > details { padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
+.ic-tidy-history details details:not(.ic-tidy-op) { padding: 0; }
+.ic-tidy-line .ic-kb-owner {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ic-tidy-audit, .ic-tidy-evidence, .ic-tidy-warn {
+  font-size: var(--fs-xs);
+  line-height: 1.7;
+}
+.ic-tidy-audit, .ic-tidy-evidence { color: var(--text-secondary); }
+.ic-tidy-timeline, .ic-tidy-rollback ol { padding-inline-start: 20px; margin-block: 6px; }
+.ic-tidy-ops, .ic-tidy-record, .ic-tidy-rollback {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.ic-tidy-op input { accent-color: var(--text-accent); margin: 0; width: 16px; height: 16px; }
+.ic-tidy-originals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 8px;
+}
+.ic-tidy-originals article {
+  color: var(--text-primary);
+  background: var(--surface-panel);
+  padding: 10px;
+  border-radius: var(--radius-md);
+  white-space: pre-wrap;
+}
+.ic-tidy-originals mark {
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+  border-bottom: 1px solid var(--status-warn-border);
+}
+.ic-tidy-excerpt { margin-block: 6px; color: var(--text-accent); }
+.ic-tidy-body { max-height: 18rem; overflow: auto; }
+.ic-tidy-op {
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  line-height: 1.65;
+}
+.ic-tidy-op .ic-tidy-line { margin-bottom: 4px; }
+.ic-tidy [role="alert"], .ic-tidy-history [role="alert"], .ic-tidy-warn { color: var(--status-warn); }
+.ic-proposals {
+  background: var(--surface-raised);
+  border-radius: var(--radius-group);
+  padding: var(--space-4);
+  line-height: 1.6;
+}
+.ic-memory-settings .ic-proposals { margin: 0; }
+.ic-proposal-batch { border-top: 1px solid var(--border-default); }
+.ic-proposal-row {
+  display: grid;
+  grid-template-columns: 9rem minmax(0, 1fr) auto auto;
+  gap: var(--space-3);
+  align-items: center;
+  width: 100%;
+  padding: var(--space-3) var(--space-2);
+  text-align: start;
+  color: var(--text-primary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  font: inherit;
+  cursor: pointer;
+}
+.ic-proposal-row:hover { background: var(--surface-control-hover); }
+.ic-proposal-row[aria-expanded="true"] { background: var(--surface-panel); }
+.ic-proposal-row[aria-expanded="true"] svg { transform: rotate(180deg); }
+.ic-proposal-row .ic-badge { justify-self: start; white-space: normal; }
+.ic-proposal-review { padding-block: var(--space-3); }
+.ic-proposal-review .ic-tidy-op { background: var(--surface-panel); }
+.ic-proposal-review .ic-tidy-originals article { background: var(--surface-raised); }
+.ic-proposal-review .ic-tidy-op label:has(input) { cursor: pointer; min-height: 2rem; }
+.ic-proposal-review .ic-select { width: auto; max-width: 100%; }
+.ic-proposal-decision {
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+}
+.ic-proposal-confirm {
+  border-inline-start: 3px solid var(--text-accent);
+  padding-inline-start: var(--space-3);
+}
+@media (max-width: 860px) {
+  .ic-proposals { padding: var(--space-3); }
+  .ic-proposal-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--space-1) var(--space-2);
+    padding-inline: 0;
+  }
+  .ic-proposal-row > .ic-tidy-info { grid-area: 2 / 1 / 3 / 4; }
+  .ic-proposal-row > .ic-badge { max-width: 7rem; }
+  .ic-proposal-review .ic-tidy-op label:has(input) { min-height: 40px; }
+}
+@media (max-width: 860px) {
+  .ic-tidy-bar .ic-select { max-width: 65%; }
+  .ic-tidy-bar .ic-select, .ic-tidy-history .ic-select { min-height: 40px; }
+  .ic-tidy summary, .ic-tidy-history summary { padding-block: 10px; }
+}
+@media (max-width: 600px) {
+  .ic-tidy-coverage dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ic-tidy-coverage [data-count="uncheckedBudget"] { grid-column: span 2; }
 }
 
 /* ==========================================================================
@@ -14936,7 +15369,7 @@ button.ic-drawer-dependency-chip:hover {
   box-sizing: border-box;
   width: 6px;
   height: 6px;
-  border: 1px solid var(--brand-ring);
+  border: 1px solid var(--border-indicator);
   border-radius: 50%;
   box-shadow: 0 0 0 2px transparent;
   transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard),
@@ -16466,7 +16899,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 /* 7a. Thinking & building motion upgrades (compositor-only, restrained orbital energy) */
 .ic-live-status.is-active {
   gap: 8px;
-  padding: 4px 2px 2px;
   color: var(--text-secondary);
   font-size: var(--fs-xs);
 }
@@ -16745,6 +17177,25 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   width: 10px;
 }
 
+/* The scrolling list clips its children. Include the existing gutter in its
+   scrollport so the status mark takes no space from the label or the tail. */
+@media (min-width: 861px) {
+  .ic-sb-section--topics .ic-sb-section-list {
+    margin-left: calc(-1 * var(--space-2));
+    padding-left: var(--space-2);
+  }
+
+  .ic-topic-row:not(.is-archived) .ic-sb-icon {
+    position: absolute;
+    left: calc(-1 * var(--space-2));
+  }
+
+  .ic-topic-row.active:not(.is-archived)::before {
+    left: 3px;
+    width: 2px;
+  }
+}
+
 @media (max-width: 860px) {
   .ic-achievement-layer {
     top: calc(var(--topbar-height) + 10px);
@@ -16827,6 +17278,10 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   margin-bottom: 4px;
   padding-bottom: 12px;
   border-bottom: none;
+}
+
+.ic-settings-inner.is-advanced .ic-set-row-desc {
+  margin-top: 2px;
 }
 
 .ic-adv-nav {
@@ -17454,7 +17909,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    row-gap: 0;
+    gap: 0 var(--space-1);
   }
 
   html:lang(en) .ic-embedded-diag .ic-diag-head-titles {
@@ -19902,15 +20357,18 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     z-index: 2;
     margin-top: auto;
     background: var(--surface-base);
-    padding-top: 6px;
+    /* Keep two editable lines at the phone input size without taking room from the card. */
+    padding-top: var(--space-1);
     padding-bottom: calc(8px + env(safe-area-inset-bottom));
-    gap: 6px;
+    gap: var(--space-1);
   }
 
   .ic-deck-note-input {
     min-height: 44px;
-    padding: 3px 8px;
-    line-height: 1.35;
+    padding: 2px var(--space-2);
+    /* Two rows must total whole pixels at the sticky scroll limit. Older engines use 22px at 16px. */
+    line-height: 1.375;
+    line-height: round(nearest, 1.35em, 0.5px);
   }
 
   .ic-deck-card:is([data-card-kind="plan"], [data-card-kind="decision"]) .ic-deck-actions-secondary {
@@ -20425,27 +20883,121 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   user-select: none !important;
 }
 
-/* Sidebar: a dragged --sidebar-w is set inline on .ic-body; the handle straddles the sidebar's right border. */
+/* The handle straddles the border in both modes. Its line and hint follow pointer capture. */
 .ic-sidebar-resize.is-vertical {
+  --edge-y: 50%;
   left: calc(var(--sidebar-w) - 3px);
   z-index: 26;
 }
 
-.ic-body.is-sidebar-resizing .ic-sidebar {
-  transition: none;
+.ic-body:not([data-sidebar-motion="move"]) .ic-sidebar.is-rail,
+.ic-body:not([data-sidebar-motion="move"]) .ic-sidebar.is-rail + .ic-sidebar-resize {
+  --sidebar-w: var(--sidebar-rail-w);
 }
 
-/* k309 The topic head is one row at every desktop width, 196px floor included: title, then the four scope controls
+.ic-sidebar-resize.is-vertical::after {
+  top: 0;
+  bottom: auto;
+  height: 200px;
+  background: linear-gradient(transparent, var(--lane-active) 20% 80%, transparent);
+  transform: translateY(calc(var(--edge-y) - 100px));
+  opacity: 0;
+  transition: opacity var(--motion-fast) ease;
+}
+
+.ic-sidebar-hint {
+  pointer-events: none;
+  position: absolute;
+  left: 16px;
+  top: 0;
+  padding: 10px var(--space-3);
+  font-size: var(--fs-sm);
+  line-height: var(--line-label);
+  white-space: nowrap;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-card);
+  transform: translateY(calc(clamp(24px, var(--edge-y), 100vh - 80px) - 50%));
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.ic-sidebar-resize:is(:hover, .is-dragging)::after,
+.ic-sidebar-resize:is(:hover, .is-dragging) .ic-sidebar-hint {
+  opacity: 1;
+}
+
+.ic-sidebar-resize:is(:hover, .is-dragging) .ic-sidebar-hint {
+  transition-delay: 250ms;
+}
+
+/* Drag previews and animated folds both control the width while the rail is mounted. */
+.ic-body[data-sidebar-motion="move"] .ic-sidebar {
+  width: var(--sidebar-w);
+}
+
+.ic-body[data-sidebar-motion] :is(.ic-sidebar, .ic-sidebar > *, .ic-main) {
+  transform-origin: left;
+}
+
+.ic-body[data-sidebar-motion] .ic-sidebar :is(.ic-sb-scroll, .ic-sb-railmid) {
+  visibility: visible;
+}
+
+.ic-body[data-sidebar-motion] .ic-sidebar .ic-sb-scroll {
+  opacity: 1;
+}
+
+.ic-body[data-sidebar-motion] .ic-sb-section {
+  --label-shift: none;
+}
+
+.ic-body[data-sidebar-motion] .ic-sb-section :is(.ic-section-head-toggle span, .ic-topic-section-head > span:first-child, .ic-nav-item-label) {
+  transform: var(--label-shift);
+}
+
+.ic-body[data-sidebar-motion] :is(.ic-sb-label, .ic-sb-section, .ic-sb-railmid) {
+  will-change: opacity, transform;
+}
+
+.ic-body[data-sidebar-motion] .ic-sb-railmid {
+  width: var(--sidebar-rail-w);
+}
+
+/* The global reduced-motion duration still starts a transition for one frame.
+   Switch geometry synchronously and let the frame clock own the 100ms fade. */
+@media (min-width: 861px) and (prefers-reduced-motion: reduce) {
+  .ic-sidebar,
+  .ic-sidebar > *,
+  .ic-sidebar :is(.ic-sb-label, .ic-sb-scroll, .ic-sb-section, .ic-sb-railmid, .ic-sb-new-caret),
+  .ic-sidebar-resize,
+  .ic-main {
+    transition-property: none;
+  }
+}
+
+[data-testid="sidebar-motion"] .ic-tab-btn.active {
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-control);
+}
+
+/* k309 The topic head is one row at every expanded width down to 160px: title, then the four scope controls
  * pinned right, never wrapping, clipping or overlapping. The head reaches the list rows' right edge (its own padding
  * still holds the attention badge's overhang), chips sit flush (their transparent borders keep them apart), the icon
  * toggles are 18px, and the sidebar container query tightens the chips further below 245px. If a wider fallback font
- * still runs out of room, only the 「本项目 N」 count drops out whole (wrapped onto a hidden second line) while the
- * word stays complete; the head keeps its height so a long topic list never squeezes it. */
+ * still runs out of room, the project count drops out whole. Below 196px both counts live in the button titles.
+ * The head keeps its height so a long topic list never squeezes it. */
+.ic-body[data-sidebar-motion="move"] .ic-sidebar .ic-section-head.ic-topic-section-head,
 .ic-body.has-sidebar-width .ic-sidebar .ic-section-head.ic-topic-section-head {
   flex-wrap: nowrap;
   flex-shrink: 0;
 }
 
+.ic-body[data-sidebar-motion="move"] .ic-sidebar .ic-topic-scope,
 .ic-body.has-sidebar-width .ic-sidebar .ic-topic-scope {
   flex-wrap: nowrap;
   max-width: 100%;
@@ -20487,15 +21039,13 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     overflow: hidden;
   }
 
-  .ic-body.has-sidebar-width .ic-sidebar:not(.is-rail) {
+  .ic-body[data-sidebar-motion="move"] .ic-sidebar,
+  .ic-body.has-sidebar-width .ic-sidebar {
     container: sidebar / inline-size;
   }
 
   @container sidebar (min-width: 120px) and (max-width: 244px) {
-    .ic-sb-head,
-    .ic-sb-top,
-    .ic-sb-scroll,
-    .ic-sb-foot {
+    .ic-sb-scroll {
       --sidebar-pad-left: 8px;
       --sidebar-row-pad: 6px;
     }
@@ -20539,6 +21089,30 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
       padding: 1px;
       width: 16px;
       min-width: 16px;
+    }
+  }
+
+  @container sidebar (min-width: 120px) and (max-width: 194px) {
+    .ic-sb-foot {
+      padding-right: var(--space-2);
+    }
+
+    .ic-sb-foot .ic-sb-row {
+      gap: var(--space-1);
+      padding-right: var(--space-1);
+    }
+
+    .ic-sidebar .ic-section-head.ic-topic-section-head > :first-child {
+      padding-left: 0;
+      letter-spacing: 0;
+    }
+
+    .ic-sidebar .ic-topic-scope .ic-topic-scope-btn {
+      padding-inline: 1px;
+    }
+
+    .ic-sidebar .ic-topic-scope-n {
+      display: none;
     }
   }
 }
@@ -20962,7 +21536,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 .ic-lane-switch-btn.is-active {
-  border-color: var(--accent-border);
+  border-color: var(--text-accent);
   background: var(--accent-soft);
   color: var(--text-accent);
   font-weight: 600;
@@ -21012,6 +21586,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
  * ========================================================================== */
 @media (max-width: 860px) {
   .ic-shell {
+    --page-gutter: var(--phone-gutter);
+    --gap-section: var(--space-4);
     background: var(--surface-canvas);
   }
 
@@ -21021,8 +21597,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     min-height: calc(var(--phone-head-h) + env(safe-area-inset-top, 0px));
     padding: env(safe-area-inset-top, 0px) 10px 0 var(--phone-gutter);
     gap: var(--space-2);
-    background: transparent;
-    border: 0;
+    background: var(--surface-base);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .ic-phone-head {
@@ -21043,11 +21619,11 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-phone-head-title {
     margin: 0;
     overflow: hidden;
-    font-family: var(--font-sans);
+    font-family: var(--font-ui);
     font-size: var(--fs-2xl);
-    line-height: 1.2;
-    font-weight: 700;
-    letter-spacing: -0.02em;
+    line-height: var(--line-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--text-heading);
@@ -21097,6 +21673,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   /* The actions are plain icons. On the board the desk button keeps its words: it is where that tab's number leads. */
   .ic-topbar .ic-search-pill {
     background: transparent;
+    border-color: transparent;
   }
 
   .ic-inbox-pill:not(.is-labelled) {
@@ -21152,8 +21729,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     display: flex;
     flex: 0 1 560px;
     min-width: 0;
-    padding-inline: 4px;
-    border: 1px solid var(--border-subtle);
+    padding-inline: var(--space-1);
+    border: 1px solid var(--border-default);
     border-radius: var(--radius-full);
     background: var(--surface-raised);
     box-shadow: var(--shadow-floating);
@@ -21180,15 +21757,15 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 9px;
+    gap: var(--space-2);
     min-width: min-content;
     max-width: 112px;
     min-height: calc(var(--phone-tabbar-h) - var(--tabbar-air) - 2px);
-    padding: 11px 2px 2px;
+    padding: 10px 2px var(--space-1);
     border: 0;
     border-radius: var(--radius-full);
     background: none;
-    font: 500 var(--fs-xs)/14px var(--font-sans);
+    font: 500 var(--fs-xs)/14px var(--font-ui);
     color: var(--text-secondary);
     cursor: pointer;
     touch-action: manipulation;
@@ -21196,7 +21773,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   .ic-tabbar-item.is-active {
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-accent);
   }
 
@@ -21310,9 +21887,9 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     display: flex;
     align-items: center;
     min-height: 40px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-lg);
-    background: var(--surface-control);
+    border: 1px solid var(--border-field);
+    border-radius: var(--radius-md);
+    background: var(--surface-raised);
   }
 
   .ic-phone-filter-text {
@@ -21329,8 +21906,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   .ic-phone-filter :is(.ic-phone-filter-text, .ic-phone-filter-project):has(:is(input, select):focus-visible) {
     outline: 2px solid var(--text-accent);
-    outline-offset: -1px;
-    background: var(--surface-raised);
+    outline-offset: 0;
+    border-color: transparent;
   }
 
   .ic-phone-filter svg {
@@ -21358,10 +21935,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   .ic-phone-filter input {
     flex: 1;
-  }
-
-  .ic-phone-filter input::placeholder {
-    color: var(--text-secondary);
   }
 
   .ic-phone-filter select {
@@ -21545,33 +22118,15 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   .ic-page-scroll {
-    padding: 4px var(--phone-gutter) var(--space-6);
+    padding: var(--space-2) var(--page-gutter) var(--space-6);
   }
 
   .ic-page-inner {
     gap: var(--space-4);
   }
 
-  .ic-main {
-    --font-serif: var(--font-sans);
-  }
-
   .ic-page-head-text + .ic-row {
     margin-left: auto;
-  }
-
-  .ic-main :is(.ic-card, .ic-set-list, .ic-quota-provider, .ic-agent-chief-tile, .ic-agent-member-tile, .ic-kb-row) {
-    border-color: var(--border-subtle);
-    border-radius: var(--radius-card);
-    box-shadow: none;
-  }
-
-  .ic-main .ic-quota-provider.is-danger {
-    border-color: var(--status-danger-border);
-  }
-
-  .ic-settings-inner:not(.is-advanced) .ic-set-section + .ic-set-section {
-    margin-top: var(--space-2);
   }
 
   /* The sticky section links use the page gutter too, so all four fit at 360px. */
@@ -21581,15 +22136,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   .ic-adv-nav-track {
     padding-inline: calc(var(--phone-gutter) - 4px);
-  }
-
-  .ic-set-section-head {
-    padding: 0 4px;
-  }
-
-  .ic-set-section-title {
-    font-size: var(--fs-sm);
-    color: var(--text-secondary);
   }
 
   .ic-set-section-head:has(.ic-engine-toolbar-actions) {
@@ -22762,6 +23308,43 @@ button.ic-sb-update {
 }
 
 /* ==========================================================================
+ * Card 578: several accounts. Who is signed in (top bar), and whose Agent team is open.
+ * Token colours only. Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+.ic-topbar-account > span {
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-agents-acts {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ic-agents-acts .ic-select {
+  width: auto;
+  max-width: 220px;
+}
+
+/* A disabled fieldset turns off every control in it. It adds no box, so the form keeps its layout. */
+.ic-agent-readonly {
+  display: contents;
+}
+
+.ic-agent-readonly > .ic-hint {
+  margin: 0;
+  padding: var(--space-4) var(--space-5) 0;
+}
+
+.ic-agent-readonly :is(input, select, textarea, button):disabled {
+  border-color: var(--border-subtle);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls
@@ -23039,8 +23622,10 @@ button.ic-sb-update {
 
   .ic-composer-box:not(.has-options) .ic-composer-textarea:not(:focus) {
     overflow: hidden;
-    padding-block: 0;
-    line-height: 44px;
+    /* Keep the editing line box and the full tap target. Clip the next line
+       where it would otherwise show through the preview's bottom padding. */
+    -webkit-mask: linear-gradient(currentColor, currentColor) content-box;
+    mask: linear-gradient(currentColor, currentColor) content-box;
   }
 
   .ic-composer-box:not(.has-options) .ic-composer-actions .ic-btn {
@@ -23053,8 +23638,11 @@ button.ic-sb-update {
     display: none;
   }
 
-  .ic-composer-textarea::placeholder {
-    font-size: var(--fs-sm);
+  .ic-composer-textarea::placeholder,
+  input.ic-input::placeholder,
+  textarea.ic-textarea::placeholder,
+  .ic-kb-search input::placeholder {
+    font-size: var(--fs-md);
   }
 
   .ic-composer-top,
@@ -23227,9 +23815,23 @@ button.ic-sb-update {
     }
   }
 
+  /* Four English names and two counts are wider than a small phone (k585): there the count goes below its name. */
+  @media (max-width: 389px) {
+    html:lang(en) .ic-kb-primary-tabs .ic-tab-btn {
+      flex-direction: column;
+      gap: 0;
+      line-height: 1.3;
+    }
+
+    html:lang(en) .ic-kb-primary-tabs .ic-kb-tab-count {
+      height: 16px;
+    }
+  }
+
   .ic-kb-page .ic-page-inner,
   .ic-kb-toolbar {
-    gap: var(--space-2);
+    --gap-card: var(--space-2);
+    gap: var(--gap-card);
   }
 
   .ic-kb-search {
@@ -23246,7 +23848,7 @@ button.ic-sb-update {
     gap: var(--space-2);
   }
 
-  .ic-kb-subtitle {
+  .ic-kb-hints {
     margin: 0;
   }
 
@@ -23279,7 +23881,7 @@ button.ic-sb-update {
   .ic-kb-row {
     flex-flow: row wrap;
     align-items: center;
-    gap: 6px;
+    gap: var(--space-2);
   }
 
   .ic-kb-row .ic-kb-row-head {
@@ -23368,10 +23970,7 @@ button.ic-sb-update {
   }
 
   .ic-settings-nav-bar .ic-tab-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--text-accent);
-    box-shadow: none;
   }
 
   /* The fades rest on the strip's edges while the tabs move under them. They take no room of their own. */
@@ -23437,6 +24036,18 @@ button.ic-sb-update {
 
   .ic-kb-search input {
     align-self: stretch;
+  }
+
+  /* Editable text stays at the phone input scale, including fields in portalled forms. */
+  input.ic-input,
+  textarea.ic-textarea,
+  .ic-kb-search input,
+  .ic-phone-filter input {
+    font-size: var(--fs-lg);
+  }
+
+  .ic-modal-foot .ic-btn {
+    min-height: 44px;
   }
 
   .ic-wake-notice {

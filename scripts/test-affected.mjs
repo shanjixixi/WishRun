@@ -12,6 +12,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { manifestDigest } from '../src/core/test-admission.mjs'
 import { ensureWebDist } from './ensure-web-dist.mjs'
 import { collectDefaultTestFiles, runTestSuite } from './run-tests.mjs'
 import { HUB_CONTRACTS, HUBS, callersOf, changedNames, fileAreas, hubAreas, namesAreas, wordOf } from './test-areas.mjs'
@@ -24,6 +25,7 @@ const USAGE = [
   '--list 只列文件。--json 只输出选择报告。--all 强制全量。未知影响面自动回退全量。',
   '牵连过多的改动改跑受影响的非渲染测试加渲染冒烟，运行器和全局配置的改动改跑全部非渲染测试加渲染冒烟。',
   '证据和叙述文档改为运行扫描它们的测试，不因无人引用回退全量。被点名引用的仍按依赖图选。改动已有截图仍回退。',
+  '少数路径登记了必测，选完之后再追加，不占渲染名额，也不改变回退条件。',
   '预览成功返回 0。参数错误或空清单未执行返回 2。运行时沿用 npm test 的退出码。',
 ].join('\n')
 
@@ -32,7 +34,7 @@ const GLOBAL_FILES = new Set([
   'package.json', 'package-lock.json', 'npm-shrinkwrap.json', '.npmrc', '.nvmrc', '.node-version', '.gitignore',
   'scripts/run-tests.mjs', 'scripts/test-tracks.mjs', 'scripts/test-tiers.mjs', 'scripts/test-cache.mjs',
   'scripts/test-cache-trace.mjs', 'scripts/test-affected.mjs', 'scripts/test-areas.mjs', 'scripts/test-graph.mjs',
-  'scripts/ensure-web-dist.mjs', 'scripts/run-with-temp.mjs', 'test/helpers/tier-guard.mjs',
+  'scripts/ensure-web-dist.mjs', 'scripts/run-with-temp.mjs', 'test/helpers/tier-guard.mjs', 'src/core/test-admission.mjs',
   BUNDLE_ENTRY, 'frontend/package.json', 'frontend/package-lock.json',
 ])
 // 共享浏览器夹具：渲染测试都经过它，改它就该把渲染测试都跑一遍。
@@ -63,26 +65,78 @@ const FULL_SECONDS_PER_FILE = { ...SECONDS_PER_FILE, render: 3.8 }
 // 截图没有测试可带，只豁免新增的。改动已有截图且没有测试点名引用时，照旧回退。
 // 表外的类型照旧回退，包括 docs 里的图片，以及以 . 或 ~ 开头的文件名（k89 用例检查这类垃圾文件）。
 // 新增整目录扫描的测试时在这里登记，test/k340-test-affected-selector.test.mjs 会核对。
+// #574 起也登记没有测试引用、但查清了由谁核对的脚本、说明和仓库配置。每条写明依据，只认列出的路径，同目录的其他文件照旧回退。
 const REDACTION_TEST = 'test/evidence-redaction.test.mjs'
+// 公开树的文本文件都由这两个测试读取：前者查隐私，后者查有没有提到未公开的发布脚本和官网目录。
+const PUBLIC_SCANS = ['test/privacy-scan.test.mjs', 'test/export-public-tree.test.mjs']
+// 逐个读取 scripts/ 的守卫：临时目录登记和浏览器静音启动。
+const SCRIPT_SCANS = ['test/k150-hygiene.test.mjs', 'test/browser-launch-mute-audio.test.mjs', ...PUBLIC_SCANS]
 // 目录名区分大小写，只有扩展名不区分。
 const EVIDENCE = /^evidence\/(?:[^/.~][^/]*\/)*[^/.~][^/]*$/
 export const CONTENT_SCANS = [
   // 截图：脱敏、静音和隐私扫描都跳过图片，没有测试读取内容。
   { path: EVIDENCE, ext: /\.(?:png|jpe?g|gif|webp)$/i, tests: [] },
+  // #537 在隔离工作区验证 evidence 保留规则，仅本卡维护证据变更时加跑，仍需脱敏检查。
+  { path: /^evidence\/k537-maintenance\/[^/.~][^/]*$/, ext: /\.json$/i, tests: [REDACTION_TEST, 'test/k537-maintenance.test.mjs'] },
   // 报告、日志和数据：scripts/redact-evidence.mjs 读取 evidence/ 下全部非图片文件。
   { path: EVIDENCE, ext: /\.(?:md|txt|log|jsonl?|tsv|html|tap|out|err)$/i, tests: [REDACTION_TEST] },
   // 取证脚本：同上，另受浏览器静音启动守卫检查。
   { path: EVIDENCE, ext: /\.(?:[cm]?js|jsx|tsx?|py|sh)$/i, tests: [REDACTION_TEST, 'test/browser-launch-mute-audio.test.mjs'] },
-  // 技能与工具说明：不进公开树，没有测试读取内容。被点名的（tone-ui）另有依赖图。
-  { path: /^\.agents\/(?:[^/.~][^/]*\/)+[^/.~][^/]*\.md$/, ext: /\.md$/, tests: ['test/export-public-tree.test.mjs'] },
-  // 无扩展名的工具：临时目录登记检查和浏览器静音守卫会遍历它们。
-  { path: /^\.agents\/tools\/[^/.~]+$/, ext: /[^/.]$/, tests: ['test/k150-hygiene.test.mjs', 'test/browser-launch-mute-audio.test.mjs'] },
-  // 叙述文档：README 检查读取 docs/ 与 docs/archive/ 的全部 .md，隐私扫描读取整个公开树。
-  { path: /^(?:CHANGELOG|docs\/(?:archive\/)?[^/.~][^/]*)\.md$/, ext: /\.md$/, tests: ['test/readme.test.mjs', 'test/privacy-scan.test.mjs'] },
+  // 技能与工具说明：随公开树导出，内容只有公开面扫描会读。被点名的（tone-ui）另有依赖图。
+  { path: /^\.agents\/(?:[^/.~][^/]*\/)+[^/.~][^/]*\.md$/, ext: /\.md$/, tests: PUBLIC_SCANS },
+  // 无扩展名的工具：临时目录登记检查和浏览器静音守卫会遍历它们，同样随公开树导出。
+  { path: /^\.agents\/tools\/[^/.~]+$/, ext: /[^/.]$/, tests: SCRIPT_SCANS },
+  // 叙述文档：README 检查读取 docs/ 与 docs/archive/ 的全部 .md，两个公开面扫描也读取它们。
+  { path: /^(?:CHANGELOG|docs\/(?:archive\/)?[^/.~][^/]*)\.md$/, ext: /\.md$/, tests: ['test/readme.test.mjs', ...PUBLIC_SCANS] },
+  // 引擎图标的来源与许可：k242 逐个引擎核对图标文件、来源链接和许可（#545）。
+  { path: /^frontend\/assets\/engines\/NOTICE\.md$/, ext: /\.md$/, tests: ['test/k242-engine-display-update.test.mjs', ...PUBLIC_SCANS] },
+  // 放在前端源码目录里的说明：文案守卫读取该目录的全部文件，中文说明会让它报错（#545）。
+  { path: /^frontend\/src\/(?:[^/.~][^/]*\/)*[^/.~][^/]*$/, ext: /\.md$/, tests: ['test/k36-i18n.test.mjs', ...PUBLIC_SCANS] },
+  // 迁移的恢复入口和双实例验收：没有测试启动它们，核对的是同一组导出、恢复、回滚和放行接口（#504、#539）。
+  {
+    path: /^scripts\/(?:restore|verify)-migration\.mjs$/, ext: /\.mjs$/, code: true,
+    tests: ['test/k504-migration.test.mjs', 'test/k504-migration-review.test.mjs', 'test/audit-b-migration-assets.test.mjs', ...SCRIPT_SCANS],
+  },
+  // 通知的真渲染验收：与这两个测试共用 webhook-receiver 夹具和 Server酱约定，#501、#502 都要两边一起改。
+  {
+    path: /^scripts\/verify-notifications\.mjs$/, ext: /\.mjs$/, code: true,
+    tests: ['test/k38-webhook-notify.test.mjs', 'test/k262-card-webhook-notify.test.mjs', ...SCRIPT_SCANS],
+  },
+  // 依赖更新配置只由 GitHub 读取（#483），界面走查记录没有程序读取（#456），本仓只有公开面扫描会读到它们。
+  { path: /^(?:\.github\/dependabot\.yml|\.unslop-anything\/[^/.~][^/]*\.md)$/, ext: /\.(?:yml|md)$/, tests: PUBLIC_SCANS },
 ]
 
+function contentScan(file) {
+  return CONTENT_SCANS.find(scan => scan.path.test(file) && scan.ext.test(file))
+}
+
 function contentTests(file) {
-  return CONTENT_SCANS.find(scan => scan.path.test(file) && scan.ext.test(file))?.tests
+  return contentScan(file)?.tests
+}
+
+// #568 依赖图和子系统都选不到，合入前全量却因此报过错的关联。每条对应 #560 回放里的真实故障，不凭猜测添加。
+// 只在选出子集之后追加：不参与宽共享判定，不占渲染名额，不能让未知文件变成已映射，也不能免掉任何回退。
+// 登记的测试改名或删除后回退全量，test/k340-test-affected-selector.test.mjs 会核对两侧路径都还存在。
+export const REQUIRED_TESTS = [
+  // 公开面隐私扫描读取整个 test/，夹具和测试标识也会命中规则（#525）。
+  { path: /^test\//, tests: ['test/privacy-scan.test.mjs'] },
+  // 手机返回与断点切换共用浏览历史，会取消紧随其后的导航（#423）。
+  { path: /^frontend\/src\/lib\/phone-nav\.js$/, tests: ['test/k297-topic-history.test.mjs', 'test/k350-desk-render.test.mjs'] },
+  // 全局间距和行高牵动这些页面的逐像素断言（#546）。
+  {
+    path: /^frontend\/src\/styles\/(?:app|tokens)\.css$/,
+    tests: ['test/k166-settings-diag-ui.test.mjs', 'test/k207-knowledge-tabs-stability.test.mjs', 'test/k350-desk-render.test.mjs'],
+  },
+  // 知识库筛选栏的折叠状态和控件数量（#479、#551）。
+  { path: /^frontend\/src\/components\/DocsMemoriesView\.jsx$/, tests: ['test/k154-doc-index-retention.test.mjs', 'test/k359-artifacts-render.test.mjs'] },
+  // 设置页签的手机短名（#472）。
+  { path: /^frontend\/src\/components\/SettingsView\.jsx$/, tests: ['test/k273-ui-render.test.mjs'] },
+  // 调试端口守卫扫描 scripts/，这个脚本曾因预选端口与其他浏览器相撞（#395）。守卫在渲染轨，登记在这里才不会被渲染名额挤掉。
+  { path: /^scripts\/verify-notifications\.mjs$/, tests: ['test/k395-devtools-port.test.mjs'] },
+]
+
+function requiredTests(file) {
+  return REQUIRED_TESTS.filter(rule => rule.path.test(file)).flatMap(rule => rule.tests)
 }
 
 function git(root, ...args) {
@@ -140,7 +194,7 @@ function impactOf({ root, base, tests, status, graph }) {
     const users = [...(consumers.get(file) || [])]
     const scanned = contentTests(file)
     for (let dir = posix.dirname(file); dir !== '.'; dir = posix.dirname(dir)) {
-      // 对整个 evidence 或 docs 目录的引用来自产品的路径规则和第三方脚本，不读本仓文件。真正的扫描以 CONTENT_SCANS 为准。
+      // 对整个 evidence、docs 或 scripts 目录的引用来自产品的路径规则、第三方脚本和按名启动别的脚本，不读这个文件。真正的扫描以 CONTENT_SCANS 为准。
       if (scanned && !dir.includes('/')) continue
       users.push(...(consumers.get(dir + '/') || []))
     }
@@ -240,7 +294,8 @@ export function selectAffectedTests({ repoRoot = process.cwd(), base, all = fals
     }
   }
   const fallback = reason => finish({ strategy: 'full', fallback: true, reason }, tests)
-  const withSmoke = picked => tests.filter(file => picked.has(file) || SMOKE_TESTS.includes(file))
+  const required = new Set()
+  const choose = (picked, smoke = SMOKE_TESTS) => tests.filter(file => picked.has(file) || required.has(file) || smoke.includes(file))
   if (all) return finish({ reason: '--all 强制全量' }, tests)
   try {
     report.base = base
@@ -275,30 +330,35 @@ export function selectAffectedTests({ repoRoot = process.cwd(), base, all = fals
       const found = isGlobal(file) ? new Map() : impact(file)
       for (const [test, score] of found) add(test, file === BROWSER_FIXTURE ? Infinity : score)
       for (const test of contentTests(file) || []) add(test, 0)
+      for (const test of requiredTests(file)) required.add(test)
       if (isWide(found.size)) wide.push({ file, tests: found.size })
     }
-    const contentOnly = report.changed.every(file => contentTests(file))
+    // 脚本是代码，照常带上冒烟。
+    const contentOnly = report.changed.every(file => contentScan(file) && !contentScan(file).code)
     // 只改截图时选不出测试，而空清单会让审查前回退全量（#331）。脱敏检查遍历 evidence/ 的每个文件，用它兜底。
     if (contentOnly && !report.changed.some(file => contentTests(file).length)) add(REDACTION_TEST, 0)
     const lost = [...picked.keys()].find(file => !tests.includes(file))
     if (lost) return fallback('证据或文档的扫描测试不存在 ' + lost)
+    const stale = [...required].find(file => !tests.includes(file))
+    if (stale) return fallback('登记的必测不存在 ' + stale)
+    const also = required.size ? `，含 ${required.size} 个必测` : ''
 
     // 改过的渲染测试和共享浏览器夹具牵连的分数是无穷大，不受数量限制。
     const renders = [...picked].filter(([file, score]) => isRender(file) && score > 0).sort((a, b) => b[1] - a[1])
     const near = new Set(renders.filter(([, score], i) => score === Infinity || i < WIDE_RENDER_LIMIT).map(([file]) => file))
     const global = report.changed.find(isGlobal)
     if (global) {
-      const files = withSmoke(new Set(tests.filter(file => !isRender(file) || near.has(file))))
-      return finish({ strategy: 'non-render', reason: `全局文件变更 ${global}，跑全部非渲染测试、关系最近的 ${near.size} 个渲染测试和冒烟` }, files)
+      const files = choose(new Set(tests.filter(file => !isRender(file) || near.has(file))))
+      return finish({ strategy: 'non-render', reason: `全局文件变更 ${global}，跑全部非渲染测试、关系最近的 ${near.size} 个渲染测试和冒烟${also}` }, files)
     }
     if (!picked.size) return fallback('变更未关联到可执行测试')
-    if (contentOnly) return finish({ strategy: 'affected', reason: '只改了证据或文档，跑扫描它们的测试' }, tests.filter(file => picked.has(file)))
+    if (contentOnly) return finish({ strategy: 'affected', reason: '只改了证据或文档，跑扫描它们的测试' }, choose(picked, []))
     if (wide.length || isWide(picked.size)) {
       const kept = new Set([...picked.keys()].filter(file => !isRender(file) || near.has(file)))
       const cause = wide.length ? `${wide[0].file} 等共享模块牵连 ${wide[0].tests} 个测试` : `合计牵连 ${picked.size} 个测试`
-      return finish({ strategy: 'wide', wide, reason: `${cause}，改跑受影响的非渲染测试、关系最近的 ${near.size} 个渲染测试和冒烟` }, withSmoke(kept))
+      return finish({ strategy: 'wide', wide, reason: `${cause}，改跑受影响的非渲染测试、关系最近的 ${near.size} 个渲染测试和冒烟${also}` }, choose(kept))
     }
-    return finish({ strategy: 'affected', reason: '按依赖图和子系统选择，附带冒烟' }, withSmoke(picked))
+    return finish({ strategy: 'affected', reason: '按依赖图和子系统选择，附带冒烟' + also }, choose(picked))
   } catch (err) {
     // Git 失败、读取异常都不能等价于空差异，也不把含绝对路径的子进程输出写进报告。
     return fallback('无法确定基准、差异或依赖图 (' + (err.code || 'git') + ')')
@@ -337,6 +397,10 @@ async function main() {
   }
   // 空数组传给 runTestSuite 会触发默认全量。未运行也不能作为门禁通过。
   if (!files.length) return 2
+  if (process.env.IC_GATE_MANIFEST && (fallback || manifestDigest(files) !== process.env.IC_GATE_MANIFEST)) {
+    process.stderr.write('[test-affected] 预选范围已变，未启动测试，归还授权后重新申请全量\n')
+    return 2
+  }
   const repoRoot = process.cwd()
   if (existsSync(join(repoRoot, BUNDLE_ENTRY)) && ensureWebDist({ repoRoot, quiet: true }).action === 'failed') return 1
   // 全量运行自带 300 秒等渲染锁，选测没有。多卡并行时等锁常超过默认的 90 秒，用例还没开始就失败（#349）。

@@ -8,6 +8,7 @@ import { acpStopFailure } from '../session-runtime.mjs'
 import { CONTEXT_OVERFLOW_CODE, CONTEXT_OVERFLOW_REPEAT_REMEDY, autoFreshUsed } from './context-overflow.mjs'
 import { MAX_DELIVERABLE_TEXT_CHARS, MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
 import { QUOTA_COOLDOWN_CATEGORY, formatConfigLabel, mergeTriedConfigIds, selectNextFallbackConfig } from './failover.mjs'
+import { WorktreeSafetyError } from './git-engine.mjs'
 import { isSqliteLockError } from './outbox-helpers.mjs'
 import { captureWorkspaceDelivery, describeWorkspaceDelivery, isWorkspaceProject } from './project-setup.mjs'
 import { isUserAbortedFailure, withProviderTail } from './runtime-events.mjs'
@@ -425,8 +426,10 @@ export function createBuildSettlement({
             try {
               commitInfo = await commitWorktreeChanges(todo.worktreePath, `feat(#${todo.number}): ${todo.title}`, {
                 repoPath: project.repoPath,
+                branchName: todo.branchName || '',
               })
             } catch (err) {
+              if (err instanceof WorktreeSafetyError) throw err
               log?.warn?.('[core] auto-commit worktree failed', { todoId, error: String(err?.message || err) })
             }
             if (isDisposed()) return { skipped: true }
@@ -502,13 +505,16 @@ export function createBuildSettlement({
           }
         }
       } catch (err) {
-        if (isSqliteLockError(err)) {
+        if (err instanceof WorktreeSafetyError) {
+          if (isDisposed()) return { skipped: true }
+          // Commit a refusal through the same transaction and outbox on live delivery and replay. No gate ran.
+          gateArtifact = { kind: 'worktree_error', error: clampText(err.message, MAX_LAST_ERROR_CHARS) }
+        } else if (isSqliteLockError(err)) {
           if (rid) settledRuns.delete(rid)
           log?.warn?.('[core] todo build gate prep deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
           scheduleOutboxRetry()
           return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-        }
-        throw err
+        } else throw err
       }
 
       const appliedAt = clock()
@@ -532,6 +538,23 @@ export function createBuildSettlement({
           }
           releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
           if (reply) db.appendTodoChat(todoId, { role: 'assistant', text: displayReply, runId: rid })
+
+          if (gateArtifact.kind === 'worktree_error') {
+            const { error } = gateArtifact
+            const failed = db.updateTodo(todoId, {
+              phase: transitionPhase(cur.phase, 'BUILD_FAILED'),
+              ...clearPendingUiConfirmation(cur),
+              lastError: error,
+              failedCount: Number(cur.failedCount || 0) + 1,
+              timeline: [...(cur.timeline || []), { at: appliedAt, event: `工作树检查失败，未运行门禁：${error}` }],
+            })
+            if (rid) db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: failed.topicId || '', todoId, terminalKind: 'completed',
+              result: { stage: 'build', outcome: 'worktree_error', phase: failed.phase }, appliedAt,
+            })
+            eventsToEmit.push({ type: 'core.todo.build.failed', payload: { todo: failed, error } })
+            return { applied: true, outcome: 'worktree_error', todo: failed, appliedAt }
+          }
 
           if (gateArtifact.kind === 'workspace') {
             const { snap, gate } = gateArtifact
@@ -728,7 +751,9 @@ export function createBuildSettlement({
       stampApplied(txResult.appliedAt || appliedAt)
       if (!fromBoot) emitCollectedEvents(eventsToEmit)
       if (txResult.applied && (!fromBoot || (drainOnStartup && txResult.uiReused))) {
-        if (txResult.outcome === 'gate_failed') {
+        if (txResult.outcome === 'worktree_error') {
+          await wakeManagingTopic(txResult.todo, 'build_failed', txResult.todo.lastError)
+        } else if (txResult.outcome === 'gate_failed') {
           await wakeManagingTopic(txResult.todo, 'gate_failed', txResult.gate.summary, txResult.baseDrift ? { baseDrift: txResult.baseDrift } : undefined)
         } else if (txResult.uiReused) {
           try {

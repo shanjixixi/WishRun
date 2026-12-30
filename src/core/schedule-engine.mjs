@@ -403,14 +403,29 @@ export function createScheduleRunner({
 }) {
   const targetIdOf = sch => (sch.target === 'topic' ? sch.topicId : sch.todoId)
 
-  function audit(sch, at, { kind, result, quotaBackoff = false, errorCode = '', remedy = '', detail = '' }) {
-    return db.appendScheduleRun({ scheduleId: sch.id, target: sch.target, targetId: targetIdOf(sch), at, kind, result, quotaBackoff, errorCode, remedy, detail })
+  function audit(sch, at, fields) {
+    return db.appendScheduleRun({ scheduleId: sch.id, target: sch.target, targetId: targetIdOf(sch), at, ...fields })
   }
 
-  function save(sch, patch) {
-    const updated = db.saveSchedule({ id: sch.id, ...patch })
-    if (patch.enabled === false && patch.disabledReason) emit('core.schedule.disabled', { schedule: updated, reason: patch.disabledReason })
+  function record(sch, now, patch, fields) {
+    const updated = db.withTransaction('schedule_result', () => {
+      const saved = db.updateScheduleState(sch, patch)
+      if (saved) audit(sch, now, fields)
+      return saved
+    })
+    if (updated && patch.enabled === false && patch.disabledReason) emit('core.schedule.disabled', { schedule: updated, reason: patch.disabledReason })
     return updated
+  }
+
+  function isCurrent(sch) {
+    const current = db.getSchedule(sch.id)
+    return current && current.revision === sch.revision && current.enabled === sch.enabled
+      && current.target === sch.target && targetIdOf(current) === targetIdOf(sch)
+      && current.nextRunAt === sch.nextRunAt && current.retryAt === sch.retryAt
+  }
+
+  function skipped(sch) {
+    return { schedule: db.getSchedule(sch.id) || null, status: 'skipped' }
   }
 
   function targetAgent(sch) {
@@ -447,18 +462,22 @@ export function createScheduleRunner({
     return topic ? SCHEDULE_TARGET_GONE_REASONS[0] : SCHEDULE_TARGET_GONE_REASONS[1]
   }
 
-  async function deferRetry(sch, now, detail) {
+  function deferRetry(sch, now, detail) {
     const probeChecks = Number(sch.probeChecks || 0) + 1
     if (probeChecks >= MAX_SCHEDULE_PROBE_CHECKS) {
       const reason = `额度探测 ${probeChecks} 次仍未恢复，已自动停用（${clampText(detail, 120)}）`
-      audit(sch, now, { kind: 'probe', result: 'disabled', quotaBackoff: true, errorCode: 'provider_quota_exceeded', remedy: QUOTA_REMEDY, detail: reason })
-      const updated = save(sch, { ...disabledPatch(reason), probeChecks, lastRunAt: now, lastStatus: 'disabled: 额度未恢复' })
+      const updated = record(sch, now, { ...disabledPatch(reason), probeChecks, lastRunAt: now, lastStatus: 'disabled: 额度未恢复' }, {
+        kind: 'probe', result: 'disabled', quotaBackoff: true, errorCode: 'provider_quota_exceeded', remedy: QUOTA_REMEDY, detail: reason,
+      })
+      if (!updated) return skipped(sch)
       emit('core.schedule.triggered', { schedule: updated, status: 'quota-wait' })
       return { schedule: updated, status: 'quota-wait', disabled: true }
     }
     const retryAt = computeRetryAt(sch, now, { probeChecks, afterProbe: true })
-    audit(sch, now, { kind: 'probe', result: 'denied', quotaBackoff: true, detail: `${detail}；下次探测 ${formatShanghaiMinute(retryAt)}` })
-    const updated = save(sch, { probeChecks, retryAt, lastStatus: 'quota-wait' })
+    const updated = record(sch, now, { probeChecks, retryAt, lastStatus: 'quota-wait' }, {
+      kind: 'probe', result: 'denied', quotaBackoff: true, detail: `${detail}；下次探测 ${formatShanghaiMinute(retryAt)}`,
+    })
+    if (!updated) return skipped(sch)
     emit('core.schedule.triggered', { schedule: updated, status: 'quota-wait' })
     return { schedule: updated, status: 'quota-wait' }
   }
@@ -483,7 +502,21 @@ export function createScheduleRunner({
     }
   }
 
-  async function fireTopic(sch, now, { probed = false } = {}) {
+  function scheduleWakeKey(sch, now, mode) {
+    const prefix = `schedule:${sch.id}:`
+    if (mode === 'manual') {
+      // A click in the same millisecond as a late poll still deduplicates against its open wake.
+      const previous = sch.lastRunAt === now && sch.lastWakeId && db.getWakeLog(sch.lastWakeId)
+      if (previous && ['pending', 'delivered'].includes(previous.status)) return previous.wakeKey
+      return prefix + now
+    }
+    const dueAt = mode === 'retry' ? sch.retryAt : sch.nextRunAt
+    // Revision zero keeps the original first-slot key.
+    return prefix + (sch.revision ? sch.revision + ':' : '') + dueAt
+  }
+
+  // This part is synchronous: the ledger, local-only notification, cadence and audit share one commit.
+  function prepareTopic(sch, now, mode) {
     const topic = db.getTopic(sch.topicId)
     if (!topic || topic.archived) {
       const reason = topicGoneReason(topic)
@@ -493,7 +526,7 @@ export function createScheduleRunner({
     const chief = chiefAgentFor(topic)
     const autoRun = Boolean(topic.autopilot) && canAutoRun()
     // A retry the probe already let through skips this check (the probe is the newer signal than the cooldown).
-    if (autoRun && chief && !probed && quotaPaused(chief, now)) {
+    if (autoRun && chief && mode !== 'retry' && quotaPaused(chief, now)) {
       return {
         status: 'quota-wait',
         result: 'quota-wait',
@@ -506,10 +539,11 @@ export function createScheduleRunner({
         },
       }
     }
-    const wakeKey = `schedule:${sch.id}:${now}`
+    const wakeKey = scheduleWakeKey(sch, now, mode)
+    const existing = mode !== 'manual' && db.getScheduleWake(topic.id, wakeKey)
+    if (existing) return { status: 'duplicate', result: 'duplicate', wakeId: existing.id, watch: autoRun, detail: `${wakeKey} 已有投递记录` }
     const row = db.appendWakeLog({ topicId: topic.id, todoId: '', trigger: 'schedule', status: 'pending', summary: content, wakeKey, at: now })
     if (row.duplicate) return { status: 'duplicate', result: 'duplicate', wakeId: row.id, detail: `${wakeKey} 仍有未结算的投递` }
-    emit('core.wake', { topicId: topic.id, todoId: '', trigger: 'schedule', scheduleId: sch.id, wakeKey })
     const meta = { automatedWake: true, trigger: 'schedule', scheduleId: sch.id, wakeKey, wakeId: row.id }
     if (!autoRun) {
       const why = topic.autopilot ? '内核未连接引擎' : '话题未开 AUTO'
@@ -519,22 +553,29 @@ export function createScheduleRunner({
         meta: { ...meta, kind: 'schedule_wake', queued: true },
         createdAt: now,
       })
-      emit('core.topic.message', { topicId: topic.id, message: msg })
-      return { status: 'queued', result: 'queued', wakeId: row.id, detail: why }
+      return { status: 'queued', result: 'queued', wakeId: row.id, detail: why, meta, message: msg }
     }
     db.updateWakeLog(row.id, { attempts: 1, attemptedAt: now })
+    return { status: 'triggered', result: 'pending', wakeId: row.id, watch: true, meta, content }
+  }
+
+  async function fireTopic(sch, { wakeId, meta, content }) {
     try {
-      const res = await sendTopicMessage({ topicId: topic.id, content, meta })
+      const res = await sendTopicMessage({ topicId: sch.topicId, content, meta })
       if (isStopping()) return
-      if (res && !res.queued) db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
-      return { status: 'triggered', result: res?.queued ? 'queued-behind-run' : 'delivered', wakeId: row.id, watch: true }
+      if (res && !res.queued) db.updateWakeLog(wakeId, { status: 'delivered' }, { from: 'pending' })
+      return { status: 'triggered', result: res?.queued ? 'queued-behind-run' : 'delivered', wakeId, watch: true }
     } catch (err) {
       if (isStopping()) return
-      db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
+      // An error after launch (e.g. while logging the message) does not undo a delivered turn.
+      const wake = db.getWakeLog(wakeId)
+      if (wake?.status === 'delivered' || wake?.status === 'settled') {
+        return { status: 'triggered', result: 'delivered', wakeId, watch: true }
+      }
       return {
         status: `error: ${String(err?.message || err).slice(0, 120)}`,
         result: 'failed',
-        wakeId: row.id,
+        wakeId,
         failure: classifyScheduleFailure(err),
       }
     }
@@ -552,20 +593,7 @@ export function createScheduleRunner({
     return { ...patch, retryAt, probeChecks: 0 }
   }
 
-  async function trigger(scheduleId, now = Date.now(), { mode = 'regular' } = {}) {
-    if (isStopping()) return
-    const sch = db.getSchedule(scheduleId)
-    if (!sch) throw new Error(`Schedule not found: ${scheduleId}`)
-    const retry = mode === 'retry'
-    let probeDetail = ''
-    if (retry) {
-      const q = await quotaReady(sch, now)
-      if (isStopping()) return
-      if (!q.ready) return deferRetry(sch, now, q.detail)
-      probeDetail = q.detail
-    }
-    const out = sch.target === 'topic' ? await fireTopic(sch, now, { probed: retry }) : await fireCard(sch, now)
-    if (isStopping()) return
+  function triggerPatch(sch, now, out, retry) {
     const isOnce = sch.frequency === 'once'
     let patch
     if (out.disable) {
@@ -581,19 +609,95 @@ export function createScheduleRunner({
         if (patch.retryAt && isOnce && patch.enabled === false && !patch.disabledReason) patch.enabled = true
       } else if (out.watch) {
         patch.checkAt = now
+      } else if (out.result === 'duplicate' && sch.lastWakeId === out.wakeId) {
+        patch.checkAt = sch.checkAt
       }
       if (out.wakeId) patch.lastWakeId = out.wakeId
       if (!retry) patch.probeChecks = 0
     }
-    const updated = save(sch, { ...patch, lastRunAt: now, lastStatus: out.status })
-    audit(sch, now, {
-      kind: retry ? 'retry' : 'trigger',
+    return { ...patch, lastRunAt: now, lastStatus: out.status }
+  }
+
+  function triggerAudit(sch, patch, out, probeDetail) {
+    return {
       result: out.result,
       quotaBackoff: Boolean(out.quotaBackoff || out.failure?.quota),
       errorCode: out.failure?.code || '',
       remedy: out.failure?.remedy || '',
-      detail: [probeDetail && `重试前探测：${probeDetail}`, out.detail, out.failure?.error, updated.disabledReason && !sch.disabledReason ? updated.disabledReason : '', updated.retryAt ? `将于 ${formatShanghaiMinute(updated.retryAt)} 重试` : ''].filter(Boolean).join('；'),
-    })
+      detail: [probeDetail && `重试前探测：${probeDetail}`, out.detail, out.failure?.error, patch.disabledReason && !sch.disabledReason ? patch.disabledReason : '', patch.retryAt ? `将于 ${formatShanghaiMinute(patch.retryAt)} 重试` : ''].filter(Boolean).join('；'),
+    }
+  }
+
+  // Claim the slot under the core write lock. Neither event callbacks nor the other database
+  // may see the wake before this commit. Only the existing wake ledger can resend it on boot.
+  function claimTrigger(sch, now, mode, probeDetail) {
+    const retry = mode === 'retry'
+    const dueAt = retry ? sch.retryAt : sch.nextRunAt
+    const stale = new Error('定时规则在派发事务中发生变化')
+    try {
+      return db.withTransaction('schedule_trigger', () => {
+        if (!isCurrent(sch)) return null
+        if (mode !== 'manual' && (!sch.enabled || dueAt <= 0 || dueAt > now)) return null
+        const out = sch.target === 'topic' ? prepareTopic(sch, now, mode) : { status: 'triggered', result: 'pending', watch: true }
+        const patch = triggerPatch(sch, now, out, retry)
+        const updated = db.updateScheduleState(sch, patch)
+        if (!updated) throw stale // roll back the pending wake and any local-only message
+        const log = audit(sch, now, {
+          kind: retry ? 'retry' : 'trigger', wakeId: out.wakeId, ...triggerAudit(sch, patch, out, probeDetail),
+        })
+        return { out, updated, log, patch }
+      })
+    } catch (error) {
+      if (error === stale) return null
+      throw error
+    }
+  }
+
+  async function trigger(scheduleId, now = Date.now(), { mode = 'regular', snapshot } = {}) {
+    if (isStopping()) return
+    const sch = snapshot || db.getSchedule(scheduleId)
+    if (!sch) throw new Error(`Schedule not found: ${scheduleId}`)
+    const retry = mode === 'retry'
+    let probeDetail = ''
+    if (retry) {
+      if (!sch.enabled || sch.retryAt <= 0 || sch.retryAt > now || !isCurrent(sch)) return skipped(sch)
+      const q = await quotaReady(sch, now)
+      if (isStopping()) return
+      if (!q.ready) return deferRetry(sch, now, q.detail)
+      probeDetail = q.detail
+    }
+
+    const claim = claimTrigger(sch, now, mode, probeDetail)
+    if (!claim) return skipped(sch)
+    let { out, updated } = claim
+    if (out.meta) {
+      emit('core.wake', { topicId: sch.topicId, todoId: '', trigger: 'schedule', scheduleId: sch.id, wakeKey: out.meta.wakeKey })
+      if (out.message) emit('core.topic.message', { topicId: sch.topicId, message: out.message })
+    }
+    if (out.result === 'pending') {
+      if (isStopping()) return
+      if (!isCurrent(updated)) {
+        db.withTransaction('schedule_skipped', () => {
+          if (out.wakeId) db.updateWakeLog(out.wakeId, { status: 'dropped' }, { from: 'pending' })
+          if (claim.log) db.finishScheduleRun(claim.log.id, triggerAudit(sch, {}, { result: 'skipped', detail: '派发前规则已变更' }, probeDetail))
+        })
+        return skipped(sch)
+      }
+      out = sch.target === 'topic' ? await fireTopic(sch, out) : await fireCard(sch)
+      if (isStopping()) return
+      // Do not let the return from startBuild/sendTopicMessage reinsert a deleted rule or undo an edit.
+      updated = db.withTransaction('schedule_dispatch', () => {
+        const patch = out.watch ? claim.patch : triggerPatch(sch, now, out, retry)
+        if (out.failure && out.wakeId) db.updateWakeLog(out.wakeId, { status: 'dropped' }, { from: 'pending' })
+        if (claim.log) db.finishScheduleRun(claim.log.id, triggerAudit(sch, patch, out, probeDetail))
+        if (!isCurrent(claim.updated)) return null
+        return out.watch ? claim.updated : db.updateScheduleState(claim.updated, patch)
+      })
+      if (!updated) return skipped(sch)
+    }
+    if (!updated.enabled && updated.disabledReason && !sch.disabledReason) {
+      emit('core.schedule.disabled', { schedule: updated, reason: updated.disabledReason })
+    }
     emit('core.schedule.triggered', { schedule: updated, status: out.status })
     return { schedule: updated, status: out.status }
   }
@@ -611,13 +715,12 @@ export function createScheduleRunner({
   function checkTopic(sch) {
     const topic = db.getTopic(sch.topicId)
     if (!topic) return { result: 'gone', detail: '话题已不存在' }
-    const listed = db.listTopicMessages(topic.id, { limit: 40 })
-    const msgs = Array.isArray(listed) ? listed : (listed?.messages || [])
-    const failed = [...msgs].reverse().find(m => m.role === 'system' && m.meta?.role !== 'executor' && m.meta?.kind === 'run_failed' && Number(m.createdAt || 0) >= sch.checkAt)
-    if (failed) return { failure: classifyScheduleFailure({ code: failed.meta.errorCode, error: failed.meta.error || failed.content }) }
     const wake = sch.lastWakeId ? db.getWakeLog(sch.lastWakeId) : null
-    if (wake?.status === 'settled') return { result: 'succeeded', detail: '总管已完成这一轮推进' }
-    if (topic.running || wake?.status === 'pending' || wake?.status === 'delivered') return null
+    if (!wake || wake.topicId !== topic.id) return { result: 'unknown', detail: '找不到本次唤醒的投递记录' }
+    if (wake.status === 'settled') return { result: 'succeeded', detail: '总管已完成这一轮推进' }
+    const failure = db.scheduleWakeFailure(sch)
+    if (failure) return { failure: classifyScheduleFailure(failure) }
+    if (topic.running || wake.status === 'pending' || wake.status === 'delivered') return null
     return { result: 'dropped', detail: '唤醒被停止或放弃（未见失败记录）' }
   }
 
@@ -638,20 +741,19 @@ export function createScheduleRunner({
           if (sch.frequency === 'once' && !sch.disabledReason) patch.enabled = true // once: keep alive for its retry
           else patch.retryAt = 0
         }
-        const updated = save(sch, patch)
-        audit(sch, now, {
+        record(sch, now, patch, {
           kind: 'outcome',
           result: disabled ? 'failed-disabled' : 'failed',
-          quotaBackoff: Boolean(res.failure.quota && updated.retryAt),
+          quotaBackoff: Boolean(res.failure.quota && patch.retryAt),
           errorCode: res.failure.code,
           remedy: res.failure.remedy,
-          detail: [res.failure.error, disabled ? updated.disabledReason : '', updated.retryAt ? `将于 ${formatShanghaiMinute(updated.retryAt)} 重试` : ''].filter(Boolean).join('；'),
+          detail: [res.failure.error, disabled ? patch.disabledReason : '', patch.retryAt ? `将于 ${formatShanghaiMinute(patch.retryAt)} 重试` : ''].filter(Boolean).join('；'),
         })
         continue
       }
       const ok = res.result === 'succeeded'
-      save(sch, { checkAt: 0, ...(ok ? { failCount: 0, probeChecks: 0, lastError: '', lastErrorCode: '', lastRemedy: '' } : {}) })
-      audit(sch, now, { kind: 'outcome', result: res.result, detail: res.detail || '' })
+      const patch = { checkAt: 0, ...(ok ? { failCount: 0, probeChecks: 0, lastError: '', lastErrorCode: '', lastRemedy: '' } : {}) }
+      record(sch, now, patch, { kind: 'outcome', result: res.result, detail: res.detail || '' })
     }
   }
 
@@ -661,8 +763,7 @@ export function createScheduleRunner({
       const topic = db.getTopic(sch.topicId)
       if (topic && !topic.archived) continue
       const reason = topicGoneReason(topic)
-      save(sch, disabledPatch(reason))
-      audit(sch, now, { kind: 'sweep', result: 'disabled', detail: reason })
+      record(sch, now, disabledPatch(reason), { kind: 'sweep', result: 'disabled', detail: reason })
     }
   }
 
@@ -673,7 +774,7 @@ export function createScheduleRunner({
     const results = []
     for (const sch of db.listDueSchedules(now)) {
       const regular = sch.nextRunAt > 0 && sch.nextRunAt <= now
-      const result = await trigger(sch.id, now, { mode: regular ? 'regular' : 'retry' })
+      const result = await trigger(sch.id, now, { mode: regular ? 'regular' : 'retry', snapshot: sch })
       if (isStopping()) break
       results.push(result)
     }

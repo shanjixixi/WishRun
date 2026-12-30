@@ -76,6 +76,7 @@ async function authFetch(path, { method = 'GET', body, signal, withSettingsVersi
     const err = new Error(kernelText(data.error) || translate('api.requestFailedHttp', { status: res.status }))
     err.code = data.code || ''
     err.status = res.status
+    err.reason = data.reason
     err.retryAfterSec = data.retryAfterSec || 0
     throw err
   }
@@ -87,8 +88,14 @@ async function authFetch(path, { method = 'GET', body, signal, withSettingsVersi
   return data
 }
 
-/** `{enabled, authenticated, username, expiresAt, sessionDays, hasPassword}` — never a hash or secret. */
+/**
+ * `{enabled, authenticated, username, expiresAt, sessionDays, hasPassword}` — never a hash or secret. `accountId` is there
+ * when someone other than the administrator is signed in.
+ */
 export const fetchAuthState = () => authFetch('/api/auth/state')
+export const remoteAccess = (action, body, signal) => action
+  ? authFetch('/api/remote-access/' + action, { method: 'POST', body: body || {}, signal })
+  : authFetch('/api/remote-access', { signal })
 export const fetchUpdateCheck = (force, signal) => authFetch(force ? '/api/update-check/refresh' : '/api/update-check', {
   method: force ? 'POST' : 'GET', signal, withSettingsVersion: true,
 })
@@ -103,6 +110,10 @@ export const login = async (username, password) => {
   return res
 }
 export const logout = () => authFetch('/api/logout', { method: 'POST', body: {} })
+/** #578 The other accounts, for the administrator: `{id, username, createdAt, usage}`. */
+export const fetchAccounts = async signal => (await authFetch('/api/accounts', { signal })).accounts
+export const saveAccount = (id, body) => authFetch(id ? `/api/accounts/${id}` : '/api/accounts', { method: 'POST', body })
+export const deleteAccount = id => authFetch(`/api/accounts/${id}`, { method: 'DELETE' })
 export const logoutAllSessions = () => authFetch('/api/auth/logout-all', { method: 'POST', body: {} })
 export const saveAuthSettings = async patch => {
   authSettingsInFlight += 1

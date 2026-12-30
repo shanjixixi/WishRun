@@ -1,16 +1,13 @@
 // @tier render @area shell
 // k181 Slowed & feathered light/dark theme transition verification:
-// - Unit tests: timing/feather constants, computeFeatherWidth, supportsFeatheredViewTransition,
-//   CSS & compiled web/dist/app.css feathered mask / fallback veil / reduced-motion guards,
-//   mock-DOM View Transitions + fallback + pointerdown skip + re-entrancy + reduced-motion semantics.
+// - See k181-theme-transition-unit for math, CSS and mock-DOM checks.
 // - Real Chromium renderTest: desktop 1440x900 & mobile 390x844 light->dark & dark->light
 //   process frames (0% / 30% / 60% / 100%) with pixel-level radial feather-width measurement,
 //   system prefers-color-scheme auto-follow, forced non-VT fallback path, pointerdown skip,
 //   re-entrancy, and prefers-reduced-motion instant commit.
 // Set IC_K181_EVIDENCE=1 to write screenshots + measurements.json to evidence/k181-theme-transition/.
-import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -21,10 +18,6 @@ import {
   THEME_FEATHER_RATIO,
   THEME_TRANSITION_EASING,
   THEME_TRANSITION_MS,
-  computeFeatherWidth,
-  maxRevealRadius,
-  runThemeTransition,
-  supportsFeatheredViewTransition,
 } from '../frontend/src/lib/theme-transition.js'
 import {
   findChromium,
@@ -38,12 +31,12 @@ import {
   waitFor,
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { waitCssSettled } from './helpers/deterministic.mjs'
+import { renderSteps } from './helpers/render-steps.mjs'
+import { armInPageObserver, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { decodePng } from './helpers/png.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const read = rel => readFileSync(join(ROOT, rel), 'utf8')
 
 /**
  * Given start (0%), mid (t%), and end (100%) screenshots of the identical UI before/during/after theme switch,
@@ -137,243 +130,6 @@ function measureRadialFeather(startBuf, midBuf, endBuf, origin) {
   }
 }
 
-function createMockEnv({ startViewTransition = null, reducedMotion = false, registerProperty = true, maskSupport = true } = {}) {
-  const listeners = new Map()
-  const props = new Map()
-  const bodyChildren = []
-  const root = {
-    dataset: { theme: 'light' },
-    style: {
-      setProperty(k, v) { props.set(k, v) },
-      getPropertyValue(k) { return props.get(k) || '' },
-    },
-  }
-  const win = {
-    innerWidth: 1440,
-    innerHeight: 900,
-    matchMedia: q => ({
-      matches: q.includes('prefers-reduced-motion') ? reducedMotion : false,
-    }),
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type).add(fn)
-    },
-    removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn)
-    },
-    dispatch(type) {
-      for (const fn of [...(listeners.get(type) || [])]) fn()
-    },
-    listenerCount(type) {
-      return listeners.get(type)?.size || 0
-    },
-  }
-  const doc = {
-    documentElement: root,
-    body: {
-      appendChild(el) { bodyChildren.push(el); return el },
-      children: bodyChildren,
-    },
-    querySelector() { return null },
-    createElement(tag) {
-      const el = {
-        tagName: tag.toUpperCase(),
-        className: '',
-        dataset: {},
-        attrs: {},
-        setAttribute(k, v) { this.attrs[k] = v },
-        remove() {
-          const i = bodyChildren.indexOf(el)
-          if (i >= 0) bodyChildren.splice(i, 1)
-        },
-      }
-      return el
-    },
-  }
-  if (startViewTransition) doc.startViewTransition = startViewTransition
-  const cssObj = {
-    registerProperty: registerProperty ? () => {} : undefined,
-    supports: (p, v) => maskSupport && (p === 'mask-image' || p === '-webkit-mask-image') && v.includes('radial-gradient'),
-  }
-  return { win, doc, cssObj, root, props, bodyChildren }
-}
-
-async function withMockGlobals(env, fn) {
-  const saved = {
-    window: globalThis.window,
-    document: globalThis.document,
-    CSS: globalThis.CSS,
-  }
-  globalThis.window = env.win
-  globalThis.document = env.doc
-  globalThis.CSS = env.cssObj
-  try {
-    return await fn()
-  } finally {
-    if (saved.window === undefined) delete globalThis.window
-    else globalThis.window = saved.window
-    if (saved.document === undefined) delete globalThis.document
-    else globalThis.document = saved.document
-    if (saved.CSS === undefined) delete globalThis.CSS
-    else globalThis.CSS = saved.CSS
-  }
-}
-
-test('k181 constants, feather math & CSS / web/dist/app.css feathered boundary contract', () => {
-  assert.ok(THEME_TRANSITION_MS >= 700 && THEME_TRANSITION_MS <= 900, `expected 700..900ms, got ${THEME_TRANSITION_MS}`)
-  assert.ok(THEME_FALLBACK_MS >= 700 && THEME_FALLBACK_MS <= 900, `expected fallback 700..900ms, got ${THEME_FALLBACK_MS}`)
-  assert.equal(THEME_TRANSITION_MS, 850)
-  assert.equal(THEME_FALLBACK_MS, 800)
-  assert.equal(THEME_TRANSITION_EASING, 'cubic-bezier(0.37, 0, 0.63, 1)')
-
-  // Feather width scales proportionally with reveal radius and clamps cleanly to [180, 420].
-  assert.equal(computeFeatherWidth(0), THEME_FEATHER_MIN_PX)
-  assert.equal(computeFeatherWidth(-10), THEME_FEATHER_MIN_PX)
-  assert.equal(computeFeatherWidth(400), THEME_FEATHER_MIN_PX)
-  assert.equal(computeFeatherWidth(1000), Math.round(1000 * THEME_FEATHER_RATIO))
-  assert.equal(computeFeatherWidth(maxRevealRadius({ x: 1415, y: 26 }, 1440, 900)), THEME_FEATHER_MAX_PX)
-  assert.equal(computeFeatherWidth(maxRevealRadius({ x: 354, y: 26 }, 390, 844)), 232)
-
-  // Source JS no longer uses hard-edge circular clipPath animation.
-  const js = read('frontend/src/lib/theme-transition.js')
-  assert.doesNotMatch(js, /\bclipPath\b/, 'hard-edge clipPath must be replaced with feathered radial mask')
-  assert.match(js, /--ic-vt-feather/, 'theme-transition.js must publish --ic-vt-feather')
-
-  // Source tokens.css & app.css + compiled web/dist/app.css carry all softened transition rules.
-  const tokens = read('frontend/src/styles/tokens.css')
-  assert.match(tokens, /--motion-theme:\s*850ms;/)
-  assert.match(tokens, /--motion-theme-fallback:\s*800ms;/)
-  assert.match(tokens, /--ease-theme:\s*cubic-bezier\(0\.37,\s*0,\s*0\.63,\s*1\);/)
-  assert.match(tokens, /--ic-vt-feather:\s*\d+px;/)
-  assert.match(tokens, /--ic-vt-progress:\s*1;/)
-  assert.match(tokens, /--ic-vt-anim:\s*none;/)
-
-  const appCss = read('frontend/src/styles/app.css')
-  assert.match(appCss, /@property --ic-vt-progress\s*\{/)
-  assert.match(appCss, /@keyframes ic-theme-reveal\s*\{/)
-  assert.match(appCss, /::view-transition-new\(root\)\s*\{[\s\S]*?mask-image:\s*radial-gradient\(/)
-  assert.match(appCss, /::view-transition-new\(root\)\s*\{[\s\S]*?-webkit-mask-image:\s*radial-gradient\(/)
-  assert.match(appCss, /\.ic-theme-veil\s*\{[\s\S]*?filter:\s*blur\(28px\)/)
-  assert.match(appCss, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?--ic-vt-anim:\s*none;/)
-  assert.doesNotMatch(appCss, /#[0-9a-fA-F]{3,8}\b/, 'app.css remains zero raw hex literals')
-  assert.doesNotMatch(appCss, /\b(?:rgba?|hsla?)\s*\(/, 'app.css remains zero raw rgb/hsl literals')
-
-  const distCss = read('web/dist/app.css')
-  assert.match(distCss, /@property --ic-vt-progress\{/)
-  assert.match(distCss, /@keyframes ic-theme-reveal\{/)
-  assert.match(distCss, /::view-transition-new\(root\)\{[^}]*mask-image:radial-gradient\(/)
-  assert.match(distCss, /\.ic-theme-veil\{[^}]*filter:blur\(28px\)/)
-})
-
-test('k181 unit semantics: View Transitions, pointerdown skip, re-entrancy, fallback, and reduced-motion', async () => {
-  // 1. View Transitions path: sets CSS vars, telemetry, pointerdown skip & re-entrancy cancellation
-  const vts = []
-  const env = createMockEnv({
-    startViewTransition(cb) {
-      let resolveFinished
-      const vt = {
-        skipped: 0,
-        ready: Promise.resolve(),
-        finished: new Promise(r => { resolveFinished = r }),
-        skipTransition() {
-          vt.skipped += 1
-          resolveFinished()
-        },
-        finish() {
-          resolveFinished()
-        },
-      }
-      cb()
-      vts.push(vt)
-      return vt
-    },
-  })
-
-  await withMockGlobals(env, async () => {
-    assert.equal(supportsFeatheredViewTransition(), true)
-    runThemeTransition({
-      prevResolved: 'light',
-      nextResolved: 'dark',
-      origin: { x: 1400, y: 26 },
-      applyAndCommit: () => { env.root.dataset.theme = 'dark'; return { pref: 'dark', resolved: 'dark' } },
-    })
-    assert.equal(vts.length, 1)
-    assert.equal(env.root.dataset.themeTransition, 'to-dark')
-    assert.equal(env.props.get('--ic-vt-x'), '1400px')
-    assert.equal(env.props.get('--ic-vt-y'), '26px')
-    assert.equal(env.props.get('--ic-vt-feather'), '420px')
-    assert.equal(env.win.listenerCount('pointerdown'), 1)
-
-    // Re-enter mid-transition (dark -> light): previous VT is skipped cleanly and cannot wipe new state.
-    runThemeTransition({
-      prevResolved: 'dark',
-      nextResolved: 'light',
-      origin: { x: 1400, y: 26 },
-      applyAndCommit: () => { env.root.dataset.theme = 'light'; return { pref: 'light', resolved: 'light' } },
-    })
-    assert.equal(vts.length, 2)
-    assert.equal(vts[0].skipped, 1, 'previous in-flight VT must be skipped on re-entry')
-    await Promise.resolve()
-    await Promise.resolve()
-    assert.equal(env.root.dataset.themeTransition, 'to-light', 'stale VT cleanup must not clear active transition')
-    assert.equal(env.win.listenerCount('pointerdown'), 1, 'skip listener must not leak across re-entries')
-
-    // pointerdown immediately skips the active VT and cleans up.
-    env.win.dispatch('pointerdown')
-    assert.equal(vts[1].skipped, 1, 'pointerdown must skip active VT')
-    await vts[1].finished
-    await Promise.resolve()
-    await Promise.resolve()
-    assert.equal(env.root.dataset.themeTransition, undefined)
-    assert.equal(env.win.listenerCount('pointerdown'), 0)
-  })
-
-  // 2. Fallback path when registerProperty or startViewTransition is absent: veil + pointerdown skip + re-entrancy
-  const fbEnv = createMockEnv({ startViewTransition: () => {}, registerProperty: false })
-  await withMockGlobals(fbEnv, async () => {
-    assert.equal(supportsFeatheredViewTransition(), false, 'missing CSS.registerProperty degrades safely to fallback')
-    runThemeTransition({
-      prevResolved: 'light',
-      nextResolved: 'dark',
-      origin: { x: 100, y: 20 },
-      applyAndCommit: () => { fbEnv.root.dataset.theme = 'dark'; return { pref: 'dark', resolved: 'dark' } },
-    })
-    assert.equal(fbEnv.root.dataset.themeTransition, 'fallback')
-    assert.equal(fbEnv.bodyChildren.length, 1)
-    assert.equal(fbEnv.bodyChildren[0].dataset.testid, 'theme-transition-veil')
-    assert.equal(fbEnv.win.listenerCount('pointerdown'), 1)
-
-    // Re-entry in fallback replaces old veil without leaving duplicates.
-    runThemeTransition({
-      prevResolved: 'dark',
-      nextResolved: 'light',
-      origin: { x: 100, y: 20 },
-      applyAndCommit: () => { fbEnv.root.dataset.theme = 'light'; return { pref: 'light', resolved: 'light' } },
-    })
-    assert.equal(fbEnv.bodyChildren.length, 1, 'fallback re-entry removes previous veil before appending new one')
-    assert.match(fbEnv.bodyChildren[0].className, /\bis-to-light\b/)
-
-    // pointerdown skips fallback immediately.
-    fbEnv.win.dispatch('pointerdown')
-    assert.equal(fbEnv.bodyChildren.length, 0)
-    assert.equal(fbEnv.root.dataset.themeTransition, undefined)
-    assert.equal(fbEnv.win.listenerCount('pointerdown'), 0)
-  })
-
-  // 3. prefers-reduced-motion: instant commit, zero veil, cancels any active transition
-  const rmEnv = createMockEnv({ reducedMotion: true, startViewTransition: () => { throw new Error('must not call VT') } })
-  await withMockGlobals(rmEnv, async () => {
-    const res = runThemeTransition({
-      prevResolved: 'light',
-      nextResolved: 'dark',
-      applyAndCommit: () => { rmEnv.root.dataset.theme = 'dark'; return { pref: 'dark', resolved: 'dark' } },
-    })
-    assert.equal(res.resolved, 'dark')
-    assert.equal(rmEnv.bodyChildren.length, 0)
-    assert.equal(rmEnv.root.dataset.themeTransition, undefined)
-  })
-})
-
 renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark, desktop & mobile, system follow, fallback, skip, re-entry, reduced-motion)', { timeout: 120_000 }, async (signal, t) => {
   const chrome = findChromium()
   if (!chrome) {
@@ -389,6 +145,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
   let kernel = null
   let browser = null
   let page = null
+  const { mark: step, failure } = renderSteps()
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
 
   try {
@@ -435,6 +192,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       if (evidence) writeFileSync(join(evidence, `${name}.png`), buf)
     }
 
+    step('桌面·工作台就绪')
     await size(1440, 900, false)
     await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
     await wait("Boolean(document.querySelector('[data-testid=kanban-grid]') && document.querySelector('[data-testid=topbar-theme]'))", 'workbench ready')
@@ -451,42 +209,63 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       checks: {},
     }
 
-    // Helper: trigger theme switch via JS expression, capture 0% / 30% / 60% / 100% frames deterministically by
-    // pausing ::view-transition-new(root) right after its CSS animation mounts, then resuming to natural completion.
+    // Keep the same animation until both screenshots have been taken. Re-querying by name can
+    // accidentally sample the next transition. Both paths must reach a paused, painted frame.
+    const reveal = "document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')"
+    await evaluate(`(() => {
+      window.__themeAnimation = async (fallback = false) => {
+        const deadline = performance.now() + 10000
+        do {
+          const anim = fallback
+            ? document.querySelector('[data-testid=theme-transition-veil]')?.getAnimations().find(a => a.animationName === 'ic-theme-veil-fade')
+            : ${reveal}
+          if (anim) {
+            await anim.ready
+            if (Number.isFinite(anim.currentTime) && anim.playState === 'running') return anim
+          }
+          await new Promise(requestAnimationFrame)
+        } while (performance.now() < deadline)
+        throw new Error('theme animation not ready: ' + (fallback ? 'veil' : 'reveal'))
+      }
+    })()`)
+    const seek = async (label, ms) => {
+      step(label)
+      await evaluate(`(async () => {
+        const anim = window.__themeShots.anim
+        await anim.ready
+        anim.currentTime = ${ms}
+        await anim.ready
+      })()`)
+      await settleFrames(evaluate, 3)
+      const frame = await evaluate(`(() => {
+        const { anim } = window.__themeShots
+        return { mounted: document.getAnimations().includes(anim), paused: anim.playState === 'paused',
+          pending: anim.pending, ms: Math.round(anim.currentTime), sampled: anim.effect.getComputedTiming().progress != null }
+      })()`)
+      assert.deepEqual(frame, { mounted: true, paused: true, pending: false, ms, sampled: true })
+    }
+
     async function captureViewTransitionSequence({ prefix, triggerExpr, expectedTo }) {
+      step(prefix + '·初始帧')
       const startBuf = await captureBuf()
       savePng(`${prefix}-00-start`, startBuf)
 
-      // Trigger and pause ic-theme-reveal in-page on the first frame it appears so heavy parallel CPU
-      // load never lets the 850ms animation race past 30% before pause.
-      const meta = await evaluate(`new Promise((resolve, reject) => {
+      step(prefix + '·动画就绪')
+      const meta = await evaluate(`(async () => {
         ${triggerExpr};
-        const deadline = performance.now() + 10000
-        const poll = () => {
-          const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-          if (anim) {
-            const timing = anim.effect.getTiming()
-            const kfEasing = anim.effect.getKeyframes?.()[0]?.easing || ''
-            anim.pause()
-            const origin = { ...window.__icThemeTransition.lastOrigin }
-            resolve({
-              animationName: anim.animationName,
-              duration: timing.duration,
-              keyframeEasing: kfEasing,
-              telemetry: { ...window.__icThemeTransition },
-              origin,
-              cssFeather: getComputedStyle(document.documentElement).getPropertyValue('--ic-vt-feather').trim(),
-            })
-            return
-          }
-          if (performance.now() > deadline) {
-            reject(new Error(${JSON.stringify(`${prefix} ic-theme-reveal did not become active`)}))
-            return
-          }
-          requestAnimationFrame(poll)
+        const anim = await window.__themeAnimation()
+        anim.pause()
+        await anim.ready
+        window.__themeShots = { anim }
+        return {
+          animationName: anim.animationName,
+          duration: anim.effect.getTiming().duration,
+          keyframeEasing: anim.effect.getKeyframes?.()[0]?.easing || '',
+          telemetry: { ...window.__icThemeTransition },
+          origin: { ...window.__icThemeTransition.lastOrigin },
+          cssFeather: getComputedStyle(document.documentElement).getPropertyValue('--ic-vt-feather').trim(),
         }
-        requestAnimationFrame(poll)
-      })`)
+      })()`)
 
       assert.equal(meta.animationName, 'ic-theme-reveal')
       assert.equal(meta.duration, THEME_TRANSITION_MS)
@@ -497,13 +276,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       assert.ok(meta.telemetry.lastFeatherPx >= THEME_FEATHER_MIN_PX && meta.telemetry.lastFeatherPx <= THEME_FEATHER_MAX_PX)
 
       const seekAndSnap = async (ms, suffix) => {
-        await evaluate(`(async () => {
-          const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-          anim.pause()
-          anim.currentTime = ${ms}
-          await anim.ready.catch(() => {})
-          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))
-        })()`)
+        await seek(prefix + '·' + suffix, ms)
         const buf = await captureBuf()
         savePng(`${prefix}-${suffix}`, buf)
         return buf
@@ -513,18 +286,19 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       const buf60 = await seekAndSnap(Math.round(THEME_TRANSITION_MS * 0.60), '60-pct')
 
       // Resume near end and wait for natural View Transition cleanup.
+      step(prefix + '·结束与清理')
       await evaluate(`(() => {
-        const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-        if (anim) {
-          anim.currentTime = ${THEME_TRANSITION_MS - 40}
-          anim.play()
-        }
+        const { anim } = window.__themeShots
+        anim.currentTime = ${THEME_TRANSITION_MS - 40}
+        anim.play()
+        delete window.__themeShots
       })()`)
       await wait(`document.documentElement.dataset.theme === '${expectedTo}' && window.__icThemeTransition?.active === false && !document.documentElement.dataset.themeTransition`, `${prefix} finished`)
 
       const endBuf = await captureBuf()
       savePng(`${prefix}-100-end`, endBuf)
 
+      step(prefix + '·羽化像素与波前')
       const m30 = measureRadialFeather(startBuf, buf30, endBuf, meta.origin)
       const m60 = measureRadialFeather(startBuf, buf60, endBuf, meta.origin)
 
@@ -552,11 +326,13 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       expectedTo: 'light',
     })
 
+    step('桌面·配色与持久化')
     // 2b. Verify palette selection stays intact across light/dark switch & storage persistence
     const paletteBefore = await evaluate("document.documentElement.dataset.palette")
     assert.ok(paletteBefore, 'palette dataset present')
     assert.equal(await evaluate("localStorage.getItem('infinite-code:theme')"), 'light')
 
+    step('系统·开启跟随')
     // 3. System prefers-color-scheme auto-follow (set themePref = 'system' in Settings, then flip OS media query)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"设置\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=theme-system]'))", 'settings open')
@@ -565,29 +341,30 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"工作台\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=kanban-grid]'))", 'back to workbench')
 
+    step('系统·跟随转暗')
     // System OS switches light -> dark -> should trigger slowed feathered View Transition automatically!
     const sysBefore = await evaluate('window.__icThemeTransition.count')
+    const sys = await armInPageObserver(evaluate, {
+      key: '__systemTheme',
+      readyExpr: `window.__icThemeTransition.count > ${sysBefore} && Number.isFinite((${reveal})?.currentTime) && !(${reveal}).pending`,
+      captureExpr: `({ duration: (${reveal})?.effect.getTiming().duration,
+        telemetry: { ...window.__icThemeTransition }, themePref: document.documentElement.dataset.themePref })`,
+    })
     await send('Emulation.setEmulatedMedia', {
       features: [
         { name: 'prefers-reduced-motion', value: 'no-preference' },
         { name: 'prefers-color-scheme', value: 'dark' },
       ],
     })
-    await wait(`window.__icThemeTransition.count > ${sysBefore} && document.getAnimations().some(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')`, 'system follow VT started')
-    const sysMeta = await evaluate(`(() => {
-      const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-      return {
-        duration: anim.effect.getTiming().duration,
-        telemetry: { ...window.__icThemeTransition },
-        themePref: document.documentElement.dataset.themePref,
-      }
-    })()`)
+    const { ok, data: sysMeta } = await sys.wait()
+    assert.ok(ok, 'system follow VT did not start: ' + JSON.stringify(sysMeta))
     assert.equal(sysMeta.duration, THEME_TRANSITION_MS)
     assert.equal(sysMeta.telemetry.lastMode, 'view-transition')
     assert.equal(sysMeta.telemetry.lastFrom, 'light')
     assert.equal(sysMeta.telemetry.lastTo, 'dark')
     assert.equal(sysMeta.themePref, 'system')
     await wait("document.documentElement.dataset.theme === 'dark' && window.__icThemeTransition?.active === false", 'system follow finished')
+    step('系统·跟随转亮')
     // Flip system back to light
     await send('Emulation.setEmulatedMedia', {
       features: [
@@ -598,12 +375,27 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     await wait("document.documentElement.dataset.theme === 'light' && window.__icThemeTransition?.active === false", 'system follow back to light')
     report.checks.systemAutoFollow = sysMeta
 
+    step('回退·无过渡接口时的遮罩')
     // 4. Desktop fallback path (View Transitions API disabled) - capture start / 30% / 60% / end
     await evaluate('window.__origStartVT = document.startViewTransition; document.startViewTransition = undefined')
     const fbStartBuf = await captureBuf()
     savePng('03-desktop-fallback-00-start', fbStartBuf)
     const fbTopbarBefore = await evaluate("(() => { const r = document.querySelector('.ic-topbar').getBoundingClientRect(); return { top: r.top, height: r.height, width: r.width } })()")
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
+    // Pausing a CSS animation does not pause the JS cleanup timer. Hold just the callback
+    // scheduled by this click until both frames have been sampled. All later clicks use real time.
+    await evaluate(`(async () => {
+      const timer = window.setTimeout
+      const shots = Promise.withResolvers()
+      window.setTimeout = (fn, ms, ...args) => ms === ${THEME_FALLBACK_MS + 40}
+        ? timer(() => shots.promise.then(() => fn(...args)), ms)
+        : timer(fn, ms, ...args)
+      try { document.querySelector('[data-testid=topbar-theme]').click() }
+      finally { window.setTimeout = timer }
+      const anim = await window.__themeAnimation(true)
+      anim.pause()
+      await anim.ready
+      window.__themeShots = { anim, release: shots.resolve }
+    })()`)
     await wait("Boolean(document.querySelector('[data-testid=theme-transition-veil]'))", 'fallback veil mounted')
     const fbStyle = await evaluate(`(() => {
       const veil = document.querySelector('[data-testid=theme-transition-veil]')
@@ -622,10 +414,17 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     assert.match(fbStyle.filter, /blur\(28px\)/)
     assert.equal(fbStyle.telemetry.lastMode, 'fallback')
     assert.equal(fbStyle.telemetry.lastDurationMs, THEME_FALLBACK_MS)
-    await new Promise(r => setTimeout(r, 220))
-    savePng('03-desktop-fallback-30-pct', await captureBuf())
-    await new Promise(r => setTimeout(r, 240))
-    savePng('03-desktop-fallback-60-pct', await captureBuf())
+    for (const pct of [30, 60]) {
+      await seek('回退·遮罩 ' + pct + '%', THEME_FALLBACK_MS * pct / 100)
+      savePng(`03-desktop-fallback-${pct}-pct`, await captureBuf())
+    }
+    step('回退·遮罩清理')
+    await evaluate(`(() => {
+      const { anim, release } = window.__themeShots
+      anim.play()
+      release()
+      delete window.__themeShots
+    })()`)
     await wait("document.documentElement.dataset.theme === 'dark' && window.__icThemeTransition?.active === false && !document.querySelector('[data-testid=theme-transition-veil]')", 'fallback cleaned up')
     savePng('03-desktop-fallback-100-end', await captureBuf())
     const fbTopbarAfter = await evaluate("(() => { const r = document.querySelector('.ic-topbar').getBoundingClientRect(); return { top: r.top, height: r.height, width: r.width } })()")
@@ -811,26 +610,24 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       return probe
     }
 
+    step('回退·指针抢占')
     // 4b. Fallback pointerdown skip cancels veil & transition immediately (in-page timing & capture-order assertion)
     const fbSkip = await measurePointerdownSkip({ mode: 'fallback', expectedTheme: 'light', fullDurationMs: THEME_FALLBACK_MS })
     report.checks.desktopFallback = { ...fbStyle, skipElapsedMs: fbSkip.skipLatencyMs, skipProbe: fbSkip }
 
+    step('原生过渡·指针抢占')
     // 5. Restore VT -> test pointerdown skip & mid-flight re-entrancy
     await evaluate('document.startViewTransition = window.__origStartVT')
     const vtSkip = await measurePointerdownSkip({ mode: 'view-transition', expectedTheme: 'dark', fullDurationMs: THEME_TRANSITION_MS })
     const vtSkipElapsedMs = vtSkip.skipLatencyMs
 
+    step('原生过渡·进行中重入')
     // Re-entrancy: trigger dark -> light, then click light -> dark in-page the moment the first
     // transition is live (instead of guessing a fixed 160ms sleep that can outlive the first animation under load).
     const reentryTrigger = await evaluate(`(async () => {
       const btn = document.querySelector('[data-testid=topbar-theme]')
       btn.click()
-      const deadline = performance.now() + 5000
-      while (performance.now() < deadline) {
-        const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-        if (window.__icThemeTransition?.active === true && window.__icThemeTransition?.lastTo === 'light' && anim && typeof anim.currentTime === 'number') break
-        await new Promise(r => requestAnimationFrame(r))
-      }
+      await window.__themeAnimation()
       const firstActiveBeforeSecond = window.__icThemeTransition?.active === true
       const firstToBeforeSecond = window.__icThemeTransition?.lastTo || ''
       btn.click()
@@ -850,6 +647,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     assert.equal(reentryFinal.telemetry.active, false)
     report.checks.interactive = { vtSkipElapsedMs, vtSkipProbe: vtSkip, reentryTrigger, reentryFinal }
 
+    step('减少动态效果·立即提交')
     // 6. Reduced-motion: instant switch (0ms, zero veil, theme still commits & persists)
     await send('Emulation.setEmulatedMedia', {
       features: [
@@ -869,6 +667,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     assert.equal(reducedState.veil, false)
     report.checks.reducedMotion = reducedState
 
+    step('手机·恢复动效')
     // Restore normal motion for mobile 390x844 captures
     await send('Emulation.setEmulatedMedia', {
       features: [
@@ -878,6 +677,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     })
     await wait("!matchMedia('(prefers-reduced-motion: reduce)').matches", 'motion restored')
 
+    step('手机·更多菜单')
     // 7. Mobile 390x844 View Transitions: light -> dark & dark -> light
     await send('Emulation.setTouchEmulationEnabled', { enabled: true })
     await size(390, 844, true)
@@ -903,6 +703,13 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     if (evidence) {
       writeFileSync(join(evidence, 'measurements.json'), JSON.stringify(report, null, 2) + '\n')
     }
+  } catch (err) {
+    throw await failure(err, () => page?.evaluate(`({
+      theme: document.documentElement.dataset.theme, pref: document.documentElement.dataset.themePref,
+      active: window.__icThemeTransition?.active, mode: window.__icThemeTransition?.lastMode,
+      animations: document.getAnimations().filter(a => a.animationName?.startsWith('ic-theme'))
+        .map(a => [a.animationName, a.playState, a.currentTime, a.pending]),
+    })`))
   } finally {
     unwatch()
     page?.close()

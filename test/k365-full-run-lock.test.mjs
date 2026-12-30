@@ -6,7 +6,8 @@ import { execFileSync, spawn } from 'node:child_process'
 import fs, { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, utimesSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { dirname, join } from 'node:path'
-import { test } from 'node:test'
+import { after, before, test } from 'node:test'
+import { createTestAdmission } from '../src/core/test-admission.mjs'
 import {
   FullRunBusyError, acquireFullRunLock, collectDefaultTestFiles, fullRunLockDir, isFullRun, planTestRun,
 } from '../scripts/run-tests.mjs'
@@ -17,6 +18,11 @@ import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const RUNNER = new URL('../scripts/run-tests.mjs', import.meta.url).href
+// The fixture exercises the *inner* repository lock with multiple fake worktrees. Even
+// under direct node --test all participants belong to one enclosing test file.
+let fixture
+before(async () => { fixture = await createTestAdmission().acquire() })
+after(() => fixture?.release())
 const DRIVER = `import { runTestSuite } from ${JSON.stringify(RUNNER)}
 process.exitCode = await runTestSuite(process.argv.slice(2), { repoRoot: process.argv[1] })`
 
@@ -75,7 +81,7 @@ function setup(t) {
     if (k === 'NODE_TEST_CONTEXT' || k.startsWith('IC_')) continue
     env[k] = v
   }
-  Object.assign(env, { IC_RENDER_GLOBAL_DIR: locks, K365_DIR: root })
+  Object.assign(env, fixture.workerEnv, { IC_RENDER_GLOBAL_DIR: locks, K365_DIR: root })
   const run = (name, { cwd = repo, args = [], extra = {} } = {}) => {
     const proc = spawn(process.execPath, ['--input-type=module', '-e', DRIVER, cwd, ...args], {
       cwd, env: { ...env, K365_NAME: name, ...extra }, stdio: ['ignore', 'pipe', 'pipe'],

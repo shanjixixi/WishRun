@@ -44,3 +44,10 @@ regexes = [
   '''^sk-kimi-hidden-1234$''',
   '''^mcp_0123456789abcdef0123456789abcdef0123$''',
 ]
+
+[[allowlists]]
+description = "made-up sign-in password of the second person in the multi-account tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)test/k578-accounts\.test\.mjs$''']
+regexes = ['''^k578-lin-Pass-02$''']

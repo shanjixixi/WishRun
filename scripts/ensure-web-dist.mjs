@@ -6,7 +6,7 @@
 // Freshness rule (mtime, not content hash):
 //   fresh  <=>  web/dist/{index.html,app.js,app.css} all exist, are non-empty files, and the OLDEST of them has
 //               mtime >= the NEWEST mtime among the inputs:
-//                 frontend/src/**, frontend/build.mjs, frontend/package.json, frontend/package-lock.json,
+//                 frontend/src/**, frontend/assets/engines/**, frontend/build.mjs, frontend/package.json, frontend/package-lock.json,
 //                 plus src/shared/** (frontend/src imports ../../../src/shared/*.mjs into the bundle).
 // Why mtime: the check runs on every start and must cost ~ms with no writes and no stamp file. Git refreshes the
 // mtime of every file it touches on checkout/pull, which can only make sources look newer (an extra rebuild), never
@@ -24,6 +24,7 @@ export const WEB_DIST_FILES = Object.freeze(['index.html', 'app.js', 'app.css'])
 /** Inputs relative to the repo root: directories are walked recursively, files are taken as-is. */
 export const WEB_SOURCE_INPUTS = Object.freeze([
   'frontend/src',
+  'frontend/assets/engines',
   'frontend/build.mjs',
   'frontend/package.json',
   'frontend/package-lock.json',

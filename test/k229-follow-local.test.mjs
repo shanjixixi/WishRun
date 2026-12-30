@@ -23,6 +23,7 @@ import { harnessStatus } from '../src/harness/status.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { harnessAdapterLabel, harnessFollowDisabled, harnessFollowNotes, harnessRunningTitle, harnessVersionLabel } from '../frontend/src/lib/harness-matrix.js'
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
+import { kernelText } from '../frontend/src/lib/i18n/kernel.js'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import { dropCliOverrides } from './helpers/spawn-env.mjs'
@@ -853,7 +854,14 @@ test('#229 get-state reports the installation in effect, the switch and what is 
   assert.deepEqual([after.follow.runningVersion, after.follow.lastSwitch.to, after.follow.draining], ['2.0.0', '2.0.0', []])
   assert.notEqual(after.follow.pid, pid1)
   assert.equal(after.state, 'unknown', 'the new install has not opened a session yet: not reported as available')
-  assert.match(after.reason, /initialize/)
+  assert.equal(after.stage, 'initialize')
+  assert.deepEqual(box.asked(after.follow.pid).filter(m => m === 'initialize' || m === 'session/new'), ['initialize'])
+  assert.equal(after.reason, '已连接引擎，首次打开会话时验证登录。')
+  assert.equal(kernelText(after.reason), after.reason)
+  try {
+    writeLocale('en')
+    assert.equal(kernelText(after.reason), 'Connected to the engine. Sign-in will be checked when a session opens.')
+  } finally { writeLocale('zh') }
 })
 
 test('#229 an idle engine follows a local upgrade on the kernel\'s own watch: no call and no refresh is needed', { skip: !posix }, async t => {
@@ -1042,13 +1050,14 @@ test('#229 #257 follow notes & diagnostic adapter helper: adapter version label,
   assert.equal(harnessAdapterLabel(row({ enabled: true, source: 'local' })), '')
   assert.equal(harnessRunningTitle(row({ enabled: true, source: 'local' })), '')
   // A switch, with the replaced version still finishing a turn and an unconfirmed stop.
-  const switched = harnessFollowNotes(row({
+  const switching = row({
     enabled: true, source: 'local', switches: 1, missingSince: 0, preflight: { state: 'ok', at, error: '' },
     lastSwitch: { at, reason: 'local install changed', from: '2.0.9', to: '安装 1a2b3c4d' },
     draining: [{ version: '2.0.9', identity: 'aaaa', pid: 7, since: at, calls: 1, sessions: 2, stops: 1 }],
-  }))
+  })
+  const switched = harnessFollowNotes(switching)
   assert.deepEqual(switched.map(n => [n.key, n.tone, n.badge, n.text]), [
-    ['draining-0', 'warn', '旧版本收尾', '2.0.9 不再承接新调用，等待 1 个在飞调用、2 个会话、1 个待确认停止结束'],
+    ['draining-0', 'warn', '旧版本收尾', '2.0.9 已停止接收新请求。待结束的调用 1 个、会话 2 个，另有 1 个待确认停止。'],
     ['switched', 'success', '已切换', '2.0.9 → 安装 1a2b3c4d（北京时间 12/18 16:00:05）'],
   ])
   // The new version does not start: said first, with the engine's own words, and that the old one is not used.
@@ -1073,6 +1082,11 @@ test('#229 #257 follow notes & diagnostic adapter helper: adapter version label,
   const memory = { values: new Map(), getItem(k) { return this.values.get(k) ?? null }, setItem(k, v) { this.values.set(k, String(v)) } }
   writeLocale('en', memory)
   try {
+    const draining = harnessFollowNotes(switching)[0]
+    assert.deepEqual([draining.key, draining.tone, draining.badge, draining.text], [
+      'draining-0', 'warn', 'Old version finishing',
+      '2.0.9 accepts no new requests. Calls remaining: 1 · Sessions: 2 · Unconfirmed stops: 1',
+    ])
     const en = harnessFollowNotes(row({ enabled: true, source: 'local', lastSwitch: { at, reason: 'x', from: '安装 0a0b0c0d', to: '2.0.0' }, draining: [] }))
     assert.deepEqual([en[0].badge, en[0].text], ['Switched', 'install 0a0b0c0d → 2.0.0 (12/18, 16:00:05 Beijing time)'])
     assert.equal(harnessAdapterLabel(companion), 'adapter v0.59.0')

@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { waitUntil } from './helpers/deterministic.mjs'
+import { atRest } from './helpers/page-at-rest.mjs'
+import { inEachLook, wearLook } from './helpers/palette-looks.mjs'
 import { openWithPreferences, useWideFont } from './helpers/render-matrix.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -68,7 +69,11 @@ const CARDS = [
   ['workspace', 'ws', '整理展会招商手册与报名指引（中英双语 / Bilingual brochure）', 'review', 'research', '', false],
 ]
 const WIDTHS = [[360, 740], [390, 844], [430, 932], [768, 1024], [1280, 800], [1440, 900]]
-const COMBOS = [['zh', 'light'], ['en', 'dark'], ['zh', 'dark'], ['en', 'light']]
+// A card is opened at the first of these widths and closed at the last one, on the reading made there. Every card goes
+// one way in one language and the other way in the other: down from the desktop, and up from the narrowest phone.
+const PATHS = [[1440, 1280, 768, 430, 360, 390], [360, 390, 430, 768, 1280, 1440]]
+const LOCALES = ['zh', 'en']
+const THEMES = ['light', 'dark']
 const ASK = { zh: '问总管', en: 'Ask lead' }
 // Evidence screenshots: every phone width for the long-title and many-badge cards, 390 for the others, 768 and
 // 1280 for the long title, 1440 for every card (light zh + dark en).
@@ -97,7 +102,8 @@ function seed(dataDir) {
   return ids
 }
 
-const measureFixture = `(() => {
+// Runs in every document before the app.
+function measureFixture() {
   const box = el => { const b = el.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom, w: b.width, h: b.height } }
   const hits = el => { const b = el.getBoundingClientRect(); const h = document.elementFromPoint((b.left + b.right) / 2, (b.top + b.bottom) / 2); return !!h && (h === el || el.contains(h)) }
   window.k148Measure = () => {
@@ -142,15 +148,7 @@ const measureFixture = `(() => {
       },
     }
   }
-  // Same numbers across two frames = the drawer finished sliding in and the layout is stable.
-  window.k148Settled = async () => {
-    const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
-    const a = JSON.stringify(k148Measure())
-    await frame()
-    const b = JSON.stringify(k148Measure())
-    return a === b ? JSON.parse(b) : null
-  }
-})()`
+}
 
 const overlaps = (a, b) => Math.min(a.r, b.r) - Math.max(a.l, b.l) > 0.5 && Math.min(a.b, b.b) - Math.max(a.t, b.t) > 0.5
 const r1 = n => Math.round(n * 10) / 10
@@ -162,6 +160,7 @@ function judgeHead(m, { phone, exportable, locale }) {
   const { content: c } = m
   // 1. The drawer fills the phone; desktop keeps its 720px slide-over.
   if (!near(m.drawer.w, phone ? m.vw : Math.min(720, m.vw))) p.push(`drawer width ${r1(m.drawer.w)}`)
+  if (m.drawer.r > m.vw + 0.5) p.push(`drawer ends at ${r1(m.drawer.r)} of ${m.vw}px`)
   // 2. Phones: the title gets >= 70% of the head content. Everywhere it is all that is left of the actions (checked
   //    in 4), which is ~69% on the desktop with four actions.
   const ratio = m.title.w / c.w
@@ -231,13 +230,20 @@ renderTest('#148 #459 真渲染：手机抽屉头部只有标题和关闭、其�
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
     browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     page = await openPage(browser.debugPort)
-    const { evaluate, send } = page
+    const { send } = page
     await send('Page.enable')
-    await send('Page.addScriptToEvaluateOnNewDocument', { source: measureFixture })
+    // The numbers come from the moment the whole page is at rest: the drawer has slid in and its layout is stable.
+    const { evaluate, wait, still } = await atRest(page, measureFixture)
     if (evidence) mkdirSync(evidence, { recursive: true })
     const report = { browser: (await send('Browser.getVersion')).product, kernel: 'main.mjs --no-engine', cases: [] }
     const problems = []
-    const viewport = (width, height) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: width <= 860 ? 2 : 1, mobile: width <= 860 })
+    const viewport = width => {
+      const [, height] = WIDTHS.find(([w]) => w === width)
+      return send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: width <= 860 ? 2 : 1, mobile: width <= 860 })
+    }
+    const motion = value => send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value }] })
+    const measure = (width, title) => still('k148Measure()',
+      `innerWidth === ${width} && document.querySelector('.ic-drawer .ic-modal-title')?.textContent === ${JSON.stringify(title)}`)
     const click = async (x, y) => {
       for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
         await send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: type === 'mouseMoved' ? 0 : 1 })
@@ -249,59 +255,70 @@ renderTest('#148 #459 真渲染：手机抽屉头部只有标题和关闭、其�
       writeFileSync(join(evidence, `${name}.png`), Buffer.from(data, 'base64'))
     }
 
-    for (const [locale, theme] of COMBOS) {
+    for (const [round, locale] of LOCALES.entries()) {
       for (const [ci, [key, , title, , , , exportable]] of CARDS.entries()) {
-        await viewport(...WIDTHS[0])
+        const path = PATHS[(ci + round) % 2]
+        // Each card is loaded in both themes, one per language, and every reading is made in both.
+        const theme = THEMES[(round + (ci >> 1)) % 2]
+        // Seen sliding in and out by the first two cards. Where the drawer ends up is the same without the motion.
+        await motion(ci < 2 ? 'no-preference' : 'reduce')
+        await viewport(path[0])
         await openWithPreferences(page, `${kernel.base}/?theme=${theme}&todo=${ids[key]}`, { locale }, signal)
-        await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`), `theme/locale ${locale} ${theme}`)
-        for (const [width, height] of WIDTHS) {
+        await wait(`document.documentElement.dataset.theme === '${theme}'`, `theme ${theme}`)
+        const looks = await evaluate(`(({ palette }) => ${JSON.stringify(THEMES)}.map(theme => ({ palette, theme })))(document.documentElement.dataset)`)
+        let m
+        for (const width of path) {
           const phone = width <= 860
-          await viewport(width, height)
-          const m = await waitUntil(async () => {
-            const got = await evaluate('k148Settled()')
-            return got && got.vw === width && got.titleText === title && got.drawer.r <= width + 0.5 && got
-          }, { label: `${locale} ${theme} ${key} ${width}`, timeoutMs: 25_000, signal })
-          const issues = judgeHead(m, { phone, exportable, locale })
-          const tag = `${key}-${width}-${locale}-${theme}`
-          for (const issue of issues) problems.push(`${tag}: ${issue}`)
-          const shotName = evidence && SHOT(key, width, locale, theme) ? tag : null
-          if (shotName) await shot(shotName, m)
-          report.cases.push({
-            card: key, width, height, locale, theme, problems: issues, screenshot: shotName ? `${shotName}.png` : null,
-            titleRatio: r1(m.title.w / m.content.w * 100), titleLines: m.lines.length, widestLine: r1(Math.max(...m.lines.map(x => x.w))),
-            headContentW: r1(m.content.w), headH: r1(m.head.h), subtabsTop: r1(m.subtabs.t),
-            actionsRow: m.flow ? 'content' : 'title row',
-            buttons: [...m.tools, ...m.buttons].map(b => ({ label: b.label, w: r1(b.w), h: r1(b.h), hit: b.hit })),
-            badges: m.badges.map(b => ({ text: b.text, w: r1(b.w), clipped: b.clipped, rowTop: r1(b.t) })),
-            overflow: m.overflow,
-          })
+          await viewport(width)
+          m = await measure(width, title)
+          const seen = await evaluate(inEachLook(looks, () => ({ ...window.k148Measure(), theme: document.documentElement.dataset.theme })))
+          assert.deepEqual(seen.map(one => one.theme), THEMES)
+          for (const [at, one] of seen.entries()) {
+            const issues = judgeHead(one, { phone, exportable, locale })
+            const tag = `${key}-${width}-${locale}-${one.theme}`
+            for (const issue of issues) problems.push(`${tag}: ${issue}`)
+            const shotName = evidence && SHOT(key, width, locale, one.theme) ? tag : null
+            if (shotName) {
+              await evaluate(wearLook(looks[at]))
+              await shot(shotName, one)
+              await evaluate(wearLook(looks.find(look => look.theme === theme)))
+            }
+            report.cases.push({
+              card: key, width, height: one.vh, locale, theme: one.theme, problems: issues, screenshot: shotName ? `${shotName}.png` : null,
+              titleRatio: r1(one.title.w / one.content.w * 100), titleLines: one.lines.length, widestLine: r1(Math.max(...one.lines.map(x => x.w))),
+              headContentW: r1(one.content.w), headH: r1(one.head.h), subtabsTop: r1(one.subtabs.t),
+              actionsRow: one.flow ? 'content' : 'title row',
+              buttons: [...one.tools, ...one.buttons].map(b => ({ label: b.label, w: r1(b.w), h: r1(b.h), hit: b.hit })),
+              badges: one.badges.map(b => ({ text: b.text, w: r1(b.w), clipped: b.clipped, rowTop: r1(b.t) })),
+              overflow: one.overflow,
+            })
+          }
         }
-        // A real mouse click on the close button closes the drawer (phone for even cards, desktop for odd ones).
-        const [cw, ch] = ci % 2 ? WIDTHS[5] : WIDTHS[1]
-        await viewport(cw, ch)
-        const m = await waitFor(async () => { const got = await evaluate('k148Settled()'); return got && got.vw === cw && got }, 'before close ' + key)
+        // A real mouse click on the close button, where it was just measured, closes the drawer: every card
+        // once on a phone and once on the desktop.
         const close = m.buttons.at(-1)
         await click((close.l + close.r) / 2, (close.t + close.b) / 2)
         const closed = await waitFor(() => evaluate("!document.querySelector('.ic-drawer') || null"), 1500, 'drawer closed').catch(() => false)
-        if (!closed) problems.push(`${key}-${cw}-${locale}-${theme}: real click on close did not close the drawer`)
+        if (!closed) problems.push(`${key}-${m.vw}-${locale}-${theme}: real click on close did not close the drawer`)
       }
     }
     // #381 With a wide system font the button that names the pending decision is longer than the row: it wraps.
-    const [narrow, tall] = WIDTHS[0]
-    await viewport(narrow, tall)
+    const [narrow] = WIDTHS[0]
+    await viewport(narrow)
     await openWithPreferences(page, `${kernel.base}/?theme=light&todo=${ids.badges}`, { locale: 'en' }, signal)
     await useWideFont(evaluate)
-    const wide = await waitUntil(async () => {
-      const got = await evaluate('k148Settled()')
-      return got && got.vw === narrow && got.drawer.r <= narrow + 0.5 && got
-    }, { label: 'wide font', timeoutMs: 25_000, signal })
+    const wide = await measure(narrow, CARDS.find(([key]) => key === 'badges')[2])
     for (const issue of judgeHead(wide, { phone: true, exportable: true, locale: 'en' })) problems.push(`wide font: ${issue}`)
     const gate = await evaluate(`(el => { const r = el.getBoundingClientRect(); return { w: r.width, h: r.height, right: r.right, cut: el.scrollWidth > el.clientWidth, text: el.innerText } })(document.querySelector('[data-testid="drawer-open-gate"]'))`)
     if (gate.cut || gate.right > narrow || gate.h < 40) problems.push(`wide font: ${JSON.stringify(gate)}`)
+    // The keyboard closes the drawer as well.
+    for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    const escaped = await waitFor(() => evaluate("!document.querySelector('.ic-drawer') || null"), 1500, 'drawer closed').catch(() => false)
+    if (!escaped) problems.push('Escape did not close the drawer')
 
     report.problems = problems
     if (evidence) writeFileSync(join(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n')
-    assert.equal(report.cases.length, COMBOS.length * CARDS.length * WIDTHS.length)
+    assert.equal(new Set(report.cases.map(c => [c.card, c.width, c.locale, c.theme].join())).size, LOCALES.length * THEMES.length * CARDS.length * WIDTHS.length)
     assert.deepEqual(problems, [])
   } finally {
     unwatch()

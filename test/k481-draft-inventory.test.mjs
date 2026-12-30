@@ -19,10 +19,13 @@ const NOTHING_TO_HOLD = {
   'DirectoryPickerModal.jsx': 'one path, on the screen until the dialog hands it to the form that asked',
   'KanbanBoard.jsx': 'words to search for',
   'LoginView.jsx': 'before the login no kernel is followed',
+  'MemoryProposalReview.jsx': 'group checkboxes and fixed rejection reasons only, no draft text to restore after a new snapshot',
+  'MemoryTidyRun.jsx': 'only checkboxes for preview suggestions, no draft text or changes before explicit confirmation',
   'MobileHome.jsx': 'words to search for',
   'ModelSelectModal.jsx': 'search or a custom ID, on screen until selection hands it to the agent form',
   'ProjectAvatarPicker.jsx': 'the picture belongs to the form around it',
   'RichContent.jsx': 'the ticks of a list in a message, read only',
+  'SkillLedger.jsx': 'words to search for',
 }
 
 test('#481 每个有输入框的组件都登记了草稿，或说明了为什么不用', () => {

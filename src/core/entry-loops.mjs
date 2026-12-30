@@ -10,6 +10,7 @@
 import { RUN_TIMEOUT_MS } from '../shared/limits.mjs'
 import { clampText } from './diff-budget.mjs'
 import { quotaGateStatus } from './failover.mjs'
+import { count, timestamp, dailySummary, hygieneSummary } from './maintenance-report.mjs'
 import { compactHygieneReport } from './hygiene.mjs'
 import { buildAutomatedWakePrompt } from './prompts.mjs'
 import { isTerminalPhase } from './state-machine.mjs'
@@ -171,12 +172,12 @@ export function createAutonomyLoops({
       return { topicId: topic.id, trigger, wakeKey: key, wakeId: row.id, duplicate: true }
     }
     emit('core.wake', { topicId: topic.id, todoId: todo.id, trigger, phase: todo.phase, wakeKey: key })
-    await sendLedgeredWake(row, topic, prompt, { originRunId })
+    if (!await sendLedgeredWake(row, topic, prompt, { originRunId })) return null
     return { topicId: topic.id, trigger, wakeKey: key, wakeId: row.id }
   }
 
-  async function sendLedgeredWake(row, topic, prompt, { originRunId = '' } = {}) {
-    db.updateWakeLog(row.id, { attempts: Number(row.attempts || 0) + 1, attemptedAt: clock() })
+  async function sendLedgeredWake(row, topic, prompt, { originRunId = '', resendLimit = 0 } = {}) {
+    let attempted = false
     try {
       const res = await sendTopicMessage({
         topicId: topic.id,
@@ -190,21 +191,30 @@ export function createAutonomyLoops({
           wakeKey: row.wakeKey,
           wakeId: row.id,
         },
+      }, () => {
+        attempted = db.updateWakeLog(row.id, { attempts: row.attempts + 1, attemptedAt: clock() }, { from: 'pending' })
+        if (attempted && resendLimit) {
+          cancelQueuedWakeCopy(topic.id, row.id)
+          if (row.todoId) noteCard(row.todoId, `唤醒补发：上次投递未被处理，第 ${row.attempts + 1}/${resendLimit} 次投递（${row.trigger}）`, { kind: 'autonomy.wake.resent', wakeKey: row.wakeKey })
+        }
+        return attempted
       })
       // Launched now → delivered. Queued behind a running turn → stays pending; the resend pass marks it delivered
       // once the turn that carries it is under way (wakeCarrier).
       if (res && !res.queued) db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
-      return res
     } catch (err) {
       log?.warn?.('[core] autopilot wake failed', { topicId: topic.id, todoId: row.todoId, wakeKey: row.wakeKey, error: String(err?.message || err) })
-      return null
     }
+    return attempted
   }
 
   // Resend pass. A pending row older than wakeResendMs (≥ the 120 s handle: no call that could still be delivering
   // it is alive) is sent again with the same key while the Chief is idle; attempts reaching wakeMaxAttempts → dropped
   // with one timeline line. A card that left the wake's phase settles it; a topic switched off AUTO drops it.
   let topicsRepaired = false
+  const WAKE_SCAN_LIMIT = 200
+  const WAKE_RESEND_LIMIT = 8
+  let wakeCursor = null
   async function tickWakeLedger(now, a) {
     if (!topicsRepaired) { // #431 once per process: a finished card gets no further wake that would repair it
       topicsRepaired = true
@@ -213,8 +223,16 @@ export function createAutonomyLoops({
     let resent = 0
     let settled = 0
     let dropped = 0
-    for (const row of db.listWakeLog(200, { status: 'pending' })) {
+    // Blocked rows consume scan budget, not resend budget. The extra row only tells us whether to wrap.
+    const rows = db.listWakeLog(WAKE_SCAN_LIMIT + 1, { status: 'pending', before: wakeCursor })
+    wakeCursor = null
+    for (const [index, row] of rows.entries()) {
       if (isStopping()) break
+      if (index === WAKE_SCAN_LIMIT || resent >= WAKE_RESEND_LIMIT) {
+        const { createdAt, id } = rows[index - 1]
+        wakeCursor = { createdAt, id }
+        break
+      }
       if (!row.wakeKey) continue
       if (wakeCarrier(row.id)) { // launched from the topic queue or by a failover relaunch: under way
         db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
@@ -242,7 +260,7 @@ export function createAutonomyLoops({
         continue
       }
       // Pause resend countdown cleanly while Chief is quota-paused or user paused the topic queue.
-      const chiefForTopic = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+      const chiefForTopic = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId)
       if (chiefForTopic && syncQuotaPause(chiefForTopic, now)) continue
       if (topic.queuePaused) continue
       if (row.attempts >= a.wakeMaxAttempts) {
@@ -252,19 +270,18 @@ export function createAutonomyLoops({
         continue
       }
       if (!chiefIdle(topic)) continue
-      cancelQueuedWakeCopy(topic.id, row.id)
+      let prompt
       if (todo) {
         const project = db.getProject(todo.projectId)
         const agentName = todo.agentId ? (db.getAgent(todo.agentId)?.name || '') : ''
         const resendDrift = (row.trigger === 'merged' || row.trigger === 'completed' || isTerminalPhase(todo.phase))
           ? null
           : await readTodoBaseDrift(todo, project)
-        noteCard(todo.id, `唤醒补发：上次投递未被处理，第 ${row.attempts + 1}/${a.wakeMaxAttempts} 次投递（${row.trigger}）`, { kind: 'autonomy.wake.resent', wakeKey: row.wakeKey })
-        await sendLedgeredWake(row, topic, buildAutomatedWakePrompt({ trigger: row.trigger, todo, project, detail: row.summary, agentName, baseDrift: resendDrift }))
+        prompt = buildAutomatedWakePrompt({ trigger: row.trigger, todo, project, detail: row.summary, agentName, baseDrift: resendDrift })
       } else {
-        await sendLedgeredWake(row, topic, `[infinite-code 定时唤醒补发 | ${row.trigger}]\n${row.summary || '请跟进本话题定时任务。'}`)
+        prompt = `[infinite-code 定时唤醒补发 | ${row.trigger}]\n${row.summary || '请跟进本话题定时任务。'}`
       }
-      resent += 1
+      if (await sendLedgeredWake(row, topic, prompt, { resendLimit: a.wakeMaxAttempts })) resent += 1
     }
     const result = { resent, settled, dropped }
     if (resent || settled || dropped) noteLoop('wakeLedger', `补发 ${resent}，结算 ${settled}，放弃 ${dropped}`)
@@ -367,7 +384,7 @@ export function createAutonomyLoops({
 
   function reviewerQuotaPaused(todo) {
     const project = db.getProject(todo.projectId)
-    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId || '', 'reviewer')
+    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId || '', 'reviewer', project?.accountId)
     if (!reviewer) return false
     return quotaGateStatus({ agent: reviewer, cooldowns: db.listCooldownsForAgent(reviewer.id), nowMs: clock() }).paused
   }
@@ -658,17 +675,14 @@ export function createDailyMaintenance({
   let maintenanceInFlight = false
 
   // The recorded cutoff belongs to this run. Today's retention setting and manual cleanups may differ.
-  function lastDailyRetention() {
-    const report = db.getKv(MAINTENANCE_KV, null)
+  function lastDailyRetention(report) {
     if (!report || typeof report !== 'object' || Array.isArray(report)) return null
     const retention = report.retention
-    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null
-    const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : null
     const reasons = retention?.documentsSkippedReasons
     let documentsSkippedReasons = null
     if (reasons && typeof reasons === 'object' && !Array.isArray(reasons)) {
       documentsSkippedReasons = {}
-      for (const key of ['meta_unreadable', 'pinned', 'manual_note', 'active_todo', 'active_topic', 'referenced']) {
+      for (const key of ['meta_unreadable', 'pinned', 'manual_note', 'active_todo', 'active_topic', 'referenced', 'batch_limit']) {
         const n = count(reasons[key])
         if (n != null) documentsSkippedReasons[key] = n
       }
@@ -681,6 +695,25 @@ export function createDailyMaintenance({
       documentsBytesFreed: count(retention?.documentsBytesFreed),
       documentsSkipped: count(retention?.documentsSkipped),
       documentsSkippedReasons,
+    }
+  }
+
+  function dailyStatus() {
+    const report = db.getKv(MAINTENANCE_KV, null)
+    // Before per-step counts were persisted, only a sweep from this exact daily pass can fill them in.
+    const last = db.getKv('hygiene.last', null)
+    const sameRun = last?.reason === 'daily' && last.at === report?.at && timestamp(last.at)
+    const daily = sameRun && !report?.hygiene?.backups ? { ...report, hygiene: { ...last, ...report.hygiene } } : report
+    return { lastDailyRetention: lastDailyRetention(report), dailyMaintenance: dailySummary(daily, MAINTENANCE_EVERY_MS), hygiene: last }
+  }
+
+  async function previewSpace() {
+    const now = clock()
+    const sweep = compactHygieneReport(await hygieneService.sweep({ dryRun: true, reason: 'preview', now }))
+    if (!sweep?.ran) return { busy: true }
+    return {
+      ...hygieneSummary(sweep), at: now, logs: sweep.logs?.summary,
+      retention: db.previewAttachmentCleanup(now),
     }
   }
 
@@ -720,7 +753,9 @@ export function createDailyMaintenance({
     }
     if (!dryRun && archived.length) {
       log?.info?.(`[core] topic auto-archive: ${archived.length} topic(s) idle > ${days}d archived`)
-      emit('core.topic.auto_archived', { topicIds: archived.map(a => a.id), days, at: now })
+      for (const [accountId, own] of Map.groupBy(archived, a => db.accounts.ownerOf({ topicId: a.id }))) {
+        emit('core.topic.auto_archived', { accountId, topicIds: own.map(a => a.id), days, at: now })
+      }
     }
     return { enabled: Boolean(s.topicAutoArchive), days, dryRun, candidates: candidates.length, archived }
   }
@@ -769,6 +804,8 @@ export function createDailyMaintenance({
     const last = db.getKv(MAINTENANCE_KV, null)
     const lastAt = Number(last?.at || 0)
     if (lastAt && now >= lastAt && now - lastAt < MAINTENANCE_EVERY_MS) return { ran: false, lastAt }
+    // Check before the synchronous retention pass, or a colliding sweep would lose its counts on retry.
+    if (hygieneService.running) return { ran: false, reason: 'hygiene-in-flight', at: now }
     maintenanceInFlight = true
     try {
       const started = wallClock()
@@ -818,7 +855,7 @@ export function createDailyMaintenance({
         retention,
         logs: swept?.logs || { skipped: swept?.reason || swept?.error || 'not-run' },
         hygiene: swept?.ran
-          ? { reason: swept.reason, dryRun: swept.dryRun, totals: swept.totals, ms: swept.ms }
+          ? { reason: swept.reason, ...hygieneSummary(swept) }
           : { error: swept?.error || swept?.reason || 'not-run' },
         kernelRetention,
         memoryGovernance,
@@ -837,5 +874,5 @@ export function createDailyMaintenance({
     }
   }
 
-  return { lastDailyRetention, scheduleStartupHygiene, cancelStartupHygiene, runTopicAutoArchive, tickMaintenance }
+  return { dailyStatus, previewSpace, scheduleStartupHygiene, cancelStartupHygiene, runTopicAutoArchive, tickMaintenance }
 }

@@ -92,7 +92,7 @@ test('4 mandatory special cases never fall into generic 401/403/5xx rules', () =
     const res = classifyHarnessFailure(sample)
     assert.equal(res.code, 'codex_provider_mismatch')
     assert.equal(res.matchedRuleId, 'R03_codex_provider_mismatch')
-    assert.match(res.remedy, /provider/)
+    assert.equal(res.remedy, '当前会话与 Codex 使用的供应商不同。请切回原供应商或新建会话重跑。')
     assert.ok(!genericCodes.has(res.code))
   }
 

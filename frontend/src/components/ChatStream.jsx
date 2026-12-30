@@ -1,7 +1,8 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { CheckCircle2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, LoaderCircle, Wrench, XCircle } from 'lucide-react'
-import { OrbitThinkingIcon } from './Icons.jsx'
+import { CheckCircle2, ChevronRight, ChevronsDownUp, ChevronsUpDown, Wrench } from 'lucide-react'
+import '../styles/chief-task-card.css'
+import { TASK_MOTION, completionDelay, taskCollapsed, taskMotionStyle, taskProgress } from '../lib/chief-task-card.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import CopyMark from './CopyMark.jsx'
 import Swap from './Swap.jsx'
@@ -9,10 +10,8 @@ import {
   MESSAGE_CLAMP_PX,
   MESSAGE_CLAMP_SLACK_PX,
   TOOL_STRIP_LIMIT,
-  fitToolStrip,
   formatDuration,
   shortToolName,
-  splitToolStrip,
   summarizeLiveRun,
 } from '../lib/chat-stream.js'
 import { formatToolPayload, toolArgSummary } from '../lib/context-ring.js'
@@ -141,67 +140,76 @@ function LiveStatusText({ text }) {
   return <Swap value={shown} className="ic-live-status-text ic-roll" />
 }
 
-const TOOL_STATUS_ICON = {
-  running: <LoaderCircle size={12} className="ic-spin" aria-hidden="true" />,
-  failed: <XCircle size={12} aria-hidden="true" />,
-  done: <CheckCircle2 size={12} aria-hidden="true" />,
+const TOOL_STATUS_LABEL = {
+  get running() { return translate('common.running') },
+  get done() { return translate('common.done') },
+  get failed() { return translate('common.failed') },
+  get unknown() { return translate('chat.taskMissing') },
 }
 
-function ToolStatusIcon({ status }) {
-  return <Swap value={status} className="ic-icon-swap" draw={s => TOOL_STATUS_ICON[s]} />
+// A stationary nine-point diamond. Only the brightness travels.
+function TaskDots() {
+  return (
+    <span className="ic-task-dots" aria-hidden="true">
+      {[0, 1, 2, 7, 8, 3, 6, 5, 4].map(i => <i key={i} style={{ '--point': i }} />)}
+    </span>
+  )
 }
 
-const TOOL_STATUS_LABEL = { get running() { return translate('common.running') }, get done() { return translate('common.done') }, get failed() { return translate('common.failed') } }
+// A text delta or clock tick should not render every dot of every call.
+const TaskMark = React.memo(function TaskMark({ status }) {
+  return (
+    <span className="ic-task-mark" aria-hidden="true">
+      <Swap value={status} className="ic-icon-swap" draw={state => {
+        if (state === 'running') return <TaskDots />
+        if (state !== 'done') return <b>{state === 'failed' ? '!' : '?'}</b>
+        return (
+          <span className="ic-task-disc">
+            <span className="ic-task-tick">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4.5 9.3 7.5 12.3 13.5 5.9" pathLength="1" />
+              </svg>
+            </span>
+          </span>
+        )
+      }} />
+    </span>
+  )
+})
 
-const toolStatusOf = tool => (tool.status === 'failed' ? 'failed' : tool.status === 'running' ? 'running' : 'done')
-
-/**
- * One call's summary pill: status · name · first line of its arguments (#56). With `onToggle` it is a button that
- * opens / closes the call's details row below the strip; without it (hidden measuring row) a plain span.
- */
-function ToolPill({ tool, detail = null, open = false, onToggle = null }) {
-  const status = toolStatusOf(tool)
-  const arg = toolArgSummary(detail?.input, 48)
-  const title = `${tool.name} · ${TOOL_STATUS_LABEL[status]}${arg ? ` · ${arg}` : ''}${onToggle ? (open ? translate('chat.collapseDetails') : translate('chat.expandDetails')) : ''}`
-  const body = (
+// One moving window across both strings. The inner copy travels back the
+// same distance, leaving the glyphs still. Icons and edges stay outside it.
+const TaskInk = React.memo(function TaskInk({ status, label, arg, tool = false }) {
+  const words = light => (
     <>
-      <ToolStatusIcon status={status} />
-      <Wrench size={11} className="ic-tool-pill-kind" aria-hidden="true" />
-      <span className="ic-tool-name">{shortToolName(tool.name)}</span>
-      {arg && <span className="ic-tool-arg" data-testid="tool-pill-arg">{arg}</span>}
+      <span className={tool ? 'ic-task-tool' : 'ic-task-phase'}>
+        {tool && !light && <Wrench size={13} aria-hidden="true" />}
+        <span className={tool ? 'ic-tool-name' : 'ic-thinking-label'}>{label}</span>
+      </span>
+      {arg && <span className="ic-tool-arg" data-testid={tool && !light ? 'tool-pill-arg' : undefined}>{arg}</span>}
     </>
   )
-  if (!onToggle) {
-    return (
-      <span className={`ic-tool-pill is-${status}`} title={title} data-testid="tool-pill" data-status={status}>
-        {body}
-      </span>
-    )
-  }
   return (
-    <button
-      type="button"
-      className={`ic-tool-pill is-${status} ic-tool-pill-btn${open ? ' is-open' : ''}`}
-      title={title}
-      aria-expanded={open}
-      onClick={() => onToggle(tool.id)}
-      data-testid="tool-pill"
-      data-status={status}
-    >
-      {body}
-    </button>
+    <span className="ic-task-ink">
+      <span className="ic-task-words">{words(false)}</span>
+      {status === 'running' && (
+        <span className="ic-task-beam" aria-hidden="true">
+          <span className="ic-task-words">{words(true)}</span>
+        </span>
+      )}
+    </span>
   )
-}
+})
 
 /** Details row of one call (#56): full name, status, arguments and result / error (as far as the stream sent them). */
 function ToolDetail({ tool, detail }) {
-  const status = toolStatusOf(tool)
+  const status = tool.status
   const input = formatToolPayload(detail?.input)
   const output = status === 'failed' ? formatToolPayload(detail?.error) : formatToolPayload(detail?.result)
   return (
     <div className={`ic-tool-detail is-${status}`} data-testid="tool-detail" data-tool-id={tool.id}>
       <div className="ic-tool-detail-head">
-        <ToolStatusIcon status={status} />
+        <Wrench size={13} aria-hidden="true" />
         <span className="ic-tool-detail-name ic-mono" title={tool.name}>{tool.name}</span>
         <span className="ic-tool-detail-status">{TOOL_STATUS_LABEL[status]}</span>
       </div>
@@ -217,59 +225,11 @@ function ToolDetail({ tool, detail }) {
   )
 }
 
-const STRIP_GAP_PX = 5
-const STRIP_MORE_PX = 40
-
-/**
- * One row of tool pills: the newest of the last 6 calls that fit the row at full name width, then a
- * "+N" pill for the rest. "+N" expands the strip in place (wraps to every call); no popover, no
- * navigation. A hidden measuring row gives each pill's natural width so names are never squeezed.
- * #56: each pill is a summary (status · name · first argument line) and opens its details row on click; the
- * trailing「全部展开 / 全部折叠」 opens every call (all pills + all details) or folds everything back to one row.
- */
-export function ToolStrip({ tools, details = null }) {
-  const list = Array.isArray(tools) ? tools : []
-  const detailMap = details && typeof details === 'object' ? details : {}
-  const [expanded, setExpanded] = useState(false)
-  const [panels, setPanels] = useState(() => new Map()) // call id → true (open) / false (closing), see Reveal
+// All calls stay in order in the six-row viewport. Details open under the
+// triggering row, without moving the head of that row.
+function ToolStrip({ tools, details }) {
+  const [panels, setPanels] = useState(() => new Map())
   const isOpen = id => panels.get(id) === true
-  const [fit, setFit] = useState(TOOL_STRIP_LIMIT)
-  const stripRef = useRef(null)
-  const measureRef = useRef(null)
-  const allRef = useRef(null)
-  const expandedRef = useRef(null)
-  const windowTools = splitToolStrip(list).visible
-  const measureKey = windowTools.map(t => `${t.id}:${t.status}:${t.name}:${toolArgSummary(detailMap[t.id]?.input, 48)}`).join('|')
-
-  useLayoutEffect(() => {
-    if (expanded) return undefined
-    const strip = stripRef.current
-    const meas = measureRef.current
-    if (!strip || !meas) return undefined
-    const measure = () => {
-      const widths = Array.from(meas.children).map(el => el.getBoundingClientRect().width)
-      const allW = allRef.current ? allRef.current.getBoundingClientRect().width + STRIP_GAP_PX : 0
-      const next = fitToolStrip(widths, strip.clientWidth - allW, { gap: STRIP_GAP_PX, moreWidth: STRIP_MORE_PX, total: list.length })
-      setFit(prev => (prev === next ? prev : next))
-    }
-    measure()
-    if (typeof ResizeObserver !== 'function') return undefined
-    const ro = new ResizeObserver(measure)
-    ro.observe(strip)
-    return () => ro.disconnect()
-  }, [expanded, measureKey, list.length])
-
-  if (!list.length) return null
-
-  const scrollIntoViewSoon = () => {
-    // The wrapped list grows downward; keep its end (and the 收起 pill) on screen.
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : fn => setTimeout(fn, 0)
-    raf(() => expandedRef.current?.scrollIntoView?.({ block: 'nearest' }))
-  }
-  const expand = () => {
-    setExpanded(true)
-    scrollIntoViewSoon()
-  }
   const toggleOne = id => setPanels(prev => new Map(prev).set(id, !prev.get(id)))
   const dropClosed = id => setPanels(prev => {
     if (prev.get(id) !== false) return prev
@@ -277,107 +237,239 @@ export function ToolStrip({ tools, details = null }) {
     next.delete(id)
     return next
   })
-  const allOpen = expanded && list.every(t => isOpen(t.id))
-  const toggleAll = () => {
-    if (allOpen) {
-      setPanels(prev => new Map([...prev.keys()].map(id => [id, false])))
-      setExpanded(false)
-      return
-    }
-    setPanels(new Map(list.map(t => [t.id, true])))
-    setExpanded(true)
-    scrollIntoViewSoon()
-  }
-  const allButton = (
-    <button
-      type="button"
-      ref={allRef}
-      className="ic-tool-all-btn"
-      onClick={toggleAll}
-      aria-pressed={allOpen}
-      title={allOpen ? translate('chat.collapseAllCallsIntoASummary') : translate('chat.showAllToolCallsWithArguments', { count: list.length })}
-      data-testid="tool-strip-all"
-    >
-      {allOpen ? <ChevronsDownUp size={12} aria-hidden="true" /> : <ChevronsUpDown size={12} aria-hidden="true" />}
-      <span>{allOpen ? translate('chat.collapseAll') : translate('chat.expandAll')}</span>
-    </button>
-  )
-  const panelList = list.filter(t => panels.has(t.id))
-  const detailRows = panelList.length > 0 && (
-    <div className="ic-tool-details" data-testid="tool-details">
-      {panelList.map(t => (
-        <Reveal key={t.id} open={isOpen(t.id)} onClosed={() => dropClosed(t.id)}>
-          <ToolDetail tool={t} detail={detailMap[t.id]} />
-        </Reveal>
-      ))}
+  const allOpen = tools.every(t => isOpen(t.id))
+  const toggleAll = () => setPanels(new Map(tools.map(t => [t.id, !allOpen])))
+  return (
+    <div className="ic-tool-strip" data-testid="tool-strip">
+      {tools.map((tool, index) => {
+        const { id, name, status } = tool
+        const detail = details?.[id]
+        const arg = toolArgSummary(detail?.input, 48)
+        const open = isOpen(id)
+        const title = [name, TOOL_STATUS_LABEL[status], arg].filter(Boolean).join(' · ')
+        const error = status === 'failed' ? formatToolPayload(detail?.error, 240) || translate('chat.taskErrorUnknown') : ''
+        return (
+          <div className="ic-task-row" data-status={status} key={id}>
+            <div className="ic-task-line">
+              <button
+                type="button"
+                className={`ic-task-action ic-tool-pill-btn is-${status}`}
+                title={title + (open ? translate('chat.collapseDetails') : translate('chat.expandDetails'))}
+                aria-label={title}
+                aria-expanded={open}
+                onClick={() => toggleOne(id)}
+                data-testid="tool-pill"
+                data-status={status}
+              >
+                <TaskMark status={status} />
+                <TaskInk status={status} label={shortToolName(name)} arg={arg} tool />
+              </button>
+              {index === 0 && tools.length > 1 && (
+                <button
+                  type="button"
+                  className="ic-tool-all-btn"
+                  onClick={toggleAll}
+                  aria-pressed={allOpen}
+                  title={allOpen ? translate('chat.collapseAll') : translate('chat.showAllToolCallsWithArguments', { count: tools.length })}
+                  data-testid="tool-strip-all"
+                >
+                  {allOpen ? <ChevronsDownUp size={15} aria-hidden="true" /> : <ChevronsUpDown size={15} aria-hidden="true" />}
+                  <span className="ic-sr-only">{allOpen ? translate('chat.collapseAll') : translate('chat.expandAll')}</span>
+                </button>
+              )}
+            </div>
+            {(error || status === 'unknown') && <div className="ic-task-reason">{error || TOOL_STATUS_LABEL.unknown}</div>}
+            {panels.has(id) && (
+              <Reveal open={open} onClosed={() => dropClosed(id)}>
+                <ToolDetail tool={tool} detail={detail} />
+              </Reveal>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
+}
 
-  if (expanded) {
-    return (
-      <div className="ic-tool-strip-wrap" ref={expandedRef}>
-        <div className="ic-tool-strip is-expanded" data-testid="tool-strip">
-          {list.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={isOpen(t.id)} onToggle={toggleOne} />)}
-          <button
-            type="button"
-            className="ic-tool-pill is-more"
-            onClick={() => setExpanded(false)}
-            data-testid="tool-strip-less"
-          >
-            {translate('common.collapse')}
-          </button>
-          {allButton}
-        </div>
-        {detailRows}
-      </div>
-    )
-  }
-
-  const count = Math.max(1, Math.min(fit, windowTools.length))
-  const shown = windowTools.slice(-count)
-  const hidden = list.slice(0, list.length - count)
-  const hiddenFailed = hidden.some(t => t.status === 'failed')
+function TaskList({ progress, activity, statusLine }) {
+  const { thinking, calls, reply, total } = progress
+  const [panel, setPanel] = useState(null)
+  const viewport = useRef(null)
+  const following = useRef(true)
+  useLayoutEffect(() => {
+    const el = viewport.current
+    if (total <= TOOL_STRIP_LIMIT) {
+      following.current = true
+      return
+    }
+    if (!following.current) return
+    // An entering row is still clipped to zero on its first frame. Follow
+    // just that growth, never an opened panel or a reader scrolling back.
+    const line = el.querySelectorAll('.ic-task-line')[total - 1]
+    const follow = () => {
+      if (following.current) el.scrollTop = el.scrollHeight
+    }
+    follow()
+    if (!line || typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver(follow)
+    observer.observe(line)
+    return () => observer.disconnect()
+  }, [total])
   return (
-    <div className="ic-tool-strip-wrap" ref={expandedRef}>
-      <div className="ic-tool-strip" ref={stripRef} data-testid="tool-strip">
-        {shown.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} open={isOpen(t.id)} onToggle={toggleOne} />)}
-        {hidden.length > 0 && (
-          <button
-            type="button"
-            className="ic-tool-pill is-more"
-            onClick={expand}
-            title={translate('chat.earlierToolCallsClickToShow', { count: hidden.length, second: hiddenFailed ? translate('chat.includingFailures') : '' })}
-            aria-label={translate('chat.showAllToolCalls', { count: list.length })}
-            data-testid="tool-strip-more"
-          >
-            +{hidden.length}
-            {hiddenFailed && <span className="ic-tool-more-failed" aria-hidden="true" data-testid="tool-strip-more-failed" />}
-          </button>
-        )}
-        {allButton}
-        <div className="ic-tool-strip-measure" ref={measureRef} aria-hidden="true">
-          {windowTools.map(t => <ToolPill key={t.id} tool={t} detail={detailMap[t.id]} />)}
+    <div
+      className="ic-task-list" ref={viewport}
+      onScroll={e => {
+        const el = e.currentTarget
+        following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 2
+      }}
+    >
+      {thinking && (
+        <div className="ic-task-row ic-thinking-box" data-status={thinking} data-testid="live-thinking-box">
+          <div className="ic-task-line">
+            <button type="button" className="ic-task-action ic-thinking-trigger" onClick={() => setPanel(v => !v)}
+              title={panel ? translate('common.collapse') : translate('common.expand')}
+              aria-expanded={panel === true} data-testid="live-thinking-toggle">
+              <TaskMark status={thinking} />
+              <TaskInk status={thinking} label={thinking === 'running' ? translate('chat.thinking') : translate('chat.reasoning')}
+                arg={`${activity.reasoning.length} ${translate('chat.chars')}`} />
+              <ChevronRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+          {panel !== null && (
+            <Reveal open={panel} onClosed={() => setPanel(v => v === false ? null : v)}>
+              <pre className="ic-thinking-pre" data-testid="live-thinking-content">{activity.reasoning}</pre>
+            </Reveal>
+          )}
         </div>
+      )}
+      {calls.length > 0 && <ToolStrip tools={calls} details={activity.toolDetails} />}
+      {reply && (
+        <div className="ic-task-row ic-task-reply" data-status={reply} data-testid="live-reply-task">
+          <div className="ic-task-line">
+            <div className="ic-task-action">
+              <TaskMark status={reply} />
+              <TaskInk status={reply} label={translate('chat.taskReply')} />
+            </div>
+          </div>
+        </div>
+      )}
+      {!total && statusLine && <span className="ic-task-wait">{statusLine}</span>}
+    </div>
+  )
+}
+
+function TaskCard({ activity, running, saved, reading, synced, effortLabel, statusLine }) {
+  const bodyId = useId()
+  const bodyRef = useRef(null)
+  const metricsRef = useRef(null)
+  const [manual, setManual] = useState(null)
+  const [finished, setFinished] = useState(false)
+  const { startedAt, endedAt, tools } = activity
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!running || !startedAt) return undefined
+    setNow(Date.now())
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [running, startedAt])
+  const elapsedMs = startedAt ? Math.max(0, (endedAt || now) - startedAt) : NaN
+  const progress = taskProgress(activity, saved)
+  const { total, complete } = progress
+  const reduced = isReducedMotion()
+  useEffect(() => {
+    if (!complete || reduced) {
+      setFinished(false)
+      return
+    }
+    const timer = setTimeout(() => setFinished(true), completionDelay(reduced))
+    return () => clearTimeout(timer)
+  }, [complete, reduced])
+  const completed = complete && (reduced || finished)
+  const collapsed = taskCollapsed({ manual, total, completed, reading })
+  useLayoutEffect(() => {
+    if (!completed || reduced) return
+    // Slide the timing pill from the right edge as the badge appears.
+    const metrics = metricsRef.current
+    const badge = metrics.nextElementSibling
+    const dx = badge.offsetLeft + badge.offsetWidth - metrics.offsetLeft - metrics.offsetWidth
+    const motion = metrics.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
+      { duration: TASK_MOTION.height.ms, easing: 'ease-out' })
+    return () => motion.cancel()
+  }, [completed, reduced])
+  // The first incoming row grows itself. Measuring its height before that
+  // transition starts would give a zero target for the outer reveal.
+  useHeightMotion(bodyRef, { open: !collapsed, collapsedPx: 0, active: total > 0 })
+
+  const badge = completed && translate('chat.taskComplete')
+  const summary = [summarizeLiveRun({ running, tools, elapsedMs, synced }), effortLabel, badge].filter(Boolean).join(' · ')
+  const metrics = [formatDuration(elapsedMs), !synced && !tools.length ? translate('chat.syncing') : translate('chat.taskTools', { count: tools.length })].filter(Boolean).join(' · ')
+  const issue = saved && progress.calls.find(call => call.status !== 'done')
+  const announcement = complete ? translate('chat.taskAnnouncement')
+    : issue ? `${shortToolName(issue.name)} · ${TOOL_STATUS_LABEL[issue.status]}` : statusLine
+  return (
+    <div className="ic-task-card" style={taskMotionStyle} data-testid="chief-task-card" data-completed={completed}>
+      <button
+        type="button"
+        className="ic-live-head"
+        onClick={() => setManual(!collapsed)}
+        aria-expanded={!collapsed}
+        aria-controls={bodyId}
+        title={`${collapsed ? translate('chat.expandLiveResponse') : translate('chat.collapseLiveResponse')} · ${summary}`}
+        aria-label={translate('chat.liveResponse', { summary })}
+        data-testid="live-run-toggle"
+      >
+        <ChevronRight size={15} aria-hidden="true" />
+        <span className="ic-task-title">{translate('chat.taskHeading')}</span>
+        <span className="ic-task-effort">{effortLabel}</span>
+        <span ref={metricsRef} className="ic-live-summary" data-testid="live-run-summary">{metrics}</span>
+        {badge && <span className="ic-task-completed">{badge}</span>}
+      </button>
+      <span className="ic-sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </span>
+      <div
+        ref={bodyRef}
+        className={`ic-live-body-wrap${collapsed ? ' is-collapsed' : ''}`}
+        id={bodyId}
+        inert={collapsed ? true : undefined}
+        aria-hidden={collapsed ? 'true' : undefined}
+        data-testid="live-run-body"
+      >
+        <TaskList progress={progress} activity={activity} statusLine={!collapsed && statusLine} />
       </div>
-      {detailRows}
     </div>
   )
 }
 
 /**
- * The current sender's live output for the current run. Expanded by default; clicking the title row collapses
- * it to that single row, which carries the summary `正在运行 · N 个工具 · 已用 Xs`.
+ * One row for a run, including the interval between its last frame and its saved reply.
+ * Keep the body at the same child position when the transient controls leave.
  */
-export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced = true, fallbackStartedAt = 0, collapsed, onToggle, showLabel = true, sender = null, toolDetails = null, children }) {
-  const bodyId = useId()
-  const bodyRef = useRef(null)
+export function LiveRunBlock(props) {
+  const { live, holding, chatId, showLabel, sender, children } = props
+  // Ordinary history needs neither the run clock nor the controls and their observers.
+  const [startedHere] = useState(Boolean(live || holding || props.lastActivity))
+  if (startedHere || live || holding) return <RunRow {...props} />
+  return (
+    <div className="ic-msg assistant" data-chat-id={chatId} data-testid="assistant-msg">
+      {showLabel && (
+        <div className="ic-msg-meta">
+          <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="assistant-msg-avatar" />
+          <span>{sender?.name || translate('agents.leadShort')}</span>
+        </div>
+      )}
+      {children}
+    </div>
+  )
+}
+
+function RunRow({ blockRef, chatId, live, running, holding, latest, reading, lastActivity, effortLabel = '', synced = true, fallbackStartedAt = 0, showLabel = true, sender = null, toolDetails = null, children }) {
   const rootElRef = useRef(null)
   const setBlockNode = node => {
     rootElRef.current = node
     if (typeof blockRef === 'function') blockRef(node)
     else if (blockRef && typeof blockRef === 'object') blockRef.current = node
   }
-  useHeightMotion(bodyRef, { open: !collapsed, collapsedPx: 0 })
   useEffect(() => {
     const el = rootElRef.current
     if (!running || !el || typeof IntersectionObserver !== 'function') return undefined
@@ -393,124 +485,67 @@ export function LiveRunBlock({ blockRef, live, running, effortLabel = '', synced
       delete el.dataset.offscreen
     }
   }, [running])
-  const startedAt = live?.startedAt || fallbackStartedAt || 0
-  const [now, setNow] = useState(() => Date.now())
-  const [thinkingPanel, setThinkingPanel] = useState(null) // null / true (open) / false (closing), see Reveal
-  const thinkingOpen = thinkingPanel === true
-  useEffect(() => {
-    setThinkingPanel(null)
-  }, [live?.runId])
-  useEffect(() => {
-    if (!running || !startedAt) return undefined
-    setNow(Date.now())
-    const id = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(id)
-  }, [running, startedAt])
-  const tools = live?.tools || []
-  const reasoning = String(live?.reasoning || '')
-  const hasReasoning = Boolean(reasoning.trim())
-  const elapsedMs = startedAt ? Math.max(0, now - startedAt) : NaN
-  const summary = [summarizeLiveRun({ running, tools, elapsedMs, synced }), effortLabel].filter(Boolean).join(' · ')
-  const runningTool = tools.slice().reverse().find(t => t.status === 'running')
+
+  // Only a run observed on this page has a card. Keep its detail while
+  // waiting for the saved reply and until the next turn. Never replay history.
+  const retained = useRef(null)
+  const activity = live ? { ...live, startedAt: live.startedAt || fallbackStartedAt, toolDetails, effortLabel, synced }
+    : holding?.activity || ((latest || reading) ? lastActivity || retained.current : null)
+  useLayoutEffect(() => {
+    retained.current = activity
+  }, [activity])
   const name = sender?.name || translate('agents.leadShort')
-  const statusLine = runningTool
+  const runningTool = live?.tools.findLast(t => t.status === 'running')
+  const statusLine = running && (runningTool
     ? translate('chat.calling', { value: shortToolName(runningTool.name) })
     : live?.text
       ? translate('chat.leadIsResponding', { name })
-      : hasReasoning
+      : live?.reasoning?.trim()
         ? translate('chat.leadIsPlanningTheWork', { name })
-        : live?.status
-          ? live.status
-          : translate('chat.leadIsThinking', { name })
+        : live?.status || translate('chat.leadIsThinking', { name }))
 
   return (
-    <div ref={setBlockNode} data-chat-id={live.runId || undefined} className={`ic-msg assistant ic-live-run ${running ? 'is-running' : ''} ${collapsed ? 'is-collapsed' : ''}`} data-testid="live-run-block">
+    <div
+      ref={live ? setBlockNode : undefined}
+      data-chat-id={chatId}
+      data-has-activity={activity && !live ? true : undefined}
+      className={live ? `ic-msg assistant ic-live-run ${running ? 'is-running' : ''}` : 'ic-msg assistant ic-reply-row'}
+      data-testid={live ? 'live-run-block' : holding ? 'pending-reply' : 'assistant-msg'}
+      style={holding?.height ? { height: holding.height, overflow: 'hidden' } : undefined}
+    >
       {showLabel && (
         <div className="ic-msg-meta">
-          <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="live-run-avatar" />
-          <span>{sender?.name || translate('agents.leadShort')}</span>
+          {live
+            ? <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="live-run-avatar" />
+            : <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="assistant-msg-avatar" />}
+          <span className="ic-reply-name" title={name}>{name}</span>
         </div>
       )}
-      <button
-        type="button"
-        className="ic-live-head"
-        onClick={onToggle}
-        aria-expanded={!collapsed}
-        aria-controls={bodyId}
-        title={collapsed ? translate('chat.expandLiveResponse') : translate('chat.collapseLiveResponse')}
-        aria-label={translate('chat.liveResponse', { summary })}
-        data-testid="live-run-toggle"
-      >
-        {running ? <span className="ic-pulse-dot" aria-hidden="true" /> : <CheckCircle2 size={12} aria-hidden="true" />}
-        <span className="ic-live-summary" data-testid="live-run-summary">
-          {summary.split(' · ').map((part, i) => (
-            <React.Fragment key={i}>
-              {i > 0 && ' · '}
-              {part.toLowerCase().includes(translate('common.failed').toLowerCase()) ? <span className="ic-live-summary-failed">{part}</span> : part}
-            </React.Fragment>
-          ))}
-        </span>
-        <span className="ic-live-head-hint" aria-hidden="true">{collapsed ? translate('common.expand') : translate('common.collapse')}</span>
-        {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-      </button>
-      {/* #68: the body stays mounted (a removed node cannot transition); collapsed = max-height 0 + inert. */}
-      <div
-        ref={bodyRef}
-        className={`ic-live-body-wrap${collapsed ? ' is-collapsed' : ''}`}
-        id={bodyId}
-        inert={collapsed ? true : undefined}
-        aria-hidden={collapsed ? 'true' : undefined}
-        data-testid="live-run-body"
-      >
-        <div className="ic-live-body">
-          {hasReasoning && (
-            <div className={`ic-thinking-box ${thinkingOpen ? 'is-open' : ''}${running && !live?.text ? ' is-thinking-live' : ''}`} data-testid="live-thinking-box">
-              <button
-                type="button"
-                className="ic-thinking-trigger"
-                onClick={() => setThinkingPanel(v => !v)}
-                aria-expanded={thinkingOpen}
-                data-testid="live-thinking-toggle"
-              >
-                <OrbitThinkingIcon size={13} className={`ic-thinking-icon${running && !live?.text ? ' is-active' : ''}`} />
-                <span className="ic-thinking-label">{running && !live?.text ? translate('chat.thinking') : translate('chat.reasoning')}</span>
-                <span className="ic-thinking-meta ic-mono">
-                  {reasoning.length} {translate('chat.chars')}{Number.isFinite(elapsedMs) ? ` · ${formatDuration(elapsedMs)}` : ''}
-                </span>
-                <span className="ic-thinking-caret" aria-hidden="true">
-                  {thinkingOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                </span>
-              </button>
-              {thinkingPanel !== null && (
-                <Reveal open={thinkingOpen} onClosed={() => setThinkingPanel(v => (v === false ? null : v))}>
-                  <pre className="ic-thinking-pre" data-testid="live-thinking-content">{reasoning}</pre>
-                </Reveal>
-              )}
-            </div>
-          )}
-          <ToolStrip tools={tools} details={toolDetails} />
-          {children}
-          {running && (
-            <div className="ic-live-status is-active" data-testid="live-run-status">
-              <span className="ic-thinking-orbit" aria-hidden="true">
-                <span className="ic-thinking-orbit-ring" />
-                <span className="ic-thinking-orbit-core" />
-              </span>
-              <LiveStatusText text={statusLine} />
-            </div>
-          )}
-        </div>
+      {activity && (
+        <TaskCard activity={activity} running={running} saved={!live && !holding} reading={reading}
+          effortLabel={activity.effortLabel} synced={activity.synced ?? true} statusLine={statusLine} />
+      )}
+      {/* The same bubble, selection and actions stay outside the inert subtree throughout the hand-off. */}
+      <div className="ic-reply-body">
+        {children}
+        {holding && <div className="ic-live-status" role="status">{translate('chat.syncing')}</div>}
+        {running && (
+          <div className="ic-live-status is-active" data-testid="live-run-status" style={taskMotionStyle}>
+            <TaskDots />
+            <LiveStatusText text={statusLine} />
+          </div>
+        )}
       </div>
     </div>
   )
 }
 
 /**
- * An assistant reply: optional "总管" label (only on the first of consecutive replies), the bubble
- * with a clamped body, and an action bar below the bubble (copy · 展开消息 · 完成 1m 9s · time).
+ * The bubble and, once the reply is saved, its actions. A reply the reader already
+ * saw streaming stays expanded. Opening the topic afresh still folds long history.
  * The action bar sits outside the clamp, so a collapsed reply never covers it.
  */
-export function AssistantMessage({ chatId, initiallyExpanded = false, showLabel = true, sender = null, statusLabel, statusTitle, copied, onCopy, footer, lengthInfo = null, children }) {
+export function AssistantMessage({ pending = false, initiallyExpanded = false, statusLabel, statusTitle, copied, onCopy, footer, lengthInfo = null, children }) {
   const [expanded, setExpanded] = useState(initiallyExpanded)
   const [isLong, setIsLong] = useState(false)
   const actionsRef = useRef(null)
@@ -554,53 +589,49 @@ export function AssistantMessage({ chatId, initiallyExpanded = false, showLabel 
     raf(() => actionsRef.current?.scrollIntoView?.({ block: 'nearest' }))
   }
   return (
-    <div className="ic-msg assistant" data-chat-id={chatId} data-testid="assistant-msg">
-      {showLabel && (
-        <div className="ic-msg-meta">
-          <AgentAvatar agent={sender} role={sender?.role || "chief"} size={20} testId="assistant-msg-avatar" />
-          <span>{sender?.name || translate('agents.leadShort')}</span>
-        </div>
-      )}
+    <>
       <div className="ic-msg-bubble">
         <ClampedBody expanded={expanded} onLongChange={setIsLong} onMotionEnd={onClampSettled}>{children}</ClampedBody>
         {footer}
       </div>
-      <div className="ic-msg-actions" ref={actionsRef} data-testid="msg-actionbar">
-        <button
-          type="button"
-          className={`ic-msg-act-btn ${copied ? 'is-done' : ''}`}
-          title={copied ? translate('common.copied') : translate('chat.copyMessage')}
-          aria-label={translate('chat.copyMessage')}
-          onClick={onCopy}
-        >
-          <CopyMark copied={copied} doneIcon={CheckCircle2} />
-        </button>
-        {isLong && (
+      {!pending && (
+        <div className="ic-msg-actions" ref={actionsRef} data-testid="msg-actionbar">
           <button
             type="button"
-            className="ic-msg-expand-link"
-            onClick={toggle}
-            aria-expanded={expanded}
-            data-testid="msg-expand-toggle"
+            className={`ic-msg-act-btn ${copied ? 'is-done' : ''}`}
+            title={copied ? translate('common.copied') : translate('chat.copyMessage')}
+            aria-label={translate('chat.copyMessage')}
+            onClick={onCopy}
           >
-            {expanded ? translate('chat.collapseMessage') : translate('chat.expandMessage')}
+            <CopyMark copied={copied} doneIcon={CheckCircle2} />
           </button>
-        )}
-        <span className="ic-msg-act-sep" aria-hidden="true" />
-        <span className="ic-msg-status" title={statusTitle} data-testid="msg-status">{statusLabel}</span>
-        {lengthInfo && <span className="ic-msg-act-sep" aria-hidden="true" />}
-        {lengthInfo && (
-          <span
-            className="ic-msg-len"
-            title={lengthTitle(lengthInfo)}
-            data-testid="msg-length"
-            data-over={lengthInfo.overLength ? 'true' : 'false'}
-          >
-            {translate('chat.chars2', { charCount: lengthInfo.charCount })}
-          </span>
-        )}
-      </div>
-    </div>
+          {isLong && (
+            <button
+              type="button"
+              className="ic-msg-expand-link"
+              onClick={toggle}
+              aria-expanded={expanded}
+              data-testid="msg-expand-toggle"
+            >
+              {expanded ? translate('chat.collapseMessage') : translate('chat.expandMessage')}
+            </button>
+          )}
+          <span className="ic-msg-act-sep" aria-hidden="true" />
+          <span className="ic-msg-status" title={statusTitle} data-testid="msg-status">{statusLabel}</span>
+          {lengthInfo && <span className="ic-msg-act-sep" aria-hidden="true" />}
+          {lengthInfo && (
+            <span
+              className="ic-msg-len"
+              title={lengthTitle(lengthInfo)}
+              data-testid="msg-length"
+              data-over={lengthInfo.overLength ? 'true' : 'false'}
+            >
+              {translate('chat.chars2', { charCount: lengthInfo.charCount })}
+            </span>
+          )}
+        </div>
+      )}
+    </>
   )
 }
 

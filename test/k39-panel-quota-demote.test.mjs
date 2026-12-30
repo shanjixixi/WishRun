@@ -141,7 +141,7 @@ test('quota strip: filters strictly to enabled providers, caps inline count at 4
   assert.deepEqual(res.visible.map(v => [v.id, v.shortName, v.metric, v.tone]), [
     ['qp-hermes', 'Hermes', '已就绪', 'ok'],
     ['qp-claude', 'Claude', '未配置', 'muted'],
-    ['qp-kimi', 'Kimi', '待探活', 'muted'],
+    ['qp-kimi', 'Kimi', '待检查', 'muted'],
     ['qp-grok', 'Grok', '12%', 'danger'],
   ])
   assert.equal(res.visible[3].windowLabel, '5h', '#369: the metric is the shortest window, not the tightest')

@@ -48,6 +48,8 @@ const CREATE_CARD_ARG_KEYS = Object.freeze(new Set([
 const DELIVERY_SNAPSHOT_ARG_KEYS = Object.freeze(new Set(['todo_id', 'project_id', 'topic_id', 'include_completed', 'limit']))
 // The only writes a topic executor session may make. Both stay inside its own topic.
 const EXECUTOR_WRITE_TOOLS = new Set(['save_document', 'publish_artifact'])
+const TODO_READ_TOOLS = new Set(['get_todo_detail', 'get_todo_conversation', 'get_todo_diff'])
+const PROJECT_READ_TOOLS = new Set([...TODO_READ_TOOLS, 'list_todos', 'list_projects', 'list_schedules', 'inspect_project_repo'])
 const CHIEF_SAFE_OPS_AUDIT = 'chief_safe_ops_audit'
 const CHIEF_SAFE_OPS_AUDIT_MAX = 50
 const WRITE_TODOS_REMINDER = '已完成步骤请及时再次调用 write_todos 更新状态，收尾前确保所有完成项为 completed。'
@@ -533,6 +535,8 @@ function topicProjectSummary(db, project) {
   }
 }
 
+const ADMIN_TOOLS = new Set(['configure_chief', 'configure_agent', 'delete_agent'])
+
 export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   const tools = targetMap instanceof Map ? targetMap : new Map()
 
@@ -541,6 +545,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     const sid = callerSessionId(run)
     return sid ? orchestrator.db.getTodoBySessionId(sid) : null
   }
+  // #578 The account the calling session works for. Undefined while the workbench has one account.
+  const accountOf = run => readScopes(run).accountId
   const isRetiredWorker = run => {
     const sid = callerSessionId(run)
     return Boolean(sid && orchestrator.isRetiredCardSession?.(sid))
@@ -558,6 +564,39 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   const hasGate = todo => Boolean(String((todo && orchestrator.db.getProject(todo.projectId))?.testCommand || '').trim())
   const okCard = result => ok(result, cardReceipt(result, hasGate(result.todo)))
 
+  function projectReadScope(run) {
+    // The bridge always supplies identity, even for an empty session id. Only identity-free, in-process
+    // calls keep their original unrestricted reads. Resolve the binding afresh on every request.
+    if (!run?.identity) return null
+    const scope = topicReadScope(run)
+    // A generic session's project field alone must not grant a new role access to project tools.
+    if (scope?.role === 'project' && !['custom', 'tidy'].includes(scope.sessionRole)) return { role: 'none' }
+    return scope
+  }
+
+  // This lookup matches both ids without loading the target's conversation or touching its worktree.
+  const todoInProject = (id, projectId) => Boolean(projectId && typeof id === 'string' && orchestrator.db.getTodoNumber(id, projectId) != null)
+
+  function projectReadRefusal(name, args, scope) {
+    const { projectId } = scope
+    if (TODO_READ_TOOLS.has(name)) {
+      return todoInProject(args.todo_id, projectId) ? null : fail(`Todo not found: ${args.todo_id}`)
+    }
+    if (projectId && (!args.project_id || args.project_id === projectId)) return null
+    // An empty project filter means "all" to the database. Never pass it through for a denied scope.
+    if (name === 'list_todos') return ok({ hasMore: false, nextCursor: '', todos: [] })
+    if (name === 'list_schedules') return ok({ schedules: [] })
+    if (name === 'list_projects') return args.project_id ? fail(`Project not found: ${args.project_id}`) : ok({ projects: [] })
+    return fail('项目未配置 repoPath') // inspect_project_repo, same as a missing project
+  }
+
+  // A visible card can depend on a card in another project. Its id and blocking summary have the same scope.
+  function visibleDependencies(todo, scope) {
+    if (!scope || !todo.dependsOn?.length) return todo
+    const dependsOn = todo.dependsOn.filter(id => todoInProject(id, scope.projectId))
+    return { ...todo, dependsOn, blockedBy: todo.blockedBy?.filter(dep => dependsOn.includes(dep.id)) }
+  }
+
   function register({ name, description, inputSchema, readOnly = false, workerAllowed = false, execute }) {
     tools.set(name, {
       name,
@@ -574,7 +613,14 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           if (!readOnly && !workerAllowed && (callerTodoOf(run) || (role && role !== 'chief'))) {
             return fail(`权限不足：任务卡执行/审查会话无权调用总管写工具 ${name}`)
           }
-          return await execute(args || {}, run || {})
+          // Only the administrator changes a team or the Chief. The other accounts' Chiefs use what they were given.
+          if (ADMIN_TOOLS.has(name) && accountOf(run)) return fail(`权限不足：${name} 只对管理员账号开放，请让管理员在工作台修改`)
+          const scope = readOnly && PROJECT_READ_TOOLS.has(name) ? projectReadScope(run) : null
+          if (scope) {
+            const refusal = projectReadRefusal(name, args || {}, scope)
+            if (refusal) return refusal
+          }
+          return await execute(args || {}, run || {}, scope)
         } catch (err) {
           // Preserve these refusal codes in the text seen by MCP clients.
           if ((name === 'complete_todo' && err?.code === 'COMPLETE_REFUSED')
@@ -590,24 +636,25 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 1. list_projects
   register({
     name: 'list_projects',
-    description: '列出工作台中的所有项目（含专属主程 ownerAgentId/ownerAgentName、默认审查官、项目模式与自动化红线开关），或按 project_id 获取单个项目配置。',
+    description: '列出当前会话可见的项目（含专属主程 ownerAgentId/ownerAgentName、默认审查官、项目模式与自动化红线开关），或按 project_id 获取单个项目配置。',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: { project_id: { type: 'string', description: '可选，按项目 ID 过滤' } },
     },
-    execute: async args => {
-      const agentsById = new Map(orchestrator.db.listAgents().map(a => [a.id, a.name || a.id]))
+    execute: async (args, run, scope) => {
+      const agentsById = new Map(orchestrator.db.listAgents({ accountId: accountOf(run) }).map(a => [a.id, a.name || a.id]))
       const annotate = p => ({
         ...p,
         ownerAgentName: p.ownerAgentId ? (agentsById.get(p.ownerAgentId) || '') : '',
         reviewerAgentName: p.reviewerAgentId ? (agentsById.get(p.reviewerAgentId) || '') : '',
       })
-      if (args.project_id) {
-        const p = orchestrator.db.getProject(args.project_id)
+      if (args.project_id || scope) {
+        const p = orchestrator.db.getProject(scope?.projectId || args.project_id)
+        if (!args.project_id && (!p || p.systemKey)) return ok({ projects: [] }) // listProjects omits system projects
         return p ? ok({ projects: [annotate(p)] }) : fail(`Project not found: ${args.project_id}`)
       }
-      return ok({ projects: orchestrator.db.listProjects().map(annotate) })
+      return ok({ projects: orchestrator.db.listProjects({ accountId: accountOf(run) }).map(annotate) })
     },
   })
 
@@ -633,15 +680,16 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       type: 'object',
       properties: { full: { type: 'boolean', default: false, description: '返回完整的 systemPrompt、description 与备选链配置' } },
     },
-    execute: async args => {
+    execute: async (args, run) => {
+      const accountId = accountOf(run)
       const ownedByAgent = new Map()
-      for (const p of orchestrator.db.listProjects()) {
+      for (const p of orchestrator.db.listProjects({ accountId })) {
         if (!p.ownerAgentId) continue
         const list = ownedByAgent.get(p.ownerAgentId) || []
         list.push({ id: p.id, name: p.displayName || p.name })
         ownedByAgent.set(p.ownerAgentId, list)
       }
-      const agents = orchestrator.db.listAgents().map(a => {
+      const agents = orchestrator.db.listAgents({ accountId }).map(a => {
         const ownedProjects = ownedByAgent.get(a.id) || []
         const load = typeof orchestrator.getAgentLoadStats === 'function'
           ? orchestrator.getAgentLoadStats(a.id)
@@ -670,13 +718,13 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         project_id: { type: 'string' },
         topic_id: { type: 'string' },
         phase: { type: 'string' },
-        all_projects: { type: 'boolean' },
+        all_projects: { type: 'boolean', description: '查询当前会话可见的所有项目，不扩大读取权限' },
         limit: { type: 'integer', minimum: 1, maximum: MAX_TODO_LIST_LIMIT, default: DEFAULT_TODO_LIST_LIMIT },
         cursor: { type: 'string', description: '上一页返回的 nextCursor' },
       },
     },
-    execute: async (args, run) => {
-      let projectId = String(args.project_id || '')
+    execute: async (args, run, scope) => {
+      let projectId = scope?.projectId || String(args.project_id || '')
       if (!projectId && !args.all_projects && !args.topic_id) {
         const topic = orchestrator.db.getTopicBySessionId(callerSessionId(run))
         if (topic?.projectId) projectId = topic.projectId
@@ -689,12 +737,14 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         phases: args.phase ? [args.phase] : null,
         projection: 'summary',
         cursor: args.cursor,
+        accountId: accountOf(run),
       }
       // Leave room for JSON-RPC escaping under Hermes' 10 MiB HTTP cap. If dependency information
       // dominates the page, query a smaller page so its cursor still follows the last returned row.
       for (;;) {
         const { todos, hasMore, nextCursor } = orchestrator.db.listTodosPage({ ...filters, limit })
-        const data = { hasMore, nextCursor, todos: orchestrator.annotateTodosForListing?.(todos) ?? todos }
+        const visible = scope ? todos.map(todo => visibleDependencies(todo, scope)) : todos
+        const data = { hasMore, nextCursor, todos: orchestrator.annotateTodosForListing?.(visible) ?? visible }
         const content = JSON.stringify(data)
         if (Buffer.byteLength(content) <= SNAPSHOT_BUDGET) return ok(data, content)
         if (todos.length <= 1) return fail('单张任务卡的摘要过大，请用 get_todo_detail 查询。')
@@ -886,12 +936,13 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         include: { type: 'array', items: { type: 'string', enum: [...DETAIL_INCLUDES] }, description: '在默认摘要上补回全文的部分' },
       },
     },
-    execute: async args => {
+    execute: async (args, run, scope) => {
       const include = args.include ?? []
       if (!Array.isArray(include) || !include.every(part => DETAIL_INCLUDES.includes(part))) {
         return fail(`include 必须是数组，可选值：${DETAIL_INCLUDES.join(' / ')}`)
       }
       const data = await orchestrator.getTodoDetail({ todoId: args.todo_id })
+      if (scope) data.todo = visibleDependencies(data.todo, scope)
       if (include.includes('all')) return ok(data)
       // The detail as a whole keeps to a transport budget, which may have cut these parts. The card has them in full.
       const { spec, diffs, timeline, buildChat } = orchestrator.db.getTodo(data.todoId)
@@ -1367,7 +1418,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     description: '读取 WishRun 原生工作台全局配置、可用 harness 列表、合入安全阀/看门狗设置与团队技能账本（teamSkills）。',
     readOnly: true,
     inputSchema: { type: 'object', properties: {} },
-    execute: async () => ok(await orchestrator.getSystemConfig()),
+    execute: async (args, run) => ok(await orchestrator.getSystemConfig({ accountId: accountOf(run) })),
   })
 
   // 24. configure_chief
@@ -1500,8 +1551,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         config_id: { type: 'string', description: '可选，只解除单个配置冷却' },
       },
     },
-    execute: async args => {
-      const ag = orchestrator.db.findAgentByRef(args.agent)
+    execute: async (args, run) => {
+      const ag = orchestrator.db.findAgentByRef(args.agent, accountOf(run))
       if (!ag) return fail(`Agent not found: ${args.agent}`)
       if (typeof orchestrator.releaseAgentCooldown === 'function') {
         const res = await orchestrator.releaseAgentCooldown({ agentId: ag.id, configId: args.config_id || '', by: 'chief' })
@@ -1588,14 +1639,17 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         reviewer_agent_id: { type: 'string' },
       },
     },
-    execute: async args => {
+    execute: async (args, run) => {
+      const accountId = accountOf(run) || ''
       const checkedAgents = orchestrator.validateChiefProjectAgents({
         project: null,
+        accountId,
         ownerAgentId: args.owner_agent_id !== undefined ? args.owner_agent_id : undefined,
         reviewerAgentId: args.reviewer_agent_id !== undefined ? args.reviewer_agent_id : undefined,
         caller: 'chief',
       })
       return ok(await orchestrator.importGithubProject({
+        accountId,
         githubRepo: args.github_repo || '',
         mode: args.mode,
         repoPath: args.repo_path || '',
@@ -1649,7 +1703,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     for (const mem of memories) {
       if (!mem?.id) continue
       const visible = mem.status === 'approved' && !mem.archivedAt
-        && memoryInScope(mem, { projectId: topic.projectId, agentId })
+        && memoryInScope(mem, { projectId: topic.projectId, agentId, accountId: topic.accountId })
       if (visible) {
         knownMemory[mem.id] = memoryContentHash(mem)
         changed = true
@@ -1692,6 +1746,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         status: args.status === 'archived' ? '' : args.status || '',
         archived: args.status === 'archived' ? 'only' : 'exclude',
         query: '',
+        accountId: accountOf(run),
       })
       // The caller's filters only narrow the result. They never widen the read scope.
       // Ranked results have no key to resume from, so pages are counted, as in the list-memories RPC.
@@ -1781,6 +1836,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           history: orchestrator.db.listMemoryHistory({
             memoryId: args.memory_id || '',
             limit: args.limit || 30,
+            accountId: accountOf(run),
           }),
           revision: orchestrator.db.getMemoryRevision(),
         })
@@ -1853,6 +1909,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         const existing = action === 'update' && args.memory_id ? orchestrator.db.getMemory(args.memory_id) : null
         scope = scope || existing?.scope || (callerTopic?.projectId ? 'project' : 'global')
         scopeId = scopeId || (scope === existing?.scope ? existing?.scopeId : '') || (scope === 'project' ? (callerTopic?.projectId || '') : '')
+        const accountId = accountOf(run)
+        if (scope === 'global' && accountId !== undefined) scopeId = accountId
       }
       if (action === 'create' && (isWorkerWrite || !args.force)) {
         let userTurnText = ''
@@ -1914,7 +1972,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         return fail('权限不足：仅允许新增，不可指定作者、状态、提示词或修改已有记忆')
       }
       const scope = args.scope || 'project'
-      const scopeId = scope === 'project' ? caller.projectId : ''
+      const scopeId = scope === 'project' ? caller.projectId : accountOf(run) || ''
       const category = args.category || 'general'
       if (!categories.includes(category)) return fail('禁止提议提示词或未知类型记忆')
       if (!['project', 'global'].includes(scope) || (args.scope_id && args.scope_id !== scopeId)
@@ -1952,6 +2010,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       const caller = memoryCaller(run)
       if (caller?.role !== 'chief') return fail('仅总管会话可以整理记忆')
       const { digest } = orchestrator.db.curateMemories({
+        accountId: accountOf(run),
         exact: args.exact === true, archiveIds: args.archive_ids,
         merges: (args.merges || []).map(m => ({
           sourceIds: m.source_ids, keepId: m.keep_id, title: m.title, content: m.content, category: m.category,
@@ -1977,12 +2036,27 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         todo_id: { type: 'string' },
       },
     },
-    execute: async args => ok({
-      schedules: orchestrator.db.listSchedules({
-        projectId: args.project_id || '',
+    execute: async (args, run, scope) => {
+      const schedules = orchestrator.db.listSchedules({
+        projectId: scope?.projectId || args.project_id || '',
         todoId: args.todo_id || '',
-      }),
-    }),
+        accountId: accountOf(run),
+      })
+      if (!scope) return ok({ schedules })
+      // A topic may have moved since scheduling, and runs can predate a change of target.
+      const topics = orchestrator.db.getTopicsByIds(schedules.flatMap(s => [
+        s.topicId, s.targetTopicId, ...s.recentRuns.filter(r => r.target === 'topic').map(r => r.targetId),
+      ]))
+      const visibleTopics = new Set(topics.filter(t => t.projectId === scope.projectId).map(t => t.id))
+      const visible = (target, id) => target === 'topic' ? visibleTopics.has(id) : todoInProject(id, scope.projectId)
+      return ok({
+        schedules: schedules.filter(s => visible(s.target, s.target === 'topic' ? s.topicId : s.todoId)).map(s => ({
+          ...s,
+          ...(s.targetTopicId && !visibleTopics.has(s.targetTopicId) ? { targetTopicId: '', targetTopicName: '', targetTopicArchived: false } : {}),
+          recentRuns: s.recentRuns.filter(r => visible(r.target, r.targetId)),
+        })),
+      })
+    },
   })
 
   // 36. create_schedule
@@ -2289,7 +2363,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topicId: String(args.topic_id || '').trim(),
         todoId: String(args.todo_id || '').trim(),
         kind: String(args.kind || '').trim(),
-        query: args.query, ranking: args.ranking, limit,
+        query: args.query, ranking: args.ranking, limit, accountId: accountOf(run),
       }, readScope)
       const mapped = visible.map(doc => ({
         id: doc.id,
@@ -2335,7 +2409,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       const readScope = readScopes(run).documentReadScope
       const doc = orchestrator.db.getDocument(id, readScope)
       // Out of scope answers identically to a missing id so document ids cannot be probed across projects.
-      if (!doc || (readScope && !documentInReadScope(doc, readScope, { adhocProjectId: orchestrator.db.getAdhocProject?.()?.id }))) {
+      if (!doc || (readScope && !documentInReadScope(doc, readScope, { adhocProjectId: orchestrator.db.adhocProjectId(readScope.projectId) }))) {
         return fail(`Document not found: ${id}`)
       }
       return ok({
@@ -2363,13 +2437,13 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       const execTopic = sid ? orchestrator.db.getExecutorTopic(sid) : null
       const agentId = String(ctx?.agentId || '').trim()
       return execTopic?.id && agentId
-        ? { role: 'executor', topicId: execTopic.id, agentId }
+        ? { role: 'executor', topicId: execTopic.id, projectId: execTopic.projectId || '', agentId }
         : { role: 'none' }
     }
     if (role === 'builder' || role === 'reviewer') return { role: 'none' }
     if (role && role !== 'chief') {
       return ctx.projectId
-        ? { role: 'project', projectId: ctx.projectId }
+        ? { role: 'project', projectId: ctx.projectId, sessionRole: role }
         : { role: 'none' }
     }
     if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
@@ -2383,7 +2457,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     if (scope.role === 'executor') {
       return Boolean(scope.topicId) && topic.id === scope.topicId
     }
-    const adhocId = orchestrator.db.getAdhocProject?.()?.id || ''
+    const adhocId = orchestrator.db.adhocProjectId(scope.projectId)
     if (scope.role === 'card') {
       if (scope.topicId && topic.id === scope.topicId) return true
       return Boolean(scope.projectId && scope.projectId !== adhocId) && topic.projectId === scope.projectId
@@ -2740,6 +2814,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         includeArchived: Boolean(args.include_archived),
         limit: args.limit ?? 50,
         cursor: String(args.cursor || '').trim(),
+        accountId: accountOf(run),
       })
       const visible = readScope ? res.cards.filter(c => cardInReadScope(c, readScope)) : res.cards
       return ok({ ...res, cards: visible }, JSON.stringify({
@@ -2887,6 +2962,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topicId: readScope ? '' : String(args.topic_id || '').trim(),
         includeCompleted: Boolean(args.include_completed),
         limit: args.limit,
+        accountId: accountOf(run),
       }))
     },
   })
@@ -2939,7 +3015,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     const artifact = ARTIFACT_ID_RE.test(id) ? artifacts().get(id) : null
     const scope = readScopes(run).documentReadScope
     // Same rules as documents. Out of scope answers like a missing id.
-    return artifact && documentInReadScope({ ...artifact, kind: 'artifact' }, scope, { adhocProjectId: orchestrator.db.getAdhocProject()?.id })
+    return artifact && documentInReadScope({ ...artifact, kind: 'artifact' }, scope, { adhocProjectId: orchestrator.db.adhocProjectId(scope?.projectId) })
       ? artifact : null
   }
 
@@ -3010,7 +3086,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       if (scope?.role === 'none') return ok({ artifacts: [], total: 0 })
       const { artifacts: found, total } = artifacts().list({
         projectId: String(args.project_id || '').trim(), topicId: String(args.topic_id || '').trim(),
-        todoId: String(args.todo_id || '').trim(), limit,
+        todoId: String(args.todo_id || '').trim(), limit, accountId: accountOf(run),
       }, scope)
       return ok({
         artifacts: found.map(({ sessionId, versions, ...artifact }) => ({ ...artifact, versions: versions.map(artifactVersionInfo) })),

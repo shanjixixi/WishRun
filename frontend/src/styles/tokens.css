@@ -139,28 +139,11 @@
   --avatar-shirt-4: #4a7d79;
   --avatar-shirt-5: #645e84;
 
-  /* --- Engine Brand Mark Tokens (Light, >= 3.5:1 graphical contrast on light badge plates) --- */
-  --engine-plate: var(--surface-row);
-  --engine-plate-border: var(--border-subtle);
-  --engine-ink: var(--text-primary);
-  --engine-claude: #c25735;
-  --engine-hermes: #9a5d17;
-  --engine-kimi: #1f5ad6;
-  --engine-antigravity: #2563eb;
-  --engine-antigravity-b: #0f8a6c;
-  --engine-deepseek: #3652d9;
-  --engine-qwen: #5b43d6;
-  --engine-auggie: #1d7a5b;
-  --engine-devin: #147d64;
-  --engine-amp: #c2362a;
-  --engine-qoder: #0d7480;
-  --engine-zcode: #434ec7;
-
   /* --- Whisper Elevation (Soft layered neutral depth, never heavy) --- */
   --shadow-floating: 0 1px 2px rgba(24, 24, 27, 0.05), 0 10px 28px rgba(24, 24, 27, 0.09);
   --shadow-control: 0 1px 2px rgba(24, 24, 27, 0.04);
-  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.04), 0 2px 6px rgba(24, 24, 27, 0.03);
-  --shadow-primary-button: 0 1px 2px rgba(24, 24, 27, 0.18), 0 3px 10px rgba(24, 24, 27, 0.08);
+  --shadow-card: 0 2px 4px rgba(24, 24, 27, 0.045);
+  --shadow-primary-button: inset 0 1px 0 color-mix(in srgb, var(--surface-raised) 14%, transparent), 0 1px 3px rgba(24, 24, 27, 0.15);
   --shadow-send-ready: 0 1px 2px rgba(24, 24, 27, 0.22), 0 4px 10px rgba(24, 24, 27, 0.12);
   --shadow-send-pressed: inset 0 2px 4px rgba(24, 24, 27, 0.34), 0 1px 1px rgba(24, 24, 27, 0.10);
   --shadow-modal: 0 20px 56px rgba(24, 24, 27, 0.16), 0 2px 8px rgba(24, 24, 27, 0.06);
@@ -172,10 +155,23 @@
   --lane-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
   --scrim: rgba(28, 32, 36, 0.42);
 
+  /* Edges that carry information need more contrast than decorative separators. */
+  --text-placeholder: var(--text-secondary);
+  --border-indicator: color-mix(in srgb, var(--text-secondary) 84%, var(--surface-raised));
+  --border-field: var(--border-indicator);
+  --surface-record-hover: color-mix(in srgb, var(--surface-control-hover) 48%, var(--surface-raised));
+  --surface-review: color-mix(in srgb, var(--status-warn) 4%, var(--surface-raised));
+  --border-review: color-mix(in srgb, var(--status-warn-border) 60%, var(--border-default));
+
   /* --- Typography (System Stacks Only, Zero External CDN) --- */
   --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-serif: "Source Serif 4", "Newsreader", "Lora", "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, "Times New Roman", serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-display: var(--font-serif);
+  --font-ui: var(--font-sans);
+  --line-title: 1.25;
+  --line-label: 1.5;
+  --line-reading: 1.6;
 
   /* --- Type Scale: six steps, nothing smaller than 12px ---
    * Every font-size in app.css is one of these (test/k460-font-scale.test.mjs). Pick by what the text is, not by the
@@ -198,6 +194,9 @@
   --space-10: 40px;
   --space-12: 48px;
   --space-16: 64px;
+  --gap-card: var(--space-3);
+  --gap-section: var(--space-6);
+  --page-gutter: var(--space-8);
 
   /* --- Radius Hierarchy --- */
   --radius-xs: 6px;
@@ -205,8 +204,15 @@
   --radius-md: 10px;
   --radius-lg: 12px;
   --radius-xl: 16px;
-  --radius-card: 18px; /* grouped cards of the phone shell */
+  --radius-card: 18px; /* outer shells */
   --radius-full: 9999px;
+  --radius-record: var(--radius-lg);
+  --radius-group: var(--radius-xl);
+
+  /* Icon slots. Engine marks, avatars and illustrations retain their own geometry. */
+  --icon-detail: 12px;
+  --icon-tool: 16px;
+  --icon-nav: 20px;
 
   /* --- Layout Dimensions (#38 Sidebar mirrors the legacy plugin) --- */
   --sidebar-w: 252px;
@@ -427,28 +433,11 @@
   --avatar-shirt-4: #568f8a;
   --avatar-shirt-5: #7a749e;
 
-  /* --- Engine Brand Mark Tokens (Dark, >= 4.5:1 graphical contrast on dark badge plates) --- */
-  --engine-plate: var(--surface-row);
-  --engine-plate-border: var(--border-default);
-  --engine-ink: var(--text-primary);
-  --engine-claude: #ee9272;
-  --engine-hermes: #e8b068;
-  --engine-kimi: #7cb0ff;
-  --engine-antigravity: #78a9ff;
-  --engine-antigravity-b: #5bd6b2;
-  --engine-deepseek: #7e9dff;
-  --engine-qwen: #a799ff;
-  --engine-auggie: #66cfa4;
-  --engine-devin: #55d6b0;
-  --engine-amp: #f27c72;
-  --engine-qoder: #58cfd9;
-  --engine-zcode: #959eff;
-
   /* --- Dark Elevation (Subtle lift without pure black rgb(0,0,0)) --- */
   --shadow-floating: 0 2px 8px rgba(9, 9, 11, 0.42), 0 14px 36px rgba(9, 9, 11, 0.56);
   --shadow-control: 0 1px 2px rgba(9, 9, 11, 0.28);
   --shadow-card: 0 1px 3px rgba(9, 9, 11, 0.26);
-  --shadow-primary-button: 0 1px 2px rgba(9, 9, 11, 0.42), 0 4px 12px rgba(9, 9, 11, 0.32);
+  --shadow-primary-button: 0 1px 3px rgba(9, 9, 11, 0.32);
   --shadow-send-ready: 0 1px 2px rgba(9, 9, 11, 0.48), 0 4px 12px rgba(9, 9, 11, 0.36);
   --shadow-send-pressed: inset 0 2px 5px rgba(9, 9, 11, 0.52), 0 1px 1px rgba(9, 9, 11, 0.24);
   --shadow-modal: 0 26px 64px rgba(9, 9, 11, 0.68), 0 0 0 1px rgba(237, 238, 240, 0.08);

@@ -347,8 +347,14 @@ function isSqliteLockError(err) {
   return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
 }
 
-function withKernelTx(db, fn) {
-  db.exec('BEGIN IMMEDIATE')
+function withKernelTx(db, fn, { noWait = false } = {}) {
+  // A deferred queue write already waited out busy_timeout. Probe only the writer
+  // reservation without waiting again, restoring the connection before any callbacks.
+  if (noWait) {
+    const { timeout } = db.prepare('PRAGMA busy_timeout').get()
+    try { db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE') }
+    finally { db.exec(`PRAGMA busy_timeout = ${timeout}`) }
+  } else db.exec('BEGIN IMMEDIATE')
   try {
     const out = fn()
     db.exec('COMMIT')
@@ -636,10 +642,12 @@ export function createSessionRuntime({
   const sessionUsageStates = new Map() // sessionId -> persisted cumulative usage cycle baseline
   const runModelConfigs = new Map() // runId -> config captured at admission, including the engine default
   const runSettlementMeta = new Map() // runId -> settlement context passed at run() admission
-  const pendingKernelCommits = new Map() // runId -> buffered terminal commit waiting for transient kernel.sqlite lock to clear
+  const pendingKernelCommits = new Map() // runId -> buffered terminal commit; a failed start also fences the queued row
+  const pendingQueuedStops = new Map() // sessionId -> Map(runId, stopIntent), fenced until the stop transaction commits
   const pendingStopIntents = new Map() // sessionId -> { runId, topicId, at } buffered while kernel.sqlite is locked
   let lastFlushLockAt = 0
   const waiters = new Map() // runId -> resolve a waiting caller after the terminal write
+  let runSequence = 0
   function settleWaiter(runId, status = RUN_STATUS.stopped, { error, usage } = {}) {
     const entry = waiters.get(runId)
     if (!entry) return
@@ -682,12 +690,6 @@ export function createSessionRuntime({
       msg.finish_reason ? String(msg.finish_reason) : null, Number(msg.timestamp || now()),
     )
     return id
-  }
-  const setRunStatus = (runId, status, extra = {}) => {
-    db.prepare(`UPDATE runs SET status = ?, error = COALESCE(?, error), started_at = COALESCE(?, started_at),
-                ended_at = COALESCE(?, ended_at), usage = COALESCE(?, usage) WHERE id = ?`)
-      .run(status, extra.error ?? null, extra.startedAt ?? null, extra.endedAt ?? null, extra.usage ? JSON.stringify(extra.usage) : null, String(runId))
-    if (status !== RUN_STATUS.running) settleWaiter(runId, status, extra)
   }
 
   function sanitizeSettlementMeta(raw) {
@@ -903,7 +905,7 @@ export function createSessionRuntime({
       }
 
       return { messageId, finalStatus, stopIntent, outboxEntry, matchesPendingStop }
-    })
+    }, { noWait: record.queueWrite })
   }
 
   // #256 (OPT-5 Slice 2): Single-transaction commit in kernel.sqlite for non-run task card terminals (e.g. merge).
@@ -1045,16 +1047,43 @@ export function createSessionRuntime({
     })
   }
 
-  function flushPendingCommits({ force = true } = {}) {
-    if (pendingKernelCommits.size === 0 && pendingStopIntents.size === 0) {
+  // A failed start still looks queued on disk, just like a stop that could not
+  // commit. Retry only the writes, never the prompt. After the bounded retries,
+  // the fences stay in place for the next pump, stop or normal outbox flush.
+  let queueRetryTimer = null
+  function hasQueueWrites(sid) {
+    if (sid ? pendingQueuedStops.has(sid) : pendingQueuedStops.size) return true
+    for (const record of pendingKernelCommits.values()) {
+      if (record.queueWrite && (!sid || record.sessionId === sid)) return true
+    }
+    return false
+  }
+
+  function scheduleQueueRetry(attempt = 0) {
+    if (queueRetryTimer || attempt >= 6) return
+    queueRetryTimer = setTimeout(() => {
+      queueRetryTimer = null
+      flushPendingCommits({ queueOnly: true })
+      if (hasQueueWrites()) scheduleQueueRetry(attempt + 1)
+    }, 25 * 2 ** attempt)
+  }
+
+  function resumeQueue(sid) {
+    if (!shuttingDown && !active.has(sid) && !hasQueueWrites(sid) && countQueued(sid)) setImmediate(() => pumpSafe(sid))
+  }
+
+  function flushPendingCommits({ force = true, queueOnly = false } = {}) {
+    const remaining = () => pendingKernelCommits.size + pendingStopIntents.size + pendingQueuedStops.size
+    if (!remaining()) {
       return { flushed: 0, remaining: 0 }
     }
     if (!force && lastFlushLockAt && (now() - lastFlushLockAt) < 100) {
-      return { flushed: 0, remaining: pendingKernelCommits.size + pendingStopIntents.size }
+      return { flushed: 0, remaining: remaining() }
     }
     let flushed = 0
     let hitLock = false
     for (const [rid, record] of [...pendingKernelCommits.entries()]) {
+      if (queueOnly && !record.queueWrite) continue
       try {
         if (record.external) {
           commitExternalOutboxInKernelTx(record)
@@ -1065,17 +1094,37 @@ export function createSessionRuntime({
         }
         pendingKernelCommits.delete(rid)
         flushed += 1
+        if (record.queueWrite) resumeQueue(record.sessionId)
       } catch (err) {
         if (isSqliteLockError(err)) {
           lastFlushLockAt = now()
           hitLock = true
           break
         }
+        if (record.queueWrite) {
+          log.warn?.('[runtime] queue terminal still awaiting commit', { runId: rid, error: String(err?.message || err) })
+          continue
+        }
         log.warn?.('[runtime] deferred kernel commit dropped on non-lock error', { runId: rid, error: String(err?.message || err) })
         pendingKernelCommits.delete(rid)
       }
     }
     if (!hitLock) {
+      for (const sid of [...pendingQueuedStops.keys()]) {
+        try {
+          flushed += commitQueuedStops(sid, { noWait: true })
+          resumeQueue(sid)
+        } catch (err) {
+          if (isSqliteLockError(err)) {
+            lastFlushLockAt = now()
+            hitLock = true
+            break
+          }
+          log.warn?.('[runtime] queued stop still awaiting commit', { sessionId: sid, error: String(err?.message || err) })
+        }
+      }
+    }
+    if (!hitLock && !queueOnly) {
       for (const [sid, intent] of [...pendingStopIntents.entries()]) {
         // Do not delete an active run's in-memory stopIntent until it is persisted on runs/outbox.
         try {
@@ -1093,7 +1142,7 @@ export function createSessionRuntime({
       }
     }
     if (!hitLock && flushed > 0) lastFlushLockAt = 0
-    return { flushed, remaining: pendingKernelCommits.size + pendingStopIntents.size }
+    return { flushed, remaining: remaining() }
   }
 
   function safeGetRun(runId) {
@@ -1127,6 +1176,15 @@ export function createSessionRuntime({
   function getRun(runId) {
     try { flushPendingCommits({ force: false }) } catch {}
     return safeGetRun(runId)
+  }
+
+  // Only unfinished queue handoffs need this lookup. A read failure must never mean "not accepted".
+  function findTopicRunByMessageId(topicId, messageId) {
+    if (!topicId || !messageId) return null
+    const row = db.prepare(`SELECT id, status FROM runs WHERE topic_id = ? AND todo_id = ''
+      AND CASE WHEN json_valid(settlement_meta_json) THEN json_extract(settlement_meta_json, '$.messageId') END = ?
+      ORDER BY rowid DESC LIMIT 1`).get(topicId, messageId)
+    return row || null
   }
 
   function bufferedToOutboxEntry(record) {
@@ -1480,6 +1538,7 @@ export function createSessionRuntime({
   }
 
   // Core provides context for direct/custom sessions and cold card continuations.
+  let migrationGuard = null
   let coldPromptProvider = null
   function getSessionContext(sid) {
     const row = getSessionRow(sid)
@@ -1682,6 +1741,7 @@ export function createSessionRuntime({
     const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(String(runId))
     if (!run || run.status !== RUN_STATUS.queued) return
     const sessionId = run.session_id
+    const proposal = waiters.get(run.id)?.proposal
     const startedAt = now()
     const settlementMeta = runSettlementMeta.get(run.id) || sanitizeSettlementMeta({
       ...(safeParseJson(run.settlement_meta_json) || {}),
@@ -1698,18 +1758,6 @@ export function createSessionRuntime({
     if (pendingStopAtStart && (!pendingStopAtStart.runId || pendingStopAtStart.runId === run.id)) {
       state.stopIntent = true
     }
-    active.set(sessionId, state)
-    setRunStatus(run.id, RUN_STATUS.running, { startedAt })
-    toolsByRun.set(run.id, [])
-    assistantByRun.set(run.id, [])
-    reasoningByRun.set(run.id, [])
-
-    const text = String(run.input || '')
-    appendMessage(sessionId, { role: 'user', content: text, timestamp: startedAt })
-    emitConnect(sessionId, CONNECT_EVENTS.started, { run_id: run.id })
-    emitConnect(sessionId, 'message.start', { run_id: run.id, turn_id: run.id, segment: 0, offset: 0 })
-    emitPlugin(PLUGIN_EVENTS.started, { session_id: sessionId, run_id: run.id })
-
     let offset = 0
     let reasoningOffset = 0
     let streamedUsage = null
@@ -1719,6 +1767,13 @@ export function createSessionRuntime({
     const anonymous = new Set()
     const onUpdate = event => {
       if (event.sessionId !== sessionId || state.removed) return
+      // Private proposal I/O stays with the one waiting kernel caller, out of chat, SSE and replay logs.
+      if (proposal && event.type !== 'usage') {
+        state.lastActivityAt = now()
+        if (event.type === 'text.delta') proposal.reply = (proposal.reply + event.text).slice(0, 8193)
+        if (event.type?.startsWith('tool.')) proposal.toolCalls++
+        return
+      }
       if (event.type === 'text.delta') {
         state.lastActivityAt = now()
         assistantByRun.get(run.id)?.push(event.text)
@@ -1822,7 +1877,25 @@ export function createSessionRuntime({
     let usageCyclePrepared = false
     let appliedModelId = ''
     let appliedEffort = ''
+    let started = false
     try {
+      active.set(sessionId, state)
+      const text = proposal?.prompt ?? String(run.input || '')
+      started = withKernelTx(db, () => {
+        const update = db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'")
+          .run(startedAt, run.id)
+        if (!update.changes) return false
+        if (!proposal) appendMessage(sessionId, { role: 'user', content: text, timestamp: startedAt })
+        return true
+      })
+      if (!started) return
+      toolsByRun.set(run.id, [])
+      assistantByRun.set(run.id, [])
+      reasoningByRun.set(run.id, [])
+      emitConnect(sessionId, CONNECT_EVENTS.started, { run_id: run.id })
+      emitConnect(sessionId, 'message.start', { run_id: run.id, turn_id: run.id, segment: 0, offset: 0 })
+      emitPlugin(PLUGIN_EVENTS.started, { session_id: sessionId, run_id: run.id })
+
       const row = getSessionRow(sessionId)
       if (!row) throw new Error(`session not found: ${sessionId}`)
       const target = resolveAdapter(row.agent)
@@ -1839,6 +1912,9 @@ export function createSessionRuntime({
         ? runModelConfigs.get(run.id)
         : safeParseModelConfig(row.model_config_json)
       runModelConfigs.delete(run.id)
+      if (proposal && (target.gatesAllTools !== true || !cfgForRun?.disableMcp || row.session_role !== 'memory-proposal')) {
+        throw new Error('提案会话无法限制工具调用')
+      }
       const hadContext = hasLiveSession(sessionId)
       const { created } = await Promise.race([ensureAdapterSession(row, target, cfgForRun), state.interrupt.promise])
       if (state.cancelled || state.removed || shuttingDown) throw new Error('session closed during initialization')
@@ -1961,7 +2037,7 @@ export function createSessionRuntime({
       }
     } catch (err) {
       outcome = state.cancelled ? RUN_STATUS.stopped : RUN_STATUS.failed
-      errorText = String(err?.message || err).slice(0, 2000)
+      errorText = proposal ? 'Memory proposal failed' : String(err?.message || err).slice(0, 2000)
       if (outcome === RUN_STATUS.failed) {
         if (err?.code === 'ACP_EXIT' || err?.code === 'ACP_TIMEOUT') hydratedSessions.delete(sessionId)
         failureInfo = classifyHarnessFailure(err)
@@ -1970,7 +2046,7 @@ export function createSessionRuntime({
       runModelConfigs.delete(run.id)
       runSettlementMeta.delete(run.id)
       try { off?.() } catch {}
-      active.delete(sessionId)
+      if (active.get(sessionId) === state) active.delete(sessionId)
       state.finished.resolve()
       if (state.removed) discardAdapterSession(state.adapter, sessionId)
     }
@@ -2099,6 +2175,9 @@ export function createSessionRuntime({
       appliedEffort,
       endedAt,
       diagnosing: false,
+      // Do not block a second time if the active prompt ends under the same
+      // writer that just prevented its queued siblings from being stopped.
+      queueWrite: !started || pendingQueuedStops.has(sessionId),
       shutdownCancel: Boolean(shuttingDown && outcome === RUN_STATUS.stopped),
     }
 
@@ -2109,15 +2188,16 @@ export function createSessionRuntime({
       if (committed?.matchesPendingStop) pendingStopIntents.delete(sessionId)
       state.terminalCommitted = true
     } catch (err) {
-      if (isSqliteLockError(err)) {
-        pendingKernelCommits.set(run.id, commitRecord)
-        state.terminalPending = true
-        log.warn?.('[runtime] kernel terminal commit deferred (locked)', {
-          sessionId, runId: run.id, outcome, error: String(err?.message || err),
-        })
-      } else {
-        throw err
-      }
+      // If even the failure write is rejected, the row still says queued.
+      // Keep ownership of its terminal so neither stop nor pump can claim it.
+      const locked = isSqliteLockError(err)
+      if (started && !locked) throw err
+      pendingKernelCommits.set(run.id, commitRecord)
+      state.terminalPending = true
+      if (commitRecord.queueWrite) scheduleQueueRetry()
+      log.warn?.(locked ? '[runtime] kernel terminal commit deferred (locked)' : '[runtime] failed start commit deferred', {
+        sessionId, runId: run.id, outcome, error: String(err?.message || err),
+      })
     }
 
     const finalOutcome = committed?.finalStatus || outcome
@@ -2182,21 +2262,35 @@ export function createSessionRuntime({
   }
 
   async function pump(sessionId) {
-    if (shuttingDown || active.has(String(sessionId))) return
-    const next = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 1").get(String(sessionId))
+    const sid = String(sessionId)
+    if (shuttingDown || active.has(sid)) return
+    const next = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 1").get(sid)
     if (!next) return
+    if (pendingQueuedStops.get(sid)?.has(next.id) || pendingKernelCommits.has(next.id)) {
+      if (!queueRetryTimer) flushPendingCommits({ queueOnly: true })
+      return
+    }
     await execute(next.id)
   }
 
+  const proposalTurn = Symbol('proposalTurn')
   function run(sessionId, input, options = {}) {
     if (shuttingDown) throw Object.assign(new Error('runtime shutting down'), { status: 503 })
     const sid = String(sessionId)
+    // The writer may already be gone. Reconcile before computing busy and
+    // deciding whether the next request needs a cold prompt.
+    if (!active.has(sid) && hasQueueWrites(sid)) flushPendingCommits({ queueOnly: true })
     const row = getSessionRow(sid)
     if (!row) { const err = new Error(`session not found: ${sid}`); err.status = 404; throw err }
+    if ((row.session_role === 'memory-proposal') !== Boolean(options[proposalTurn])
+      || (options[proposalTurn] && (!options.modelConfig?.disableMcp || getLatestRunForSession(sid)))) {
+      throw Object.assign(new Error('提案会话只接受内核的一次受限调用'), { status: 403 })
+    }
     const runId = `run-${randomUUID().slice(0, 12)}`
     const busy = active.has(sid) || countQueued(sid) > 0
     const override = options.modelConfig && typeof options.modelConfig === 'object' ? { ...options.modelConfig } : null
     const config = override ?? sessionModelConfigs.get(sid) ?? safeParseModelConfig(row.model_config_json)
+    migrationGuard?.(row, config, options)
     let text = inputToText(input)
     if (coldPromptProvider && !busy && !options.memoryIncluded && !hasLiveSession(sid)) {
       const home = coldPromptProvider(getSessionContext(sid))
@@ -2208,17 +2302,18 @@ export function createSessionRuntime({
         runId,
         sid,
         RUN_STATUS.queued,
-        text,
+        options[proposalTurn] ? '' : text,
         now(),
         settlement?.topicId || '',
         settlement?.todoId || '',
         settlement ? JSON.stringify(settlement) : null,
       )
     runModelConfigs.set(runId, config)
+    runSequence++
     if (settlement) runSettlementMeta.set(runId, settlement)
     if (override) setSessionModelConfig(sid, override)
     // Register before queued listeners run. A listener may synchronously stop or remove the session.
-    const waiting = options.wait === true ? new Promise(resolve => waiters.set(runId, { sid, resolve })) : null
+    const waiting = options.wait === true ? new Promise(resolve => waiters.set(runId, { sid, resolve, proposal: options[proposalTurn] })) : null
     if (busy) {
       emitConnect(sid, CONNECT_EVENTS.queued, { run_id: runId, queue_id: runId })
       emitPlugin(PLUGIN_EVENTS.queued, { session_id: sid, run_id: runId, queue_id: runId })
@@ -2232,14 +2327,26 @@ export function createSessionRuntime({
     return { status: busy ? 'queued' : 'accepted', session_id: sid, run_id: runId, ...(busy ? { queue_id: runId } : {}) }
   }
 
-  function stopQueued(sid, { stopIntent = false } = {}) {
-    // G5: every queued run ends here with exactly one terminal event (it never reaches execute(), so this is
-    // its only one). Done synchronously before awaiting the cancel, so pump() cannot pick one up in between.
+  function fenceQueuedStops(sid, stopIntent = false) {
+    const batch = pendingQueuedStops.get(sid) || new Map()
+    const rows = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC").all(sid)
+    for (const { id } of rows) {
+      // A buffered failed start already owns its one terminal event.
+      if (!pendingKernelCommits.has(id)) batch.set(id, stopIntent || batch.get(id) || false)
+    }
+    if (batch.size) pendingQueuedStops.set(sid, batch)
+    return batch
+  }
+
+  function commitQueuedStops(sid, { noWait = false } = {}) {
+    const batch = pendingQueuedStops.get(sid)
+    if (!batch) return 0
     const endedAt = now()
     const queued = withKernelTx(db, () => {
       const rows = db.prepare("SELECT id, session_id, topic_id, todo_id, stop_intent, settlement_meta_json FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC").all(sid)
+        .filter(r => batch.has(r.id))
       for (const r of rows) {
-        const effectiveStopIntent = Boolean(stopIntent || r.stop_intent)
+        const effectiveStopIntent = Boolean(batch.get(r.id) || r.stop_intent)
         db.prepare('UPDATE runs SET status = ?, ended_at = ?, stop_intent = CASE WHEN ? = 1 THEN 1 ELSE stop_intent END WHERE id = ?')
           .run(RUN_STATUS.stopped, endedAt, effectiveStopIntent ? 1 : 0, r.id)
         if ((r.topic_id || r.todo_id) && !(shuttingDown && !effectiveStopIntent)) {
@@ -2268,12 +2375,14 @@ export function createSessionRuntime({
         }
       }
       return rows
-    })
+    }, { noWait })
+    // G5: a listener may stop again. Retire this batch before notifying either channel.
+    pendingQueuedStops.delete(sid)
     for (const r of queued) {
       runModelConfigs.delete(r.id)
       runSettlementMeta.delete(r.id)
       settleWaiter(r.id, RUN_STATUS.stopped, { endedAt })
-      emitStopped(sid, r.id, { stopIntent: Boolean(stopIntent || r.stop_intent) })
+      emitStopped(sid, r.id, { stopIntent: Boolean(batch.get(r.id) || r.stop_intent) })
     }
     return queued.length
   }
@@ -2300,20 +2409,23 @@ export function createSessionRuntime({
     const wantStopIntent = Boolean(options?.stopIntent)
     const topicId = String(options?.topicId || '')
     const state = active.get(sid)
-    const activeRunId = String(options?.runId || state?.runId || '')
+    const batch = fenceQueuedStops(sid, wantStopIntent)
+    // Pin an idle session's intent to the last run in this snapshot. A delayed
+    // write must not resolve "latest" against work submitted after this stop.
+    const activeRunId = String(options?.runId || state?.runId || (wantStopIntent && [...batch.keys()].at(-1)) || '')
     if (state) {
       state.cancelled = true
       if (wantStopIntent) state.stopIntent = true
     }
-    if (wantStopIntent) {
-      recordStopIntent({ runId: activeRunId, sessionId: sid, topicId })
-    }
-    let queued = 0
+    const intent = wantStopIntent && recordStopIntent({ runId: activeRunId, sessionId: sid, topicId })
+    let deferred = null
     try {
-      queued = stopQueued(sid, { stopIntent: wantStopIntent })
+      commitQueuedStops(sid, { noWait: intent?.deferred })
     } catch (err) {
+      scheduleQueueRetry()
       if (!isSqliteLockError(err)) throw err
-      log.warn?.('[runtime] stopQueued deferred (locked)', { sessionId: sid, error: String(err?.message || err) })
+      deferred = { ok: false, stopped: false, deferred: true, error: String(err?.message || err) }
+      log.warn?.('[runtime] stopQueued deferred (locked)', { sessionId: sid, error: deferred.error })
     }
     const pending = pendingCancellation(sid)
     if (state || pending) {
@@ -2345,6 +2457,7 @@ export function createSessionRuntime({
             || (activeRunId ? hasPendingOutboxForRun(activeRunId) : hasPendingOutboxForSession(sid)),
           )
           if (cancelEffective) {
+            if (pendingQueuedStops.get(sid) === batch) return { ...deferred, cancelEffective: true, error: message }
             if (wantStopIntent) recordStopIntent({ runId: activeRunId, sessionId: sid, topicId })
             try { flushPendingCommits() } catch {}
             log.warn?.('[runtime] cancel threw after stop took effect; preserving stop intent', { sessionId: sid, runId: activeRunId, error: message })
@@ -2353,12 +2466,13 @@ export function createSessionRuntime({
           if (state) state.cancelled = false
           if (wantStopIntent) clearStopIntent({ runId: activeRunId, sessionId: sid })
           log.warn?.('[runtime] cancel failed', { error: message })
-          return { ok: false, error: message, stopped: false, rejected: true }
+          return { ...deferred, ok: false, error: message, stopped: false, rejected: true }
         }
       }
     }
+    if (pendingQueuedStops.get(sid) === batch) return deferred
     try { flushPendingCommits() } catch {}
-    return { ok: true, stopped: Boolean(state || pending) || queued > 0 }
+    return { ok: true, stopped: Boolean(state || pending) || batch.size > 0 }
   }
 
   // stop() acknowledges sending the cancellation. Card owners also wait for the
@@ -2439,6 +2553,15 @@ export function createSessionRuntime({
     return { ok: true, acknowledged, pending: Boolean(pendingCancellation(sid)) }
   }
 
+  // Only after the core has persisted a maintenance hold. As in shutdown, let execute settle
+  // the local turn once, without releasing the adapter's stop records or removing the session.
+  function interruptTidy(sessionId) {
+    const state = active.get(sessionId)
+    if (!state || !['tidy', 'memory-proposal'].includes(getSessionRow(sessionId)?.session_role)) return
+    state.cancelled = true
+    state.interrupt.resolve({})
+  }
+
   // ACP also owns prompts outside run() (manual compaction, model selection and probes).
   // Cancel those together per adapter. Other adapters only expose per-session cancellation.
   async function shutdown() {
@@ -2456,7 +2579,8 @@ export function createSessionRuntime({
       if (target?.cancelActivePrompts) waits.push(target.cancelActivePrompts())
     }
     for (const row of db.prepare("SELECT DISTINCT session_id FROM runs WHERE status = 'queued'").all()) {
-      stopQueued(row.session_id)
+      fenceQueuedStops(row.session_id)
+      commitQueuedStops(row.session_id)
     }
     await Promise.allSettled(waits)
     // Every stop record reached the database when the adapter created it (watchStops); only the gateway identity is
@@ -2581,6 +2705,7 @@ export function createSessionRuntime({
       db.prepare('DELETE FROM runs WHERE session_id = ?').run(sid)
       db.prepare('DELETE FROM sessions WHERE id = ?').run(sid)
     })
+    pendingQueuedStops.delete(sid)
     listeners.delete(sid)
     hydratedSessions.delete(sid)
     sessionModelConfigs.delete(sid)
@@ -2627,8 +2752,8 @@ export function createSessionRuntime({
   return {
     db,
     createSession, listSessions, getSession, liveSnapshot, messages, settlementMessages, run, stop, endCard, waitForStop, pendingCancellation, connect,
-    stopStatus, acknowledgeStop, pendingStopSessions,
-    getRun, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
+    stopStatus, acknowledgeStop, pendingStopSessions, interruptTidy,
+    getRun, findTopicRunByMessageId, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
     commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
     clearOldRunInputs, pruneAppliedOutbox, listOutboxRunIds,
     recordStopIntent, clearStopIntent, updateRunSettlementMeta,
@@ -2636,11 +2761,24 @@ export function createSessionRuntime({
     remove, rename, archive, setWorkspace, setCategory,
     setSessionModelConfig, getSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
     parkableSessions, parkSession, isParked: sessionId => Boolean(ownedSessions.get(String(sessionId))?.isParked?.(String(sessionId))),
+    setMigrationGuard(fn) { migrationGuard = fn },
     setColdPromptProvider(fn) { coldPromptProvider = fn },
     isRunning: sessionId => active.has(String(sessionId)),
+    runSequence: () => runSequence,
+    hasPendingRuns: () => active.size > 0 || Boolean(db.prepare("SELECT 1 FROM runs WHERE status IN ('queued','running') LIMIT 1").get()),
+    async runProposal(sid, prompt, options) {
+      const proposal = { prompt, reply: '', toolCalls: 0 }
+      const result = await run(sid, prompt, { ...options, wait: true, [proposalTurn]: proposal })
+      return { ...result, reply: proposal.reply, toolCalls: proposal.toolCalls }
+    },
+    canRunToolFree(engine) {
+      const target = lookupAdapter(engine)
+      return target?.gatesAllTools === true && !['needs-auth', 'not-installed', 'error'].includes(target.health?.()?.state)
+    },
     reconciledOnBoot,
     pump, shutdown,
     close() {
+      clearTimeout(queueRetryTimer)
       let flushed = false
       try { flushed = flushPendingCommits().remaining === 0 } catch {}
       for (const runId of waiters.keys()) settleWaiter(runId)

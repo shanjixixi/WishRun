@@ -19,7 +19,7 @@
 //   INFINITE_CODE_DATA_DIR       overrides the data dir       (default $INFINITE_CODE_HOME/data)
 //   INFINITE_CODE_HOST           overrides HTTP listen host   (default 127.0.0.1; set 0.0.0.0 for LAN)
 //   INFINITE_CODE_ALLOWED_HOSTS  extra allowed Host/Origin hostnames (comma-separated)
-//   INFINITE_CODE_TRUST_PROXY    1 = trust X-Forwarded-Proto/-For from a reverse proxy (login cookie Secure, rate-limit IP)
+//   INFINITE_CODE_TRUST_PROXY    legacy flag, restricted to verified remote hosts from loopback
 //   INFINITE_CODE_PORT           overrides the HTTP port      (default 47100)
 //   INFINITE_CODE_MCP_PORT       overrides the MCP port       (default port + 1, always 127.0.0.1)
 //   INFINITE_CODE_WORKSPACE      default cwd for sessions     (default $INFINITE_CODE_HOME/workspace)
@@ -255,7 +255,12 @@ process.once('exit', () => { try { dataLock?.release() } catch {} })
 
 // #355: an in-place restore that was cut short can leave databases from two points in time. Checked under the lock (a
 // restore holds it while it runs) and before either database is opened.
+let migrationTrial = null
 try {
+  if (!isRpcMode) {
+    const { startMigration } = await import('./src/core/migration/restore.mjs')
+    migrationTrial = await startMigration(dataDir)
+  }
   assertNoPendingRestore(dataDir)
 } catch (err) {
   console.error(err.message)
@@ -420,7 +425,10 @@ core = createCoreEngine({
   log,
   schedulePollMs: isRpcMode ? 0 : 15000,
   logDir: logsDir, // #59: capacity view + daily rotation of the JSONL logs above
-  hygiene: hygieneRoots, // #150: startup + daily hygiene sweep, per-card temp cleanup
+  hygiene: hygieneRoots && {
+    ...hygieneRoots,
+    managedHome: dataDir === resolve(KERNEL_HOME, 'data') ? KERNEL_HOME : '',
+  },
   // #52: reconciliation always runs (DB state is engine-independent; kernel.lock above guarantees no other process
   // owns these runs). The queue drains only when builds can really start and outlive this process.
   drainOnStartup: !isRpcMode && !noEngine,
@@ -461,7 +469,13 @@ async function stop(code = 0, exit = {}) {
   try { if (!await core.dispose()) clean = false } catch { clean = false }
   try { if (!runtime.close()) clean = false } catch { clean = false }
   // Fingerprint the files immediately after the last close. Do not certify changes made while adapters drain.
-  if (clean) databases.markClean(exit)
+  if (clean) {
+    databases.markClean(exit)
+    try { http?.migrationHandoff?.() } catch {
+      log.warn('[workbench] migration cancelled before restart')
+      code = 2
+    }
+  }
   try { await bridge?.close() } catch {}
   for (const a of adapters?.values() || []) { try { await a.dispose() } catch {} }
   try { dataLock?.release() } catch {}
@@ -482,8 +496,7 @@ if (isRpcMode) {
     await stop(1)
   }
 } else {
-  // #71: the settings page's Host allowlist is read once here and merged with --allowed-hosts / env.
-  // Editing it takes effect after a kernel restart; an empty setting leaves loopback/LAN behaviour unchanged.
+  // Keep CLI ownership separate. The server refreshes the settings partition after each successful write.
   let settingsAllowedHosts = new Set()
   try {
     settingsAllowedHosts = parseAllowedHosts(String(core.db.getSettings()?.allowedHosts || ''))
@@ -502,6 +515,7 @@ if (isRpcMode) {
     trustProxy: args['trust-proxy'] === true || process.env.INFINITE_CODE_TRUST_PROXY === '1',
   })
   const addr = await http.listen(port, host)
+  await migrationTrial?.healthy()
   // Child kernels launched by node --test must stay offline. The checker has its own injected-clock tests.
   if (!process.env.NODE_TEST_CONTEXT) core.updateChecker.start()
   // #355: daily backup of both databases, only in a kernel that is up and serving. --rpc and --no-engine never get one.

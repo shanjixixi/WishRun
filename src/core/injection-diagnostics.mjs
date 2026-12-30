@@ -127,7 +127,7 @@ function hygieneSection(core, card, review, stop) {
 export function injectionDiagnostics(core, sessionId, input, pickChief) {
   const { db } = core
   const sid = typeof sessionId === 'string' ? sessionId : ''
-  const { card, topic, retired, review, chief, role, memoryReadScope, documentReadScope } = knowledgeReadScopes(core, sid)
+  const { card, topic, retired, review, chief, role, accountId = '', memoryReadScope, documentReadScope } = knowledgeReadScopes(core, sid)
   const executor = documentReadScope?.role === 'executor'
   const bound = card || topic || (executor && documentReadScope.topicId) || role === 'custom'
   const stop = !sid.trim() || retired || !bound ? 'no_scope' : ''
@@ -135,12 +135,12 @@ export function injectionDiagnostics(core, sessionId, input, pickChief) {
   let { projectId = '', agentId = '' } = memoryReadScope || {}
   if (!stop && chief) {
     projectId = db.getProject(topic.projectId)?.id || ''
-    agentId = pickChief(topic.chiefAgentId || settings.chiefAgentId)?.id || ''
+    agentId = pickChief(topic.chiefAgentId || settings.chiefAgentId, topic.accountId)?.id || ''
   }
   if (executor) projectId = ''
   const topicId = topic?.id || documentReadScope?.topicId || ''
-  const scope = { projectId, agentId, topicId, todoId: card?.id || '', chief, executor }
-  const adhocProjectId = stop ? '' : db.getAdhocProject()?.id
+  const scope = { projectId, agentId, accountId, topicId, todoId: card?.id || '', chief, executor }
+  const adhocProjectId = stop ? '' : db.adhocProjectId(documentReadScope?.projectId || projectId)
   const canRead = doc => documentInReadScope(doc, documentReadScope, { adhocProjectId })
 
   return {

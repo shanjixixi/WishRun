@@ -282,7 +282,7 @@ test('#77 retired generic webhook: old row kept and flagged, never sent, channel
     const err = await call().then(() => null, e => e)
     assert.equal(err?.status, 400)
     assert.equal(err.code, 'NOTIFY_CHANNEL_RETIRED')
-    assert.equal(err.message, '通用 Webhook 已下线，请使用 Server酱 通道')
+    assert.equal(err.message, '通用 Webhook 不可用，请改用 Server酱。')
   }
   await reopened.dispatchRpc('save-notifications', { serverchan: { key: KEY, enabled: true } })
   const stored = JSON.parse(reopened.db.db.prepare('SELECT notifications_json FROM settings WHERE id = 1').get().notifications_json)
@@ -305,7 +305,7 @@ test('#77 channel=webhook over HTTP RPC answers 400 NOTIFY_CHANNEL_RETIRED, not 
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { channel: 'webhook' } }),
   })
   assert.equal(res.status, 400)
-  assert.deepEqual(await res.json(), { ok: false, error: '通用 Webhook 已下线，请使用 Server酱 通道', code: 'NOTIFY_CHANNEL_RETIRED' })
+  assert.deepEqual(await res.json(), { ok: false, error: '通用 Webhook 不可用，请改用 Server酱。', code: 'NOTIFY_CHANNEL_RETIRED' })
 })
 
 test('#37 restart keeps masked channel configuration and the dedup window', async t => {

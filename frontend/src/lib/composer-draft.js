@@ -88,16 +88,20 @@ export function emptyComposerDraft() {
 }
 
 export function readComposerDraft(topicId, storage) {
+  return readComposerDraftSnapshot(topicId, storage).draft
+}
+
+// Restore the editor and the version it may clear from a single read. Opening a tab is not an edit.
+export function readComposerDraftSnapshot(topicId, storage) {
   const tid = String(topicId || '').trim()
-  if (!tid) return emptyComposerDraft()
-  const all = readAllDrafts(storage)
-  const entry = all[tid]
-  if (!entry || typeof entry !== 'object') return emptyComposerDraft()
-  return {
+  const entry = tid && readAllDrafts(storage)[tid]
+  if (!entry || typeof entry !== 'object') return { draft: emptyComposerDraft(), stored: null }
+  const draft = {
     text: typeof entry.text === 'string' ? entry.text.slice(0, MAX_DRAFT_TEXT_CHARS) : '',
     cards: Array.isArray(entry.cards) ? entry.cards.map(normalizeCardRef).filter(Boolean).slice(0, MAX_REFERENCED_CARDS) : [],
     attachments: sanitizeDraftAttachments(entry.attachments),
   }
+  return { draft, stored: entry }
 }
 
 export function writeComposerDraft(topicId, draft, storage) {
@@ -114,8 +118,11 @@ export function writeComposerDraft(topicId, draft, storage) {
     }
     return
   }
-  all[tid] = { text, cards, attachments, updatedAt: Date.now() }
+  // Keep the exact stored version for compare-and-delete, even for two edits in one millisecond.
+  const updatedAt = Math.max(Date.now(), (Number(all[tid]?.updatedAt) || 0) + 1)
+  all[tid] = { text, cards, attachments, updatedAt }
   writeAllDrafts(all, storage)
+  return all[tid]
 }
 
 // Scope a successful send to the text and items actually submitted, even after a topic switch.
@@ -141,10 +148,12 @@ export function draftAfterReject(current, sent) {
   }
 }
 
-export function clearComposerDraft(topicId, storage) {
+export function clearComposerDraft(topicId, storage, expected) {
   const tid = String(topicId || '').trim()
   if (!tid) return
   const all = readAllDrafts(storage)
+  // Compare the whole entry (including cards, files and updatedAt) in the same map we will write back.
+  if (expected !== undefined && JSON.stringify(all[tid]) !== JSON.stringify(expected)) return
   if (Object.hasOwn(all, tid)) {
     delete all[tid]
     writeAllDrafts(all, storage)

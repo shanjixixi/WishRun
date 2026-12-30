@@ -91,22 +91,27 @@ export default function SchedulesView({ state, notify, phone = false }) {
   const ctx = { todos, topics: state?.topics || [] }
   const recentRuns = collectRecentRuns(schedules, 20, ctx)
 
+  // Every successful write calls this again, superseding reads started before the write.
+  const listSeq = useRef(0)
   const loadSchedules = useCallback(async () => {
+    const seq = ++listSeq.current
     setLoading(true)
     try {
       const res = await rpc('list-schedules', {})
+      if (seq !== listSeq.current) return
       setSchedules(res.schedules || [])
       setLoaded(true)
       setLoadError('')
     } catch (err) {
-      setLoadError(String(err?.message || err))
+      if (seq === listSeq.current) setLoadError(String(err?.message || err))
     } finally {
-      setLoading(false)
+      if (seq === listSeq.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     loadSchedules()
+    return () => { listSeq.current += 1 }
   }, [loadSchedules])
   useLiveRefresh(loadSchedules)
 

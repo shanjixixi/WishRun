@@ -1,6 +1,6 @@
 import { t as translate } from './i18n/index.js'
-// Topic ownership in the chat header: new topics start independent, the header pill shows and changes the project,
-// and the board follows the active topic once it gets a project. Pure helpers without JSX or DOM for node --test.
+// Topic ownership: new topics start independent, and the active project (what 「本项目」 means on the board and in the
+// sidebar) is the project of the open topic. Pure helpers without JSX or DOM for node --test.
 
 /** Payload of every 「new topic」 entry: an independent topic, never the project that happens to be selected. */
 export function newTopicPayload() {
@@ -8,16 +8,23 @@ export function newTopicPayload() {
 }
 
 /**
- * Should the board follow the active topic's project? Only while the same topic stays active and its ownership
- * moved to a non-empty project (the lead's set_topic_project, or a change from the pill / sidebar). Switching
- * topics, the first snapshot and un-assigning never move the board.
+ * Should the active project move to the open topic's project? Yes when another topic opens, whatever led there (#577),
+ * and when the open topic itself moves to a project (the lead's set_topic_project, or a change from the sidebar).
+ * Everything else leaves it alone: a topic without a project, un-assigning, the first snapshot (App settles the project
+ * there), and any change while the same topic stays open. So a project picked by hand holds until the next topic opens.
  */
 export function shouldFollowTopicProject(prev = {}, next = {}) {
   const prevTopic = String(prev?.topicId || '')
   const nextTopic = String(next?.topicId || '')
   const nextProject = String(next?.projectId || '')
-  if (!prevTopic || prevTopic !== nextTopic || !nextProject) return false
-  return nextProject !== String(prev?.projectId || '')
+  if (!prevTopic || !nextTopic || !nextProject) return false
+  return prevTopic !== nextTopic || nextProject !== String(prev?.projectId || '')
+}
+
+/** The project a topic belongs to, null for an unassigned topic or a project that is gone. */
+export function topicProject(topic, projects) {
+  const id = String(topic?.projectId || '')
+  return (id && (projects || []).find(p => p?.id === id)) || null
 }
 
 /** Display name of a project for the pill and its menu (display name, then name, then id). */

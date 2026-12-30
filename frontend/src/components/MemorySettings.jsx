@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { BookOpen, Plus, RefreshCw } from 'lucide-react'
-import { OrbitSparkIcon } from './Icons.jsx'
+import { useMemoryTidy } from './MemoryTidy.jsx'
+import MemoryProposals from './MemoryProposals.jsx'
 import { t } from '../lib/i18n/index.js'
 import { rpc, formatShanghaiTime } from '../lib/api.js'
 import { memoryOwnerKey, resolveMemoryOwner, paginate } from '../lib/kb-governance.js'
@@ -59,7 +60,7 @@ function Digest({ item }) {
   )
 }
 
-export default function MemorySettings({ state, notify }) {
+export default function MemorySettings({ state, activeProject, tidyScope, onOpenMemories, notify, onStateUpdated, Switch }) {
   const { projects = [], agents = [] } = state
   const [projectId, setProject] = useState('')
   const [query, setQuery] = useState('')
@@ -83,14 +84,15 @@ export default function MemorySettings({ state, notify }) {
   }, [projectId, agentId, revision])
   useEffect(() => { setPage(1) }, [query, category, status, size])
   const refresh = () => reload(v => v + 1)
-  async function write(payload, curate = false) {
+  const tidy = useMemoryTidy({
+    state, activeProject, tidyScope, onOpenMemories, notify, onStateUpdated, onApplied: refresh,
+    testId: 'settings-tidy-memories', disabled: busy || !!editing,
+  })
+  async function write(payload) {
     setBusy(true)
     try {
-      const res = await rpc(curate ? 'curate-memories' : 'save-memory', payload)
-      const message = res.digest ? t('memory.summary', {
-        added: res.digest.added.count, merged: res.digest.merged.count, archived: res.digest.archived.count,
-      }) : curate ? t('memory.noChanges') : t('knowledge.memorySaved')
-      notify?.(memoryWarning(res.warnings) || message, res.warnings?.length ? 'warn' : 'success')
+      const res = await rpc('save-memory', payload)
+      notify?.(memoryWarning(res.warnings) || t('knowledge.memorySaved'), res.warnings?.length ? 'warn' : 'success')
       setEditing(null)
       refresh()
     } catch (err) {
@@ -102,7 +104,8 @@ export default function MemorySettings({ state, notify }) {
 
   if (failed) return <button type="button" className="ic-btn" onClick={refresh}>{t('memory.retry')}</button>
   if (!data) return <div className="ic-hint">{t('common.loading')}</div>
-  const { stats, history, memories, staleIds, warning, draft } = data
+  const { stats, history, staleIds, warning, draft } = data
+  const memories = tidy.isolated ? data.memories.filter(m => memoryOwnerKey(m) === tidy.scopeKey) : data.memories
   const pending = memories.filter(m => m.status === 'pending').length
   const conflicts = memoryConflictMap(data.conflicts)
   const term = query.trim().toLowerCase()
@@ -143,20 +146,21 @@ export default function MemorySettings({ state, notify }) {
       </section>
 
       <div className="ic-memory-tools">
-        <h2 className="ic-set-section-title">{t('memory.records')}</h2>
+        <h2 className="ic-set-section-title">{t(tidy.isolated ? 'memory.scopedRecords' : 'memory.records')}</h2>
         <button className="ic-btn sm" disabled={!!editing} onClick={() => { setQuery(''); setCategory(''); setStatus('pending') }}>
           {t('knowledge.pending')} · {pending}
         </button>
         <button className="ic-btn sm" onClick={refresh} aria-label={t('agents.refresh')}><RefreshCw size={14} /></button>
-        <button className="ic-btn sm" disabled={busy || !!editing} onClick={() => write({ exact: true }, true)}>
-          <OrbitSparkIcon size={14} />{t('memory.tidy')}
-        </button>
         <button className="ic-btn sm primary" disabled={!!editing} onClick={() => edit({
           scope: projectId ? 'project' : 'global', scopeId: projectId, title: '', content: '', category: 'convention',
         })}><Plus size={14} />{projectId ? t('memory.newProject') : t('memory.newGlobal')}</button>
       </div>
-      <div className="ic-hint">{t('memory.tidyHint')}</div>
-      {history.length > 0 && <details className="ic-memory-history">
+      <div className="ic-hint">{tidy.hint}</div>
+      {tidy.bar}
+      {tidy.panel}
+      <MemoryProposals key={tidy.scopeKey} domain={tidy.domain} state={state} disabled={busy || !!editing}
+        Switch={Switch} onOpen={() => onOpenMemories('proposals')} />
+      {!tidy.isolated && history.length > 0 && <details className="ic-memory-history">
         <summary>{t('memory.history')} · {history.length}</summary>
         {history.map(item => <Digest key={item.id} item={item} />)}
       </details>}

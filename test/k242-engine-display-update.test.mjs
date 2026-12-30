@@ -1,6 +1,6 @@
 // @tier integration @area engine
 // #242 Engine display & one-click update verification:
-//   - Local static engine logos (coverage of all 15 manifests, provenance/license, zero hex literals, SSR a11y & fallback)
+//   - Local static engine logos (coverage of all 17 manifests, provenance/license, zero hex literals, SSR a11y & fallback)
 //   - Version comparison, declarative update specs, install-origin safety classification (npm/native/.app/homebrew/env/readonly/follow-off/pin)
 //   - Official version checks with graceful offline/timeout/429 degradation and cache TTL
 //   - Update lock, in-flight busy guard, output redaction, restart hygiene (no stale 'updating'), #188 delta quietness
@@ -160,35 +160,31 @@ exit 0
 // ============================================================================
 // 1. Engine logos: coverage, provenance, zero hex literals, SSR a11y & fallback
 // ============================================================================
-test('k242 logos: 15 of the 17 registered manifests have local vector logos with provenance, token colors, and SSR fallback; grok-acp and pi-rpc are on the fallback icon', async () => {
+test('k242 logos: every registered harness has distinct local artwork, provenance and an accessible name. Unknown engines use the SSR fallback', async () => {
   const reg = createHarnessRegistry({ dir: HARNESSES_DIR, log: { info() {}, warn() {}, error() {} } })
   const manifests = reg.list()
   assert.equal(manifests.length, 17)
 
   const seenKeys = new Set()
-  // #356 and #358 added these without touching frontend/, so they show the generic terminal icon for now. Listed by
-  // name: adding its logo turns this red and the entry goes away; any other manifest still needs a logo of its own.
-  const LOGO_PENDING = ['grok-acp', 'pi-rpc']
-  for (const id of LOGO_PENDING) {
-    const m = manifests.find(x => x.id === id)
-    assert.ok(m, `${id} is not registered`)
-    assert.equal(ENGINE_LOGO_SPECS[id], undefined, `${id} has a logo now: remove it from LOGO_PENDING`)
-    assert.equal(resolveEngineLogoSpec({ harnessId: id, engine: m._meta['infinite-code'].engine }).isFallback, true)
-  }
-  for (const m of manifests.filter(x => !LOGO_PENDING.includes(x.id))) {
+  const assets = join(REPO, 'frontend/assets/engines')
+  const notices = readFileSync(join(assets, 'NOTICE.md'), 'utf8').split('\n')
+  const seenFiles = new Set()
+  assert.equal(Object.keys(ENGINE_LOGO_SPECS).length, manifests.length)
+  for (const m of manifests) {
     const spec = ENGINE_LOGO_SPECS[m.id]
     assert.ok(spec, `missing logo spec for ${m.id}`)
+    assert.equal(spec.key, m.id)
     assert.ok(!seenKeys.has(spec.key), `duplicate logo key ${spec.key}`)
     seenKeys.add(spec.key)
     assert.ok(spec.brand && spec.owner && spec.source, `missing provenance on ${m.id}`)
-    assert.match(spec.license, /^Apache-2\.0\b/)
-    assert.ok(Array.isArray(spec.shapes) && spec.shapes.length > 0, `empty shapes on ${m.id}`)
-    for (const shape of spec.shapes) {
-      for (const attr of ['fill', 'stroke']) {
-        if (!shape[attr] || shape[attr] === 'none') continue
-        assert.match(shape[attr], /^var\(--[a-z0-9-]+\)$/, `logo shape ${attr} must use tokens.css variable: ${m.id}`)
-      }
-    }
+    assert.match(spec.source, /^[a-z-]+\.(svg|png)$/)
+    assert.ok(!seenFiles.has(spec.source), `shared artwork for ${m.id}`)
+    seenFiles.add(spec.source)
+    const notice = notices.find(line => line.startsWith('| `' + m.id + '` |'))
+    assert.ok(notice?.includes('[' + spec.source + '](https://'), `missing original source for ${m.id}`)
+    assert.match(spec.license, /^(MIT|Apache-2\.0|Brand asset)$/)
+    assert.ok(notice.includes(spec.license === 'Brand asset' ? '品牌素材' : '[' + spec.license + ']'), m.id)
+    assert.ok(readFileSync(join(assets, spec.source)).length > 0)
 
     // Resolves by both harness id and runtime engine name.
     const byId = resolveEngineLogoSpec({ harnessId: m.id })
@@ -205,8 +201,26 @@ test('k242 logos: 15 of the 17 registered manifests have local vector logos with
   assert.equal(unknown.key, FALLBACK_ENGINE_LOGO.key)
   assert.equal(unknown.isFallback, true)
 
+  // Asset colors belong to the upstream files. UI code remains token-only.
+  const css = readFileSync(join(REPO, 'frontend/src/styles/engine-logos.css'), 'utf8')
+  const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map(m => m[1])
+  assert.equal(urls.length, (css.match(/url\(/g) || []).length)
+  for (const url of urls) {
+    assert.match(url, /^\.\.\/\.\.\/assets\/engines\/[a-z-]+\.(svg|png)$/)
+    const file = url.split('/').at(-1)
+    assert.ok(notices.some(line => line.includes('[' + file + '](https://')), file)
+    const bytes = readFileSync(join(assets, file))
+    if (file.endsWith('.png')) assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+    else {
+      const svg = bytes.toString()
+      assert.match(svg, /<svg\b[^>]*viewBox=/)
+      assert.match(svg, /<path\b/)
+      assert.doesNotMatch(svg, /<!DOCTYPE|<script|<foreignObject|<image\b|\bon\w+=|\bhref=|@import|url\((?!#)/i, file)
+    }
+  }
+
   // Static check: zero hardcoded color literals in logo module and component (ignoring line comments).
-  for (const rel of ['frontend/src/lib/engine-logos.js', 'frontend/src/components/EngineLogo.jsx']) {
+  for (const rel of ['frontend/src/lib/engine-logos.js', 'frontend/src/components/EngineLogo.jsx', 'frontend/src/styles/engine-logos.css']) {
     const src = readFileSync(join(REPO, rel), 'utf8').replace(/\/\/[^\n]*/g, '')
     assert.doesNotMatch(src, /#[0-9a-fA-F]{3,8}\b/, `${rel} must not contain hex colors`)
     assert.doesNotMatch(src, /\brgba?\s*\(/, `${rel} must not contain rgb/rgba colors`)
@@ -257,6 +271,8 @@ test('k242 logos: 15 of the 17 registered manifests have local vector logos with
     assert.match(htmlFallback, /ic-engine-logo is-missing/)
     assert.match(htmlFallback, /data-engine-logo="fallback"/)
     assert.match(htmlFallback, /data-fallback="true"/)
+    assert.match(htmlFallback, /stroke="currentColor"/)
+    assert.match(htmlFallback, /<path d=/)
 
     const htmlEn = render({ harnessId: 'kimi-acp', name: 'Kimi Code' }, 'en')
     assert.match(htmlEn, /aria-label="Kimi Code engine logo"/)

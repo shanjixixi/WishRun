@@ -24,6 +24,17 @@ function* references(source) {
     }
   }
   yield* joined(source, scans)
+  yield* located(source)
+}
+
+// #574 目录写在局部函数里，文件名写在调用处：const fixture = name => new URL(`./fixtures/${name}`, …)，再读 fixture('recorded/a.json')。
+// 两段都是字面量才算点名。调用处仍是变量或模板时只知道目录，不能当作引用了某个文件。
+const LOCATOR = /\bconst\s+([\w$]+)\s*=\s*\(?([\w$]+)\)?\s*=>[^\r\n]*?(['"\x60])([^'"\x60\r\n$]*\/)(?:\$\{\2\}\3|\3\s*\+\s*\2(?![\w$]))/g
+function* located(source) {
+  for (const [, name, , , dir] of source.matchAll(LOCATOR)) {
+    const calls = new RegExp(`(?<![\\w$.])${name.replaceAll('$', '\\$')}\\(\\s*(['"\x60])([^'"\x60\\r\\n$]+)\\1`, 'g')
+    for (const [, , file] of source.matchAll(calls)) yield dir + file
+  }
 }
 
 // join(root, 'src', 'core', 'index.mjs') 等分段相对路径。
@@ -37,21 +48,27 @@ function* joined(source, scans) {
   }
 }
 
-// 只认加载或读取：import / export from、import()、new URL()，以及直接写进读文件、起进程或拼路径调用里的字符串。
-const LOADS = [
+// 只有 ESM 说明符里的查询和片段属于模块 URL。普通路径中的 # 可能是文件名、文档锚点或 firstSeen 符号。
+const MODULE_LOADS = [
   /\b(?:import|export)\b[^'"\x60;]*?\bfrom\s*(['"])([^'"\r\n]+)\1/g,
   /\bimport\s*\(?\s*(['"\x60])([^'"\x60\r\n]+)\1/g,
+]
+const LOADS = [
   /\b(?:URL|require|(?:join|resolve)|(?:read|readdir|stat|lstat|exists|copy|cp|open|spawn|exec|fork)\w*)\s*\([^'"\x60;()]*(['"\x60])([^'"\x60\r\n]+)\1/g,
   /\bargs\s*:\s*\[[^'"\x60\]]*(['"\x60])([^'"\x60\r\n]+)\1/g,
 ]
-function* loads(source) {
+function* loads(source, only) {
+  for (const rule of MODULE_LOADS) for (const [, , specifier] of source.matchAll(rule)) {
+    const path = specifier.split(/[?#]/, 1)[0]
+    if ((only || path !== specifier) && !/^\.{1,2}\/?$/.test(path)) yield path
+  }
+  if (!only) return yield* references(source)
   for (const rule of LOADS) for (const match of source.matchAll(rule)) if (!/^\.{1,2}\/?$/.test(match[2])) yield match[2]
   yield* joined(source, /\breaddir(?:Sync)?\s*\(/.test(source))
 }
 
 function* pathCandidates(file, raw) {
-  // 支持模板开头的仓库根和 import 的查询参数。firstSeen 等 src/x.mjs#symbol 是符号锚点。
-  const ref = raw.replace(/^\$\{[^}]+\}\//, '').split('?', 1)[0]
+  const ref = raw.replace(/^\$\{[^}]+\}\//, '')
   if (!ref || ref.startsWith('/') || ref.includes('\\')) return
   const variable = ref.indexOf('${')
   const prefix = variable < 0 ? ref : ref.slice(0, variable)
@@ -90,7 +107,7 @@ const onlyLoads = file => PATH_LISTS.has(file) || (/^(?:src|frontend\/src)\/|^ma
  *   consumers  文件或目录（以 / 结尾）→ 引用者
  *   sources    文件 → 内容
  */
-export function dependencyGraph(root, tests, known, { strict = false } = {}) {
+export function dependencyGraph(root, tests, known, { strict = false, extraFile } = {}) {
   const links = new Map()
   const consumers = new Map()
   const sources = new Map()
@@ -106,13 +123,13 @@ export function dependencyGraph(root, tests, known, { strict = false } = {}) {
     if (!lstatSync(absolute).isFile()) throw new Error('无法静态读取依赖')
     const source = readFileSync(absolute, 'utf8')
     sources.set(file, source)
-    for (const raw of strict && onlyLoads(file) ? loads(source) : references(source)) {
+    for (const raw of loads(source, strict && onlyLoads(file))) {
       for (const target of pathCandidates(file, raw)) {
         if (target.endsWith('/')) {
           link(target, file)
           links.get(file).add(target)
         }
-        if (known.has(target) && target !== file) {
+        if (target !== file && (known.has(target) || extraFile?.(target))) {
           link(target, file)
           links.get(file).add(target)
           reachable.add(target)

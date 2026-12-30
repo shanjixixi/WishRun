@@ -29,7 +29,7 @@ export const TOOL_INDEX_HEADING = 'Worktree Tools (.agents/tools/*，可直接�
 const TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const TOOL_HEAD_BYTES = 1024
 
-import { createSkillLibrary } from './skill-library.mjs'
+import { createSkillLibrary, skillDeclarations } from './skill-library.mjs'
 export { createSkillLibrary, formatGlobalSkillIndex, GLOBAL_SKILL_INDEX_HEADING, GLOBAL_SKILL_INDEX_MAX_CHARS } from './skill-library.mjs'
 
 const unsafeSkillDir = n => !n || n.includes('..') || /[\\/]/.test(n) || n.startsWith('.') || /[\u0000-\u001f]/.test(n)
@@ -125,11 +125,11 @@ export function parseSkillFrontmatter(head) {
  * Traceable origin of a team skill on `branch`: first commit adding `<dir>/SKILL.md`
  * and optional `#N` card number from commit subject.
  */
-async function skillOrigin(repoPath, branch, dir) {
+export async function skillOrigin(repoPath, branch, dir) {
   const path = `${SKILLS_ROOT}/${dir}/SKILL.md`
   const earliest = async extra => {
     try {
-      const out = await git(repoPath, ['log', ...extra, branch, '--diff-filter=A', '--format=%H%x09%s', '--', path])
+      const out = await git(repoPath, ['--literal-pathspecs', 'log', ...extra, branch, '--diff-filter=A', '--format=%H%x09%s', '--', path])
       const lines = out.split('\n').filter(Boolean)
       const [sha = '', ...rest] = (lines[lines.length - 1] || '').split('\t')
       const num = rest.join('\t').match(/#(\d+)/)
@@ -140,11 +140,11 @@ async function skillOrigin(repoPath, branch, dir) {
   }
   const line = await earliest(['--first-parent'])
   const card = line.card ?? (await earliest([])).card
-  return { commit: line.sha ? line.sha.slice(0, 12) : '', card: card ?? null }
+  return { commit: line.sha.slice(0, 12), sha: line.sha, card: card ?? null }
 }
 
 const TEAM_SKILLS_CACHE_MAX = 128
-const teamSkillsCache = new Map() // `${resolve(repoPath)}::${branch}::${tip}` -> skills[]
+const teamSkillsCache = new Map() // `${resolve(repoPath)}::${branch}::${tip}` -> snapshot
 
 export function clearTeamSkillsCache() {
   teamSkillsCache.clear()
@@ -163,42 +163,48 @@ export async function listTeamSkills(repoPath, branch = 'main', { useCache = tru
 
   const cacheKey = `${resolve(repoPath)}::${branch}::${tip}`
   if (useCache && teamSkillsCache.has(cacheKey)) {
-    const cachedSkills = teamSkillsCache.get(cacheKey)
-    return {
-      skills: cachedSkills.map(s => ({ ...s })),
-      error: '',
-      tipSha: tip,
-      cached: true,
-    }
+    return { ...structuredClone(teamSkillsCache.get(cacheKey)), cached: true }
   }
 
-  let listing = ''
-  try {
-    listing = await git(repoPath, ['ls-tree', '--name-only', `${tip}:${SKILLS_ROOT}`])
-  } catch {
-    if (useCache) {
-      if (teamSkillsCache.size >= TEAM_SKILLS_CACHE_MAX) {
-        const oldest = teamSkillsCache.keys().next().value
-        teamSkillsCache.delete(oldest)
-      }
-      teamSkillsCache.set(cacheKey, [])
-    }
-    return { skills: [], error: '', tipSha: tip, cached: false } // no .agents/skills on this branch
-  }
-  const dirs = listing
-    .split('\n')
-    .map(s => s.trim())
-    .filter(d => d && !unsafeSkillDir(d))
-    .sort()
-    .slice(0, TEAM_SKILL_LIST_MAX)
+  // A directory's Git tree ID binds filenames, modes, scripts and templates as well as SKILL.md.
+  // Use raw NUL-delimited names. A symlink is also a Git blob but is never a prompt candidate.
   const skills = []
+  const scan = { missing: [], unscanned: 0 }
+  const result = { skills, scan, error: '', tipSha: tip, cached: false }
+  // Query only first-level trees and the candidate manifests. A large template directory must
+  // not consume the Git output budget or cause directories beyond the scan limit to be walked.
+  const trees = new Map()
+  const files = new Map()
+  let dirs
+  try {
+    const listing = await git(repoPath, ['ls-tree', '-z', tip, '--', `${SKILLS_ROOT}/`])
+    for (const entry of listing.split('\0')) {
+      const match = entry.match(/^040000 tree ([0-9a-f]+)\t(.+)$/s)
+      if (!match) continue
+      const dir = match[2].slice(SKILLS_ROOT.length + 1)
+      if (!unsafeSkillDir(dir)) trees.set(dir, match[1])
+    }
+    scan.unscanned = Math.max(0, trees.size - TEAM_SKILL_LIST_MAX)
+    dirs = [...trees.keys()].sort().slice(0, TEAM_SKILL_LIST_MAX)
+    if (dirs.length) {
+      const paths = dirs.map(dir => `${SKILLS_ROOT}/${dir}/SKILL.md`)
+      const manifests = await git(repoPath, ['--literal-pathspecs', 'ls-tree', '-z', tip, '--', ...paths])
+      for (const entry of manifests.split('\0')) {
+        const match = entry.match(/^100\d{3} blob ([0-9a-f]+)\t(.+)$/s)
+        if (match) files.set(match[2], match[1])
+      }
+    }
+  } catch {
+    return { ...result, error: 'Cannot read skill tree' }
+  }
   for (const dir of dirs) {
-    let head = ''
+    const oid = files.get(`${SKILLS_ROOT}/${dir}/SKILL.md`)
+    if (!oid) { scan.missing.push(dir); continue }
+    let head
     try {
-      const type = (await git(repoPath, ['cat-file', '-t', `${tip}:${SKILLS_ROOT}/${dir}/SKILL.md`])).trim()
-      if (type !== 'blob') continue
-      head = (await git(repoPath, ['cat-file', 'blob', `${tip}:${SKILLS_ROOT}/${dir}/SKILL.md`])).slice(0, SKILL_HEAD_BYTES)
+      head = Buffer.from(await git(repoPath, ['cat-file', 'blob', oid])).subarray(0, SKILL_HEAD_BYTES).toString('utf8')
     } catch {
+      scan.error = true
       continue
     }
     const fields = parseSkillFrontmatter(head)
@@ -207,25 +213,34 @@ export async function listTeamSkills(repoPath, branch = 'main', { useCache = tru
       dir,
       name: fields.name && !unsafeSkillDir(fields.name) ? fields.name : dir,
       description: String(fields.description || '').slice(0, SKILL_DESCRIPTION_MAX),
+      ...skillDeclarations(head, fields),
+      digest: `git-tree:${trees.get(dir)}`,
       sourceCard: origin.card,
       sourceCommit: origin.commit,
+      sourceSha: origin.sha,
     })
   }
-  if (useCache) {
-    if (teamSkillsCache.size >= TEAM_SKILLS_CACHE_MAX) {
-      const oldest = teamSkillsCache.keys().next().value
-      teamSkillsCache.delete(oldest)
-    }
-    teamSkillsCache.set(cacheKey, skills.map(s => ({ ...s })))
+  if (useCache && !scan.error) {
+    if (teamSkillsCache.size >= TEAM_SKILLS_CACHE_MAX) teamSkillsCache.delete(teamSkillsCache.keys().next().value)
+    teamSkillsCache.set(cacheKey, structuredClone(result))
   }
-  return { skills, error: '', tipSha: tip, cached: false }
+  return result
+}
+
+export async function worktreeHead(dir) {
+  try {
+    if (!existsSync(join(dir, '.git'))) return ''
+    return (await git(dir, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim()
+  } catch {
+    return ''
+  }
 }
 
 /**
  * Worktree-level skills found on disk at `<worktreePath>/.agents/skills/<dir>/SKILL.md`.
  * Only frontmatter (first 4 KB) is read, sorted by dir. Symlinks are explicitly rejected via lstatSync.
  */
-export function listWorktreeSkills(worktreePath, { includeClipping = false } = {}) {
+export function listWorktreeSkills(worktreePath, { includeClipping = false, scan } = {}) {
   if (!worktreePath) return { skills: [], error: '' }
   const root = join(worktreePath, SKILLS_ROOT)
   if (!existsSync(root)) return { skills: [], error: '' }
@@ -245,26 +260,32 @@ export function listWorktreeSkills(worktreePath, { includeClipping = false } = {
     .filter(e => !e.isSymbolicLink() && e.isDirectory() && !unsafeSkillDir(e.name))
     .map(e => e.name)
     .sort()
-    .slice(0, TEAM_SKILL_LIST_MAX)
+  if (scan) scan.unscanned = Math.max(0, dirs.length - TEAM_SKILL_LIST_MAX)
   const skills = []
-  for (const dir of dirs) {
+  for (const dir of dirs.slice(0, TEAM_SKILL_LIST_MAX)) {
     const dirPath = join(root, dir)
     const filePath = join(dirPath, 'SKILL.md')
     try {
       const dirStat = lstatSync(dirPath)
       if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue
       const fileStat = lstatSync(filePath)
-      if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+        if (scan) (scan.missing ??= []).push(dir)
+        continue
+      }
       const head = readFileHeadUtf8(filePath, SKILL_HEAD_BYTES)
       const fields = parseSkillFrontmatter(head)
       const description = String(fields.description || '')
       skills.push({
         dir,
+        ...(scan ? skillDeclarations(head, fields) : {}),
         name: fields.name && !unsafeSkillDir(fields.name) ? fields.name : dir,
         description: description.slice(0, SKILL_DESCRIPTION_MAX),
         ...(includeClipping ? { descriptionClipped: description.length > SKILL_DESCRIPTION_MAX } : {}),
       })
-    } catch {
+    } catch (err) {
+      if (scan && err.code === 'ENOENT') (scan.missing ??= []).push(dir)
+      else if (scan) scan.error = true
       continue
     }
   }

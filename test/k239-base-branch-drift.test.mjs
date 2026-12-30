@@ -642,8 +642,10 @@ test('#239 端到端集成：派工 -> 构建期间 main 前进 -> 门禁启动 
     autoMergeAfterReview: false,
   })
   const { topic } = await engine.dispatchRpc('create-topic', { title: '漂移联调', projectId: project.id, autopilot: true })
-  engine.db.updateTopic(topic.id, { sessionId: 'chief-sess-239' })
-  const token = bridge.issueToken({ sessionId: 'chief-sess-239', userId: 1, profile: 'default' })
+  // The build-completed wake reuses a real chief session; a placeholder id would lose its topic binding.
+  const chiefSid = runtime.createSession({ role: 'chief', agent: 'hermes', cwd: repo }).id
+  engine.db.updateTopic(topic.id, { sessionId: chiefSid })
+  const token = bridge.issueToken({ sessionId: chiefSid, userId: 1, profile: 'default' })
   const mcpUrl = bridge.urlFor(token)
 
   const { todo } = await engine.orchestrator.createTodo({
@@ -692,6 +694,7 @@ test('#239 端到端集成：派工 -> 构建期间 main 前进 -> 门禁启动 
   assert.equal(buildCompletedEvt?.payload?.baseDrift?.behind, 3)
   const buildWake = capturedPrompts.chief.find(p => p.includes('[infinite-code 自动唤醒 | build_completed]'))
   assert.ok(buildWake, 'Chief received build_completed wake')
+  assert.equal(engine.db.getTopic(topic.id).sessionId, chiefSid)
   assert.match(buildWake, /基准提示: 基准分支 main 已前进 3 提交/)
 
   // 2. MCP get_todo_diff: ZERO fake deletions of parallel-1/2/3.mjs, accurate baseDrift!

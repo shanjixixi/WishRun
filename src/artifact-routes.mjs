@@ -135,11 +135,11 @@ export function createArtifactRoutes({ db, dataDir, sendJson }) {
     },
 
     /** /api/artifacts…, already behind the Host, Origin and login checks. Returns false for any other path. */
-    async serveApi(req, res, rawPath, query) {
+    async serveApi(req, res, rawPath, query, accountId) {
       if (rawPath === '/api/artifacts' && req.method === 'GET') {
         const projectId = query.get('projectId') || ''
-        const found = artifacts.list({ projectId, topicId: query.get('topicId') || '', limit: LIST_LIMIT })
-        sendJson(res, 200, { ok: true, ...found, topics: artifacts.topics(projectId) })
+        const found = artifacts.list({ projectId, topicId: query.get('topicId') || '', limit: LIST_LIMIT, accountId })
+        sendJson(res, 200, { ok: true, ...found, topics: artifacts.topics(projectId, { accountId }) })
         return true
       }
       const [, id, number, action] = /^\/api\/artifacts\/([^/]+)\/versions\/([1-9]\d{0,8})\/(preview|archive)$/.exec(rawPath) || []

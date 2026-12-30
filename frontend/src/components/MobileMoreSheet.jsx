@@ -17,7 +17,7 @@ import useDialogFocus from './useDialogFocus.js'
 export default function MobileMoreSheet({
   open, onClose, pages, view, pendingCount,
   onNavigate, onOpenProjects, onOpenDeck, onOpenSearch, onCreateTopic, onCreateTodo,
-  dark, onToggleTheme, username, onLogout,
+  dark, onToggleTheme, logoutLabel, onLogout,
 }) {
   const ref = useRef(null)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 180, 'ic-more-exit')
@@ -69,9 +69,9 @@ export default function MobileMoreSheet({
             <span>{dark ? translate('app.useLightTheme') : translate('app.useDarkTheme')}</span>
             {dark ? <LampSunIcon size={19} strokeWidth={1.65} /> : <LampMoonIcon size={19} strokeWidth={1.65} />}
           </button>
-          {username && (
+          {logoutLabel && (
             <button type="button" className="ic-more-row" onClick={then(onLogout)} data-testid="more-logout">
-              <span>{translate('app.signOut2', { username })}</span>
+              <span>{logoutLabel}</span>
               <LogOut size={18} strokeWidth={1.7} aria-hidden="true" />
             </button>
           )}

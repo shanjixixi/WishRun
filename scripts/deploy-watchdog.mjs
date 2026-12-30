@@ -16,12 +16,12 @@
 // THE DATABASES ARE NEVER TOUCHED HERE. Restoring the backup would drop whatever was written since. The report says
 // whether the new version left the databases unreadable for the old one, and gives the command a person can run.
 //
-// Exit code: 0 deployed, 1 nothing changed, 3 rolled back, 4 rolled back but the previous release does not hold either.
+// Exit code: 0 deployed, 1 nothing changed, 3 rolled back, 4 rollback refused or the previous release does not hold either.
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
-  closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
-  symlinkSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync,
+  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { get } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
@@ -30,8 +30,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { BACKUP_DATABASES, syncDir } from '../src/core/backup.mjs'
 import { acquireDataDirLock, isProcessAlive } from '../src/lock.mjs'
-import { COMMIT_SHA, readReleaseMeta } from '../src/release-meta.mjs'
+import { COMMIT_SHA, RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
 import { safeRemove } from '../src/shared/safe-remove.mjs'
+import { WEB_DIST_FILES } from './ensure-web-dist.mjs'
 
 export const EXIT_CODES = Object.freeze({ deployed: 0, aborted: 1, rolled_back: 3, rollback_failed: 4 })
 const POLL_MS = 500
@@ -53,6 +54,32 @@ export function readCurrent(releases) {
   }
   if (!COMMIT_SHA.test(target)) throw new Error(`${link} 指向 ${target}，不是本脚本建立的发布目录`)
   return target
+}
+
+// The supervisor starts main.mjs. The release build removes node_modules, so the bundle must already be usable.
+const ROLLBACK_FILES = [RELEASE_META, 'main.mjs', ...WEB_DIST_FILES.map(name => `web/dist/${name}`)]
+
+function rollbackProblem(releases, sha) {
+  const dir = join(releases, sha)
+  for (const name of ROLLBACK_FILES) {
+    const path = join(dir, name)
+    try {
+      const stat = statSync(path)
+      if (!stat.isFile() || !stat.size) return `${sha}/${name} 应为非空普通文件`
+      accessSync(path, constants.R_OK)
+    } catch (err) {
+      return `${sha}/${name} 缺失或不可读（${err.code}）`
+    }
+  }
+  const meta = readReleaseMeta(dir)
+  if (!meta) return `${sha}/${RELEASE_META} 无效`
+  if (meta.commitSha !== sha) return `${RELEASE_META} 的 SHA ${meta.commitSha} 与目录 ${sha} 不符`
+  return null
+}
+
+export function assertRollbackReady(releases, sha) {
+  const problem = rollbackProblem(releases, sha)
+  if (problem) throw new Error(`回滚目标预检失败，未执行切换：${problem}`)
 }
 
 /** Atomic: at any moment `current` is either the old link or the new one. */
@@ -275,6 +302,7 @@ export async function runDeployment(file) {
     save({ status: 'waiting', watchdogPid: process.pid })
     await sleep(report.delayMs)
     if (readCurrent(releases) !== from) throw new Error('current 在等待期间被改动')
+    assertRollbackReady(releases, from)
   } catch (err) {
     lock?.release()
     return finish('aborted', { failure: { reason: 'not_started', detail: String(err?.message || err) } })
@@ -287,8 +315,11 @@ export async function runDeployment(file) {
       return finish('deployed', { running: up, cleanup })
     }
     save({ status: 'rolling_back', failure })
-    // A restart that keeps failing may well have left the old process alone: whether it answers is what counts.
-    const back = await goLive(from, { evenIfRestartFails: true })
+    // A failed restart can leave the old process answering even after its entry has disappeared.
+    const problem = rollbackProblem(releases, from)
+    const back = problem
+      ? { failure: { reason: 'not_started', detail: `回滚目标预检失败，未切回上一版本，未再次重启：${problem}` } }
+      : await goLive(from, { evenIfRestartFails: true })
     return finish(back.up ? 'rolled_back' : 'rollback_failed', {
       running: back.up ?? null, ...(back.failure && { rollbackFailure: back.failure }), database: databaseAdvice(report),
     })

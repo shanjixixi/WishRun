@@ -77,27 +77,47 @@ export function trackConcurrency(tier, { cores = availableParallelism(), slots =
  * Tracks of a plan in the order they are reported, or null when it has to run as one `node --test`. `tierOf` gives the
  * tier of a repository file.
  */
-export function planTracks(plan, tierOf, { env = process.env, cores = availableParallelism() } = {}) {
+export function planTracks(plan, tierOf, { env = process.env, cores = availableParallelism(), limit = Infinity, fullSlots } = {}) {
   if (env.IC_TEST_TRACKS === '0' || !plan.files || plan.flags.some(flag => SINGLE_RUN_FLAG.test(flag))) return null
   // Several processes cannot share one report: neither a file nor a format with a single document.
   if (flagValues(plan.flags, '--test-reporter-destination').some(path => path !== 'stdout' && path !== 'stderr')) return null
   if (flagValues(plan.flags, '--test-reporter').some(name => !['spec', 'tap', 'dot'].includes(name))) return null
   const groups = Object.fromEntries(TIERS.map(tier => [tier, []]))
   for (const file of new Set(plan.files)) groups[tierOf(file)].push(file)
-  const slots = resolveRenderSlots({ env, cpus: cores })
-  return TIERS.filter(tier => groups[tier].length).map(tier => ({
+  const autoFullSlots = env.IC_RENDER_SLOTS === undefined ? fullSlots : undefined
+  const slots = resolveRenderSlots({ env, cpus: cores, slots: autoFullSlots })
+  const tiers = TIERS.filter(tier => groups[tier].length)
+  const desired = tier => trackConcurrency(tier, { cores, slots })
+  const counts = Object.fromEntries(tiers.map(tier => [tier, Math.min(desired(tier), limit)]))
+  // #564 Unit finishes in seconds and workers cannot move between tracks. Use the third
+  // automatic render slot from the start, only for the measured seven-worker grant.
+  if (plan.fullSuite && cores >= 10 && limit === 7 && autoFullSlots >= 3
+      && groups.unit.length && groups.integration.length >= 3 && groups.render.length >= 3) {
+    Object.assign(counts, { unit: 1, integration: 3, render: 3 })
+  } else if (Number.isFinite(limit) && runsInParallel(cores, limit, tiers.length)) {
+    // Give each nonempty track a worker first, then fill the largest unsatisfied fraction.
+    const want = tier => Math.min(groups[tier].length, desired(tier))
+    for (const tier of tiers) counts[tier] = 1
+    for (let free = limit - tiers.length; free > 0; free--) {
+      const next = tiers.filter(t => counts[t] < want(t)).sort((a, b) => want(b) / counts[b] - want(a) / counts[a])[0]
+      if (!next) break
+      counts[next]++
+    }
+  }
+  return tiers.map(tier => ({
     tier,
     files: groups[tier],
     args: [
       '--test',
       ...(tier === 'render' ? [] : ['--import', GUARD_URL]),
-      `--test-concurrency=${trackConcurrency(tier, { cores, slots })}`,
+      `--test-concurrency=${counts[tier]}`,
       ...(tier === 'unit' && !flagValues(plan.flags, '--test-timeout').length ? [`--test-timeout=${UNIT_TEST_TIMEOUT_MS}`] : []),
     ],
   }))
 }
 
-export const runsInParallel = (cores = availableParallelism()) => cores >= PARALLEL_TRACKS_MIN_CORES
+export const runsInParallel = (cores = availableParallelism(), limit = Infinity, tracks = 1) =>
+  cores >= PARALLEL_TRACKS_MIN_CORES && limit >= tracks
 
 /** Relative to the repository. A file elsewhere gets its real path: Node lists its tests under that, but the file itself
  *  under the path as it was passed, which on macOS leads through a link for everything in the temp directory. */
@@ -109,11 +129,13 @@ const repoPath = (file, roots) => {
 
 /**
  * What the events of one track say: counts, failed tests, time per file, and files that never reported. `failedTests` has
- * the number of failed tests of every file that ran to its end, `exits` how the process of a failed file ended.
+ * the number of failed tests of every file that ran to its end, `exits` how the process of a failed file ended, `counts`
+ * the numbers of a file for the run manifest (#573), where todo tests are skipped ones, and `skips` each of those by name.
  */
 export function readTrack(eventsPath, { files, roots }) {
   const seen = {
     tests: 0, failed: 0, skipped: 0, fileMs: {}, failures: [], failedFiles: [], unreported: [], clean: {}, failedTests: {}, exits: {}, stderr: {},
+    counts: {}, skips: [],
   }
   const text = existsSync(eventsPath) ? readFileSync(eventsPath, 'utf8') : ''
   for (const line of text.split('\n')) {
@@ -126,6 +148,7 @@ export function readTrack(eventsPath, { files, roots }) {
       seen.failed += failed + cancelled
       seen.skipped += skipped
       seen.failedTests[file] = failed + cancelled
+      seen.counts[file] = { tests, cancelled, skipped: skipped + (event.counts.todo ?? 0) }
       if (tests > 0 && failed + cancelled + skipped + (event.counts.todo ?? 0) === 0) seen.clean[file] = tests
     } else if (event.type === 'file') {
       seen.fileMs[file] = Math.round(event.durationMs)
@@ -135,7 +158,8 @@ export function readTrack(eventsPath, { files, roots }) {
     } else if (event.type === 'fail') {
       const frames = (event.frames ?? []).map(frame => repoPath(frame, roots))
       seen.failures.push({ file, name: event.name, at: `${file}:${event.line}:${event.column}`, message: event.message, frames })
-    } else if (event.type === 'stderr') seen.stderr[file] = event.text
+    } else if (event.type === 'skip') seen.skips.push({ file, name: event.name, reason: event.reason })
+    else if (event.type === 'stderr') seen.stderr[file] = event.text
   }
   // An explicit argument may lie outside the repository or be spelled through a link.
   const reported = new Set(Object.keys(seen.fileMs))
@@ -146,6 +170,9 @@ export function readTrack(eventsPath, { files, roots }) {
   seen.helpers = [...new Set(seen.failures.map(({ file }) => file).filter(file => !own.has(file)))]
   // `clean`: every test of the file ran and passed, and its process ended well. Number of tests by file.
   const failed = new Set([...seen.failedFiles, ...seen.failures.map(({ file }) => file)])
+  // process.exit(0) can leave a passing Node file wrapper without ever finishing the tests.
+  // A name filter matching nothing, on the other hand, still emits a summary (tests: 0).
+  seen.missingSummary = [...reported].filter(file => !failed.has(file) && seen.failedTests[file] === undefined)
   for (const file of Object.keys(seen.clean)) if (!reported.has(file) || failed.has(file)) delete seen.clean[file]
   return seen
 }
@@ -168,7 +195,7 @@ export function trackLine({ track, exit, seen }, ms) {
 export function cacheLines({ refused, broken }) {
   const reasons = Object.entries(Object.groupBy(refused.values(), reason => reason)).map(([reason, { length }]) => `${reason} ${length} 个`)
   return [
-    ...broken.map(file => `缓存抽检不符 ${file}：同样的输入上次通过，这次没有通过。已删除这条记录，本次按实跑结果算`),
+    ...broken.map(file => `缓存抽检不符 ${file}：同样的输入上次通过，这次没有通过。已删除这条记录，整场不通过`),
     ...(reasons.length ? [`结果不入缓存的非渲染测试 ${refused.size} 个，每次实跑：${reasons.join('，')}`] : []),
   ]
 }
@@ -194,6 +221,7 @@ export function trackProblems({ exit, seen }) {
   return [
     ...seen.failures.map(({ name, ...failure }) => ({ ...failure, what: name })),
     ...files,
+    ...seen.missingSummary.map(file => ({ file, what: '没有测试汇总' })),
     ...seen.unreported.map(file => ({ file, what: '没有运行结果' })),
   ]
 }

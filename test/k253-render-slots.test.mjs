@@ -49,6 +49,31 @@ function lockRoot(t, prefix = 'ic-lock-test-') {
   return root
 }
 
+test('#510 trace counts the outer reservation, not the private tokens of the saturated-machine probe', {
+  skip: process.platform === 'win32' && 'POSIX trace tool',
+}, t => {
+  const file = join(lockRoot(t), 'quota.log')
+  const line = (ms, detail) => `[render 2026-01-01T00:00:00.00${ms}Z +${ms}ms pid=1 k253-render-slots.test.mjs] lock ${detail}`
+  writeFileSync(file, [
+    // A backwards wall-clock step cannot reverse the hold interval. Old logs can also
+    // have a negative elapsed time in their prefix, which must not lose an acquisition.
+    line(8, 'quota acquired owner=outer token=0/1 quota=global.lock reservation=probe monoMs=10'),
+    line(2, 'quota acquired owner=inner token=0/2 quota=global.lock wt=other-0.lock'),
+    line(3, 'acquired owner=slot slot=0/1 ns=other-0.lock'),
+    line(4, 'released owner=slot slot=0/1 ns=other-0.lock'),
+    line(5, 'quota released owner=inner token=0/2 quota=global.lock'),
+    line(6, 'quota released owner=outer token=0/1 quota=global.lock monoMs=20'),
+    line(7, 'acquired owner=older slot=0/1 ns=real.lock').replace('+7ms', '+-63ms'),
+    line(9, 'released owner=older slot=0/1 ns=real.lock'),
+  ].join('\n'))
+  const child = spawnSync('.agents/tools/render-lock-trace', [file], { encoding: 'utf8' })
+  assert.equal(child.status, 0, child.stderr)
+  const summary = JSON.parse(child.stdout)
+  assert.deepEqual(summary.quotaAcrossLogs, { tokens: 1, maxConcurrency: 1 })
+  assert.deepEqual(summary.runs[0].namespaces, ['real.lock'])
+  assert.equal(summary.runs[0].acquisitions, 1)
+})
+
 // ── 1. Pure unit & semaphore contract tests (no Chromium required) ───────────────────────────────────────────
 
 test('#253 defaultRenderSlots and resolveRenderSlots pick safe local/CI defaults and reject invalid values', () => {

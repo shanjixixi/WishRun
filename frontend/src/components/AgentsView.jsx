@@ -21,6 +21,7 @@ import { ChiefCrownEmblem } from './BrandIllustrations.jsx'
 import { NoAgentsIllustration } from './BrandIllustrations.jsx'
 import {
   copyText,
+  fetchAccounts,
   formatContextWindowLabel,
   formatModelDisplayName,
   formatShanghaiTime,
@@ -47,6 +48,7 @@ import CopyMark, { useCopied } from './CopyMark.jsx'
 import { effortEntry, effortOptionsForModel, uniqueModels } from '../lib/model-picker.js'
 import { SPEED_TIERS, normalizeSpeedMode } from '../../../src/shared/speed-mode.mjs'
 import ModelCombobox from './ModelCombobox.jsx'
+import EffortSlider, { UnlistedEffort } from './EffortSlider.jsx'
 import ConfirmDialog from './ConfirmDialog.jsx'
 import useBackLayer from './useBackLayer.js'
 import { agentStatus } from '../lib/agent-status.js'
@@ -206,6 +208,17 @@ function AgentStatus({ agent, state }) {
   return <span className={`ic-agent-status is-${kind}`} data-testid={`agent-status-${agent.id}`}>{text}</span>
 }
 
+// #578 Only the administrator changes a team. Its owner may read how it is set up.
+function Fields({ readOnly, children }) {
+  if (!readOnly) return children
+  return (
+    <fieldset disabled className="ic-agent-readonly" data-testid="agent-readonly">
+      <p className="ic-hint">{translate('agents.readOnlyTeam')}</p>
+      {children}
+    </fieldset>
+  )
+}
+
 // Keep the same fields and draft on both layouts. The primary model belongs with
 // the name and responsibilities on phones, not behind the fallback controls.
 function EditorSections({ phone, avatar, basics, presets, description, options, routes, policy }) {
@@ -254,7 +267,7 @@ function EditorSections({ phone, avatar, basics, presets, description, options, 
   )
 }
 
-export default function AgentsView({ state, phone = false, catalogRevision = 0, selectedId, setSelectedId, onStateUpdated, onDirtyChange, onConfirmLeave, notify }) {
+export default function AgentsView({ state, readOnly = false, several = false, phone = false, catalogRevision = 0, selectedId, setSelectedId, onStateUpdated, onDirtyChange, onConfirmLeave, notify }) {
   const [catalog, setCatalog] = useState({ harnesses: [], models: [], modelWindows: {} })
   const [refreshingHarness, setRefreshingHarness] = useState('')
   const [creating, setCreating] = useState(false)
@@ -317,8 +330,29 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     }
   }
 
-  const agents = useMemo(() => state?.agents || [], [state?.agents])
-  const chiefAgentId = state?.settings?.chiefAgentId || ''
+  // #578 The administrator also looks after the teams of the other accounts. The state holds only their own.
+  const [accounts, setAccounts] = useState([])
+  const [team, setTeam] = useState({ id: '', agents: null })
+  useEffect(() => {
+    if (!several) {
+      setAccounts([])
+      setTeam({ id: '', agents: null })
+      return undefined
+    }
+    const controller = new AbortController()
+    fetchAccounts(controller.signal).then(setAccounts, err => { if (!controller.signal.aborted) notify?.(String(err?.message || err), 'error') })
+    return () => controller.abort()
+  }, [several, notify])
+  const loadTeam = async id => setTeam({ id, agents: id ? (await rpc('list-account-agents', { accountId: id })).agents : null })
+  const pickTeam = id => loadTeam(id).catch(err => notify?.(String(err?.message || err), 'error'))
+  const teamName = team.id && translate('agents.teamOf', { username: accounts.find(a => a.id === team.id)?.username || '' })
+  const applyTeam = async res => {
+    if (res?.state) onStateUpdated?.(res.state)
+    if (team.id) await loadTeam(team.id)
+  }
+
+  const agents = useMemo(() => team.agents || state?.agents || [], [team.agents, state?.agents])
+  const chiefAgentId = team.id ? '' : state?.settings?.chiefAgentId || ''
   const harnessOptions = useMemo(() => {
     const src = (state?.harnesses?.length ? state.harnesses : catalog.harnesses) || []
     if (src.length > 0) {
@@ -517,7 +551,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         ? Math.max(0, Math.round(Number(draft.quotaCooldownDays || 0) * 1440))
         : Number(draft.quotaCooldownMinutes ?? 360)
       const res = await rpc('save-agent', {
-        ...(!creating && selectedAgent?.id ? { id: selectedAgent.id } : {}),
+        ...(!creating && selectedAgent?.id ? { id: selectedAgent.id } : team.id ? { accountId: team.id } : {}),
         name: draft.name.trim(),
         role: draft.role,
         roleLabel: draft.roleLabel.trim() || defaultRoleLabel(draft.role),
@@ -541,7 +575,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
         modelCooldownMinutes: Math.max(0, Number(draft.modelCooldownMinutes) || 0),
         quotaCooldownMinutes: computedQuotaMins,
       })
-      if (res?.state) onStateUpdated?.(res.state)
+      await applyTeam(res)
       const savedAgent = res?.agent || null
       if (savedAgent?.id) {
         setCreating(false)
@@ -567,7 +601,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
       setDirty(false)
       setSelectedId('')
       setDraft(null)
-      if (res?.state) onStateUpdated?.(res.state)
+      await applyTeam(res)
       notify?.(translate('agents.deletedAgent', { targetName }), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -579,7 +613,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
   const handleClearCooldowns = async (agentId, configId = '') => {
     try {
       const res = await rpc('clear-agent-cooldowns', { agentId, configId })
-      if (res?.state) onStateUpdated?.(res.state)
+      await applyTeam(res)
       notify?.(translate('agents.routeCooldownCleared'), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -598,7 +632,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
     : null
   const isSelectedChief = Boolean(!creating && chiefAgent && selectedAgent?.id === chiefAgent.id)
   const isBuiltinChief = Boolean(!creating && selectedAgent?.isBuiltin && selectedAgent?.role === 'chief')
-  const canDelete = Boolean(!creating && selectedAgent && !isBuiltinChief)
+  const canDelete = Boolean(!readOnly && !creating && selectedAgent && !isBuiltinChief)
 
   const renderChiefAvatarFrame = (avatarNode, frameTestId, crownTestId) => {
     const crownLabel = translate('agents.chiefCrownLabel')
@@ -634,17 +668,26 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
               <div className="ic-agents-topbar-title ic-page-head-text">
                 <div className="ic-eyebrow">AGENT TEAM</div>
                 <h1 className="ic-page-title">{translate('nav.agents')}</h1>
-                <div className="ic-hint">{translate('agents.chooseTheLeadOrACollaborator')}</div>
+                <div className="ic-hint">{translate(readOnly ? 'agents.readOnlyTeam' : 'agents.chooseTheLeadOrACollaborator')}</div>
               </div>
-              <button
-                type="button"
-                className="ic-btn primary"
-                onClick={startCreate}
-                data-testid="btn-new-agent"
-              >
-                <Plus size={15} />
-                {translate('agents.newAgent')}
-              </button>
+              {!readOnly && <div className="ic-row ic-agents-acts">
+                {accounts.length > 0 && (
+                  <select className="ic-select" value={team.id} onChange={e => pickTeam(e.target.value)}
+                    aria-label={translate('agents.whoseTeam')} data-testid="agents-team">
+                    <option value="">{translate('agents.myTeam')}</option>
+                    {accounts.map(a => <option key={a.id} value={a.id}>{translate('agents.teamOf', { username: a.username })}</option>)}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="ic-btn primary"
+                  onClick={startCreate}
+                  data-testid="btn-new-agent"
+                >
+                  <Plus size={15} />
+                  {translate('agents.newAgent')}
+                </button>
+              </div>}
             </div>
 
             <div className="ic-agents-tiers" data-testid="agents-list-pane">
@@ -692,7 +735,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                         </div>
                         <div className="ic-agent-tile-foot">
                           <div className="ic-agent-tile-sub ic-mono">{renderChiefMeta(chiefAgent)}</div>
-                          {phone && <AgentStatus agent={chiefAgent} state={state} />}
+                          {phone && !team.id && <AgentStatus agent={chiefAgent} state={state} />}
                         </div>
                       </div>
                       <ChevronRight size={17} className="ic-agent-tile-arrow" aria-hidden="true" />
@@ -736,7 +779,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                               {!phone && agCooling.length > 0 ? translate('agents.coolingDown2') : ''}
                             </span>
                           </div>
-                          {phone && <AgentStatus agent={ag} state={state} />}
+                          {phone && !team.id && <AgentStatus agent={ag} state={state} />}
                           <ChevronRight size={15} className="ic-agent-tile-arrow" aria-hidden="true" />
                         </button>
                       )
@@ -819,6 +862,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                         </span>
                       )}
                       {!creating && selectedAgent?.isBuiltin && <span className="ic-badge">{translate('agents.builtIn')}</span>}
+                      {teamName && <span className="ic-badge info" data-testid="agent-team">{teamName}</span>}
                       {dirty && <span className="ic-badge warn">{translate('agents.unsaved')}</span>}
                     </div>
                     <div className="ic-agent-detail-subrow">
@@ -839,7 +883,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                         {formatSandboxLabel(primaryCfg?.sandbox)}
                       </span>
                       {primaryCfg && (
-                        <span className="ic-badge" title={translate('agents.primaryReasoningEffort')}>{formatEffortLabel(primaryCfg.effort)}</span>
+                        <span className="ic-badge ic-effort-summary" title={translate('agents.primaryReasoningEffort')}>{formatEffortLabel(primaryCfg.effort)}</span>
                       )}
                       {primaryWindow != null && (
                         <span
@@ -879,6 +923,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
               )}
 
               {/* Scrollable Editor Sections */}
+              <Fields readOnly={readOnly}>
               <EditorSections
                 key={selectedId}
                 phone={phone}
@@ -1255,27 +1300,19 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                                   />
                                 </div>
                                 <div className="ic-field">
-                                  <label className="ic-label" htmlFor={`agent-effort-${idx}`}>{translate('agents.reasoningEffort')}</label>
-                                  <select
-                                    className="ic-select"
+                                  <EffortSlider
+                                    key={JSON.stringify([rowHarness, cfg.provider, cfg.model])}
                                     id={`agent-effort-${idx}`}
-                                    onFocus={refreshEfforts}
-                                    onPointerDown={refreshEfforts}
+                                    testId={`agent-effort-slider-${idx}`}
+                                    label={translate('agents.reasoningEffort')}
+                                    options={effortOpts}
                                     value={selected?.value || ''}
-                                    onChange={e => updateConfig(idx, { effort: e.target.value })}
-                                  >
-                                    {effortOpts.map(opt => (
-                                      <option key={opt.value} value={opt.value}>{opt.optionText}</option>
-                                    ))}
-                                  </select>
+                                    onRefresh={refreshEfforts}
+                                    onChange={effort => updateConfig(idx, { effort })}
+                                  />
                                   {effortOpts.length === 1 && <span className="ic-hint">{translate('models.effortUnreported')}</span>}
                                   {!selected && (
-                                    <div className="ic-hint">
-                                      {translate('agents.unlistedEffort', { effort: formatEffortLabel(cfg.effort) })}
-                                      <button type="button" className="ic-btn ghost sm" onClick={() => updateConfig(idx, { effort: '' })}>
-                                        {translate('agents.resetEffort')}
-                                      </button>
-                                    </div>
+                                    <UnlistedEffort effort={currentEffort} onReset={() => updateConfig(idx, { effort: '' })} />
                                   )}
                                 </div>
                                 {isCodex && (
@@ -1377,8 +1414,9 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                   </div>
                 </>}
               />
+              </Fields>
 
-              <div className="ic-agent-detail-foot">
+              {!readOnly && <div className="ic-agent-detail-foot">
                 <div className="ic-agent-delete-area">
                   {canDelete && (
                     <button
@@ -1415,7 +1453,7 @@ export default function AgentsView({ state, phone = false, catalogRevision = 0, 
                     {saving ? translate('common.saving') : (creating ? translate('agents.createAgent') : translate('agents.saveConfiguration'))}
                   </button>
                 </div>
-                </div>
+              </div>}
               </form>
             )}
           </section>

@@ -5,12 +5,14 @@
 // dual-client visibility, leaked-lease cleanup, crash self-healing, SIGTERM/owner-death teardown,
 // and multi-worktree isolation.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { buildNodeTestArgs, collectDefaultTestFiles } from '../scripts/run-tests.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
 import {
   listSharedLeftovers,
   runCrashRecoveryProbe,
@@ -23,7 +25,7 @@ import {
 } from './helpers/k249-shared-probe.mjs'
 import {
   fetchBounded, findChromium, killOnAbort, launchChromium, openPage, renderLockDir, renderTest,
-  shouldUseSharedBrowser, stop, sweepRenderLocks, waitFor,
+  shouldUseSharedBrowser, shutdownSharedBrowser, stop, sweepRenderLocks, waitFor,
 } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -145,6 +147,64 @@ test('#249 shutdownSharedBrowser refuses ownerPid mismatch without deleting meta
   await runShutdownOwnerMismatchProbe(t)
 })
 
+test('#510 a late startup failure only answers a live worker and leaves a replacement broker alone', {
+  skip: process.platform === 'win32' && 'POSIX launcher',
+}, async t => {
+  for (const workerSurvives of [false, true]) {
+    const root = makeTempRoot('ic-k510-start-')
+    const gate = createFileGate(root)
+    const launcher = join(root, 'launcher')
+    writeFileSync(launcher, '#!/bin/sh\n' + gate.shWait('exit 7'), { mode: 0o700 })
+    const owner = spawn(process.execPath, ['-e', 'process.stdin.resume()'])
+    const ended = once(owner, 'exit')
+    const metaFile = join(root, 'slot.browser.json')
+    const handshakeFile = metaFile + '.init'
+    const config = { binary: launcher, ownerPid: owner.pid, workerPid: workerSurvives ? process.pid : owner.pid, metaFile, handshakeFile }
+    const broker = spawn(process.execPath, ['test/helpers/real-render.mjs', '--shared-browser-host'], {
+      env: { ...process.env, TMPDIR: root, IC_SHARED_BROWSER_CONFIG: JSON.stringify(config) },
+    })
+    const done = once(broker, 'exit')
+    t.after(async () => {
+      owner.stdin.end()
+      gate.release()
+      await Promise.allSettled([ended, done])
+      removeTempRoot(root)
+    })
+    await gate.waitReady()
+    owner.stdin.end()
+    await ended
+    const next = JSON.stringify({ brokerPid: process.pid })
+    writeFileSync(metaFile, next)
+    gate.release()
+    assert.deepEqual(await done, [0, null])
+    assert.equal(existsSync(handshakeFile), workerSurvives, 'no startup reply after the reader exited')
+    if (workerSurvives) assert.match(JSON.parse(readFileSync(handshakeFile)).error, /Chromium exited|owner pid/)
+    assert.equal(readFileSync(metaFile, 'utf8'), next)
+    assert.deepEqual(listSharedLeftovers(root), [])
+  }
+})
+
+test('#510 a broker still present after SIGKILL cannot be reported as stopped or lose its metadata', {
+  skip: process.platform === 'win32' && 'POSIX signals',
+}, async t => {
+  const root = makeTempRoot('ic-k510-broker-')
+  t.after(() => removeTempRoot(root))
+  const lockDir = renderLockDir({ identity: 'k510-stuck', root })
+  const brokerPid = 2 ** 31 - 1
+  const meta = `${lockDir}.browser.json`
+  writeFileSync(meta, JSON.stringify({ brokerPid, ownerPid: process.pid }))
+  const signals = []
+  const kill = process.kill
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid !== brokerPid) return kill(pid, signal)
+    if (signal) signals.push(signal)
+    return true
+  })
+  await assert.rejects(shutdownSharedBrowser({ lockDir, ownerPid: process.pid, timeoutMs: 0 }), /still running/)
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+  assert.equal(existsSync(meta), true)
+})
+
 // ── 2. Cross-process, crash recovery, signal & multi-worktree probes ─────────────────────────────────────────
 
 test('#249 cross-process scripts/run-tests.mjs shares 1 Chromium across files and leaves zero leftovers on exit', {
@@ -257,7 +317,17 @@ renderTest('#249 shared BrowserContext: same-context newTab & Target.createTarge
     assert.match(await p1Tab2.evaluate('document.cookie'), /ic_k249_ck=ctx1/)
     await p1.send('Page.bringToFront')
     await waitFor(() => p1.evaluate("document.visibilityState === 'visible'"), 'p1 back to foreground')
+    // A closed CDP client can never evaluate again. Both an in-flight call and a later poll
+    // must fail on the socket error, leaving the other page and its shared browser usable.
+    const pending = p1Tab2.evaluate('new Promise(() => {})')
     p1Tab2.close()
+    await assert.rejects(pending, { fatal: true, message: /WebSocket closed/ })
+    let polls = 0
+    await assert.rejects(waitFor(() => {
+      polls++
+      return p1Tab2.evaluate('true')
+    }, 1000, 'closed tab'), { fatal: true, message: /WebSocket is not open/ })
+    assert.equal(polls, 1)
     p1Tab2 = null
 
     // Page-level Target.createTarget without explicit browserContextId auto-injects lease context (triggers hidden).

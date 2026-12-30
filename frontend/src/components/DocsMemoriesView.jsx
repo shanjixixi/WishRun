@@ -1,9 +1,9 @@
-import { kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import { memoryCountSummary, memoryTotalsTitle } from '../lib/ui-copy.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AppWindow, Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
+import { AppWindow, Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react'
 import { OrbitSparkIcon } from './Icons.jsx'
+import BusyButton from './BusyButton.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import { useConfirm } from './ConfirmDialog.jsx'
@@ -24,7 +24,8 @@ import {
 import { ATTACHMENT_ACCEPT, attachmentKind, formatAttachmentLimit, isSupportedAttachmentFile } from '../lib/attachments.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { LoadFailed, LoadingState, UNKNOWN_COUNT } from './LoadState.jsx'
-import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
+import { useMemoryTidy } from './MemoryTidy.jsx'
+import MemoryProposals from './MemoryProposals.jsx'
 import {
   KB_SORTS,
   MEMORY_CATEGORY_LABEL,
@@ -58,6 +59,7 @@ import {
 } from './BrandIllustrations.jsx'
 import { topicDisplayTitle } from '../lib/topic-locator.js'
 import KbPager, { pageRange } from './KbPager.jsx'
+import SkillLedger from './SkillLedger.jsx'
 import { checkDocumentVersions, resetDocumentCache } from '../lib/doc-ref.js'
 import RichContent from './RichContent.jsx'
 import ArtifactPreviewDrawer from './ArtifactPreviewDrawer.jsx'
@@ -208,11 +210,9 @@ function ArtifactCenter({ groups, published, filter, projectName, query, sortOrd
 // Row summaries live in lib/knowledge-view.js (unit-tested); re-exported for existing importers.
 export { summarize }
 
-export default function DocsMemoriesView({ state, phone = false, activeProject, initialTab = 'memories', onChangeTab, initialFocus = null, artifactRevision = 0, notify, onStateUpdated }) {
-  // #130: a tidy-up turn whose stop is unconfirmed holds further tidy-ups until confirmed here.
-  const tidyHeld = (state?.maintenanceStopUnconfirmed || []).filter(item => item.kind === 'tidy')
+export default function DocsMemoriesView({ state, phone = false, activeProject, tidyScope, initialTab = 'memories', onChangeTab, initialFocus = null, artifactRevision = 0, notify, onStateUpdated }) {
   const [tab, setTab] = useState(initialTab)
-  const [memories, setMemories] = useState([])
+  const [library, setMemories] = useState([])
   const [memLoaded, setMemLoaded] = useState(false) // the memories have been read at least once
   const [memError, setMemError] = useState('')
   const [homeBudget, setHomeBudget] = useState(resolveMemoryHomeBudget)
@@ -225,6 +225,8 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
   const [published, setPublished] = useState(null)
   const [artifactFilter, setArtifactFilter] = useState(NO_ARTIFACT_FILTER)
   const showArtifacts = tab === 'artifacts'
+  const showSkills = tab === 'skills'
+  const [skillRevision, setSkillRevision] = useState(0)
   const [memFilterStatus, setMemFilterStatus] = useState('')
   const [memFilterCategory, setMemFilterCategory] = useState('')
   const [memFilterScope, setMemFilterScope] = useState('')
@@ -239,9 +241,10 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
   const [memFilterOwner, setMemFilterOwner] = useState('')
   const [memPage, setMemPage] = useState(1)
   const [docPage, setDocPage] = useState(1)
-  const [tidyBusy, setTidyBusy] = useState(false)
-  const [tidyPreview, setTidyPreview] = useState(null)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [inboxOpen, setInboxOpen] = useState(!!initialFocus?.proposals)
+  const [inboxRevision, setInboxRevision] = useState(0)
+  const showInbox = tab === 'memories' && inboxOpen
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyRows, setHistoryRows] = useState([])
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
@@ -257,6 +260,8 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
   // New/Edit Memory modal
   const [memForm, setMemForm] = useState({ id: '', scope: '', scopeId: '', category: 'general', title: '', content: '' })
   const [memOpened, setMemOpened] = useState(null)
+  const [memSaving, setMemSaving] = useState(false)
+  const memSavingRef = useRef(false)
   const memModal = Boolean(memOpened)
   const memDirty = memModal && isChanged(memForm, memOpened)
   useHoldPage('memory-editor', memDirty, '[data-testid="kb-memory-modal"]')
@@ -267,10 +272,16 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
   const memPresence = usePresence(memModal, 150, 'ic-modal-exit')
 
   // New/Edit Document modal
-  const [docModal, setDocModal] = useState(false)
+  // Keep the draft and its baseline together so a delayed save can settle just the editor that sent it.
+  const [{ form: docForm, opened: docOpened }, setDocEditor] = useState({
+    form: { id: '', projectId: '', title: '', kind: 'note', content: '' }, opened: null,
+  })
+  const setDocForm = update => setDocEditor(editor => ({ ...editor, form: update(editor.form) }))
+  const closeDoc = () => setDocEditor(editor => ({ ...editor, opened: null }))
+  const docModal = Boolean(docOpened)
   const docPresence = usePresence(docModal, 150, 'ic-modal-exit')
-  const [docForm, setDocForm] = useState({ id: '', projectId: '', title: '', kind: 'note', content: '' })
-  const [docOpened, setDocOpened] = useState(docForm) // what the editor was opened with
+  const [docSaving, setDocSaving] = useState(false)
+  const docSavingRef = useRef(false)
   const [docPreviewMode, setDocPreviewMode] = useState(false)
   const [docUploading, setDocUploading] = useState(false)
   useHoldPage(`doc-editor:${docForm.id || 'new'}`, docModal && (docUploading || isChanged(docForm, docOpened)), '[data-testid="kb-doc-modal"]')
@@ -422,8 +433,11 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
 
   // Deep-link from ⌘K search hits (`opts: { tab, id }`): switch tab and open the matching detail drawer.
   useEffect(() => {
+    if (initialFocus?.proposals) { setHistoryOpen(false); setInboxOpen(true); return }
     if (!initialFocus?.id) return
+    setInboxOpen(false)
     if (initialFocus.tab) setTab(initialFocus.tab)
+    if (initialFocus.tab === 'skills') return
     const type = initialFocus.tab === 'documents' ? 'document' : 'memory'
     setConfirmDelete(false)
     setSelected({ type, id: initialFocus.id })
@@ -436,13 +450,15 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
 
   const switchTab = next => {
     closeDetail()
+    setInboxOpen(false)
     setTab(next)
     onChangeTab?.(next)
   }
 
+  useBackLayer(showInbox, LAYER.detail, () => setInboxOpen(false))
   useBackLayer(selected, LAYER.card, closeDetail)
   useBackLayer(memModal, LAYER.dialog, closeMemory)
-  useBackLayer(docModal, LAYER.dialog, () => setDocModal(false))
+  useBackLayer(docModal, LAYER.dialog, closeDoc)
   useBackLayer(mergeDraft, LAYER.dialog, () => { if (!busy) setMergeDraft(null) })
 
   // Tab stays in the layer and focus goes back to the row that opened it; Esc keeps its handler below.
@@ -496,6 +512,9 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
 
   const saveMemory = async e => {
     e.preventDefault()
+    if (memSavingRef.current || !memOpened) return
+    memSavingRef.current = true
+    setMemSaving(true)
     const editing = Boolean(memForm.id)
     try {
       const res = await rpc('save-memory', {
@@ -509,7 +528,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
         ...(editing ? {} : { status: 'approved' }),
       })
       notify?.(memoryWarning(res.warnings) || translate('knowledge.memorySaved'), res.warnings?.length ? 'warn' : 'success')
-      setMemOpened(null)
+      setMemOpened(current => current === memOpened ? null : current)
       if (res?.memory?.id) {
         setMemories(list => [res.memory, ...list.filter(x => x.id !== res.memory.id)])
         if (editing) setSelected({ type: 'memory', id: res.memory.id })
@@ -517,6 +536,9 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
       await loadData()
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
+    } finally {
+      memSavingRef.current = false
+      setMemSaving(false)
     }
   }
 
@@ -606,24 +628,30 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
     }
   }
 
+  const tidy = useMemoryTidy({
+    state, activeProject, tidyScope, enabled: tab === 'memories', onStateUpdated, notify,
+    testId: 'btn-tidy-memories', disabled: busy,
+    inbox: { open: showInbox, onClick: () => { setHistoryOpen(false); setInboxOpen(open => !open) } },
+    onApplied() {
+      void loadData()
+      if (historyOpen) void loadHistory()
+    },
+  })
+  const isolated = tab === 'memories' && (tidy.isolated || historyOpen || showInbox)
+  const memories = useMemo(() => isolated ? library.filter(m => memoryOwnerKey(m) === tidy.scopeKey) : library,
+    [isolated, library, tidy.scopeKey])
   const govMountedRef = useRef(true)
   const historyReqRef = useRef(0)
-  const tidyReqRef = useRef(0)
   useEffect(() => {
     govMountedRef.current = true
     return () => { govMountedRef.current = false }
   }, [])
-  useEffect(() => {
-    tidyReqRef.current += 1
-    setTidyPreview(null)
-    setTidyBusy(false)
-  }, [activeProject?.id])
-
   const loadHistory = useCallback(async () => {
     const reqId = ++historyReqRef.current
+    if (!tidy.domain) { setHistoryLoading(false); return }
     setHistoryLoading(true)
     try {
-      const res = await rpc('list-memory-history', { limit: 25 })
+      const res = await rpc('list-memory-history', { ...tidy.domain, limit: 25 })
       if (!govMountedRef.current || reqId !== historyReqRef.current) return
       setHistoryRows(Array.isArray(res?.history) ? res.history : [])
     } catch (err) {
@@ -632,13 +660,12 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
     } finally {
       if (govMountedRef.current && reqId === historyReqRef.current) setHistoryLoading(false)
     }
-  }, [notify])
-
-  const toggleHistory = () => {
-    const next = !historyOpen
-    setHistoryOpen(next)
-    if (next) void loadHistory()
-  }
+  }, [notify, tidy.domain])
+  useEffect(() => {
+    setHistoryRows([])
+    if (historyOpen && tab === 'memories') void loadHistory()
+    return () => { historyReqRef.current++ }
+  }, [historyOpen, tab, loadHistory])
 
   const runUndoHistory = async historyId => {
     setBusy(true)
@@ -654,50 +681,9 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
     }
   }
 
-  const runTidyPreview = async (dryRun = true) => {
-    const projectId = activeProject?.id || ''
-    if (!dryRun && !tidyPreview?.planId) {
-      notify?.(translate('knowledge.scanAndPreviewBeforeArchiving'), 'warn')
-      return
-    }
-    const reqId = ++tidyReqRef.current
-    setTidyBusy(true)
-    try {
-      const payload = dryRun
-        ? { projectId, dryRun: true }
-        : { projectId, dryRun: false, planId: tidyPreview.planId }
-      const res = await rpc('tidy-memories', payload)
-      if (!govMountedRef.current || reqId !== tidyReqRef.current) return
-      if (!res?.ok) {
-        notify?.(kernelText(res?.message) || translate('knowledge.cleanupIncomplete'), 'warn')
-        setTidyPreview(null)
-        return
-      }
-      if (dryRun) {
-        if (!res.accepted?.length) {
-          notify?.(kernelText(res.message) || translate('knowledge.nothingToArchive'), 'info')
-          setTidyPreview(null)
-        } else {
-          setTidyPreview(res)
-        }
-      } else {
-        notify?.(kernelText(res.message) || translate('knowledge.safelyArchivedMemories', { archivedCount: res.archivedCount || 0 }), 'success')
-        setTidyPreview(null)
-        await loadData()
-        if (govMountedRef.current && historyOpen) await loadHistory()
-      }
-    } catch (err) {
-      if (govMountedRef.current && reqId === tidyReqRef.current) notify?.(String(err?.message || err), 'error')
-    } finally {
-      if (govMountedRef.current && reqId === tidyReqRef.current) setTidyBusy(false)
-    }
-  }
-
   const openDocEditor = form => {
-    setDocForm(form)
-    setDocOpened(form)
+    setDocEditor({ form, opened: form })
     setDocPreviewMode(false)
-    setDocModal(true)
   }
 
   const openNewDoc = () => openDocEditor({ id: '', projectId: activeProject?.id || '', title: '', kind: 'note', content: '' })
@@ -715,6 +701,9 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
 
   const saveDoc = async e => {
     e.preventDefault()
+    if (docSavingRef.current || !docOpened) return
+    docSavingRef.current = true
+    setDocSaving(true)
     const editing = Boolean(docForm.id)
     try {
       const res = await rpc('save-document', {
@@ -725,14 +714,23 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
         content: docForm.content,
       })
       notify?.(translate('knowledge.documentSaved'), 'success')
-      setDocModal(false)
-      resetDocumentCache(res.document.id)
+      const { id } = res.document
+      setDocEditor(current => {
+        if (current.opened !== docOpened) return current
+        if (!isChanged(current.form, docForm)) return { ...current, opened: null }
+        // The next save updates this row. Only the submitted snapshot is clean.
+        return { form: { ...current.form, id }, opened: { ...docForm, id } }
+      })
+      resetDocumentCache(id)
       if (editing) setDetailDoc(res.document)
       else setDocPage(1)
       setDocRevision(v => v + 1)
       if (showArtifacts) await loadData()
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
+    } finally {
+      docSavingRef.current = false
+      setDocSaving(false)
     }
   }
 
@@ -821,8 +819,11 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
     : showArtifacts ? [artifactFilter.projectId, artifactFilter.topicId] : []
   const filterCount = conditions.filter(Boolean).length + Number(sortOrder !== 'updated-desc')
   const subtitle = (
-    <div className="ic-hint ic-kb-subtitle">
-      {showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}
+    <div className="ic-hint ic-kb-hints">
+      <div className="ic-kb-subtitle">
+        {showArtifacts ? translate('knowledge.artifactsInfo') : translate('knowledge.activeMemoriesAndDocumentsAreAdded')}
+      </div>
+      {tab === 'memories' && <div>{tidy.hint}</div>}
     </div>
   )
   const filters = (
@@ -914,28 +915,19 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
                 <button
                   type="button"
                   className="ic-btn ghost"
-                  onClick={toggleHistory}
+                  onClick={() => { setInboxOpen(false); setHistoryOpen(open => !open) }}
+                  aria-expanded={historyOpen}
                   title={translate('knowledge.viewAndUndoMemoryRevisions')}
                   data-testid="btn-memory-history"
                 >
                   <History size={14} />
                   {translate('knowledge.history')}
                 </button>
-                <button
-                  type="button"
-                  className="ic-btn secondary"
-                  onClick={() => runTidyPreview(true)}
-                  disabled={tidyBusy || liveMemories.length < 2 || tidyHeld.length > 0}
-                  title={translate('knowledge.findDuplicateOrOutdatedMemoriesWithout')}
-                  data-testid="btn-tidy-memories"
-                >
-                  <OrbitSparkIcon size={14} />
-                  {tidyBusy ? translate('knowledge.scanning') : translate('knowledge.cleanUp')}
-                </button>
+                {tidy.button}
               </div>
             )}
             <div className="ic-kb-core-actions" data-testid="kb-core-actions">
-              {!showArtifacts && (
+              {!showArtifacts && !showSkills && (
                 <span className="ic-kb-primary-slot">
                   <button
                     type="button"
@@ -959,8 +951,12 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
               <button
                 type="button"
                 className="ic-btn icon ic-kb-refresh-btn"
-                onClick={() => { setDocRevision(v => v + 1); loadData() }}
-                disabled={loading || docLoading}
+                onClick={showSkills ? () => setSkillRevision(v => v + 1) : () => {
+                  if (showInbox) setInboxRevision(v => v + 1)
+                  setDocRevision(v => v + 1)
+                  loadData()
+                }}
+                disabled={!showSkills && (loading || docLoading)}
                 title={translate('agents.refresh')}
                 aria-label={translate('agents.refresh')}
                 data-testid="kb-btn-refresh"
@@ -1011,55 +1007,37 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
               <FolderOpen size={14} />
               <span className="ic-kb-tab-label">{translate('knowledge.artifacts')}</span>
             </button>
+            <button type="button" role="tab" aria-selected={showSkills}
+              className={`ic-tab-btn ${showSkills ? 'active' : ''}`}
+              onClick={() => switchTab('skills')} data-testid="kb-tab-skills">
+              <Combine size={14} />
+              <span className="ic-kb-tab-label">{translate('knowledge.skills')}</span>
+            </button>
           </div>
-          {!phone && subtitle}
+          {!phone && !showSkills && subtitle}
         </header>
 
-        {tab === 'memories' && (
-          <MaintenanceStopNotice items={tidyHeld} onStateUpdated={onStateUpdated} notify={notify} />
-        )}
-
-        {tab === 'memories' && tidyPreview && (
-          <div className="ic-kb-gov-panel" data-testid="tidy-preview-panel">
-            <div className="ic-kb-gov-head">
-              <strong>{kernelText(tidyPreview.message)}</strong>
-              <div className="ic-kb-gov-actions">
-                <button type="button" className="ic-btn primary sm" disabled={tidyBusy} onClick={() => runTidyPreview(false)}>
-                  {translate('knowledge.confirmArchive')}
-                </button>
-                <button type="button" className="ic-btn ghost sm" disabled={tidyBusy} onClick={() => setTidyPreview(null)}>
-                  {translate('common.cancel')}
-                </button>
-              </div>
-            </div>
-            <div className="ic-kb-gov-list">
-              {tidyPreview.accepted.map((op, idx) => (
-                <div key={idx} className="ic-kb-gov-row">
-                  <span className="ic-badge">{op.op === 'merge' ? translate('knowledge.mergeArchive') : translate('knowledge.retire')}</span>
-                  <span className="ic-mono">
-                    {op.op === 'merge' ? translate('knowledge.keepArchive', { keepId: op.keepId, second: (op.archiveIds || []).join(', ') }) : translate('common.withDetail', { label: op.id, detail: op.reason })}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        {tab === 'memories' && tidy.bar}
 
         {tab === 'memories' && historyOpen && (
           <div className="ic-kb-gov-panel" data-testid="memory-history-panel">
             <div className="ic-kb-gov-head">
-              <strong>{translate('knowledge.recentRevisionsWithConflictChecksOn')}</strong>
+              <div className="ic-tidy-line">
+                <strong>{translate('knowledge.recentRevisionsWithConflictChecksOn')}</strong>
+                {tidy.domain && <OwnerBadge owner={ownerOf(tidy.domain)} testId="kb-history-owner" />}
+              </div>
               <button type="button" className="ic-btn icon sm" onClick={() => setHistoryOpen(false)} aria-label={translate('knowledge.closeHistory')}>
                 <X size={13} />
               </button>
             </div>
-            {historyLoading ? (
+            {tidy.history}
+            {!tidy.domain ? null : historyLoading ? (
               <div className="ic-muted">{translate('common.loading')}</div>
             ) : historyRows.length === 0 ? (
               <div className="ic-muted">{translate('knowledge.noRevisionsYet')}</div>
             ) : (
               <div className="ic-kb-gov-list">
-                {historyRows.map(h => (
+                {historyRows.filter(h => memoryOwnerKey(h) === tidy.scopeKey).map(h => (
                   <div key={h.id} className="ic-kb-gov-row">
                     <span className="ic-mono ic-muted">#{h.revision}</span>
                     <span className="ic-badge">{h.action}</span>
@@ -1080,6 +1058,14 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
           </div>
         )}
 
+        {tab === 'memories' && tidy.panel}
+        {showInbox ? (
+          <MemoryProposals key={tidy.scopeKey} domain={tidy.domain} state={state} revision={inboxRevision}
+            disabled={busy} onApplied={() => { setPicked(new Set()); void loadData() }} />
+        ) : showSkills ? (
+          <SkillLedger projects={projects} revision={skillRevision}
+            initialProjectId={initialFocus?.tab === 'skills' ? initialFocus.id : activeProject?.id} />
+        ) : <>
         <div className="ic-kb-toolbar">
           <label className="ic-kb-search">
             <Search size={14} aria-hidden="true" />
@@ -1122,7 +1108,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
         <div className="ic-kb-filter-panel" id="kb-filter-panel" hidden={phone && !filtersOpen}>
           {phone && subtitle}
           {phone && filters}
-          {tab === 'memories' && memories.length > 0 && (
+          {tab === 'memories' && !isolated && memories.length > 0 && (
             <div className="ic-kb-overview" data-testid="kb-memory-overview">
               <span className="ic-kb-overview-item" data-testid="kb-memory-overview-visible" title={memoryTotalsTitle(overview)}><strong>{memoryCountSummary(overview).visible}</strong> {translate('knowledge.memories3')}</span>
               <span className="ic-kb-overview-item">{translate('common.global')} {overview.byScope.global}</span>
@@ -1146,9 +1132,10 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
           )}
         </div>
 
-        {tab === 'memories' && picked.size > 0 && (
+        </>}
+        {tab === 'memories' && !showInbox && pickedList.length > 0 && (
           <div className="ic-kb-batch" role="toolbar" aria-label={translate('knowledge.bulkActions')} data-testid="kb-batch-bar">
-            <span className="ic-kb-batch-count">{translate('common.selected')} {picked.size} {translate('diagnostics.entries')}</span>
+            <span className="ic-kb-batch-count">{translate('common.selected')} {pickedList.length} {translate('diagnostics.entries')}</span>
             {pickedArchivable > 0 && (
               <button type="button" className="ic-btn sm" disabled={busy} onClick={() => setArchived([...picked], true)} data-testid="kb-batch-archive">
                 <Archive size={13} />
@@ -1161,7 +1148,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
                 {translate('common.restore')} {pickedRestorable}
               </button>
             )}
-            <button type="button" className="ic-btn sm" disabled={busy || picked.size < 2} onClick={openMerge} title={picked.size < 2 ? translate('knowledge.selectAtLeastTwo') : translate('knowledge.previewTheMergedDraftBeforeSaving')} data-testid="kb-batch-merge">
+            <button type="button" className="ic-btn sm" disabled={busy || pickedList.length < 2} onClick={openMerge} title={pickedList.length < 2 ? translate('knowledge.selectAtLeastTwo') : translate('knowledge.previewTheMergedDraftBeforeSaving')} data-testid="kb-batch-merge">
               <Combine size={13} />
               {translate('knowledge.merge')}
             </button>
@@ -1169,7 +1156,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
           </div>
         )}
 
-        {tab === 'memories' && memError && (
+        {tab === 'memories' && !showInbox && memError && (
           <LoadFailed title={translate('knowledge.memoriesLoadFailed')} error={memError} stale={memories.length > 0}
             busy={loading} onRetry={loadData} testId="memories-load-failed" />
         )}
@@ -1178,7 +1165,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
             busy={docLoading} onRetry={() => setDocRevision(v => v + 1)} testId="documents-load-failed" />
         )}
 
-        {tab === 'memories' && (
+        {tab === 'memories' && !showInbox && (
           visibleMemories.length === 0 ? (
             memories.length === 0 && memError ? null
               : !memLoaded ? <LoadingState testId="memories-loading" />
@@ -1504,7 +1491,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
               </div>
               <div className="ic-modal-foot">
                 <button type="button" className="ic-btn" onClick={closeMemory}>{translate('common.cancel')}</button>
-                <button type="submit" className="ic-btn primary">{translate('knowledge.saveMemory')}</button>
+                <BusyButton type="submit" className="primary" busy={memSaving} icon={Save} label={translate('knowledge.saveMemory')} />
               </div>
             </form>
           </div>
@@ -1585,7 +1572,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
           className={`ic-backdrop${docPresence.closing ? ' is-closing' : ''}`}
           data-presence={docPresence.closing ? 'closing' : 'open'}
           inert={docPresence.closing ? true : undefined}
-          onClick={() => setDocModal(false)}
+          onClick={closeDoc}
         >
           <div
             ref={docModalRef}
@@ -1600,7 +1587,7 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
           >
             <div className="ic-modal-head">
               <div className="ic-modal-title"><BookOpen size={16} /><span>{docForm.id ? translate('knowledge.editDocument') : translate('knowledge.newDocument')}</span></div>
-              <button type="button" className="ic-btn icon ghost" onClick={() => setDocModal(false)}><X size={16} /></button>
+              <button type="button" className="ic-btn icon ghost" onClick={closeDoc}><X size={16} /></button>
             </div>
             <form onSubmit={saveDoc}>
               <div className="ic-modal-body">
@@ -1692,8 +1679,8 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
                 </div>
               </div>
               <div className="ic-modal-foot">
-                <button type="button" className="ic-btn" onClick={() => setDocModal(false)}>{translate('common.cancel')}</button>
-                <button type="submit" className="ic-btn primary">{translate('knowledge.saveDocument')}</button>
+                <button type="button" className="ic-btn" onClick={closeDoc}>{translate('common.cancel')}</button>
+                <BusyButton type="submit" className="primary" busy={docSaving} icon={Save} label={translate('knowledge.saveDocument')} />
               </div>
             </form>
           </div>

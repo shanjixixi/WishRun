@@ -63,7 +63,7 @@ export const FILE_AREAS = Object.freeze([
   ['todos', core('build-settlement|context-overflow|review-settlement|startup-recovery|state-machine|text-deliverable|diff-budget|entry-loops|outbox-helpers')],
   ['todos', view('TodoDetailDrawer|CreateTodoModal|DiffLines')],
   ['todos', lib('diff-view|drawer-dependencies|review-routing|todo-delete')],
-  ['merge', core('two-stage-gate|merge-queue|merge-train|merge-settlement|changelog-merge|gate-runner|git-engine')],
+  ['merge', core('two-stage-gate|merge-queue|merge-train|merge-settlement|changelog-merge|gate-runner|git-engine|run-manifest')],
   ['cards', core('cards|card-views|card-writers')],
   ['cards', view('CardDeck\\w+|DecisionNotice|DocRefCard|TodoDetailDrawer')],
   ['cards', lib('card-deck|card-motion|doc-ref')],

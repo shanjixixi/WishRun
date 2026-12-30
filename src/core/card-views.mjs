@@ -19,7 +19,7 @@ import { isWorkspaceProject } from './project-setup.mjs'
 import { TODO_PHASES, isTerminalPhase } from './state-machine.mjs'
 import { isDeployKind } from './text-deliverable.mjs'
 
-export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqliteLockError }) {
+export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, scriptsForPreview, manifestForPreview, isSqliteLockError }) {
   const CARD_EVIDENCE_ATT_RE = /\/api\/attachments\/([A-Za-z0-9_-]{4,64})/g
 
   function collectAttachmentIdsFromDeliverySources({ todo, documents = [], cards = [] }) {
@@ -113,7 +113,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
   function assertCardEvidenceScope(evidence = [], scope = {}, { excludeCardId = '' } = {}) {
     const list = Array.isArray(evidence) ? evidence : []
     if (!list.length) return
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
+    const adhocProjectId = db.adhocProjectId(scope.projectId)
     const docScope = cardDocumentScope(scope)
     const attIds = collectCardEvidenceAttachmentIds(list)
     const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
@@ -177,7 +177,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
       .filter(ev => ev?.kind === 'document' && ev.documentId)
       .map(ev => ev.documentId))]
     if (docIds.length > 0) {
-      const adhocProjectId = db.getAdhocProject?.()?.id || ''
+      const adhocProjectId = db.adhocProjectId(scope.projectId)
       const docScope = cardDocumentScope(scope)
       const docs = docIds
         .map(id => db.getDocument(id))
@@ -333,7 +333,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     if (!rawEv.length) return card
     const scope = { projectId: card.projectId || '', topicId: card.topicId || '', todoId: card.todoId || '' }
     const docScope = cardDocumentScope(scope)
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
+    const adhocProjectId = db.adhocProjectId(scope.projectId)
     const attIds = collectCardEvidenceAttachmentIds(rawEv)
     const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
     const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds, { excludeCardId: card.id }) : new Map()
@@ -476,7 +476,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     const attIds = collectAttachmentIdsFromDeliverySources({ todo, documents, cards })
     const rawAttachmentsById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
     const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds) : new Map()
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
+    const adhocProjectId = db.adhocProjectId(todo.projectId)
     const todoScope = { projectId: todo.projectId || '', topicId: todo.topicId || '', todoId: todo.id }
     const attachmentsById = new Map()
     for (const [aid, att] of rawAttachmentsById.entries()) {
@@ -495,6 +495,8 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
       reviewerAgent,
       liveBinding,
       baseDrift,
+      scripts: scriptsForPreview?.(todo, project, liveBinding, baseDrift),
+      manifestRequired: manifestForPreview?.(baseDrift),
       now: clock(),
     })
   }
@@ -542,6 +544,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     topicId = '',
     includeCompleted = false,
     limit = 50,
+    accountId,
   } = {}) {
     const tid = String(todoId || '').trim()
     if (tid) {
@@ -556,7 +559,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     const candidates = []
     let cursor = ''
     do {
-      const page = db.listTodosPage({ projectId: String(projectId || ''), topicId: String(topicId || ''), phases, limit: 2000, cursor, projection: 'card' })
+      const page = db.listTodosPage({ projectId: String(projectId || ''), topicId: String(topicId || ''), phases, limit: 2000, cursor, projection: 'card', accountId })
       candidates.push(...page.todos)
       cursor = page.nextCursor
     } while (cursor)
@@ -594,8 +597,9 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     pageSize = 50,
     order = '',
     locateCardId = '',
+    accountId,
   } = {}) {
-    const filter = { projectId, topicId, todoId, kind, kinds, status, statuses, includeClosed, includeArchived, archivedOnly }
+    const filter = { projectId, topicId, todoId, kind, kinds, status, statuses, includeClosed, includeArchived, archivedOnly, accountId }
     // `capturedAt` is the kernel's own clock: with it a page can tell a card that came later from one on another page.
     const capturedAt = clock()
     const found = db.listCards({ ...filter, limit, cursor, page, pageSize, order, locateCardId })

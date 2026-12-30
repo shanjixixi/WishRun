@@ -2,6 +2,7 @@
 // Drives serial topic conversations, concurrent-capped isolated Git worktree builds,
 // deterministic test gates, cross-engine independent reviews, branch merges,
 // model failover with cooldowns, wall-clock schedules, retention cleanup, and workbench RPCs.
+import { assertAgent, assertTask, migrationState, recordCatalogChoice, saveReleasedAgent } from './migration/safety.mjs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
@@ -29,7 +30,7 @@ import { cliCompanionVersionTarget, cliVersionTarget, refreshCliVersions, reques
 import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
 import { UNCONFIRMED_STOP_HINT, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
-import { openCoreDb } from './db.mjs'
+import { migrationWorkspace, openCoreDb } from './db.mjs'
 import {
   CARD_KINDS,
   CARD_STATUSES,
@@ -57,6 +58,7 @@ import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
 import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
 import { createIdleSessions } from './idle-sessions.mjs'
 import { createHostPressureGuard, createMemoryHold } from './host-pressure.mjs'
+import { createTestAdmission, gateWaitText } from './test-admission.mjs'
 import {
   MAX_CHARTER_CHARS,
   MAX_CLONE_ROOT_CHARS,
@@ -80,6 +82,7 @@ import {
   formatShanghaiTime,
   normalizeModelConfigs,
   pickStartConfig,
+  evaluateConfigQuota,
   quotaGateStatus,
   matchQuotaProvidersForAgent,
   quotaExhaustionFromProviders,
@@ -89,7 +92,8 @@ import {
 import { GATE_PROGRESS_FIELDS, runDeterministicTestGate } from './gate-runner.mjs'
 import {
   affectedRunMissing, failedMergeGate, gateScope, judgeHumanGates, lastMergeMark, mergeEligibility, mergeTicket,
-  pendingMergeFailure, selectAffectedTests, selectionScale, stampGateScope, testCommandDigest,
+  NON_FULL_COMMAND_MESSAGE, needsTestScripts, parseTestScripts, pendingMergeFailure, proveFullRun, readTestScripts, selectAffectedTests,
+  selectionScale, stampGateScope, testCommandDigest,
 } from './two-stage-gate.mjs'
 import {
   bootstrapWorktreeDependencies,
@@ -99,6 +103,7 @@ import {
   commitWorktreeChanges,
   compactBaseBranchDrift,
   ensureWorktree,
+  hasRunManifest,
   inspectBaseBranchDrift,
   inspectIncrementalReviewHandoff,
   inspectRepo,
@@ -111,6 +116,7 @@ import {
   readProjectCommitDiff,
   readProjectFile,
   readReviewBinding,
+  readTreePackageJson,
   removeWorktree,
   searchProjectFiles,
   sweepMergeCandidates,
@@ -140,15 +146,15 @@ import {
 } from './document-index.mjs'
 import {
   buildKnownMemoryMap,
-  buildTidyUpPrompt,
   computeMemoryDelta,
   formatActiveWorkSnapshot,
   agentTodosProgressLine,
   normalizeAgentTodos,
   normalizeTodoProgress,
-  snapshotMemoriesForTidy,
-  validateTidyUpOps,
 } from './memory-ops.mjs'
+import { createMemoryTidy } from './memory-tidy.mjs'
+import { createMemoryProposals } from './memory-proposals.mjs'
+import { scanMemories, scopeExists, tidyDomain } from './memory-tidy-scope.mjs'
 import {
   automaticQuotaProviders, DEFAULT_QUOTA_PROVIDERS,
   mergeQuotaProbeResult,
@@ -282,6 +288,7 @@ export function createOrchestrator({
   clock = () => Date.now(),
   notificationSleep,
   testGateTimeoutMs = undefined,
+  testAdmission = createTestAdmission(),
   // #367: cards that may share one full test run before the merge. 1 = merge one by one; unset = the default.
   mergeTrainLimit = undefined,
   // #52: reconcile building/reviewing/merging cards left by a previous process (once, at init), then drain the
@@ -328,6 +335,21 @@ export function createOrchestrator({
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
   const db = coreDb ?? openCoreDb({ dataDir, workspaceDir, defaultHarness, log })
+  const migration = migrationState(db)
+  if (migration) workspaceDir = migrationWorkspace(workspaceDir, migration.id)
+  // Only the chief launch path can pass this through run(). HTTP options cannot supply a symbol.
+  const catalogTopic = Symbol('catalogTopic')
+  let preparingReplacement = false
+  const holding = () => preparingReplacement || Boolean(migrationState(db)?.paused)
+  if (migration?.paused) {
+    startupRecovery = false
+    drainOnStartup = false
+    harnessAutoProbe = false
+  }
+  if (migration) runtime?.setMigrationGuard?.((row, config, options) => {
+    if (!row.cwd) throw Object.assign(new Error('迁入的会话仅供查阅，请在原话题新开一轮。'), { status:409 })
+    assertAgent(db, db.getAgent(row.agent_id), config, row.session_role === 'chief' ? options?.[catalogTopic] : '')
+  })
   if (db.runLogMigration.error) log?.warn?.('[core] run-log rows not moved to todo_run_log, retried at the next start', db.runLogMigration)
   else if (db.runLogMigration.cards) log?.info?.('[core] run-log rows moved to todo_run_log', db.runLogMigration)
   const notifications = createWebhookNotifier({ db, clock, sleep: notificationSleep, log })
@@ -359,7 +381,7 @@ export function createOrchestrator({
     if (docText) parts.push(docText)
     return parts.join('\n\n')
   })
-  const worktreesRoot = join(dataDir, 'worktrees')
+  const worktreesRoot = join(dataDir, 'worktrees', migration ? 'migration-' + migration.id : '')
   const abortController = new AbortController()
   // #161 Tracks per-harness adapter model snapshots superseded by a fresher authoritative/local discovery,
   // preventing stale `adapter.models` from resurrecting removed rows in `getModelCatalog` or `harnessStatus`.
@@ -518,7 +540,7 @@ export function createOrchestrator({
       heldProbe,
       adapterCalls: adpBusy.totalCalls || 0,
       adapterStops: adpBusy.totalStops || 0,
-      reason: `引擎 ${manifest.name || manifest.id} 当前有活跃任务（${parts.join('、')}），为避免打断在飞回合，请等待结束后再更新`,
+      reason: `引擎 ${manifest.name || manifest.id} 仍有任务在运行（${parts.join('、')}），请等待任务结束后再更新。`,
     }
   }
 
@@ -618,9 +640,6 @@ export function createOrchestrator({
   let watchdogTickAgain = false
   let quotaTickInFlight = false
   let quotaTickAgain = false
-  let tidyMemoriesInFlight = false
-  const TIDY_PLAN_TTL_MS = 15 * 60_000
-  const pendingTidyPlans = new Map() // planId -> { projectId, accepted, maxDelete, candidates, skipped, expiresAt }
 
   function isSessionUnsettled(sessionId) {
     const sid = String(sessionId || '').trim()
@@ -780,7 +799,7 @@ export function createOrchestrator({
 
   // `affected`: the pre-review stage (#331). The affected subset runs when the project can select one, else the full
   // command. Without it the full command runs, which is what the merge asks for.
-  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null, affected = false, depsFrom = '', riders = [] }) {
+  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null, affected = false, requireFull = false, depsFrom = '', riders = [], sources = [] }) {
     const timeoutMs = resolveTestGateTimeoutMs(project)
     const ac = new AbortController()
     const onGlobalAbort = () => ac.abort()
@@ -835,12 +854,19 @@ export function createOrchestrator({
         headSha = before.headSha
       }
       let selection = null
+      let manifest = null
       if (affected && headSha && !ac.signal.aborted) {
         selection = await selectAffectedTests({
           cwd, base: gateDrift?.mergeBaseSha || gateDrift?.diffBaseSha, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
+          onManifest: files => { manifest = files },
         })
       }
       if (ac.signal.aborted) return { cancelled: true }
+      const scripts = headSha && needsTestScripts(fullCommand) ? readTestScripts(cwd) : null
+      const projectScope = gateScope(fullCommand, null, scripts)
+      const partial = headSha && projectScope === 'partial'
+      // Stage 2 was judged on the Git tree. Check the actual checkout too, before starting the process.
+      if (requireFull && partial) throw new Error(NON_FULL_COMMAND_MESSAGE)
       // The board shows the command that is running now; a subset that never ran is followed by the full command.
       const announce = (runCommand, scope) => {
         const act = sessionActivity.get(String(todoId))
@@ -856,24 +882,68 @@ export function createOrchestrator({
           ...(compactDrift ? { baseDrift: compactDrift } : {}),
         })
       }
-      if (cmdText) {
-        if (selection?.command) cmdText = selection.command
+      if (selection?.command) cmdText = selection.command
+      const startGate = () => {
         const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
-        const partial = headSha && gateScope(fullCommand) === 'partial'
         const scopeSuffix = selection?.command
           ? ` | 受影响的测试 ${selectionScale(selection)}，合入前补跑全量`
           : (selection ? ` | 受影响的测试无法单独运行（${selection.reason}），改跑${partial ? '项目测试命令' : '全量'}` : '')
             + (partial ? ' | testCommand 为选测/预览命令，不能作为全量门禁' : '')
         const driftSuffix = gateDrift?.notice ? ` | ${gateDrift.notice}` : ''
         db.appendTodoTimeline(todoId, `开始运行测试门禁（上限 ${timeoutSec}s）：${clampText(cmdText, 160)}${scopeSuffix}${driftSuffix}`)
-        announce(cmdText, gateScope(fullCommand, selection))
+        announce(cmdText, gateScope(fullCommand, selection, scripts))
+      }
+      const places = new Map()
+      const showWait = wait => {
+        for (const id of [todoId, ...riders]) {
+          try {
+            const previous = places.get(id)
+            const tick = wait && Math.floor(wait.waitedMs / 5000)
+            if (wait && previous?.tick === tick && previous.position === wait.position && previous.reason === wait.reason) continue
+            const current = db.getTodo(id)?.progress
+            if (current === undefined) continue
+            if (!wait) {
+              if (previous && current === previous.text) writeProgress(id, previous.saved)
+              places.delete(id)
+              continue
+            }
+            const text = gateWaitText(wait)
+            const saved = previous && current === previous.text ? previous.saved : current
+            writeProgress(id, text)
+            places.set(id, { saved, text, tick, position: wait.position, reason: wait.reason })
+          } catch (err) { log?.warn?.('[core] test queue progress unavailable', { todoId: id, error: String(err.message) }) }
+        }
+      }
+      const verify = async () => {
+        // A train's detached checkout can stay clean even after one of its reviewed branches moves.
+        for (const source of sources) {
+          if (ac.signal.aborted) return
+          const now = await readReviewBinding(source.worktreePath, { repoPath: project.repoPath })
+          if (!now.clean || now.headSha !== source.headSha) throw new Error('测试排队期间合入来源工作树 HEAD 或文件发生变化，请重新审查')
+        }
+        if (headSha) {
+          const now = await readReviewBinding(cwd, { repoPath: project.repoPath, depsFrom })
+          if (!now.clean || now.headSha !== headSha) throw new Error('测试排队期间工作树 HEAD 或文件发生变化，请重新测试')
+        } else if (!statSync(cwd).isDirectory()) throw new Error('测试工作目录不可用')
       }
       // #466 The live count belongs to one run of the gate. When it is over the fields go, without an event of their own:
       // the card keeps the last count until its next activity, which comes without them.
-      const run = async runCommand => {
+      const run = async (runCommand, fallback = false) => {
+        let admission
         try {
+          if (runCommand) {
+            admission = await testAdmission.acquire({
+              merge: requireFull, mergeRoot: worktreesRoot, files: manifest, signal: ac.signal, onWait: showWait, verify,
+              memory: fresh => memoryGuard?.check({ fresh }),
+            })
+            if (!admission || ac.signal.aborted) return null
+            showWait(null)
+            if (fallback) announce(fullCommand, projectScope)
+            else startGate()
+          }
           return await runDeterministicTestGate({
             command: runCommand, cwd, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
+            admission, manifest,
             onGateProgress(counts) {
               const act = sessionActivity.get(String(todoId))
               if (act?.stage !== 'gate') return
@@ -883,16 +953,20 @@ export function createOrchestrator({
             },
           })
         } finally {
+          admission?.release()
+          if (places.size && !isDisposed()) showWait(null)
           const act = sessionActivity.get(String(todoId))
           if (act) for (const field of GATE_PROGRESS_FIELDS) delete act[field]
         }
       }
       let gate = await run(cmdText)
+      if (!gate) return { cancelled: true }
       if (selection?.command && !ac.signal.aborted && affectedRunMissing(gate)) {
         selection = { reason: `受影响的测试未能执行（rc=${gate.exitCode}）` }
-        db.appendTodoTimeline(todoId, `${selection.reason}，改跑全量测试门禁：${clampText(fullCommand, 160)}`)
-        announce(fullCommand, gateScope(fullCommand, selection))
-        gate = await run(fullCommand)
+        db.appendTodoTimeline(todoId, `${selection.reason}，改跑${partial ? '项目测试命令（选测/预览，不算全量）' : '全量测试门禁'}：${clampText(fullCommand, 160)}`)
+        manifest = null
+        gate = await run(fullCommand, true)
+        if (!gate) return { cancelled: true }
       }
       if (headSha && gate.exitCode === 0 && !ac.signal.aborted) {
         const after = await readReviewBinding(cwd, { repoPath: project.repoPath, depsFrom })
@@ -900,8 +974,14 @@ export function createOrchestrator({
           throw new Error('测试门禁期间工作树 HEAD 或文件发生变化，结果失效，请重新测试')
         }
       }
+      const { runManifest, ...ran } = gate
+      gate = ran
       if (headSha) {
-        gate = { ...stampGateScope(gate, { command: fullCommand, selection }), headSha, testCommandDigest: testCommandDigest(fullCommand) }
+        // #573 The command line can be a full run. Whether it was one, the manifest of the runner has to show.
+        const proof = selection?.command || partial ? null : await proveFullRun({
+          gate, runManifest, repoPath: cwd, headSha, baseSha: gateDrift?.baseTipSha,
+        })
+        gate = { ...stampGateScope(gate, { command: fullCommand, selection, scripts, proof }), headSha, testCommandDigest: testCommandDigest(fullCommand) }
       }
       if (compactDrift) gate.baseDrift = compactDrift
       return { gate, cancelled: ac.signal.aborted, baseDrift: gateDrift }
@@ -1267,7 +1347,8 @@ export function createOrchestrator({
   function emit(type, payload = {}) {
     if (TOPIC_FAULT_EVENTS.has(type) && payload?.topicId) payload = withTopicLocator(type, payload)
     try {
-      notifications.enqueue(type, payload)
+      // The channels belong to the administrator, so they stay silent about everybody else's work.
+      if (!db.accounts.ofEvent(payload)) notifications.enqueue(type, payload)
     } catch {
       log?.warn?.('[core] notification scheduling failed')
     }
@@ -1461,17 +1542,41 @@ export function createOrchestrator({
     }
   }
 
-  async function readTodoBaseDrift(todo, project, { checkConflict = true } = {}) {
+  // A drift object is fresh for each read, even on a Git cache hit. Carry its preflight manifest only
+  // until the synchronous snapshot/queue judgement. Never serialize scripts into cards or drift records.
+  const previewScripts = new WeakMap()
+  // #573 Whether the project is bound to the run manifest, kept the same way.
+  const previewManifest = new WeakMap()
+  const manifestForPreview = drift => Boolean(drift && previewManifest.get(drift))
+  const isManifestRequired = async (repoPath, headTree, baseTip) => (
+    await hasRunManifest(repoPath, baseTip) || await hasRunManifest(repoPath, headTree)
+  )
+  function scriptsForPreview(todo, project, binding, drift) {
+    if (!binding?.clean || !binding.headSha || (drift?.headSha && binding.headSha !== drift.headSha)) return null
+    if (!needsTestScripts(project?.testCommand)) return null
+    if (drift?.status === 'diverged') return previewScripts.get(drift) ?? null
+    return readTestScripts(todo.worktreePath)
+  }
+
+  async function readTodoBaseDrift(todo, project, { checkConflict = true, preview = true } = {}) {
     if (!todo?.worktreePath || !project || isWorkspaceProject(project)) return null
     if (!existsSync(todo.worktreePath)) return null
     try {
+      let tree = ''
       const drift = await inspectBaseBranchDrift({
         repoPath: project.repoPath || '',
         worktreePath: todo.worktreePath,
         baseBranch: todo.baseBranch || project.defaultBranch || 'main',
         baseSha: todo.baseSha || '',
         checkConflict,
+        onMergeTree: value => { tree = value },
       })
+      if (preview && tree && needsTestScripts(project.testCommand)) {
+        previewScripts.set(drift, parseTestScripts(await readTreePackageJson(project.repoPath, tree)))
+      }
+      if (preview && drift?.available && project.testCommand) {
+        previewManifest.set(drift, await isManifestRequired(project.repoPath, tree || drift.headSha, drift.baseTipSha).catch(() => false))
+      }
       return drift?.available ? drift : null
     } catch {
       return null
@@ -1536,7 +1641,7 @@ export function createOrchestrator({
     if (!rawRef) {
       if (adhoc) {
         const owners = buildOwnedProjectsByAgent()
-        const choices = db.listAgents()
+        const choices = db.listAgents({ accountId: project.accountId })
           .filter(a => a.role !== 'reviewer' && a.role !== 'chief' && !owners.has(a.id))
           .map(a => `${a.name} (${a.id}) — ${clampText(a.description || a.roleLabel || a.role, 160)}`)
         throw Object.assign(
@@ -1546,7 +1651,7 @@ export function createOrchestrator({
       }
       return { agentId: '', overridden: false, overrideNote: '' }
     }
-    const target = adhoc ? requireAdhocAgent(requestedAgentId) : db.findAgentByRef(rawRef)
+    const target = adhoc ? requireAdhocAgent(requestedAgentId) : db.findAgentByRef(rawRef, project?.accountId)
     if (!adhoc && caller !== 'chief') {
       return { agentId: target ? target.id : rawRef, overridden: false, overrideNote: '' }
     }
@@ -1609,10 +1714,11 @@ export function createOrchestrator({
     requestedReviewerId = '',
     builderAgentId = '',
     caller = 'user',
+    accountId = project?.accountId ?? (todo ? db.accounts.ownerOf(todo) : undefined),
   } = {}) {
     const rawRef = String(requestedReviewerId || '').trim()
     if (!rawRef) return { reviewerAgentId: '' }
-    const target = db.findAgentByRef(rawRef)
+    const target = db.findAgentByRef(rawRef, accountId)
     if (caller !== 'chief') {
       return { reviewerAgentId: target ? target.id : rawRef }
     }
@@ -1638,14 +1744,14 @@ export function createOrchestrator({
     return { reviewerAgentId: target.id }
   }
 
-  function validateChiefProjectAgents({ project = null, ownerAgentId, reviewerAgentId, caller = 'chief' } = {}) {
+  function validateChiefProjectAgents({ project = null, ownerAgentId, reviewerAgentId, caller = 'chief', accountId = project?.accountId } = {}) {
     const out = {}
     const projName = project ? (project.displayName || project.name || project.id) : '新建项目'
     if (ownerAgentId !== undefined) {
       const rawOwner = String(ownerAgentId || '').trim()
       const curOwner = project?.ownerAgentId ? db.getAgent(project.ownerAgentId) : null
       if (caller === 'chief' && curOwner) {
-        const resolved = rawOwner ? db.findAgentByRef(rawOwner) : null
+        const resolved = rawOwner ? db.findAgentByRef(rawOwner, accountId) : null
         if (!rawOwner || !resolved || resolved.id !== curOwner.id) {
           throw Object.assign(
             new Error(`项目「${projName}」已绑定专属主程「${curOwner.name} (${curOwner.id})」，禁止总管通过 configure_project 清空或更换现有专属主程；如需变更请由用户在工作台项目设置中修改。`),
@@ -1656,7 +1762,7 @@ export function createOrchestrator({
       } else if (!rawOwner) {
         out.ownerAgentId = ''
       } else {
-        const target = db.findAgentByRef(rawOwner)
+        const target = db.findAgentByRef(rawOwner, accountId)
         if (!target) {
           throw Object.assign(
             new Error(`未找到指定的项目专属主程 Agent：${rawOwner}（请先调用 list_agents 核对可用 Agent ID）`),
@@ -1677,23 +1783,24 @@ export function createOrchestrator({
       if (!rawRev) {
         out.reviewerAgentId = ''
       } else {
-        const revCheck = validateChiefReviewerDispatch({ project, requestedReviewerId: rawRev, caller })
+        const revCheck = validateChiefReviewerDispatch({ project, requestedReviewerId: rawRev, caller, accountId })
         out.reviewerAgentId = revCheck.reviewerAgentId
       }
     }
     return out
   }
 
-  function pickAgentByRole(preferredId, fallbackRole) {
+  // #578 `accountId`: whose team stands in when the preferred agent is gone. Left out, it is the administrator's.
+  function pickAgentByRole(preferredId, fallbackRole, accountId = '') {
     if (preferredId) {
-      const found = db.findAgentByRef(preferredId)
+      const found = db.findAgentByRef(preferredId, accountId)
       if (found) {
         const badBuilder = fallbackRole === 'builder' && (found.role === 'chief' || found.role === 'reviewer')
         const badReviewer = fallbackRole === 'reviewer' && found.role === 'chief'
         if (!badBuilder && !badReviewer) return found
       }
     }
-    const all = db.listAgents()
+    const all = db.listAgents({ accountId })
     const matches = all.filter(a => a.role === fallbackRole)
     if (!matches.length) return null
     let pool = matches
@@ -1759,9 +1866,10 @@ export function createOrchestrator({
     if (!lost.length) return { topic: null, lost } // a card without a managing topic wakes nobody
     const latest = topics => topics.filter(t => !t.archived && !t.executorAgentId)
       .sort((a, b) => b.lastMessageAt - a.lastMessageAt || b.updatedAt - a.updatedAt)[0] || null
-    const { chiefAgentId } = db.getSettings()
+    const accountId = db.accounts.ownerOf(todo)
+    const chiefAgentId = db.getChiefAgentId(accountId)
     const topic = latest(db.listTopics({ projectId: todo.projectId }))
-      || (lost.some(x => x.archived) ? null : latest(db.listTopics().filter(t => t.chiefAgentId === chiefAgentId)))
+      || (lost.some(x => x.archived) ? null : latest(db.listTopics({ accountId }).filter(t => t.chiefAgentId === chiefAgentId)))
     return { topic, lost }
   }
 
@@ -1921,6 +2029,7 @@ export function createOrchestrator({
       quotaSnapshots: db.listQuotaProviders(),
       nowMs: clock(),
     })
+    assertAgent(db, agent, config)
     const engine = resolveRuntimeEngine(config.harness)
     if (harnessUpdater.isUpdating(engine)) {
       throw Object.assign(new Error(`引擎 ${engine} 正在更新中，请等待更新完成后再试`), { status: 409, code: 'HARNESS_UPDATE_IN_PROGRESS' })
@@ -1951,6 +2060,8 @@ export function createOrchestrator({
       }))
       prompt = [
         agent.systemPrompt,
+        // First migrated turn: the new session is only linked by startExecutorTurn below.
+        migration && !reuse ? db.selectDocumentIndex({topicId:topic.id,executor:true}).text : '',
         `你是 ${agent.name}，正在独立会话中直接回复用户。工作目录为 ${cwd}，请将交付文件存放在这里并用相对链接引用。`,
         '当前任务与项目无关，不建卡、不派工、不审查。需要保存知识库成果时用 save_document，只传 title 和 content，自动归入当前话题的产物中心。',
         recent.length ? `本执行会话最近对话（仅供参考）：\n${JSON.stringify(recent)}` : '',
@@ -2009,8 +2120,9 @@ export function createOrchestrator({
     const rt = ensureRuntimeAvailable()
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
-    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId)
     const { pick, directCfg } = pickTopicConfig(topic, chief, overrideConfigId)
+    assertAgent(db, chief, pick.config, directCfg ? topic.id : '')
     const engine = resolveRuntimeEngine(pick.config.harness)
     if (harnessUpdater.isUpdating(engine)) {
       throw Object.assign(new Error(`引擎 ${engine} 正在更新中，请等待更新完成后再试`), { status: 409, code: 'HARNESS_UPDATE_IN_PROGRESS' })
@@ -2028,7 +2140,7 @@ export function createOrchestrator({
         || (existingSession.cwd && cwd && resolve(existingSession.cwd) !== resolve(cwd))) sessionId = ''
     }
     if (!sessionId) {
-      const created = rt.createSession({ title: `Topic: ${topic.title}`, agent: engine, cwd, modelConfig: pick.config, role: 'chief' })
+      const created = rt.createSession({ title: `Topic: ${topic.title}`, agent: engine, cwd, modelConfig: pick.config, role: 'chief', ...(migration ? {agentId:chief.id} : {}) })
       sessionId = created.id
       isNewSession = true
     } else {
@@ -2037,9 +2149,10 @@ export function createOrchestrator({
 
     const attachmentBlock = formatAttachmentsForAgent(meta?.attachments)
     const turnBody = [String(text || '').trim(), attachmentBlock].filter(Boolean).join('\n\n')
-    const settings = db.getSettings()
-    const allProjects = db.listProjects()
-    const allAgents = db.listAgents()
+    const { accountId } = topic
+    const settings = db.getAccountSettings(accountId)
+    const allProjects = db.listProjects({ accountId })
+    const allAgents = db.listAgents({ accountId })
     const isColdResume = Boolean(
       !isNewSession
       && sessionId
@@ -2051,7 +2164,7 @@ export function createOrchestrator({
       : { memories: [], stats: { total: 0, injected: 0, omitted: 0, injectedIds: [], omittedIds: [] } }
     const docSelection = db.selectDocumentIndex({ projectId: project?.id, topicId: topic.id, chief: true })
     const nextInstructionsKey = computeChiefInstructionsKey({ chief, settings, project, projects: allProjects, agents: allAgents, topic })
-    const projectTodos = db.listChiefTodos(project?.id)
+    const projectTodos = db.listChiefTodos(project?.id, accountId)
     const activeWork = buildTopicActiveWork(projectTodos, project?.id, allAgents, allProjects)
     const nextActiveWorkKey = activeWork ? activeWork.key : (topic.activeWorkKey || '')
     let nextKnownMemory = topic.knownMemory
@@ -2069,7 +2182,7 @@ export function createOrchestrator({
         log?.info?.(`[core] document index injection 已注入 ${docSelection.stats.injected} / 总 ${docSelection.stats.total}`, docDiag)
         emit('core.document.injection', docDiag)
       }
-      const journal = db.listWorkJournal({ projectId: project?.id, limit: 8 })
+      const journal = db.listWorkJournal({ projectId: project?.id, limit: 8, accountId })
       const baseInstructions = buildChiefInstructions({
         chief,
         settings,
@@ -2175,6 +2288,7 @@ export function createOrchestrator({
       activeWorkKey: topic.activeWorkKey,
     }
     const runResult = rt.run(sessionId, inputPrompt, {
+      ...(migration && directCfg ? { [catalogTopic]:topic.id } : {}),
       modelConfig: pick.config,
       memoryIncluded: true,
       settlement: {
@@ -3032,8 +3146,9 @@ export function createOrchestrator({
     caller = 'user',
     allowAgentOverride = false,
     overrideReason = '',
+    accountId = '',
   }) {
-    const project = projectId ? db.getProject(projectId) : db.getAdhocProject()
+    const project = projectId ? db.getProject(projectId) : db.getAdhocProject(topicId ? db.getTopic(topicId)?.accountId : accountId)
     if (!project) throw new Error(`Project not found: ${projectId}`)
     const dispatchCheck = validateChiefAgentDispatch({
       project,
@@ -3100,6 +3215,7 @@ export function createOrchestrator({
 
   // Scope the session, prompt and workspace diff to this card without changing the shared project.
   function executionProject(todo, { resume = false, create = true } = {}) {
+    if (create) assertTask(db, todo)
     const project = db.getProject(todo.projectId)
     if (project?.systemKey !== 'adhoc') return project
     try {
@@ -3119,7 +3235,7 @@ export function createOrchestrator({
   }
 
   function assertAdhocAgentUnchanged(todo, agentId) {
-    if (agentId === undefined || agentId === todo.agentId || todo.projectId !== db.getAdhocProject().id) return
+    if (agentId === undefined || agentId === todo.agentId || todo.projectSystemKey !== 'adhoc') return
     throw Object.assign(new Error('临时任务暂不支持改派，请新建任务卡指定新执行者'), {
       code: 'AGENT_DISPATCH_FORBIDDEN', status: 400,
     })
@@ -3234,6 +3350,7 @@ export function createOrchestrator({
       overrideReason,
     })
     const resolvedAgentId = dispatchCheck.agentId
+    if (migration) assertAgent(db, builderAgentForTodo(todo, resolvedAgentId, project))
     if (project.systemKey === 'adhoc') assertAdhocAgentUnchanged(todo, resolvedAgentId)
     // If Chief omitted agent_id on an existing card, still block hard-forbidden residual assignees
     // (chief / reviewer / another project's dedicated owner) while preserving valid same-project overrides.
@@ -3501,6 +3618,7 @@ export function createOrchestrator({
         cwd: worktreePath || project.repoPath || workspaceDir,
         modelConfig: pick.config,
         role: 'builder',
+        ...(migration ? {agentId:builder.id} : {}),
         ...(readOnly ? { readOnly: true } : {}),
       })
       sessionId = created.id
@@ -3696,7 +3814,7 @@ export function createOrchestrator({
     if (!todo) return null
     const proj = project || db.getProject(todo.projectId)
     if (proj?.systemKey === 'adhoc') return db.getAgent(todo.agentId)
-    return pickAgentByRole(agentId || todo.agentId || proj?.ownerAgentId || '', 'builder')
+    return pickAgentByRole(agentId || todo.agentId || proj?.ownerAgentId || '', 'builder', proj?.accountId)
   }
 
   function queuedTodosForAgent(agentId) {
@@ -3908,7 +4026,7 @@ export function createOrchestrator({
     const unverified = probes.filter(p => !isVerifiedHealthy(p))
     const detail = probes.map(p => {
       const tag = p.status === 'ready'
-        ? '仅凭据探活(未读到真实余额)'
+        ? '仅检查了凭据，未读取余额'
         : (p.exhausted ? 'exhausted' : (p.balance || p.status))
       return `${p.label || p.provider}:${tag}`
     }).join('，')
@@ -4025,7 +4143,7 @@ export function createOrchestrator({
     queuedAt = 0,
     caller = '',
   }) {
-    if (todo.projectId === db.getAdhocProject().id) requireAdhocAgent(todo.agentId)
+    if (todo.projectSystemKey === 'adhoc') requireAdhocAgent(todo.agentId)
     const max = maxConcurrentBuilds()
     const existing = db.getTodoQueueItem(todo.id)
     const full = occupiedBuildSlots() >= max
@@ -4444,7 +4562,7 @@ export function createOrchestrator({
       builderAgentId: todo.agentId || project.ownerAgentId || '',
       caller,
     })
-    const reviewer = pickAgentByRole(revCheck.reviewerAgentId || todo.reviewerAgentId || project.reviewerAgentId, 'reviewer')
+    const reviewer = pickAgentByRole(revCheck.reviewerAgentId || todo.reviewerAgentId || project.reviewerAgentId, 'reviewer', project.accountId)
     if (!reviewer) throw new Error('未找到可用的独立审查官 Agent')
     if (caller === 'chief') {
       if (reviewer.role !== 'reviewer') {
@@ -4461,16 +4579,18 @@ export function createOrchestrator({
       }
     }
 
-    if (activeBuilds.has(todo.id) || reservingBuilds.has(todo.id) || activeGates.has(todo.id)
-        || inFlightMerges.has(todo.id) || (settlingBuildMeta.has(todo.id) && todo.phase === 'building')) {
+    const reviewBlocked = () => activeBuilds.has(todo.id) || reservingBuilds.has(todo.id) || activeGates.has(todo.id)
+      || inFlightMerges.has(todo.id) || (settlingBuildMeta.has(todo.id) && todo.phase === 'building')
+    if (reviewBlocked()) {
       throw Object.assign(new Error('构建或合入尚未结束，请稍后再发起审查'), { status: 409 })
     }
     assertNotCancelling(todo.id)
+    // 新请求仍由状态机拒绝非法阶段；只有准备期间失效的请求才静默放弃。
+    if (todo.phase !== 'reviewing') transitionPhase(todo.phase, 'START_REVIEW')
     if (memoryGuard?.holding()) {
       // A failed review that starts over on another model waits as well, but not in `reviewing`: without a run the
       // watchdog takes the card for an orphan. Any other phase has to allow a review now, not when memory is back.
-      if (todo.phase !== 'reviewing') transitionPhase(todo.phase, 'START_REVIEW')
-      else if (!activeReviews.has(todo.id)) todo = db.updateTodo(todo.id, { phase: transitionPhase(todo.phase, 'CANCEL') })
+      if (todo.phase === 'reviewing' && !activeReviews.has(todo.id)) todo = db.updateTodo(todo.id, { phase: transitionPhase(todo.phase, 'CANCEL') })
       return memoryHold.holdReview(todo, { reviewerAgentId, caller, configId, explicitConfig, triedConfigIds })
     }
     const preparation = beginPreparation(todo.id, 'review')
@@ -4480,15 +4600,19 @@ export function createOrchestrator({
     let headSha = ''
     let diffSummary = ''
     let reviewBaseDrift = null
+    let snap = null
+    const buildDispatch = db.getBuildIntent(todo.id)?.dispatchId
+    const priorDispatch = reviewDispatchId(todo)
     if (todo.worktreePath) {
       const committed = await commitWorktreeChanges(todo.worktreePath, `chore(#${todo.number}): checkpoint before review`, {
         repoPath: project.repoPath,
+        branchName: todo.branchName || '',
       })
       if (shuttingDown) return { cancelled: true }
       headSha = committed.headSha
       // Re-bootstrap worktree dependencies removed during git commit so the reviewer can run tests/linters.
       ensureWorktreeDeps(todo, project)
-      const snap = await captureWorktreeSnapshot({
+      snap = await captureWorktreeSnapshot({
         repoPath: project.repoPath,
         worktreePath: todo.worktreePath,
         baseBranch: todo.baseBranch || project.defaultBranch || 'main',
@@ -4496,26 +4620,13 @@ export function createOrchestrator({
       })
       if (shuttingDown) return { cancelled: true }
       reviewBaseDrift = snap.baseDrift?.available ? snap.baseDrift : null
-      db.updateTodo(todo.id, { diffs: snap.diffs, diffStat: snap.diffStat })
       diffSummary = snap.diffs.length
         ? snap.diffs.map(d => `${d.status} ${d.path} (+${d.additions}/-${d.deletions})`).join('\n')
         : '（警告：当前工作树相对于基准分支未检测到代码变更，0 files changed）'
     }
 
     if (preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
-    const previousReview = activeReviews.get(todo.id)
-    if (previousReview) {
-      await stopReviewForReplacement(todo.id, previousReview)
-      if (preparation.cancelled) return { cancelled: true }
-    }
-    const latestBeforeReview = db.getTodo(todo.id)
-    if (!latestBeforeReview) throw new Error(`Todo not found: ${todo.id}`)
-    const baseReviewTodo = latestBeforeReview
-    const nextPhase = baseReviewTodo.phase === 'reviewing'
-      ? 'reviewing'
-      : transitionPhase(baseReviewTodo.phase, 'START_REVIEW')
-
-    const priorReviewCtx = extractPriorReviewContext(baseReviewTodo)
+    const priorReviewCtx = extractPriorReviewContext(todo)
     const gitHandoff = (todo.worktreePath && priorReviewCtx?.previousHeadSha)
       ? await inspectIncrementalReviewHandoff({
           worktreePath: todo.worktreePath,
@@ -4527,6 +4638,36 @@ export function createOrchestrator({
       : null
     if (shuttingDown) return { cancelled: true }
     if (preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
+
+    // 快照和交接都可能基于旧提交。等 Git 返回后再核对卡片，合入拿到卡锁时阶段可能仍是 review。
+    const readBinding = () => readReviewBinding(todo.worktreePath, { repoPath: project.repoPath })
+    let binding = todo.worktreePath ? await readBinding() : null
+    if (shuttingDown) return { cancelled: true }
+    const previousReview = activeReviews.get(todo.id)
+    // 并发首审仍可接替刚启动的会话。复审交接不能接替后来者，即使两轮审查同一提交。
+    const replacing = previousReview && !todo.reviewSessionId && !priorReviewCtx
+    const stalePreparation = cur => preparation.cancelled || !cur || reviewBlocked()
+      || cur.mergeCommitSha !== todo.mergeCommitSha || cur.worktreePath !== todo.worktreePath
+      || cur.sessionId !== todo.sessionId || db.getBuildIntent(todo.id)?.dispatchId !== buildDispatch
+      || cur.phase !== (replacing ? 'reviewing' : todo.phase)
+      || cur.reviewSessionId !== (replacing ? previousReview.sessionId : todo.reviewSessionId)
+      || reviewDispatchId(cur) !== (replacing ? previousReview.dispatchId : priorDispatch)
+      || cur.reviewSha !== todo.reviewSha || cur.review?.headSha !== todo.review?.headSha
+      || cur.testGate?.headSha !== todo.testGate?.headSha || (binding && binding.headSha !== headSha)
+    let baseReviewTodo = db.getTodo(todo.id)
+    if (stalePreparation(baseReviewTodo)) return { cancelled: true, todo: baseReviewTodo }
+    if (previousReview) {
+      await stopReviewForReplacement(todo.id, previousReview)
+      if (preparation.cancelled) return { cancelled: true }
+      if (todo.worktreePath) binding = await readBinding()
+      if (shuttingDown) return { cancelled: true }
+      baseReviewTodo = db.getTodo(todo.id)
+      if (stalePreparation(baseReviewTodo) || activeReviews.has(todo.id)) return { cancelled: true, todo: baseReviewTodo }
+    }
+    // 从最后一次核对到登记会话不再让出事件循环，阶段和时间线均取自最新卡片。
+    const nextPhase = baseReviewTodo.phase === 'reviewing'
+      ? 'reviewing'
+      : transitionPhase(baseReviewTodo.phase, 'START_REVIEW')
     const reviewHandoff = priorReviewCtx
       ? { ...priorReviewCtx, git: gitHandoff }
       : null
@@ -4542,6 +4683,7 @@ export function createOrchestrator({
       avoidFamily: buildModelInfo?.family || '',
       nowMs: clock(),
     })
+    assertAgent(db, reviewer, pick.config)
     const reviewPickNote = describeStartPick(pick, agentCooldownMs(reviewer))
     const reviewStartPick = (pick.reason || pick.crossFamily || pick.quota) ? summarizeStartPick(pick, reviewPickNote) : null
     const reviewPinned = Boolean(explicitConfig && configId && pick.config.id === configId)
@@ -4574,17 +4716,19 @@ export function createOrchestrator({
       cwd: todo.worktreePath || project.repoPath || workspaceDir,
       modelConfig: pick.config,
       role: 'reviewer',
+      ...(migration ? {agentId:reviewer.id} : {}),
       readOnly: isReadOnlyAgent(reviewer, pick.config, 'reviewer'),
     })
 
     const staleReviewSids = new Set([
       todo.reviewSessionId,
-      latestBeforeReview?.reviewSessionId,
+      baseReviewTodo.reviewSessionId,
       previousReview?.sessionId,
     ].filter(sid => sid && sid !== session.id))
 
     const updated = db.updateTodo(todo.id, {
       phase: nextPhase,
+      ...(snap ? { diffs: snap.diffs, diffStat: snap.diffStat } : {}),
       lastError: '',
       reviewerAgentId: reviewer.id,
       reviewActiveConfigId: pick.config.id,
@@ -4824,6 +4968,7 @@ export function createOrchestrator({
   // and merge when it comes up. The card is not locked while it waits; it can still be stopped or sent back.
   async function mergeBuild(input) {
     const todo = db.getTodo(input.todoId)
+    assertTask(db, todo)
     const project = todo && db.getProject(todo.projectId)
     if (!project || !landsBranch(todo, project)) return withTodoFinalization(input, mergeBuildLocked)
     const repoKey = canonicalRepoKey(project.repoPath)
@@ -4937,7 +5082,7 @@ export function createOrchestrator({
     const baseBranch = todo.baseBranch || project.defaultBranch || 'main'
     const binding = await attachUiChangeSinceConfirm(todo, project, await readReviewBinding(todo.worktreePath, { repoPath: project.repoPath }))
     const headSha = binding?.headSha || ''
-    const drift = await readTodoBaseDrift(todo, project)
+    const drift = await readTodoBaseDrift(todo, project, { preview: !plan })
     let baseTip = await readBranchTip(project.repoPath, baseBranch)
     let candidate = null
     let planError = null
@@ -4954,13 +5099,17 @@ export function createOrchestrator({
         planError = err
       }
     }
-    return { baseBranch, binding, headSha, drift, baseTip, candidate, planError }
+    // The project command may change before the train is judged. Bind the scripts to the tree, not to that command.
+    const scripts = candidate
+      ? parseTestScripts(await readTreePackageJson(project.repoPath, candidate.tree))
+      : !plan && drift?.baseTipSha === baseTip ? scriptsForPreview(todo, project, binding, drift) : null
+    const manifestRequired = await isManifestRequired(project.repoPath, candidate?.tree || headSha, baseTip)
+    return { baseBranch, binding, headSha, drift, baseTip, candidate, scripts, manifestRequired, planError }
   }
 
   // `claim.confirmSha` is the user's go-ahead for a commit without a valid review, taken by the first pass, when they
-  // asked, and for that commit only. `landingTree` is what the base branch would contain afterwards: the card's own
-  // merge result, or that of the whole train it lands with.
-  function judgeMergeFacts(todo, { caller = 'chief', autoMerged = false, force = false, confirmUnreviewed = false }, claim, facts, landingTree = facts.candidate?.tree) {
+  // asked, and for that commit only. The landing tree and scripts always come from the same (last) car.
+  function judgeMergeFacts(todo, { caller = 'chief', autoMerged = false, force = false, confirmUnreviewed = false }, claim, facts, landing = facts) {
     const { binding, headSha, drift, baseBranch, baseTip, candidate } = facts
     const byUser = caller === 'user' && !autoMerged
     todo = db.getTodo(todo.id) || todo
@@ -4972,8 +5121,8 @@ export function createOrchestrator({
     claim.judged = true
     const verdict = mergeEligibility({
       gate: todo.testGate, testCommand: project.testCommand, headSha, clean: Boolean(binding?.clean), dirtyCount: binding?.dirtyCount,
-      baseBranch, baseTip, candidate: candidate && { ...candidate, tree: landingTree },
-      review: todo.review, reviewSha: todo.reviewSha, unreviewedConfirmSha: claim.confirmSha,
+      baseBranch, baseTip, candidate: candidate && { ...candidate, tree: landing.candidate.tree }, scripts: landing.scripts,
+      manifestRequired: landing.manifestRequired, review: todo.review, reviewSha: todo.reviewSha, unreviewedConfirmSha: claim.confirmSha,
       // a user who merges a deploy card by hand has released it
       ...(byUser ? {} : readHumanGates(todo, { liveBinding: binding, baseDrift: drift })),
       caller, autoMerged,
@@ -5184,7 +5333,7 @@ export function createOrchestrator({
     getDeliverySnapshot,
     listCards,
     getCard,
-  } = createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqliteLockError })
+  } = createCardViews({ db, dataDir, clock, readTodoBaseDrift, scriptsForPreview, manifestForPreview, isSqliteLockError })
 
   const {
     createCard,
@@ -5368,7 +5517,7 @@ export function createOrchestrator({
       // Select an independent read-only reviewer (never the builder) if runtime is active.
       let reviewer = null
       if (runtime) {
-        const candidate = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer')
+        const candidate = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer', project?.accountId)
         if (candidate && candidate.role === 'reviewer' && (!todo.agentId || candidate.id !== todo.agentId)) {
           reviewer = candidate
         }
@@ -5395,6 +5544,7 @@ export function createOrchestrator({
             cwd: todo.worktreePath || project?.repoPath || workspaceDir,
             modelConfig: pick.config,
             role: 'reviewer',
+            ...(migration ? {agentId:reviewer.id} : {}),
             readOnly: isReadOnlyAgent(reviewer, pick.config, 'reviewer'),
           })
           const runRes = runtime.run(session.id, critiquePrompt, { modelConfig: pick.config })
@@ -5702,7 +5852,7 @@ export function createOrchestrator({
 
   async function reviewConfirmedUi(todo, note = '') {
     const project = db.getProject(todo.projectId)
-    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer')
+    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer', project?.accountId)
     if (runtime && reviewer?.role === 'reviewer' && reviewer.id !== todo.agentId) {
       const result = await runIndependentReview({ todoId: todo.id, reviewerAgentId: reviewer.id, caller: 'user' })
       return { result, launched: !result.cancelled }
@@ -5933,7 +6083,7 @@ export function createOrchestrator({
         }
 
         if (deliveryAction === 'approve_merge' && liveSnapshot.deliveryState.requiresMerge && !liveSnapshot.review.approved && !confirmUnreviewed) {
-          throw cardForbiddenError('该代码卡尚未通过独立审查（APPROVED），请再次确认后执行未审合入（confirmUnreviewed）')
+          throw cardForbiddenError('代码卡尚未通过独立审查。若要未审合入，请再次确认。')
         }
 
         // #350 A failed merge is decided from `failed`: both ways on lead through the review gate.
@@ -7122,7 +7272,7 @@ export function createOrchestrator({
         retireCardSession(sid)
       }
     }
-    emit('core.todo.deleted', { todoId: todo.id, stopped: stopped.length })
+    emit('core.todo.deleted', { todoId: todo.id, projectId: todo.projectId, stopped: stopped.length })
     await drainTodoQueue().catch(() => {})
     return { ...result, todoId: todo.id, number: todo.number, title: todo.title, stopped, worktrees }
   }
@@ -7244,7 +7394,7 @@ export function createOrchestrator({
         try { runtime?.remove?.(sid) } catch {}
       }
     }
-    emit('core.project.deleted', { projectId: pid, stopped: stopped.length })
+    emit('core.project.deleted', { projectId: pid, accountId: project.accountId, stopped: stopped.length })
     await drainTodoQueue().catch(() => {})
     return { ...result, preview, stopped, stoppedTopics, worktrees }
   }
@@ -7423,10 +7573,10 @@ export function createOrchestrator({
     })
   }
 
-  function listArtifacts(readScope) {
+  function listArtifacts(readScope, { accountId } = {}) {
     const groups = new Map()
     // Filesystem manifests belong to the local workbench. A bound caller only sees scoped documents.
-    for (const topic of readScope ? [] : db.listTopics({ includeArchived: true })) {
+    for (const topic of readScope ? [] : db.listTopics({ includeArchived: true, accountId })) {
       let baseDir
       try { baseDir = ensureTopicWorkspace(workspaceDir, topic.id, { create: false }) } catch { continue }
       const manifest = captureWorkspaceManifest(baseDir)
@@ -7437,7 +7587,7 @@ export function createOrchestrator({
         topicId: topic.id, projectId: topic.projectId, title: topic.title, baseDir, files, truncated: manifest.truncated, documents: [],
       })
     }
-    for (const doc of db.listArtifactDocuments(readScope)) {
+    for (const doc of db.listArtifactDocuments(readScope, { accountId })) {
       if (!groups.has(doc.topicId)) {
         const topic = readScope ? null : db.getTopic(doc.topicId)
         groups.set(doc.topicId, {
@@ -7685,7 +7835,7 @@ export function createOrchestrator({
 
   const topicWakes = {
     db, sendTopicMessage, emit, isStopping,
-    chiefAgentFor: topic => pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief'),
+    chiefAgentFor: topic => pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId),
     quotaPaused: (agent, now) => quotaGateStatus({ agent, cooldowns: db.listCooldownsForAgent(agent.id), nowMs: now }).paused,
     canAutoRun: () => Boolean(runtime),
   }
@@ -8037,7 +8187,7 @@ export function createOrchestrator({
               agentId: healedRun.agentId,
               configId: healedRun.configId,
               category: 'timeout',
-              reason: '停滞看门狗硬自愈（零输出静默超时），已对该线路施加冷却',
+              reason: '线路长时间没有输出，已进入冷却期。',
             })
           }
           healed.push(noteHealedForReopen(todoId, entry.phase, now)) // #64: returns todoId
@@ -8276,7 +8426,7 @@ export function createOrchestrator({
   // KeepAlive, crash, manual, upgrade) the cards the database shows in these phases have no run behind them.
   const INTERRUPTIBLE_PHASES = Object.freeze(['building', 'reviewing', 'merging'])
   const RESTART_INTERRUPTION = Object.freeze({ code: 'KERNEL_RESTART_INTERRUPTED', reason: '内核重启，运行已中断' })
-  const ORPHANED_RUN = Object.freeze({ code: 'RUN_ORPHANED', reason: '停滞看门狗：卡片处于运行阶段但内核没有对应运行（孤儿）' })
+  const ORPHANED_RUN = Object.freeze({ code: 'RUN_ORPHANED', reason: '任务卡显示运行中，但未找到对应的运行记录' })
 
   // ── #55 run log tap (src/core/run-log-tap.mjs) ─────────────────────────────────────────────────────────────────
   // Fed by handleRuntimeEvent (first line after the event fields are read). Owner = the active build/review run of
@@ -8328,6 +8478,7 @@ export function createOrchestrator({
     tempRoots: hygiene?.tempRoots || [],
     reportRoots: hygiene?.reportRoots || [],
     backupDirs: hygiene?.backupDirs || [],
+    managedHome: hygiene?.managedHome || '',
     // Live runs + the active phases. Not the finalization / cancel locks: the card being finalized or cancelled is
     // exactly the one scheduling its cleanup (it runs after the caller returns), and its new phase is not active.
     // activeWorktrees: their worktree paths, so no sweep (startup / daily / manual) removes temp dirs registered there.
@@ -8371,6 +8522,8 @@ export function createOrchestrator({
     db, log, guard: memoryGuard, canLaunch: drainOnStartup !== false, isStopping, writeProgress,
     drainTodoQueue, runIndependentReview, wakeManagingTopic,
   })
+  const stopCpuMonitor = (schedulePollMs > 0 || watchdogPollMs > 0) && !process.env.IC_GATE_SESSION
+    ? testAdmission.monitor() : null
 
   // The card is merged, completed or closed: what it leaves behind goes after the caller has returned.
   function cardOver(todo, reason) {
@@ -8383,7 +8536,7 @@ export function createOrchestrator({
   // The timers and the wall clock are looked up per call as well, exactly as the inline code did (a test that mocks
   // the global timers after the engine is built still drives the startup sweep).
   const {
-    lastDailyRetention, scheduleStartupHygiene, cancelStartupHygiene, runTopicAutoArchive, tickMaintenance,
+    dailyStatus, previewSpace, scheduleStartupHygiene, cancelStartupHygiene, runTopicAutoArchive, tickMaintenance,
   } = createDailyMaintenance({
     db, runtime, clock, emit, log, isStopping, hygiene, hygieneService, activeTopicRuns,
     wallClock: () => Date.now(),
@@ -8392,20 +8545,24 @@ export function createOrchestrator({
     syncWorkJournal: () => syncWorkJournal(),
   })
 
-  if (launchCapable) externalWaits.recover()
+  if (launchCapable && !holding()) externalWaits.recover()
   if (Number(schedulePollMs) > 0) {
     scheduleTimer = setInterval(() => {
+      if (preparingReplacement) return
       void tickSchedules().catch(err => log?.warn?.('[core] tickSchedules failed', { error: String(err?.message || err) }))
+      if (holding()) return
       if (launchCapable) void externalWaits.tick().catch(err => log?.warn?.('[core] tickExternalWaits failed', { error: String(err?.message || err) }))
       void tickMaintenance().catch(err => log?.warn?.('[core] tickMaintenance failed', { error: String(err?.message || err) }))
       void memoryHold.tick().catch(err => log?.warn?.('[core] tickHostPressure failed', { error: String(err?.message || err) }))
       void tickWatchdog().catch(err => log?.warn?.('[core] tickWatchdog failed', { error: String(err?.message || err) }))
       void tickQuotaGate().catch(err => log?.warn?.('[core] tickQuotaGate failed', { error: String(err?.message || err) }))
       void tickAutonomy().catch(err => log?.warn?.('[core] tickAutonomy failed', { error: String(err?.message || err) }))
+      void memoryProposals.tick().catch(() => log?.warn?.('[core] memory proposal tick failed'))
     }, Math.max(1000, Number(schedulePollMs)))
     scheduleTimer.unref?.()
   } else if (Number(watchdogPollMs) > 0) {
     watchdogTimer = setInterval(() => {
+      if (holding()) return
       void memoryHold.tick().catch(err => log?.warn?.('[core] tickHostPressure failed', { error: String(err?.message || err) }))
       void tickWatchdog().catch(err => log?.warn?.('[core] tickWatchdog failed', { error: String(err?.message || err) }))
       void tickQuotaGate().catch(err => log?.warn?.('[core] tickQuotaGate failed', { error: String(err?.message || err) }))
@@ -8503,6 +8660,7 @@ export function createOrchestrator({
     autoMergeAfterReview,
     requireHumanForDeploy,
     requireUiConfirm,
+    accountId = '',
   } = {}) {
     const importMode = String(mode || 'local').trim().toLowerCase()
     if (!['local', 'clone', 'workspace'].includes(importMode)) {
@@ -8517,9 +8675,11 @@ export function createOrchestrator({
     const assertUnusedPath = p => {
       const target = resolve(p)
       const dup = db.listProjects().find(x => x.repoPath && resolve(x.repoPath) === target)
+      if (dup && dup.accountId !== accountId) throw new Error(`该目录已被另一个账号的项目使用，请换一个目录：${target}`)
       if (dup) throw new Error(`该目录已是项目「${dup.displayName || dup.name}」，无需重复导入：${target}`)
     }
     const extras = {
+      accountId,
       description,
       ...(accent ? { accent } : {}),
       ...(testTimeoutSec !== undefined ? { testTimeoutSec } : {}),
@@ -8582,7 +8742,7 @@ export function createOrchestrator({
     } else {
       if (!resolvedPath) throw new Error('local 模式需要提供 repoPath')
       inspected = await inspectRepo(resolvedPath)
-      if (!inspected.isGitRepo) throw new Error(`指定路径不是 Git 仓库: ${resolvedPath}（纯文件夹请用「文件夹 workspace」）`)
+      if (!inspected.isGitRepo) throw new Error(`指定路径不是 Git 仓库：${resolvedPath}。普通文件夹请选「文件夹工作区」。`)
       assertNotStudio(inspected.repoPath)
       assertUnusedPath(inspected.repoPath)
     }
@@ -8606,7 +8766,7 @@ export function createOrchestrator({
   async function getModelCatalog(input = {}, manual = false) {
     const harnessFilter = String(input?.harness || input?.id || '').trim()
     const filterBase = stripAcpSuffix(harnessFilter)
-    if (input?.refresh === true && adapters) {
+    if (input?.refresh === true && adapters && (!holding() || manual)) {
       const options = { force: manual, revalidate: true } // Automatic effort lookups can bypass the cache only.
       if (harnessFilter) await discovery.refreshOne(harnessFilter, options)
       else await discovery.refreshAll(options)
@@ -8765,6 +8925,22 @@ export function createOrchestrator({
     return opts?.identity ? knowledgeReadScopes(orchestrator, opts.identity.sessionId) : {}
   }
 
+  // The local workbench is the only confirmer. Bound sessions keep their MCP read/write policy.
+  function memoryAccess(opts) {
+    if (!opts?.identity) return { actor: 'user', readScope: null, user: true, accountId: opts?.accountId }
+    const { memoryReadScope } = searchScopes(opts)
+    return { actor: opts.identity.sessionId, readScope: memoryReadScope, user: false }
+  }
+
+  function memoryUser(opts) {
+    const access = memoryAccess(opts)
+    if (!access.user) throw makeRpcError('请在工作台确认记忆操作', ERROR_CODES.RPC_BAD_INPUT, 403)
+    return access
+  }
+
+  const selectDomain = input => tidyDomain(input, message => makeRpcError(message, ERROR_CODES.RPC_BAD_INPUT, 400))
+  const requestedDomain = input => input.scope || input.projectId || input.scopeId ? selectDomain(input) : null
+
   // `topic.waiting` is derived from a decision card (ask_user, the card actions, the boot backfill), never page input.
   function assertNoWaitingWrite(payload) {
     if (payload?.waiting === undefined) return
@@ -8774,8 +8950,20 @@ export function createOrchestrator({
   async function dispatchRpc(name, input = {}, opts = {}) {
     // #59: the client's view (active topic, page sizes) rides the HTTP envelope so every `state` an RPC returns is
     // built for it; AsyncLocalStorage keeps concurrent RPCs from seeing each other's view.
-    if (opts?.view && typeof opts.view === 'object' && rpcView.getStore() === undefined) return rpcView.run(opts.view, () => dispatchRpc(name, input, opts))
-    const payload = input && typeof input === 'object' ? input : {}
+    // #578 `opts.accountId` is who is logged in, set by the HTTP server once a second account exists. Lists and new rows
+    // take it from the payload, where a value sent by the page never survives.
+    const { accountId } = opts || {}
+    if ((accountId !== undefined || (opts?.view && typeof opts.view === 'object')) && rpcView.getStore() === undefined) {
+      return rpcView.run({ ...opts.view, accountId }, () => dispatchRpc(name, input, opts))
+    }
+    const { accountId: teamOf, ...payload } = input && typeof input === 'object' ? input : {}
+    if (accountId !== undefined) payload.accountId = accountId
+    if (accountId && (payload.scope === 'global' || (name === 'save-memory' && !payload.id && !payload.scope))) {
+      Object.assign(payload, { scope: 'global', scopeId: accountId })
+    }
+    if (migration && !migrationState(db).connections && ['refresh-quota-provider','refresh-all-quotas','test-notification','save-notifications','save-quota-provider'].includes(name)) {
+      throw Object.assign(new Error('请先在备份与迁移中确认外部连接。'), {status:409})
+    }
     switch (String(name || '')) {
       case 'get-state':
         return getStateSnapshot(payload)
@@ -8812,15 +9000,15 @@ export function createOrchestrator({
         return { ...res, status: row?.status || null, harnesses, state: getStateSnapshot() }
       }
       case 'list-team-skills':
-        return { teamSkills: await collectTeamSkills(payload.projectId || '') }
+        return listSkills(opts.identity ? { projectId: payload.projectId } : payload)
       case 'get-retention-status':
         return {
           retentionDays: db.getSettings().retentionDays,
           wakeLogCount: db.listWakeLog(500).length,
           attachmentCount: db.countAttachments(),
           documentCount: db.countDocuments(),
-          lastDailyRetention: lastDailyRetention(),
-          hygiene: hygieneService.status().last,
+          ...dailyStatus(),
+          ...(payload.preview === true ? { preview: await previewSpace() } : {}),
         }
       case 'run-retention-cleanup':
         return db.runRetentionCleanup(payload)
@@ -8873,8 +9061,13 @@ export function createOrchestrator({
       }
 
       // Agents & settings
-      case 'save-agent':
-        return { agent: db.saveAgent(payload), state: getStateSnapshot() }
+      case 'save-agent': {
+        const agent = teamOf ? { ...payload, accountId: teamOf } : payload
+        return { agent: migration && opts.authenticatedUser === true ? saveReleasedAgent(db, agent) : db.saveAgent(agent), state: getStateSnapshot() }
+      }
+      // #578 The administrator sees and edits every team. The state holds only the caller's own.
+      case 'list-account-agents':
+        return { agents: db.listAgents({ accountId: teamOf || '' }) }
       case 'delete-agent':
         return { ...db.deleteAgent(payload.id || payload.agentId), state: getStateSnapshot() }
       case 'resume-quota-pause':
@@ -8886,6 +9079,13 @@ export function createOrchestrator({
       }
       case 'save-settings':
         return { settings: db.updateSettings(payload), state: getStateSnapshot() }
+      // Same scope as the test budget, shared by the user's kernels and command-line runners.
+      case 'get-test-gate-status':
+        return { testGate: testAdmission.status() }
+      case 'save-test-gate-settings': {
+        const { accountId: _, ...patch } = payload // keys it does not know are refused
+        return { testGate: testAdmission.save(patch) }
+      }
       case 'get-notifications':
         return notifications.get()
       case 'save-notifications':
@@ -8935,9 +9135,9 @@ export function createOrchestrator({
       case 'run-topic-auto-archive':
         return { ...runTopicAutoArchive({ dryRun: payload.dryRun !== false, force: Boolean(payload.force) }), state: getStateSnapshot() }
       case 'list-topic-archive-log':
-        return { log: db.listTopicArchiveLog({ limit: payload.limit, topicId: payload.topicId || '' }) }
+        return { log: db.listTopicArchiveLog({ limit: payload.limit, topicId: payload.topicId || '', accountId }) }
       case 'list-topics-page':
-        return db.listTopicsPage({ limit: payload.limit, cursor: payload.cursor || '', includeArchived: Boolean(payload.includeArchived), archivedOnly: Boolean(payload.archivedOnly) })
+        return db.listTopicsPage({ limit: payload.limit, cursor: payload.cursor || '', includeArchived: Boolean(payload.includeArchived), archivedOnly: Boolean(payload.archivedOnly), accountId })
       case 'list-todos-page': {
         const res = db.listTodosPage({
           projectId: payload.projectId || '',
@@ -8946,6 +9146,7 @@ export function createOrchestrator({
           cursor: payload.cursor || '',
           includeArchived: Boolean(payload.includeArchived),
           projection: 'card',
+          accountId,
         })
         return { ...res, todos: res.todos.map(todoCardStub) }
       }
@@ -8994,7 +9195,7 @@ export function createOrchestrator({
         return refreshTodoDiff(payload)
       case 'list-archived-todos':
         // #59: SQL filter + card projection (was: every row of every card parsed, then filtered in JS).
-        return { todos: db.listTodosPage({ projectId: payload.projectId || '', archivedOnly: true, limit: 2000, projection: 'card' }).todos.map(todoCardStub) }
+        return { todos: db.listTodosPage({ projectId: payload.projectId || '', archivedOnly: true, limit: 2000, projection: 'card', accountId }).todos.map(todoCardStub) }
       case 'retry-merge':
         assertGateHasNoCard(payload.todoId, 'delivery')
         return { ...(await retryMerge(payload)), state: getStateSnapshot() }
@@ -9147,36 +9348,68 @@ export function createOrchestrator({
       }
 
       // Memories
+      case 'set-memory-proposals':
+      case 'get-memory-proposals':
+      case 'review-memory-proposal': {
+        const access = memoryUser(opts)
+        const domain = selectDomain(payload)
+        const project = domain.scope === 'project' && db.getProject(domain.scopeId)
+        if (!project || project.systemKey) throw makeRpcError('请选择有效项目', ERROR_CODES.RPC_BAD_INPUT, 400)
+        if (name === 'set-memory-proposals') return memoryProposals.configure(project, payload.enabled)
+        if (name === 'review-memory-proposal') return memoryProposals.review(project.id, payload, access)
+        return memoryProposals.status(project.id, payload)
+      }
       case 'get-injection-diagnostics':
         // Only an in-process host can supply the caller. Never accept identity from payload or view.
-        return injectionDiagnostics(orchestrator, opts?.identity?.sessionId, payload, id => pickAgentByRole(id, 'chief'))
+        return injectionDiagnostics(orchestrator, opts?.identity?.sessionId, payload, (id, account) => pickAgentByRole(id, 'chief', account))
       case 'list-memories':
         return { memories: db.listMemories(payload, searchScopes(opts).memoryReadScope), homeBudget: resolveMemoryHomeBudget(null, process.env) }
       case 'save-memory':
+        memoryUser(opts)
         return db.saveMemoryWithFeedback(payload, { actor: 'user', actorKind: 'user', source: 'ui' })
       case 'get-memory-governance':
-        return db.memoryGovernance(payload)
+        return db.memoryGovernance(payload, memoryAccess(opts).readScope)
       case 'curate-memories':
+        memoryUser(opts)
         return db.curateMemories(payload, { actor: 'user', actorKind: 'user', source: 'ui' })
       case 'delete-memory':
+        memoryUser(opts)
         return { memory: db.setMemoryArchived(payload.id || payload.memoryId, true, { actor: 'user', actorKind: 'user', source: 'ui' }) }
-      case 'list-memory-history':
-        return { history: db.listMemoryHistory(payload || {}), revision: db.getMemoryRevision() }
+      case 'list-memory-history': {
+        const { readScope } = memoryAccess(opts)
+        const domain = requestedDomain(payload)
+        const history = db.listMemoryHistory({ ...payload, ...domain }, readScope)
+        return { history, revision: readScope || domain || payload.batchId ? history[0]?.revision || 0 : db.getMemoryRevision() }
+      }
       case 'undo-memory-history':
+        memoryUser(opts)
         return db.undoMemoryHistory(payload?.historyId || payload?.id, { actor: 'user', actorKind: 'user', source: 'ui' })
       case 'merge-memories':
+        memoryUser(opts)
         return db.mergeMemories({ ...(payload || {}), actor: 'user', actorKind: 'user', source: 'ui' })
       case 'list-work-journal':
         return { entries: db.listWorkJournal(payload || {}) }
+      case 'export-memory-tidy':
+      case 'get-memory-tidy-status': {
+        const stale = memoryTidy.reconcile()
+        if (stale) await stale
+        return memoryTidy.status({ ...payload, domain: requestedDomain(payload), access: memoryAccess(opts), exporting: name === 'export-memory-tidy' })
+      }
+      case 'get-memory-tidy-evidence':
+        return memoryTidy.evidence(payload, memoryAccess(opts), requestedDomain(payload))
+      case 'rollback-memory-tidy':
+        return memoryTidy.rollback(payload, memoryUser(opts), requestedDomain(payload))
+      case 'cancel-memory-tidy':
+        return memoryTidy.cancel(payload, memoryUser(opts))
       case 'tidy-memories':
-        return await tidyMemories(payload || {})
+        return await tidyMemories(payload, { requireWhy: true, access: memoryUser(opts) })
       case 'rebuild-memory-index':
         // #298: the index is derived data. Refill it from the memories in force, also after it was given up on.
         return { index: db.rebuildMemoryFts() }
 
       // Documents
       case 'list-artifacts':
-        return listArtifacts(searchScopes(opts).documentReadScope)
+        return listArtifacts(searchScopes(opts).documentReadScope, { accountId })
       case 'list-documents': {
         const limit = Number.isSafeInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 100) : 20
         const result = db.listDocumentsPage({ ...payload, limit }, searchScopes(opts).documentReadScope)
@@ -9219,7 +9452,7 @@ export function createOrchestrator({
 
       // Quotas & Token Usage
       case 'get-quota-gate':
-        return { quotaGate: quotaGateDiagnostics() }
+        return { quotaGate: quotaGateDiagnostics({ accountId }) }
       case 'list-quota-providers': {
         const stored = db.listQuotaProviders()
         return { providers: (stored.length ? stored : DEFAULT_QUOTA_PROVIDERS).map(sanitizeQuotaProviderForUi) }
@@ -9236,6 +9469,14 @@ export function createOrchestrator({
           delete saveInput.apiKey
         } else {
           saveInput.apiKey = String(saveInput.apiKey).trim()
+        }
+        if (migration && saveInput.id) {
+          const previous = db.getQuotaProvider(saveInput.id)
+          if (previous?.apiKey && ['baseUrl','provider','harness','authMode','credentialPath'].some(
+            k=>saveInput[k]!==undefined && String(saveInput[k]).trim()!==previous[k]
+          ) && !saveInput.clearApiKey && (!saveInput.apiKey || saveInput.apiKey===previous.apiKey)) {
+            throw Object.assign(new Error('服务地址或认证方式已变更，请清空或重新填写凭据。'),{status:409})
+          }
         }
         delete saveInput.clearApiKey
         return { provider: sanitizeQuotaProviderForUi(db.saveQuotaProvider(saveInput)) }
@@ -9275,9 +9516,8 @@ export function createOrchestrator({
         return { probes, providers }
       }
       case 'get-token-usage': {
-        const records = db.listUsageRecords({ sinceMs: Number(payload.sinceMs || 0), limit: payload.limit == null ? null : Number(payload.limit) })
-        const adhocId = db.getAdhocProject().id
-        for (const record of records) if (record.projectId === adhocId) record.projectId = ''
+        const records = db.listUsageRecords({ sinceMs: Number(payload.sinceMs || 0), limit: payload.limit == null ? null : Number(payload.limit), accountId })
+        for (const record of records) if (db.adhocProjectId(record.projectId) === record.projectId) record.projectId = ''
         return summarizeLocalTokenUsage(records, { windowMs: Number(payload.windowMs || 0), range: String(payload.range || ''), nowMs: clock() })
       }
 
@@ -9364,6 +9604,7 @@ export function createOrchestrator({
           topicId: payload.topicId || payload.topic_id || '',
           includeCompleted: Boolean(payload.includeCompleted ?? payload.include_completed),
           limit: payload.limit,
+          accountId,
         })
 
       case 'compact-topic-session':
@@ -9371,15 +9612,6 @@ export function createOrchestrator({
       case 'set-topic-model': return setTopicModel(payload) // #68; one line in place of the blank one = zero line drift
       default:
         throw makeRpcError(`RPC not found: ${name}`, ERROR_CODES.RPC_NOT_FOUND, 404)
-    }
-  }
-
-  function pruneTidyPlans(now = clock(), maxSize = 16) {
-    for (const [id, plan] of pendingTidyPlans) {
-      if (now > plan.expiresAt) pendingTidyPlans.delete(id)
-    }
-    while (pendingTidyPlans.size > maxSize) {
-      pendingTidyPlans.delete(pendingTidyPlans.keys().next().value)
     }
   }
 
@@ -9464,7 +9696,7 @@ export function createOrchestrator({
   // A runtime session (tidy-up) answers from the runtime's records, a stop restored from the previous kernel included.
   // An adapter-only session (probe) can be judged only by the adapter that ran it: one left by a previous kernel stays.
   function maintenanceTurnPending(rec) {
-    if (rec.via === 'runtime') return Boolean(runtime?.pendingCancellation?.(rec.sessionId) || runtime?.isRunning?.(rec.sessionId))
+    if (rec.via === 'runtime') return Boolean(rec.requiresConfirmation || runtime?.pendingCancellation?.(rec.sessionId) || runtime?.isRunning?.(rec.sessionId))
     if (rec.bootId !== maintenanceBootId) return true
     // #130 round 9: a prompt still in flight has no stop yet (an empty pendingCancellation proves nothing there); only
     // its own reply or a stop record follows it.
@@ -9512,9 +9744,13 @@ export function createOrchestrator({
       let acknowledgeable = false
       if (rec.via === 'runtime') {
         const status = runtime?.stopStatus?.(rec.sessionId)
-        if (!status?.pending) continue
-        held = status.held
-        acknowledgeable = status.acknowledgeable
+        if (status?.pending) {
+          held = status.held
+          acknowledgeable = status.acknowledgeable
+        } else if (rec.requiresConfirmation) {
+          held = [{ reason: 'prompt-abandoned', since: rec.heldAt }]
+          acknowledgeable = !runtime?.isRunning?.(rec.sessionId)
+        } else continue
       } else if (rec.bootId !== maintenanceBootId) {
         held = [{ acpSessionId: rec.acpSessionId || '', reason: rec.heldAt ? 'kernel-restart' : 'kernel-crash', since: rec.heldAt || rec.startedAt }]
         acknowledgeable = true
@@ -9561,156 +9797,92 @@ export function createOrchestrator({
     return { ok: true, kind: rec.kind, sessionId: rec.sessionId }
   }
 
-  async function tidyMemories({ projectId = '', dryRun = false, planId = '', agentId = '', timeoutMs = 90_000 } = {}) {
-    if (tidyMemoriesInFlight) {
-      throw makeRpcError('记忆整理正在运行中，请稍候完成后再试', ERROR_CODES.RPC_BAD_INPUT, 409)
-    }
-    const pid = String(projectId || '').trim()
+  const memoryTidy = createMemoryTidy({
+    db, runtime, workspaceDir, clock, log, emit, readLastAssistantReply,
+    conflict: message => makeRpcError(message, ERROR_CODES.RPC_BAD_INPUT, 409),
+    missing: () => makeRpcError('整理记录或证据不存在', ERROR_CODES.RPC_NOT_FOUND, 404),
+    stopTimeoutMs: Math.max(50, Math.min(8000, Number(stallStopTimeoutMs) || 5000)),
+    maintenanceRecord, beginMaintenanceTurn, settleMaintenanceTurn, maintenanceStopView,
+    holdTidyStop(sessionId) {
+      const rec = maintenanceRecord('tidy')
+      if (rec?.sessionId !== sessionId) return
+      writeMaintenanceTurns({ ...maintenanceTurns(), tidy: { ...rec, heldAt: clock(), requiresConfirmation: true } })
+    },
+  })
+
+  const memoryProposals = createMemoryProposals({
+    db, clock, tidy: memoryTidy, activity: () => runtime?.runSequence?.(),
+    stopping: () => isStopping() || holding(),
+    held(recovering) {
+      if (recovering) {
+        // A crash between sending and recording the local terminal is not evidence of a stop.
+        const rec = maintenanceRecord('tidy')
+        if (rec && !runtime?.pendingCancellation?.(rec.sessionId)) {
+          writeMaintenanceTurns({ ...maintenanceTurns(), tidy: { ...rec, heldAt: clock(), requiresConfirmation: true } })
+        }
+        return Boolean(rec)
+      }
+      return Boolean(heldMaintenanceTurn('tidy'))
+    },
+    busy: () => memoryGuard?.holding() || hygieneService.running || runtime?.hasPendingRuns?.()
+      || [activeBuilds, activeReviews, activeGates, activeTopicRuns, stoppingTopics, inFlightMerges,
+        activePlanCritiques, preparingRuns, reservingBuilds, reservingReviews, settlingRuns].some(set => set.size)
+      || db.db.prepare(`SELECT 1 FROM todos WHERE phase IN ('queued','building','reviewing','merging')
+        UNION ALL SELECT 1 FROM topics WHERE running=1 UNION ALL SELECT 1 FROM topic_queue LIMIT 1`).get(),
+    route() {
+      const chief = pickAgentByRole(db.getSettings().chiefAgentId, 'chief')
+      if (!chief || !runtime || !drainOnStartup) return { skip: 'model_unavailable' }
+      const quotaSnapshots = db.listQuotaProviders(), nowMs = clock()
+      const cooldowns = db.listCooldownsForAgent(chief.id)
+      const pick = pickStartConfig({ agent: chief, cooldowns, quotaSnapshots, nowMs })
+      if (db.getActiveQuotaPause(chief.id) || quotaGateStatus({ agent: chief, cooldowns, nowMs }).paused
+        || evaluateConfigQuota(pick.config, quotaSnapshots, { nowMs }).state === 'exhausted') return { skip: 'budget_exhausted' }
+      const engine = resolveRuntimeEngine(pick.config.harness)
+      if (pick.reason === 'all-cooling' || harnessUpdater.isUpdating(engine) || !runtime.canRunToolFree?.(engine)
+        || installDetections.get(pick.config.harness)?.install?.installed === false) return { skip: 'model_unavailable' }
+      if (migration) assertAgent(db, chief, pick.config)
+      return { engine, chief, config: pick.config, reason: pick.reason }
+    },
+  })
+
+  async function tidyMemories(input = {}, { requireWhy = false, access = memoryUser() } = {}) {
+    const { projectId = '', dryRun = false, planId = '', agentId = '', timeoutMs, background = false } = input
+    const stale = memoryTidy.reconcile()
+    if (stale) await stale
     const cleanPlanId = String(planId || '').trim()
-    if (cleanPlanId && !dryRun) {
-      pruneTidyPlans()
-      const plan = pendingTidyPlans.get(cleanPlanId)
-      if (!plan) {
-        throw makeRpcError('整理预览已过期或不存在，请重新扫描预览', ERROR_CODES.RPC_BAD_INPUT, 409)
-      }
-      if (plan.projectId !== pid) {
-        throw makeRpcError('整理预览与当前项目不匹配，请重新扫描预览', ERROR_CODES.RPC_BAD_INPUT, 409)
-      }
-      pendingTidyPlans.delete(cleanPlanId)
-      const res = db.applyTidyUpOps(plan.accepted, { actor: 'user', source: 'tidy-memories-confirm' })
-      emit('core.memory.tidied', { projectId: pid, archivedCount: res.archivedCount, revision: res.revision })
-      return {
-        ok: true,
-        dryRun: false,
-        planId: cleanPlanId,
-        candidates: plan.candidates,
-        maxDelete: plan.maxDelete,
-        accepted: plan.accepted,
-        skipped: plan.skipped,
-        ...res,
-        message: res.archivedCount > 0 ? `已安全归档 ${res.archivedCount} 条重复/过期记忆（可在历史记录中撤销）` : '待整理条目在写入前已变更，未执行归档',
-      }
+    const chief = pickAgentByRole(agentId || db.getChiefAgentId(input.accountId), 'chief', input.accountId)
+    if (migration) assertAgent(db, chief)
+    if (cleanPlanId && !dryRun) return memoryTidy.confirm(input, cleanPlanId, access)
+    // #130: a previous tidy-up turn still unconfirmed keeps its session; no second session or prompt beside it.
+    const held = !memoryTidy.running() && heldMaintenanceTurn('tidy')
+    if (held) {
+      throw makeRpcError(`上一次记忆整理的引擎回合尚未确认停止（会话 ${held.sessionId}），已保留该会话；${access.accountId ? '请管理员' : '请先'}在记忆页「确认已停止」再整理`, ERROR_CODES.RPC_BAD_INPUT, 409)
     }
-    const rt = ensureRuntimeAvailable()
-    const rows = db.listMemories({ status: 'approved', archived: 'exclude', limit: 200 })
-      .filter(m => !pid || m.scope === 'global' || (m.scope === 'project' && m.scopeId === pid))
-    if (rows.length < 2) {
-      return { ok: true, dryRun: Boolean(dryRun), candidates: rows.length, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: '当前可整理记忆不足 2 条，无需整理' }
+    const domain = dryRun || input.scope != null || input.scopeId != null || input.accountId !== undefined ? selectDomain(input)
+      : { scope: 'legacy', scopeId: '', projectId: String(projectId || '').trim() }
+    if (domain.scope !== 'legacy' && !scopeExists(db, domain)) throw makeRpcError('记忆范围不存在', ERROR_CODES.RPC_BAD_INPUT, 404)
+    ensureRuntimeAvailable()
+    if (memoryTidy.running()) {
+      const status = memoryTidy.status({ domain, access })
+      if (status.status === 'idle') throw makeRpcError('另一范围正在整理，请稍后重试', ERROR_CODES.RPC_BAD_INPUT, 409)
+      return { ok: true, inProgress: true, ...status }
     }
-    const snapshots = snapshotMemoriesForTidy(rows)
-    const settings = db.getSettings()
-    const chief = pickAgentByRole(agentId || settings.chiefAgentId, 'chief')
     const pick = pickStartConfig({
       agent: chief || { harness: defaultHarness, authMode: 'native' },
       cooldowns: chief ? db.listCooldownsForAgent(chief.id) : [],
       quotaSnapshots: db.listQuotaProviders(),
       nowMs: clock(),
     })
+    if (migration) assertAgent(db, chief, pick.config)
     const engine = resolveRuntimeEngine(pick.config.harness)
     if (harnessUpdater.isUpdating(engine)) {
       throw Object.assign(new Error(`引擎 ${engine} 正在更新中，请等待更新完成后再试`), { status: 409, code: 'HARNESS_UPDATE_IN_PROGRESS' })
     }
-    // #130: a previous tidy-up turn still unconfirmed keeps its session; no second session or prompt beside it.
-    const held = heldMaintenanceTurn('tidy')
-    if (held) {
-      throw makeRpcError(`上一次记忆整理的引擎回合尚未确认停止（会话 ${held.sessionId}），已保留该会话；请先在记忆页「确认已停止」再整理`, ERROR_CODES.RPC_BAD_INPUT, 409)
-    }
-    tidyMemoriesInFlight = true
-    let tempSid = ''
-    // Appended to a failed result when the turn is left unconfirmed (its session and record are kept).
-    const heldNote = () => (tempSid && runtime?.pendingCancellation?.(tempSid)
-      ? `；引擎未确认停止，已保留整理会话 ${tempSid}，确认前不会再发起整理（记忆页「确认已停止」）`
-      : '')
-    try {
-      const session = rt.createSession({
-        title: 'Tidy-up memories (subtractive)',
-        agent: engine,
-        cwd: workspaceDir,
-        modelConfig: { ...pick.config, disableMcp: true },
-        role: 'tidy',
-      })
-      tempSid = session.id
-      // On record before the prompt goes out; a failed write throws here, before anything is sent.
-      beginMaintenanceTurn('tidy', { sessionId: tempSid, engine, via: 'runtime' })
-      const prompt = buildTidyUpPrompt(snapshots)
-      const budgetMs = Math.max(500, Number(timeoutMs) || 90_000)
-      let timer = null
-      let timedOut = false
-      let run
-      try {
-        run = await Promise.race([
-          rt.run(tempSid, prompt, { memoryIncluded: true, modelConfig: { ...pick.config, disableMcp: true }, wait: true, timeoutMs: budgetMs }),
-          new Promise(resolve => {
-            timer = setTimeout(() => { timedOut = true; resolve(null) }, budgetMs)
-          }),
-        ])
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
-      if (timedOut) {
-        try { await rt.stop?.(tempSid) } catch {}
-        // The cancel graces decide: confirmed (the session goes) or held (it stays, on record, until confirmed).
-        try { await rt.waitForStop?.(tempSid) } catch {}
-        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理超时（${Math.round(budgetMs / 1000)}s），未修改任何记忆${heldNote()}` }
-      }
-      if (run?.status !== 'completed') {
-        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: 0, accepted: [], skipped: [], applied: [], drifted: [], archivedCount: 0, message: `记忆整理未完成（${run?.error || run?.status || '未知状态'}），未修改任何记忆${heldNote()}` }
-      }
-      const reply = readLastAssistantReply(tempSid)
-      const check = validateTidyUpOps(reply, snapshots)
-      if (!check.parsed) {
-        return { ok: false, dryRun: Boolean(dryRun), candidates: snapshots.length, maxDelete: check.maxDelete, accepted: [], skipped: check.skipped, applied: [], drifted: [], archivedCount: 0, message: '整理模型未返回合法 JSON 操作数组，未修改任何记忆' }
-      }
-      if (dryRun || !check.accepted.length) {
-        let issuedPlanId = ''
-        if (dryRun && check.accepted.length) {
-          pruneTidyPlans(clock(), 15)
-          issuedPlanId = `tidy_${randomBytes(8).toString('hex')}`
-          pendingTidyPlans.set(issuedPlanId, {
-            projectId: pid,
-            accepted: check.accepted,
-            maxDelete: check.maxDelete,
-            candidates: snapshots.length,
-            skipped: check.skipped,
-            expiresAt: clock() + TIDY_PLAN_TTL_MS,
-          })
-        }
-        return {
-          ok: true,
-          dryRun: Boolean(dryRun),
-          ...(issuedPlanId ? { planId: issuedPlanId } : {}),
-          candidates: snapshots.length,
-          maxDelete: check.maxDelete,
-          accepted: check.accepted,
-          skipped: check.skipped,
-          applied: [],
-          drifted: [],
-          archivedCount: 0,
-          message: check.accepted.length ? `预览完成：建议归档 ${check.deleteCount} 条记忆` : '当前记忆很整洁，无需归档',
-        }
-      }
-      const res = db.applyTidyUpOps(check.accepted, { actor: chief?.id || 'chief', source: 'tidy-memories' })
-      emit('core.memory.tidied', { projectId: pid, archivedCount: res.archivedCount, revision: res.revision })
-      return {
-        ok: true,
-        dryRun: false,
-        candidates: snapshots.length,
-        maxDelete: check.maxDelete,
-        accepted: check.accepted,
-        skipped: check.skipped,
-        ...res,
-        message: res.archivedCount > 0 ? `已安全归档 ${res.archivedCount} 条重复/过期记忆（可在历史记录中撤销）` : '待整理条目在写入前已变更，未执行归档',
-      }
-    } finally {
-      tidyMemoriesInFlight = false
-      if (tempSid && maintenanceRecord('tidy')?.sessionId === tempSid) settleMaintenanceTurn('tidy', tempSid)
-      else if (tempSid && !runtime?.pendingCancellation?.(tempSid)) {
-        // Never put on record (the write failed): nothing was sent.
-        try { rt.remove?.(tempSid) } catch (err) {
-          log?.warn?.('[core] tidy session remove failed', { sessionId: tempSid, error: String(err?.message || err) })
-        }
-      }
-    }
+    return memoryTidy.start({
+      scan: scanMemories(db, domain, access), domain, access, chief, config: pick.config, engine,
+      dryRun, timeoutMs, background, requireWhy,
+      agent: migration && chief ? { agentId: chief.id } : {},
+    })
   }
 
   // Stop producers synchronously before runtime.shutdown() starts cancelling turns.
@@ -9732,6 +9904,7 @@ export function createOrchestrator({
     cancelStartupHygiene()
     idleSessions.stop()
     memoryHold.stop()
+    stopCpuMonitor?.()
     if (outboxRetryTimer) {
       clearTimeout(outboxRetryTimer)
       outboxRetryTimer = null
@@ -9808,7 +9981,7 @@ export function createOrchestrator({
   function topicSessionLeftBehind(topic, sessionEngine) {
     const ms = topic.modelState
     if (ms?.actualModelSource !== 'user-selection' || ms.pendingSelection) return false
-    const { config } = pickTopicConfig(topic, pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')).pick
+    const { config } = pickTopicConfig(topic, pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId)).pick
     return resolveRuntimeEngine(config.harness) !== sessionEngine || !sameSessionProfile(runtime, topic.sessionId, sessionEngine, config)
   }
 
@@ -9832,7 +10005,7 @@ export function createOrchestrator({
         topic.chiefAgentId ? db.getAgent(topic.chiefAgentId)?.harness : '',
       ].find(h => h && resolveRuntimeEngine(h) === engine) || engine
     } else {
-      const chief = pickAgentByRole(topic?.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+      const chief = pickAgentByRole(topic?.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic?.accountId)
       harness = String(pickTopicConfig(topic, chief).pick.config.harness || db.getSettings().defaultHarness || defaultHarness || 'hermes-acp')
       engine = resolveRuntimeEngine(harness)
     }
@@ -9849,7 +10022,7 @@ export function createOrchestrator({
     if (!adapters) reason = '内核以 --no-engine 启动，没有挂载任何引擎'
     else if (!adapter || typeof adapter.compact !== 'function') reason = `引擎 ${engine} 未安装或不提供压缩接口`
     else if (protocol === 'stream-json') reason = `${harnessId} 属 stream-json 引擎：每条提示一个进程，没有常驻会话可压缩`
-    else if (compaction === false) reason = `${harnessId} 的清单声明 capabilities.compaction=false（引擎不支持主动压缩）`
+    else if (compaction === false) reason = `${harnessId} 不支持主动压缩上下文`
     return { basis, harness: harnessId, engine, adapter, protocol, compaction, compactMs, supported: !reason, reason }
   }
 
@@ -9898,11 +10071,11 @@ export function createOrchestrator({
       throw compactError(`无法压缩：${target.reason}`, { code: 'COMPACT_UNSUPPORTED', status: 409, reason: target.reason })
     }
     if (!sessionId) {
-      let message = '无法压缩：该话题还没有引擎会话（尚未和总管对话过），没有可压缩的上下文'
+      let message = '话题还没有可压缩的对话。请先给总管发消息。'
       if (topic.sessionId) {
         message = runtime?.getSession?.(topic.sessionId)
-          ? '无法压缩：已换用其他引擎，下一条消息会新开会话，旧会话不再使用'
-          : '无法压缩：引擎会话不在本进程中（内核重启后尚未恢复），先给总管发一条消息唤醒会话再压缩'
+          ? '已换用其他引擎，无法压缩原会话。下一条消息会新开会话。'
+          : '会话尚未恢复。请先给总管发消息，再压缩对话。'
       }
       throw compactError(message, { code: 'COMPACT_NO_SESSION', status: 409 })
     }
@@ -9937,14 +10110,14 @@ export function createOrchestrator({
         // stop. Then "try again" is wrong: the next compaction or message is refused until the user confirms.
         const stopHeld = Boolean(runtime?.pendingCancellation?.(sessionId))
         throw compactError(
-          `压缩超时：引擎在 compactMs=${target.compactMs ?? '?'} ms 内没有完成（耗时 ${durationMs} ms），${stopHeld
-            ? '该回合已转为未确认停止；请先在话题中「确认已停止」，确认前不会再压缩或发送'
-            : '未更新上下文用量，请稍后重试'}`,
+          `压缩超时。时限 ${target.compactMs ?? '?'} 毫秒，已用 ${durationMs} 毫秒。${stopHeld
+            ? '请在引擎中核实回合已结束，再在话题中点「确认已停止」。确认前暂停压缩和发送。'
+            : '上下文用量未更新，请稍后重试。'}`,
           { code: 'COMPACT_TIMEOUT', status: 504, durationMs, stopUnconfirmed: stopHeld },
         )
       }
       if (/ACP session not created/i.test(msg)) {
-        throw compactError('无法压缩：引擎会话不在本进程中（内核重启后尚未恢复），先给总管发一条消息唤醒会话再压缩', { code: 'COMPACT_NO_SESSION', status: 409 })
+        throw compactError('会话尚未恢复。请先给总管发消息，再压缩对话。', { code: 'COMPACT_NO_SESSION', status: 409 })
       }
       throw compactError(`压缩失败：${msg}`, { code: 'COMPACT_FAILED', status: 502, durationMs })
     } finally {
@@ -10091,7 +10264,7 @@ export function createOrchestrator({
     if (!topicId) throw makeRpcError('set-topic-model: topicId is required', ERROR_CODES.RPC_BAD_INPUT, 400)
     const topic = db.getTopic(topicId)
     if (!topic) throw makeRpcError(`Topic not found: ${topicId}`, ERROR_CODES.RPC_BAD_INPUT, 404)
-    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId)
     if (!chief) throw makeRpcError('set-topic-model: 没有可用的总管 Agent', ERROR_CODES.RPC_BAD_INPUT, 409)
     const configs = normalizeModelConfigs(chief.modelConfigs, chief)
     const options = topicModelOptions(chief)
@@ -10192,7 +10365,12 @@ export function createOrchestrator({
       const modelState = running
         ? (prevMs?.configId === config.id ? prevRest : { ...prevRest, pendingSelection: selection })
         : selectedModelState(config, prevMs, selection)
-      db.updateTopic(topicId, { activeConfigId: config.id, modelState })
+      const update = () => db.updateTopic(topicId, { activeConfigId: config.id, modelState })
+      if (migration) db.withTransaction('migration_topic_model',()=>{
+        update()
+        recordCatalogChoice(db,topicId,chief,directConfig)
+      })
+      else update()
     }
 
     if (!sameConfig) {
@@ -10252,7 +10430,7 @@ export function createOrchestrator({
     const pending = ms?.pendingSelection
     if (!topic || !pending) return db.updateTopic(topicId, patch)
     const { pendingSelection: _drop, ...rest } = ms
-    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+    const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief', topic.accountId)
     const configs = chief ? normalizeModelConfigs(chief.modelConfigs, chief) : []
     const index = configs.findIndex(c => c.id === pending.configId)
     const pendingDirect = pending.directConfig && typeof pending.directConfig === 'object' ? pending.directConfig : null
@@ -10373,10 +10551,10 @@ export function createOrchestrator({
 
   // Pass tables by reference. Read late-bound and replaceable values at their original points in diagnostics.
   const {
-    collectTeamSkills, getSystemConfig, inspectProjectRepo, getAgentLoadStats,
+    collectTeamSkills, listSkills, getSystemConfig, inspectProjectRepo, getAgentLoadStats,
     quotaPauseView, quotaGateSnapshot, quotaGateDiagnostics, runtimeLoad, getDiagnostics,
   } = createSystemViews({
-    db, clock, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
+    db, clock, dataDir, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
     runtime, bridge, doctorFn, faults, outboxConflicts,
     pickAgentByRole, listAvailableHarnesses, queuedTodosForAgent, currentWatchdogConfig,
     getAutonomy, launchCapable, loopStats, timelineKinds,
@@ -10445,7 +10623,7 @@ export function createOrchestrator({
     isTrackedRun, isParkedForDeliverable, interruptOrphanedRun, confirmInterruptedStops, releaseInterruptedStop,
     runStartupRecovery, getBootRecoveryReport,
   } = createStartupRecovery({
-    db, runtime, clock, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed,
+    db, runtime, clock, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed, testAdmission,
     setImmediate: (...a) => setImmediate(...a),
     INTERRUPTIBLE_PHASES, RESTART_INTERRUPTION,
     activeTopicRuns, activeBuilds, activeReviews, activeGates, reservingBuilds, reservingReviews, cancellingTodos,
@@ -10454,7 +10632,10 @@ export function createOrchestrator({
     recordSupersededOutbox, pendingOutboxStop, retryAfterStop, serializeTodoSettlement,
     flushPendingTodoOutbox, flushPendingTopicOutbox, consumeTopicSettlementSync, consumeMergeSettlementSync,
     consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, mergeDetached,
-    sweepMergeWorktrees: () => sweepMergeCandidates(worktreesRoot), wakeManagingTopic, syncWorkJournal,
+    sweepMergeWorktrees: async () => {
+      await testAdmission.waitForMergeCleanup(worktreesRoot, abortController.signal)
+      if (!isStopping()) await sweepMergeCandidates(worktreesRoot)
+    }, wakeManagingTopic, syncWorkJournal,
     nextDispatchId, reviewDispatchId, holdBuildForRetry, holdInvalidAssignment, requireAdhocAgent, forgetStall,
     drainTodoQueue, topicStopPending, settleTopicModelSelection,
     getAutonomy, scheduleRestartResume, reconcileAutonomyAtBoot,
@@ -10470,11 +10651,13 @@ export function createOrchestrator({
     tools: new Map(),
     getSystemConfig,
     setNotificationOrigin: notifications.setOrigin,
+    notificationAddress: notifications.address,
     configureChief,
     inspectProjectRepo,
     importGithubProject,
     sendTopicMessage,
     inFlightWork,
+    prepareReplacement(on) { preparingReplacement = on },
     stopTopicRun,
     resumeTopicQueue,
     clearTopicQueue,
@@ -10551,11 +10734,16 @@ export function createOrchestrator({
     collectTeamSkills,
     getStateSnapshot,
     tickMaintenance,
+    tickMemoryProposals: memoryProposals.tick,
     runTopicAutoArchive,
     runHygieneSweep: opts => hygieneService.sweep(opts),
     flushCardHygiene: () => hygieneService.flushCards(),
     getDiagnostics,
     getModelCatalog,
+    migrationCatalog: () => (registry?.list?.() || []).map(({ id }) => {
+      const cached = discovery.peekEntry(id)
+      return { id, state: cached?.state, models: cached?.models || [] }
+    }),
     // #133 The selected Hermes profile { home, name } (null = unknown), e.g. for local quota-source detection.
     hermesProfile: () => discovery.hermesProfile(),
     dispatchRpc,
@@ -10571,7 +10759,7 @@ export function createOrchestrator({
   // Deliberately not exposed as a callable: re-running it inside a live process would fail cards that are running.
   orchestrator.startupRecovery = runStartupRecovery()
   // #150: one hygiene sweep after start-up reconciliation (delayed, skipped within an hour of the previous sweep).
-  void orchestrator.startupRecovery.then(scheduleStartupHygiene, scheduleStartupHygiene)
+  if (!holding()) void orchestrator.startupRecovery.then(scheduleStartupHygiene, scheduleStartupHygiene)
   const unsubscribeCatalogs = []
   const registeredManifests = typeof registry?.list === 'function' ? registry.list() : []
   if (registeredManifests.length) {
@@ -10633,6 +10821,6 @@ export function createOrchestrator({
     })
     if (unsubHermes) unsubscribeCatalogs.push(unsubHermes)
   }
-  discovery.start()
+  if (!holding()) discovery.start()
   return orchestrator
 }

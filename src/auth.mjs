@@ -1,16 +1,20 @@
-// #72 Single-user login for the workbench HTTP server (zero dependencies: node:crypto only).
+// #72 Login for the workbench HTTP server (zero dependencies: node:crypto only).
+// #578 The administrator's login is the row in settings.auth_*; every other person has a row in `accounts` with a
+// password and a cookie secret of their own, so one person's password change or sign-out never touches another's.
 //
 // Shape (modelled on Hermes Web UI's HERMES_DASHBOARD_BASIC_AUTH_USERNAME / _PASSWORD / _SECRET):
 //   - the password is stored as `scrypt$<N>$<r>$<p>$<saltB64>$<hashB64>` (random 16-byte salt, params in the
 //     string so they can be raised later without breaking old hashes); plaintext is never stored or logged;
-//   - a session is a stateless signed cookie: base64url(JSON{u,exp}) + "." + base64url(HMAC-SHA256(payload, secret));
-//     rotating settings.auth_secret ("登出所有会话") invalidates every cookie at once;
+//   - a session is a stateless signed cookie: base64url(JSON{u,exp}) + "." + base64url(HMAC-SHA256(payload, secret)),
+//     plus `a`, the account id, for anyone but the administrator. Rotating a secret ("登出所有会话") invalidates every
+//     cookie of that person at once;
 //   - failed logins are rate limited per `ip|username` (5 failures → 60 s lock, 1000-entry cap, oldest evicted);
 //     a locked key is rejected before scrypt runs, so a flood cannot burn CPU;
 //   - the config is read from the database on every request (one-row SELECT), so edits apply immediately.
 //
 // Off by default: with auth_enabled = 0 the gate lets every request through untouched.
 import { createHash, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
+import { isAccountId, usernameKey } from './core/accounts.mjs'
 
 export const AUTH_COOKIE_NAME = 'ic_session'
 /** N = 2^15, r = 8, p = 1 → 32 MiB per hash (OWASP floor is 2^17 with r = 8; 2^15 keeps a login near 100 ms). */
@@ -107,14 +111,28 @@ function hmac(payloadB64, secret) {
   return createHmac('sha256', String(secret)).update(payloadB64).digest()
 }
 
-/** Sign `{u, exp}` with the auth secret. */
-export function signSessionToken({ u, exp }, secret) {
+/** Sign `{u, exp}`, and `a` for an account other than the administrator, with that person's secret. */
+export function signSessionToken({ u, exp, a = '' }, secret) {
   if (!secret) throw new Error('signSessionToken: secret is required')
-  const payloadB64 = b64url(JSON.stringify({ u: String(u), exp: Number(exp) }))
+  const payloadB64 = b64url(JSON.stringify({ u: String(u), exp: Number(exp), ...(a ? { a: String(a) } : {}) }))
   return `${payloadB64}.${b64url(hmac(payloadB64, secret))}`
 }
 
-/** Returns `{u, exp}` when the signature matches and the token has not expired, else null. */
+function tokenPayload(payloadB64) {
+  try {
+    return JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** The account a cookie claims, '' for the administrator. It only picks the secret the signature is checked with. */
+function claimedAccount(token) {
+  const claim = tokenPayload(String(token).slice(0, 2048).split('.')[0])?.a
+  return isAccountId(claim) ? claim : ''
+}
+
+/** Returns `{u, exp}` (and `a`) when the signature matches and the token has not expired, else null. */
 export function verifySessionToken(token, secret, now = Date.now()) {
   if (!secret || typeof token !== 'string' || token.length > 2048) return null
   const dot = token.indexOf('.')
@@ -123,15 +141,10 @@ export function verifySessionToken(token, secret, now = Date.now()) {
   const given = Buffer.from(token.slice(dot + 1), 'base64url')
   const expected = hmac(payloadB64, secret)
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
-  let payload
-  try {
-    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
-  } catch {
-    return null
-  }
+  const payload = tokenPayload(payloadB64)
   if (!payload || typeof payload.u !== 'string' || !Number.isFinite(payload.exp)) return null
   if (payload.exp <= now) return null
-  return { u: payload.u, exp: payload.exp }
+  return { u: payload.u, exp: payload.exp, ...(payload.a ? { a: String(payload.a) } : {}) }
 }
 
 export function parseCookies(header) {
@@ -253,9 +266,18 @@ function firstHeader(v) {
   return String(Array.isArray(v) ? v[0] : (v ?? '')).split(',')[0].trim()
 }
 
+/** One name, one person: names differ by more than case, or a sign-in would be a guess between two people. */
+function assertNameFree(db, name, exceptId = null) {
+  const key = usernameKey(name)
+  const admin = exceptId !== '' && usernameKey(db.getAuthConfig().username) === key
+  const other = db.accounts?.findByName(name)
+  if (admin || (other && other.id !== exceptId)) throw authError('这个用户名已被使用，请换一个', 400, 'RPC_BAD_INPUT')
+  return name
+}
+
 /**
- * Per-server auth gate + /api/login, /api/logout, /api/auth/* handlers.
- * @param {{ db: { getAuthConfig: Function, updateAuthConfig: Function }, trustProxy?: boolean, log?: object,
+ * Per-server auth gate + /api/login, /api/logout, /api/auth/*, /api/accounts/* handlers.
+ * @param {{ db: { getAuthConfig: Function, updateAuthConfig: Function }, trustProxy?: boolean | ((req: object) => boolean), log?: object,
  *           now?: () => number, limiter?: object, maxConcurrentLogins?: number, verifyPasswordFn?: Function }} opts
  */
 export function createAuthGate({
@@ -266,23 +288,26 @@ export function createAuthGate({
   limiter = createLoginLimiter({ now }),
   maxConcurrentLogins = MAX_CONCURRENT_LOGINS,
   verifyPasswordFn = verifyPassword, // injectable so tests can count scrypt runs
+  beforeDisable = null,
   onSessionsRevoked = null,
 } = {}) {
   if (!db || typeof db.getAuthConfig !== 'function' || typeof db.updateAuthConfig !== 'function') {
     throw new Error('createAuthGate: db with getAuthConfig/updateAuthConfig is required')
   }
   let loginsInFlight = 0
+  const accounts = db.accounts || null
 
-  const notifyRevoked = () => {
-    try { onSessionsRevoked?.() } catch {}
+  const notifyRevoked = accountId => {
+    try { onSessionsRevoked?.(accountId) } catch {}
   }
 
   const readConfig = () => db.getAuthConfig()
 
+  const trusted = typeof trustProxy === 'function' ? trustProxy : () => trustProxy
   const isSecure = req => Boolean(req.socket?.encrypted)
-    || (trustProxy && firstHeader(req.headers['x-forwarded-proto']).toLowerCase() === 'https')
+    || (trusted(req) && firstHeader(req.headers['x-forwarded-proto']).toLowerCase() === 'https')
 
-  const clientIp = req => (trustProxy && lastForwardedHop(req.headers['x-forwarded-for']))
+  const clientIp = req => (trusted(req) && lastForwardedHop(req.headers['x-forwarded-for']))
     || String(req.socket?.remoteAddress || '')
 
   const ensureSecret = cfg => {
@@ -295,16 +320,22 @@ export function createAuthGate({
     if (!cfg.enabled || !cfg.secret || !cfg.username) return null
     const token = parseCookies(req.headers.cookie)[AUTH_COOKIE_NAME]
     if (!token) return null
+    const accountId = claimedAccount(token)
+    if (accountId) {
+      const account = accounts?.get(accountId)
+      const payload = account && verifySessionToken(token, account.secret, now())
+      return payload?.a === accountId ? { username: account.username, expiresAt: payload.exp, accountId } : null
+    }
     const payload = verifySessionToken(token, cfg.secret, now())
-    if (!payload || !constantTimeEqual(payload.u, cfg.username)) return null
-    return { username: cfg.username, expiresAt: payload.exp }
+    if (!payload || payload.a || !constantTimeEqual(payload.u, cfg.username)) return null
+    return { username: cfg.username, expiresAt: payload.exp, accountId: '' }
   }
 
-  const issueCookie = (req, cfg) => {
-    const secret = ensureSecret(cfg)
+  const issueCookie = (req, cfg, account = null) => {
+    const secret = account ? account.secret : ensureSecret(cfg)
     const days = cfg.sessionDays || DEFAULT_SESSION_DAYS
     const expiresAt = now() + days * DAY_MS
-    const token = signSessionToken({ u: cfg.username, exp: expiresAt }, secret)
+    const token = signSessionToken({ u: account ? account.username : cfg.username, exp: expiresAt, a: account?.id }, secret)
     return { cookie: buildSessionCookie(token, { maxAgeSec: days * 86400, secure: isSecure(req) }), expiresAt }
   }
 
@@ -313,14 +344,19 @@ export function createAuthGate({
     return {
       enabled: cfg.enabled,
       authenticated: Boolean(session),
-      username: visible ? cfg.username : '',
+      username: session ? session.username : visible ? cfg.username : '',
+      // Absent for the administrator, who is also whoever uses a workbench without a login.
+      ...(session?.accountId ? { accountId: session.accountId } : {}),
       expiresAt: session ? session.expiresAt : null,
       sessionDays: cfg.sessionDays || DEFAULT_SESSION_DAYS,
       hasPassword: visible ? Boolean(parsePasswordHash(cfg.passwordHash)) : false,
     }
   }
 
-  /** Rate-limited password check shared by login and credential changes. Throws 429/401 on refusal. */
+  /**
+   * Rate-limited password check shared by login and credential changes. Throws 429/401 on refusal; returns the account
+   * that signed in, or null for the administrator.
+   */
   const checkCredentials = async (req, cfg, username, password) => {
     const key = `${clientIp(req)}|${String(username).slice(0, 128)}`
     const lock = limiter.check(key)
@@ -337,12 +373,14 @@ export function createAuthGate({
     limiter.begin(key)
     loginsInFlight += 1
     let ok = false
+    const isAdmin = Boolean(cfg.username) && constantTimeEqual(username, cfg.username)
+    const named = isAdmin ? null : accounts?.findByName(username)
+    const account = named && constantTimeEqual(username, named.username) ? named : null
     try {
       const pw = String(password ?? '')
-      const userOk = Boolean(cfg.username) && constantTimeEqual(username, cfg.username)
       // Over-long input is refused without scrypt (its length is already known to the sender).
-      const passOk = [...pw].length <= MAX_PASSWORD_LENGTH ? await verifyPasswordFn(pw, cfg.passwordHash) : false
-      ok = userOk && passOk
+      const passOk = [...pw].length <= MAX_PASSWORD_LENGTH ? await verifyPasswordFn(pw, account ? account.passwordHash : cfg.passwordHash) : false
+      ok = Boolean(isAdmin || account) && passOk
     } finally {
       loginsInFlight -= 1
       if (ok) limiter.succeed(key)
@@ -353,6 +391,20 @@ export function createAuthGate({
       }
     }
     if (!ok) throw Object.assign(new Error(INVALID_CREDENTIALS_MESSAGE), { status: 401, code: 'AUTH_INVALID_CREDENTIALS' })
+    return account
+  }
+
+  /** Runs `revoke` once the response has reached the browser that asked, or at once when that browser is gone. */
+  const afterResponse = (res, revoke) => {
+    let revoked = false
+    const revokeOnce = () => {
+      if (revoked) return
+      revoked = true
+      setImmediate(revoke)
+    }
+    if (res.destroyed || res.writableFinished || typeof res.once !== 'function') return revokeOnce()
+    res.once('finish', revokeOnce)
+    res.once('close', revokeOnce)
   }
 
   const sendAuthError = (sendJson, res, err) => {
@@ -361,6 +413,66 @@ export function createAuthGate({
     const body = { ok: false, error: String(err?.message || err), code: typeof err?.code === 'string' && err.code ? err.code : 'RPC_INTERNAL_ERROR' }
     if (err?.retryAfterSec) body.retryAfterSec = err.retryAfterSec
     return sendJson(res, status, body)
+  }
+
+  const readInput = async (req, readJsonBody) => {
+    const body = await readJsonBody(req)
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+  }
+
+  /** Someone other than the administrator changes the one thing that is theirs: the password. */
+  async function changeOwnPassword(req, res, cfg, session, input) {
+    if (['username', 'sessionDays', 'enabled'].some(key => input[key] !== undefined)) {
+      throw authError('只有管理员可以改这些登录设置', 403, 'ACCOUNT_ADMIN_ONLY')
+    }
+    const newPassword = assertPasswordAcceptable(input.newPassword)
+    const before = accounts.get(session.accountId)
+    await checkCredentials(req, cfg, session.username, typeof input.currentPassword === 'string' ? input.currentPassword : '')
+    const passwordHash = await hashPassword(newPassword)
+    if (accounts.get(session.accountId)?.secret !== before?.secret || !readConfig().enabled) {
+      throw authError('登录凭据已在其他会话中变更，请刷新后重试', 401, 'AUTH_INVALID_CREDENTIALS')
+    }
+    const account = accounts.update(session.accountId, { passwordHash })
+    const issued = issueCookie(req, cfg, account)
+    res.setHeader('set-cookie', issued.cookie)
+    afterResponse(res, () => notifyRevoked(account.id))
+    return { changed: ['password'], ...publicState(cfg, { username: account.username, expiresAt: issued.expiresAt, accountId: account.id }) }
+  }
+
+  const accountView = account => ({
+    id: account.id, username: account.username, createdAt: account.createdAt, usage: accounts.usage(account.id),
+  })
+
+  /** Who else works here: list, add, rename or reset the password, delete. The server lets only the administrator in. */
+  async function manageAccounts(req, path, cfg, readJsonBody) {
+    const id = path.slice('/api/accounts'.length + 1)
+    if (!id && req.method === 'GET') return { accounts: accounts.list().map(accountView) }
+    if (!id && req.method === 'POST') {
+      if (!cfg.enabled) throw authError('先开启登录，再添加账号', 400, 'RPC_BAD_INPUT')
+      const input = await readInput(req, readJsonBody)
+      const username = assertNameFree(db, normalizeUsername(input.username))
+      const passwordHash = await hashPassword(assertPasswordAcceptable(input.password))
+      return { account: accountView(accounts.create({ username: assertNameFree(db, username), passwordHash })) }
+    }
+    const account = accounts.get(id)
+    if (!account || !['POST', 'DELETE'].includes(req.method)) throw authError('账号不存在', 404, 'RPC_NOT_FOUND')
+    if (req.method === 'POST') {
+      const input = await readInput(req, readJsonBody)
+      const passwordHash = input.password ? await hashPassword(assertPasswordAcceptable(input.password)) : undefined
+      const username = 'username' in input ? assertNameFree(db, normalizeUsername(input.username), id) : undefined
+      const updated = accounts.update(id, { username, passwordHash })
+      if (!updated) throw authError('账号不存在', 404, 'RPC_NOT_FOUND')
+      if (passwordHash) notifyRevoked(id)
+      return { account: accountView(updated) }
+    }
+    // No await between the check and the removal: work cannot start in the gap.
+    const { active, busy } = accounts.usage(id)
+    if (active || busy) {
+      throw Object.assign(new Error(`「${account.username}」还有任务在运行或排队，先停止再删除`), { status: 409, code: 'ACCOUNT_BUSY' })
+    }
+    accounts.remove(id)
+    notifyRevoked(id)
+    return { removed: id }
   }
 
   const isPublicRoute = (method, path) => PUBLIC_AUTH_ROUTES.some(r => r.method === method && r.path === path)
@@ -394,12 +506,14 @@ export function createAuthGate({
           const body = await readJsonBody(req)
           const username = typeof body?.username === 'string' ? body.username.trim() : ''
           const password = typeof body?.password === 'string' ? body.password : ''
-          await checkCredentials(req, cfg, username, password)
+          const found = await checkCredentials(req, cfg, username, password)
           const fresh = readConfig()
-          if (!fresh.enabled || !constantTimeEqual(username, fresh.username) || fresh.passwordHash !== cfg.passwordHash) {
-            throw authError(INVALID_CREDENTIALS_MESSAGE, 401, 'AUTH_INVALID_CREDENTIALS')
-          }
-          const issued = issueCookie(req, fresh)
+          const account = found && accounts.get(found.id)
+          const changed = found
+            ? account?.passwordHash !== found.passwordHash
+            : !constantTimeEqual(username, fresh.username) || fresh.passwordHash !== cfg.passwordHash
+          if (!fresh.enabled || changed) throw authError(INVALID_CREDENTIALS_MESSAGE, 401, 'AUTH_INVALID_CREDENTIALS')
+          const issued = issueCookie(req, fresh, account)
           res.setHeader('set-cookie', issued.cookie)
           log?.info?.('[auth] login ok', { ip: clientIp(req) })
           return sendJson(res, 200, { ok: true, expiresAt: issued.expiresAt }), true
@@ -409,21 +523,32 @@ export function createAuthGate({
       }
       if (method === 'POST' && path === '/api/auth/logout-all') {
         if (!cfg.enabled) return sendAuthError(sendJson, res, authError('登录未开启', 400, 'RPC_BAD_INPUT')), true
-        db.updateAuthConfig({ secret: generateAuthSecret() })
-        notifyRevoked()
+        const accountId = session?.accountId || ''
+        if (accountId) accounts.update(accountId, { rotate: true })
+        else db.updateAuthConfig({ secret: generateAuthSecret() })
+        notifyRevoked(accountId)
         res.setHeader('set-cookie', buildClearCookie({ secure: isSecure(req) }))
         log?.info?.('[auth] all sessions revoked (secret rotated)', { ip: clientIp(req) })
         return sendJson(res, 200, { ok: true, ...publicState(readConfig(), null) }), true
       }
+      if (accounts && (path === '/api/accounts' || path.startsWith('/api/accounts/'))) {
+        try {
+          return sendJson(res, 200, { ok: true, ...await manageAccounts(req, path, cfg, readJsonBody) }), true
+        } catch (err) {
+          return sendAuthError(sendJson, res, err), true
+        }
+      }
       if (method === 'POST' && path === '/api/auth/settings') {
         try {
-          const body = await readJsonBody(req)
-          const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+          const input = await readInput(req, readJsonBody)
+          if (session?.accountId) {
+            return sendJson(res, 200, { ok: true, ...await changeOwnPassword(req, res, cfg, session, input) }), true
+          }
           const patch = {}
           const changed = []
           if (input.username !== undefined) {
             const u = normalizeUsername(input.username)
-            if (u !== cfg.username) { patch.username = u; changed.push('username') }
+            if (u !== cfg.username) { patch.username = assertNameFree(db, u, ''); changed.push('username') }
           }
           let newPassword = null
           if (input.newPassword !== undefined && input.newPassword !== '') {
@@ -438,12 +563,16 @@ export function createAuthGate({
             patch.enabled = Boolean(input.enabled)
             changed.push('enabled')
           }
+          if (patch.enabled === false && accounts?.any()) {
+            throw authError('还有其他账号，不能关闭登录。先删除其他账号', 400, 'RPC_BAD_INPUT')
+          }
           const credentialChange = changed.some(k => k === 'username' || k === 'password' || k === 'enabled')
           // While login is on, changing who can log in needs the current password (a stolen cookie alone is not enough).
           if (cfg.enabled && credentialChange) {
             await checkCredentials(req, cfg, cfg.username, typeof input.currentPassword === 'string' ? input.currentPassword : '')
           }
           if (newPassword !== null) patch.passwordHash = await hashPassword(newPassword)
+          if (patch.enabled === false && beforeDisable) await beforeDisable()
           const fresh = readConfig()
           const sameUser = (!fresh.username && !cfg.username)
             || (Boolean(fresh.username && cfg.username) && constantTimeEqual(fresh.username, cfg.username))
@@ -469,24 +598,13 @@ export function createAuthGate({
             // Keep the browser that made the change logged in (fresh cookie under the new secret / new expiry).
             const issued = issueCookie(req, next)
             res.setHeader('set-cookie', issued.cookie)
-            nextSession = { username: next.username, expiresAt: issued.expiresAt }
+            nextSession = { username: next.username, expiresAt: issued.expiresAt, accountId: '' }
           } else if (!next.enabled && changed.includes('enabled')) {
             res.setHeader('set-cookie', buildClearCookie({ secure: isSecure(req) }))
           }
           if (credentialChange && next.enabled) {
             // Tear down existing SSE streams after the fresh Set-Cookie response finishes or immediately if aborted early.
-            let revoked = false
-            const revokeOnce = () => {
-              if (revoked) return
-              revoked = true
-              setImmediate(notifyRevoked)
-            }
-            if (res.destroyed || res.writableFinished || typeof res.once !== 'function') {
-              revokeOnce()
-            } else {
-              res.once('finish', revokeOnce)
-              res.once('close', revokeOnce)
-            }
+            afterResponse(res, () => notifyRevoked(''))
           }
           if (changed.length) log?.info?.('[auth] settings changed', { changed, ip: clientIp(req) })
           return sendJson(res, 200, { ok: true, changed, ...publicState(next, nextSession) }), true
@@ -502,7 +620,7 @@ export function createAuthGate({
 /** CLI helper (`main.mjs --set-password`): hash + store, rotate the secret. Never prints the password. */
 export async function setPasswordInDb(db, { password, username, enable = false } = {}) {
   const cur = db.getAuthConfig()
-  const user = normalizeUsername(username ?? (cur.username || 'admin'))
+  const user = assertNameFree(db, normalizeUsername(username ?? (cur.username || 'admin')), '')
   const passwordHash = await hashPassword(assertPasswordAcceptable(password))
   const next = db.updateAuthConfig({
     username: user,

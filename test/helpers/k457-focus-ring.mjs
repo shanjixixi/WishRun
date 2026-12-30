@@ -1,8 +1,8 @@
 // #457 Measures a keyboard focus ring on screen: the same pixels with and without focus. Shared by the render test and
 // the screenshot script, so that the numbers on the pictures are the ones the test asserts.
 import { openCoreDb } from '../../src/core/db.mjs'
-import { settleFrames } from './deterministic.mjs'
 import { seedTruth } from './k456-truth.mjs'
+import { atOnce } from './palette-looks.mjs'
 
 const DIFF = '@@ -1,3 +1,4 @@\n const layers = []\n-const depth = false\n+const depth = true\n+layers.push(depth)\n export default layers\n'
 
@@ -60,15 +60,17 @@ export const RING_CONTROLS = {
 const FRAMES = '.ic-filter-search, .ic-kb-search, .ic-num-field, .ic-model-picker-search, .ic-executor-picker'
 
 /**
- * In the page: `off` and `on` are PNGs of the same spot. Returns the contrast that 90% of a ring of `width` px around
- * `box` reaches between the two. A ring that is faint, cut off by an edge or missing brings the number down alike.
+ * In the page: `off` and `on` are PNGs of the same view, looked at in `spot`. Returns the contrast that 90% of a ring of
+ * `width` px around `box` reaches between the two. A ring that is faint, cut off by an edge or missing brings the number
+ * down alike.
  */
-async function compare(off, on, box, width) {
+async function compare(off, on, spot, box, width) {
   const pixels = async b64 => {
     const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], { type: 'image/png' }))
-    const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')
-    ctx.drawImage(bitmap, 0, 0)
-    return ctx.getImageData(0, 0, bitmap.width, bitmap.height).data
+    const [w, h] = [Math.min(spot.w, bitmap.width - spot.x), Math.min(spot.h, bitmap.height - spot.y)]
+    const ctx = new OffscreenCanvas(w, h).getContext('2d')
+    ctx.drawImage(bitmap, -spot.x, -spot.y)
+    return ctx.getImageData(0, 0, w, h).data
   }
   const [a, b] = [await pixels(off), await pixels(on)]
   const lin = v => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
@@ -89,31 +91,34 @@ async function compare(off, on, box, width) {
 /**
  * Puts keyboard focus on the element `expr` stands for and measures its ring. `width` is that of the ring. The clips are
  * returned as well: { ratio, off, on, box, name }.
+ *
+ * `still`, a Map that is empty for every state of the page, is for measuring several controls of it: the pictures are of
+ * the whole window then, and the one without focus is taken once for all controls that are seen from the same scroll
+ * positions.
  */
-export async function measureRing({ send, evaluate }, expr, { width = 2, pad = 8, scale = 1 } = {}) {
-  const box = await evaluate(`(() => {
+export async function measureRing({ send, evaluate }, expr, { width = 2, pad = 8, scale = 1, still } = {}) {
+  // The focus comes and goes at once, without the frames of a transition, and a screenshot draws what there is by then.
+  await evaluate(atOnce(() => document.activeElement?.blur()))
+  const { scrolled, ...box } = await evaluate(`(() => {
     const el = ${expr}
     el.scrollIntoView({ block: 'center', inline: 'center' }) // where the browser puts what Tab reaches out of view
     const owner = el.closest(${JSON.stringify(FRAMES)}) || el
     const r = owner.getBoundingClientRect()
-    return { x: r.x, y: r.y, w: r.width, h: r.height, r: parseFloat(getComputedStyle(owner).borderTopLeftRadius) || 0 }
+    const scrolled = [...document.querySelectorAll('*')].flatMap((el, i) => el.scrollTop || el.scrollLeft ? [i, el.scrollTop, el.scrollLeft] : []).join()
+    return { scrolled, x: r.x, y: r.y, w: r.width, h: r.height, r: parseFloat(getComputedStyle(owner).borderTopLeftRadius) || 0 }
   })()`)
   const clip = { x: Math.max(0, box.x - pad), y: Math.max(0, box.y - pad), width: box.w + 2 * pad, height: box.h + 2 * pad, scale }
-  const shot = async () => {
-    await settleFrames(evaluate, 2)
-    return (await send('Page.captureScreenshot', { format: 'png', clip })).data
-  }
-  await evaluate('document.activeElement?.blur()')
-  const off = await shot()
+  const shot = async () => (await send('Page.captureScreenshot', { format: 'png', ...(!still && { clip }) })).data
+  const off = still?.get(scrolled) ?? await shot()
+  still?.set(scrolled, off)
   // After a real key the browser draws the ring for a scripted focus too, as it does for Tab.
   for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 })
-  const name = await evaluate(`(() => {
-    const el = ${expr}
-    el.focus({ preventScroll: true })
-    return document.activeElement === el && el.matches(':focus-visible') && (el.getAttribute('aria-label') || el.innerText || el.className).trim().slice(0, 40)
-  })()`)
+  await evaluate(atOnce(`() => (${expr}).focus({ preventScroll: true })`))
+  const name = await evaluate(`(el => document.activeElement === el && el.matches(':focus-visible') && (el.getAttribute('aria-label') || el.innerText || el.className).trim().slice(0, 40))(${expr})`)
   const on = await shot()
   const at = s => ({ w: box.w * s, h: box.h * s, r: box.r * s })
-  const ratio = await evaluate(`(${compare})(${JSON.stringify(off)}, ${JSON.stringify(on)}, ${JSON.stringify(at(scale))}, ${width * scale})`)
+  // The place of the clip in the pictures: all of it, or there in the window.
+  const spot = still ? { x: Math.round(clip.x), y: Math.round(clip.y), w: Math.round(clip.width), h: Math.round(clip.height) } : { x: 0, y: 0, w: 1e6, h: 1e6 }
+  const ratio = await evaluate(`(${compare})(${[off, on, spot, at(scale), width * scale].map(value => JSON.stringify(value)).join(', ')})`)
   return { ratio, off, on, box, name }
 }

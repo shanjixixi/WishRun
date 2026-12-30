@@ -1,0 +1,331 @@
+/* The chat pane supplies the width. Only the task list clips and scrolls;
+   neither the reply nor its controls are in the collapsing box. */
+.ic-task-card {
+  --task-row: 37px;
+  --task-pill: color-mix(in srgb, var(--surface-control) 92%, var(--text-primary));
+  --task-light: var(--text-primary);
+  /* Contain the absolute live region inside the reserved chat scroll range. */
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--border-default);
+  border-radius: calc(var(--space-6) + 1px);
+  background: radial-gradient(ellipse at bottom right, var(--accent-soft), transparent 78%), var(--surface-raised);
+  box-shadow: var(--shadow-control);
+  font-size: var(--fs-sm);
+}
+
+.ic-task-card .ic-live-head {
+  width: 100%;
+  min-height: var(--space-12);
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border-radius: inherit;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ic-task-title {
+  color: var(--text-heading);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.ic-task-effort {
+  flex: 1 10 auto;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-task-card .ic-live-summary,
+.ic-task-completed {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--task-pill) 82%, transparent);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  line-height: var(--line-label);
+  font-weight: 500;
+}
+
+.ic-task-completed {
+  flex: none;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+  font-weight: 600;
+}
+
+.ic-task-card .ic-live-body-wrap {
+  display: flow-root;
+  margin-top: 0;
+}
+
+.ic-task-list {
+  margin: 0 var(--space-2) var(--space-1);
+  max-height: calc(6 * var(--task-row));
+  overflow: auto;
+  overflow-anchor: none;
+}
+
+.ic-task-list:empty { margin: 0; }
+
+/* The first text delta also mounts the bubble. Reserve its final offset
+   before the reader can scroll, while clipping the row inside that slot. */
+.ic-task-reply { min-height: var(--task-row); }
+
+.ic-task-list .ic-tool-strip,
+.ic-task-list .ic-thinking-box {
+  display: block;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+}
+
+.ic-task-line {
+  display: flex;
+  min-width: 0;
+  max-height: var(--task-row);
+  overflow: clip;
+}
+
+.ic-task-action {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: var(--task-row);
+  padding: 0 var(--space-2);
+  gap: var(--space-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font: inherit;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.ic-task-line .ic-tool-all-btn {
+  align-self: center;
+  justify-content: center;
+  width: var(--space-8);
+  height: var(--space-8);
+}
+
+.ic-task-line button:hover,
+.ic-task-line button[aria-expanded="true"] {
+  background: var(--surface-record-hover);
+  color: var(--text-primary);
+}
+
+.ic-task-line button:focus-visible {
+  outline-offset: -2px;
+}
+
+.ic-task-action > svg { flex: none; }
+.ic-task-card [aria-expanded="true"] > svg { transform: rotate(90deg); }
+.ic-task-wait { display: block; padding: var(--space-2); color: var(--text-secondary); }
+.ic-task-row .ic-reveal { padding-inline: var(--space-1); }
+.ic-task-row .ic-thinking-pre { border-radius: var(--radius-sm); }
+
+.ic-task-reason {
+  padding: 0 var(--space-3) var(--space-2) var(--space-10);
+  overflow-wrap: anywhere;
+  color: var(--status-danger);
+  font-size: var(--fs-xs);
+}
+
+.ic-task-mark,
+.ic-task-mark .ic-icon-swap > * {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.ic-task-dots {
+  display: grid;
+  grid-template-columns: repeat(3, 2px);
+  grid-template-rows: repeat(3, 2px);
+  gap: 3px;
+  flex: none;
+  transform: rotate(45deg);
+  margin: 3px;
+  color: var(--text-primary);
+}
+
+.ic-task-dots i {
+  background: currentColor;
+  border-radius: var(--radius-full);
+}
+
+.ic-task-disc {
+  width: 18px;
+  height: 18px;
+  background: var(--viz-1);
+  color: var(--text-on-danger);
+  border-radius: var(--radius-full);
+}
+
+.ic-task-tick,
+.ic-task-tick svg { display: block; overflow: hidden; }
+
+.ic-task-mark b {
+  width: 18px;
+  border-radius: var(--radius-full);
+  line-height: 18px;
+  text-align: center;
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+.ic-task-ink {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ic-task-words {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ic-task-tool {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 var(--space-2) 0 calc(var(--space-6) + var(--space-1));
+  border-radius: var(--radius-full);
+  background: var(--task-pill);
+  font-weight: 500;
+}
+
+.ic-task-tool svg {
+  position: absolute;
+  left: var(--space-2);
+  z-index: 1;
+  color: var(--text-secondary);
+}
+
+.ic-task-tool::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--status-danger-solid) 19%, transparent), transparent 78%);
+  box-shadow: inset 0 0 0 1px var(--status-danger-solid);
+  mask-image: linear-gradient(90deg, currentColor, transparent 93%);
+  opacity: 0;
+}
+
+.ic-task-row[data-status="running"] .ic-task-tool::before { opacity: 1; }
+.ic-task-row[data-status="running"] .ic-task-ink { color: color-mix(in srgb, var(--text-primary) 14%, var(--text-secondary)); }
+.ic-task-row[data-status="done"] .ic-task-ink { color: var(--text-muted); }
+.ic-task-row[data-status="failed"] .ic-task-tool { color: var(--status-danger); background: var(--status-danger-bg); }
+
+.ic-task-words .ic-tool-arg {
+  max-width: none;
+  flex-shrink: 2;
+  color: inherit;
+}
+
+.ic-task-words :is(.ic-tool-name, .ic-tool-arg, .ic-thinking-label) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-task-beam { display: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ic-task-card .ic-live-body-wrap {
+    transition: max-height var(--task-grow) var(--task-height-ease), opacity var(--task-grow) ease-in;
+  }
+  .ic-task-card .ic-live-body-wrap.is-collapsed {
+    transition: max-height var(--task-grow) var(--task-height-ease), opacity var(--task-fade) linear var(--task-tick);
+  }
+  .ic-task-card button > svg { transition: transform var(--task-grow) var(--ease-standard); }
+  .ic-task-line { transition: max-height var(--task-grow) var(--task-height-ease); }
+  @starting-style {
+    .ic-task-line { max-height: 0; }
+  }
+  .ic-task-line > * { animation: ic-task-arrive var(--motion-normal) var(--ease-enter) var(--task-enter) backwards; }
+  .ic-task-dots i { animation: ic-task-dot var(--task-dots) linear calc(var(--point) * var(--task-dots) / -9) infinite; }
+  .ic-task-mark .ic-icon-swap > .is-out { animation-duration: var(--task-fade); }
+  .ic-task-mark .ic-icon-swap > .is-in { animation: none; }
+  .ic-task-disc { animation: ic-task-pop var(--task-pop) var(--task-disc-ease) var(--task-fade) backwards; }
+  .ic-task-tick { animation: ic-task-reveal var(--task-tick) linear var(--motion-fast) backwards; }
+  .ic-task-tick svg { animation: ic-task-reveal var(--task-tick) linear var(--motion-fast) backwards; --start: 100%; }
+  .ic-task-tool::before { transition: opacity var(--task-edge); }
+  .ic-task-beam {
+    display: block;
+    position: absolute;
+    inset: 0;
+    color: var(--task-light);
+    pointer-events: none;
+    mask-image: linear-gradient(90deg, transparent 27%, currentColor 50%, transparent 73%);
+    animation: ic-task-sweep var(--task-cycle) linear infinite;
+  }
+  .ic-task-beam .ic-task-words {
+    --direction: -1;
+    animation: ic-task-sweep var(--task-cycle) linear infinite;
+  }
+  .ic-task-beam .ic-task-tool { background: transparent; }
+  .ic-task-beam .ic-task-tool::before { content: none; }
+  .ic-task-completed { animation: ic-task-complete var(--task-grow) var(--ease-standard); }
+}
+
+@keyframes ic-task-arrive {
+  from { opacity: 0; transform: translateY(14px); }
+}
+@keyframes ic-task-dot {
+  0%, 100% { opacity: 1; }
+  40%, 70% { opacity: .18; }
+}
+@keyframes ic-task-pop {
+  from { transform: scale(.4444); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+@keyframes ic-task-reveal {
+  from { transform: translateX(var(--start, -100%)); }
+}
+/* 1300 / 1700. The moving mask and its copy use opposite translations. */
+@keyframes ic-task-sweep {
+  from { transform: translateX(calc(-74% * var(--direction, 1))); }
+  76.47%, 100% { transform: translateX(calc(74% * var(--direction, 1))); }
+}
+@keyframes ic-task-complete {
+  from { opacity: 0; transform: scale(.6); }
+}
+@keyframes ic-task-pulse {
+  50% { opacity: .78; }
+}
+
+[data-offscreen] .ic-task-card *,
+[data-offscreen] .ic-task-dots i,
+.ic-task-card [inert] .ic-task-dots i,
+.ic-task-card [inert] .ic-task-beam,
+.ic-task-card [inert] .ic-task-beam .ic-task-words { animation-play-state: paused; }
+
+@media (prefers-reduced-motion: reduce) {
+  /* One opacity pulse. Keep the global ban on repeating motion. */
+  .ic-task-row[data-status="running"] .ic-task-ink {
+    animation: ic-task-pulse 2s ease-in-out;
+    animation-duration: 2s !important;
+  }
+  .ic-task-mark .ic-icon-swap > .is-in { animation: none; }
+}
+
+@media (max-width: 860px) {
+  .ic-task-card { --task-row: var(--space-10); }
+  .ic-task-line .ic-tool-all-btn { width: var(--space-10); height: var(--space-10); }
+  .ic-task-card .ic-live-head { gap: var(--space-1); padding-inline: var(--space-2); }
+}

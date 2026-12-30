@@ -7,7 +7,48 @@
 // A level that cannot be read (another platform, a timeout, a value nobody knows) counts as no pressure: it closes
 // nothing and holds nothing back.
 import { execFile } from 'node:child_process'
+import { cpus } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
+
+// The cumulative counters are for the whole machine, including work outside this process.
+export function cpuCounters(read = cpus) {
+  try {
+    const processors = read()
+    let idle = 0
+    let total = 0
+    for (const { times } of processors) {
+      if (![times.idle, times.user, times.nice, times.sys, times.irq].every(n => Number.isSafeInteger(n) && n >= 0)) return null
+      idle += times.idle
+      total += times.user + times.nice + times.sys + times.irq + times.idle
+    }
+    if (Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(idle) && idle >= 0 && idle <= total) {
+      return { cores: processors.length, total, idle }
+    }
+  } catch {}
+  return null
+}
+
+// Share the sampling window across processes. Missing observations (sleep, clock jumps, hotplug)
+// cannot count towards either sustained threshold. A cold start needs a second reading.
+export const CPU_SAMPLE_MS = 1000
+export function sampleCpu(previous, current, now, settings) {
+  const elapsed = now - previous?.at
+  const last = previous?.counters
+  const total = current?.total - last?.total
+  const idle = current?.idle - last?.idle
+  const valid = elapsed > 0 && elapsed <= 3 * CPU_SAMPLE_MS && last?.cores === current?.cores
+    && Number.isFinite(total) && total > 0 && idle >= 0 && idle <= total
+  const busy = valid ? 100 * (total - idle) / total : null
+  const state = { at: now, counters: current, busy, paused: previous?.paused ?? false, since: null }
+  if (valid && (state.paused ? busy <= settings.cpuLowPercent : busy >= settings.cpuHighPercent)) {
+    state.since = previous.since ?? previous.at
+    if (now - state.since >= (state.paused ? settings.cpuLowMs : settings.cpuHighMs)) {
+      state.paused = !state.paused
+      state.since = null
+    }
+  }
+  return state
+}
 
 // Needs no privileges. The kernel answers with the DISPATCH_MEMORYPRESSURE_* values of <dispatch/source.h>, which are
 // flags: there is no 3.

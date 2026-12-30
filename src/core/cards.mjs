@@ -1836,6 +1836,8 @@ export function computeDeliverySnapshotOfferId(factsCore) {
 export function buildDeliverySnapshot({
   todo,
   project = null,
+  scripts = null,
+  manifestRequired = false,
   documents = [],
   cards = [],
   attachmentsById = new Map(),
@@ -1886,6 +1888,8 @@ export function buildDeliverySnapshot({
     scope: gateExecuted ? (rawGate.scope || 'full') : '',
     // #367 test files that really ran, and those that took over an earlier pass on the same inputs.
     ...(rawGate?.testFiles ? { testFiles: rawGate.testFiles } : {}),
+    // #573 what the runner's own manifest proved, or { problem } when it did not prove a full run.
+    ...(rawGate?.manifest ? { manifest: rawGate.manifest } : {}),
     ...(isAffectedGate(rawGate) ? {
       selectedFiles: Number(rawGate.selection?.files || 0),
       totalFiles: Number(rawGate.selection?.total || 0),
@@ -2022,6 +2026,8 @@ export function buildDeliverySnapshot({
     ? mergeEligibility({
         gate: rawGate,
         testCommand: project?.testCommand,
+        scripts,
+        manifestRequired,
         headSha: liveBinding ? liveHeadSha : null,
         clean: liveClean,
         dirtyCount: Number(liveBinding?.dirtyCount ?? dirtyFiles.length),
@@ -2375,7 +2381,7 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot, onDe
     const dur = gate.durationMs != null ? `，耗时 ${formatDurationShort(gate.durationMs)}` : ''
     const range = gate.fullRunBeforeMerge
       ? `，受影响的测试 ${selectionScale({ files: gate.selectedFiles, total: gate.totalFiles, tiers: gate.selectedTiers, smoke: gate.smokeFiles })}，合入前补跑全量`
-      : (gate.scope === 'partial' ? '，执行的是选测或预览命令，不算全量' : '')
+      : (gate.scope !== 'partial' ? '' : gate.manifest?.problem ? '，运行清单核对未通过，不算全量' : '，执行的是选测或预览命令，不算全量')
     bodyLines.push(`- 测试门禁：${gate.passed ? `通过（rc=0${dur}${range}）` : gate.executed ? `失败（rc=${gate.exitCode}）` : '未执行 / Skipped（不算通过）'}`)
   }
   if (rev.present) {

@@ -1,4 +1,5 @@
 // Entry point for infinite-code native multi-agent core engine.
+import { failure as remoteFailure } from './remote-access/common.mjs'
 import { endCommandsWithCard } from './card-stop.mjs'
 import { createOrchestrator, MCP_SERVER_NAME } from './orchestrator.mjs'
 import { createSelfUpdater } from './self-update.mjs'
@@ -43,6 +44,7 @@ export function createCoreEngine({
   hermesErrorLogPath = '',
   clock = () => Date.now(),
   testGateTimeoutMs = undefined,
+  testAdmission = undefined,
   mergeTrainLimit = undefined,
   startupRecovery = true,
   drainOnStartup = true,
@@ -97,6 +99,7 @@ export function createCoreEngine({
     hermesErrorLogPath,
     clock,
     testGateTimeoutMs,
+    testAdmission,
     mergeTrainLimit,
     startupRecovery,
     drainOnStartup,
@@ -125,9 +128,9 @@ export function createCoreEngine({
   const updateChecker = createUpdateChecker({
     dataDir, getEnabled: () => orchestrator.db.getSettings().updateCheckEnabled, fetchImpl: updateFetch, now: clock,
   })
-  // #377 The most recently active conversation with the Chief. A topic with an executor of its own is not one.
+  // #377 The most recently active conversation with the administrator's Chief. A topic with an executor of its own is not one.
   async function sendToChief(content) {
-    const [topic] = orchestrator.db.listTopics().filter(t => !t.executorAgentId).sort((a, b) => b.updatedAt - a.updatedAt)
+    const [topic] = orchestrator.db.listTopics({ accountId: '' }).filter(t => !t.executorAgentId).sort((a, b) => b.updatedAt - a.updatedAt)
     if (!topic) throw Object.assign(new Error('没有可用的总管话题。请先复制诊断信息，新建话题后再发'), { status: 409, code: 'SELF_UPDATE_REFUSED' })
     const { queued = false, queuePaused = false } = await orchestrator.sendTopicMessage({ topicId: topic.id, content })
     return { topicId: topic.id, title: topic.title, queued, queuePaused }
@@ -135,7 +138,9 @@ export function createCoreEngine({
   const selfUpdater = createSelfUpdater({
     dataDir: orchestrator.dataDir, getUpdate: updateChecker.getStatus, inFlight: orchestrator.inFlightWork, sendToChief, log, now: clock, ...selfUpdate,
   })
+  const hostListeners = new Set()
   return {
+    onAllowedHosts(fn) { hostListeners.add(fn); return () => hostListeners.delete(fn) },
     mcpServerName: MCP_SERVER_NAME,
     dataDir: orchestrator.dataDir,
     db: orchestrator.db,
@@ -148,12 +153,17 @@ export function createCoreEngine({
       if (name === 'get-self-update') return selfUpdater.getStatus()
       if (name === 'self-update-action') return selfUpdater.act(args[0])
       if (name !== 'save-settings') return orchestrator.dispatchRpc(name, ...args)
-      const before = orchestrator.db.getSettings().updateCheckEnabled
+      const { updateCheckEnabled: before, allowedHosts: oldHosts } = orchestrator.db.getSettings()
+      const patch = args[0]
+      if (patch?.allowedHosts !== undefined && patch.expectedAllowedHosts !== undefined && patch.expectedAllowedHosts !== oldHosts) {
+        throw remoteFailure('stale', 409)
+      }
       try {
         return await orchestrator.dispatchRpc(name, ...args)
       } finally {
         // The write can commit even when building the caller's paginated snapshot fails.
-        const { updateCheckEnabled, updatedAt } = orchestrator.db.getSettings()
+        const { updateCheckEnabled, updatedAt, allowedHosts } = orchestrator.db.getSettings()
+        if (allowedHosts !== oldHosts) for (const fn of hostListeners) fn(allowedHosts)
         updateChecker.setEnabled(updateCheckEnabled)
         if (updateCheckEnabled !== before) {
           try { emitEvent('core.settings.updated', { updateCheckEnabled, updatedAt }) }

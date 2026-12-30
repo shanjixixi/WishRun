@@ -16,7 +16,7 @@
 //
 // Everything up to the hand-over leaves the running kernel alone: a failed build or backup ends the deployment there.
 // Exit code: 0 handed over (with --wait: deployed), 1 refused or failed and nothing changed, 2 usage,
-// with --wait also 3 rolled back, 4 rolled back but the previous release does not hold either.
+// with --wait also 3 rolled back, 4 rollback refused or the previous release does not hold either.
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { constants, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs'
@@ -28,7 +28,7 @@ import { DEFAULT_DATA_DIR, DEFAULT_PORT, KERNEL_HOME, isInsideStudioPlugins } fr
 import { createBackup } from '../src/core/backup.mjs'
 import { RELEASE_TAG, downloadArchive, gitTreeId, resolveRelease } from '../src/core/release-source.mjs'
 import { COMMIT_SHA, RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
-import { EXIT_CODES, lockReleases, pointCurrent, readCurrent, stagingPath, writeReport } from './deploy-watchdog.mjs'
+import { EXIT_CODES, assertRollbackReady, lockReleases, pointCurrent, readCurrent, stagingPath, writeReport } from './deploy-watchdog.mjs'
 import { checkWebDistFreshness } from './ensure-web-dist.mjs'
 import { DEFAULT_SERVICE_LABEL, buildSafeEnv } from './kernel-restart-delayed.mjs'
 
@@ -209,7 +209,8 @@ async function prepare(o, step) {
     if (o.init && from) throw new Error(`current 已指向 ${from}，--init 只用于首次启用`)
     if (!o.init && !o.buildOnly && !from) throw new Error('还没有 current，没有可以回滚的版本。首次启用请加 --init，步骤见 docs/local-launchd-ops.md 第 8 节')
     if (from === to) throw new Error(`${to} 已经是当前版本。只想重启请用 scripts/kernel-restart-delayed.mjs`)
-    if (from && !readReleaseMeta(join(releases, from))) throw new Error(`当前版本的发布目录 ${from} 不完整，失败时无法回滚`)
+    if (from && !o.buildOnly) assertRollbackReady(releases, from)
+    if (from && o.buildOnly && !readReleaseMeta(join(releases, from))) throw new Error(`当前版本的发布目录 ${from} 不完整，失败时无法回滚`)
     const service = o.init || o.buildOnly ? null : o.custom
       ? { restart: ['/bin/sh', '-c', o.custom], errLog: o.errLog }
       : launchdService({ label: o.label, releases: o.releases })
@@ -261,10 +262,12 @@ const RESULTS = {
 /** The report for a person. Red where somebody has to act. */
 export function describe(report, color = false) {
   const red = text => (color ? `\x1b[31m${text}\x1b[0m` : text)
-  const lines = [report.ok ? RESULTS[report.status] : red(RESULTS[report.status])]
+  const refused = report.rollbackFailure?.reason === 'not_started'
+  const result = refused ? '新版部署失败，已拒绝回切，需要人工处理' : RESULTS[report.status]
+  const lines = [report.ok ? result : red(result)]
   if (report.running) lines.push(`正在运行：${report.running.sha}（pid ${report.running.pid}）`)
-  if (report.failure) lines.push(`新版失败原因：${report.failure.detail}`)
-  if (report.rollbackFailure) lines.push(`回滚后的状态：${report.rollbackFailure.detail}`)
+  if (report.failure) lines.push(`${report.status === 'aborted' ? '中止原因' : '新版失败原因'}：${report.failure.detail}`)
+  if (report.rollbackFailure) lines.push(refused ? report.rollbackFailure.detail : `回滚后的状态：${report.rollbackFailure.detail}`)
   if (report.database) {
     const { note, restoreRequired, restoreCommand } = report.database
     lines.push(restoreRequired === false ? note : red(note), `人工恢复命令：${restoreCommand}`)

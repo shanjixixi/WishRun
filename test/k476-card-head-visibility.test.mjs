@@ -96,17 +96,48 @@ renderTest('#476 手机上瓦片内存不够时先丢装饰：滚动、离屏暂
 }, async (signal, t) => {
   const [width, height, scale] = [390, 844, 3]
   // Chrome on Android has 256MB (96MB on small phones) and GPU tiles. The software tiles of this browser are smaller.
-  const { browser, send, evaluate, wait, cards, show } = await openBoard(signal, t, {
+  const { browser, send, evaluate, cards, show } = await openBoard(signal, t, {
     count: 6, width, height, scale, mobile: true, extraArgs: ['--force-gpu-mem-available-mb=80', '--enable-logging=stderr'],
   })
   let shortages = 0
   browser.proc.stderr.on('data', d => { shortages += String(d).split('tile memory limits exceeded').length - 1 })
-  await evaluate(`
+  await evaluate(`(() => {
     window.pane = document.querySelector('.ic-board-pane')
     window.pauses = 0
     new MutationObserver(list => { pauses += list.filter(m => m.target.dataset.offscreen).length }).observe(pane, { subtree: true, attributeFilter: ['data-offscreen'] })
-    true
-  `)
+    const running = () => [...document.querySelectorAll('.ic-todo-card.has-fx')]
+    const top = () => pane.querySelector('.ic-lane-switch').getBoundingClientRect().bottom
+    /** The box of every number, kind, phase and title that is fully on screen, and what lies over it. */
+    window.look = () => {
+      const from = top(), to = document.querySelector('.ic-tabbar').getBoundingClientRect().top
+      return running().flatMap((card, i) => ['num', 'kind', 'phase', 'title'].flatMap(part => {
+        const el = card.querySelector('.ic-todo-card-' + part), r = el.getBoundingClientRect()
+        if (r.top < from || r.bottom > to) return []
+        const stack = document.elementsFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+        return [{ name: i + ' ' + part, box: [r.x, r.y, r.width, r.height], over: el.contains(stack[0]) ? null : stack.slice(0, 4).map(e => e.className) }]
+      }))
+    }
+    /**
+     * look() with card 'index' right below the sticky row, once every card shows its icon, nothing that ends moves in a
+     * card any more and four frames in a row have found all boxes in the same place. An update can change the height of
+     * a card further up, so each frame measures again where the card has got to.
+     */
+    window.steady = async (index, icons) => {
+      const limit = performance.now() + 10_000
+      for (let last, same = 0, why; ;) {
+        await new Promise(requestAnimationFrame)
+        pane.scrollTo({ top: pane.scrollTop + running()[index].getBoundingClientRect().top - top() - 16, behavior: 'instant' })
+        const late = icons.filter(([id, icon]) => !byId('todo-card-live-' + id)?.querySelector(icon))
+        const moving = pane.getAnimations({ subtree: true }).filter(a => a.playState === 'running' && a.effect.getComputedTiming().iterations !== Infinity)
+        const seen = look(), now = JSON.stringify([pane.scrollTop, seen])
+        why = late.length ? 'without its icon: ' + late : moving.length ? 'still moving: ' + moving.map(a => a.effect.target.className) : now === last ? '' : 'moved: ' + now
+        last = now
+        same = why ? 0 : same + 1
+        if (same === 4) return seen
+        if (performance.now() > limit) throw Error('card ' + index + ' never stands still, ' + why)
+      }
+    }
+  })()`)
   const strip = await evaluate(`(() => {
     const { position, backgroundColor, opacity } = getComputedStyle(pane.querySelector('.ic-lane-switch'))
     return { position, backgroundColor, opacity }
@@ -114,26 +145,6 @@ renderTest('#476 手机上瓦片内存不够时先丢装饰：滚动、离屏暂
   assert.equal(strip.position, 'sticky')
   assert.equal(strip.opacity, '1')
   assert.match(strip.backgroundColor, /^rgb\(/, 'Chromium reports the opaque canvas as rgb, not rgba')
-  const look = `(() => {
-    const switcher = pane.querySelector('.ic-lane-switch')
-    const top = switcher.getBoundingClientRect().bottom, bottom = document.querySelector('.ic-tabbar').getBoundingClientRect().top
-    return [...document.querySelectorAll('.ic-todo-card.has-fx')].flatMap((card, i) => ['num', 'kind', 'phase', 'title'].flatMap(part => {
-      const el = card.querySelector('.ic-todo-card-' + part), r = el.getBoundingClientRect()
-      if (r.top < top || r.bottom > bottom) return []
-      const stack = document.elementsFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-      return [{ name: i + ' ' + part, box: [r.x, r.y, r.width, r.height], over: el.contains(stack[0]) ? null : stack.slice(0, 4).map(e => e.className) }]
-    }))
-  })()`
-  // Each activity update can change the height of a preceding card. Align against the current sticky row.
-  const alignAndRead = async index => {
-    await evaluate(`(() => {
-      const card = pane.querySelectorAll('.ic-todo-card.has-fx')[${index}]
-      const top = pane.querySelector('.ic-lane-switch').getBoundingClientRect().bottom
-      pane.scrollTo({ top: pane.scrollTop + card.getBoundingClientRect().top - top - 16, behavior: 'instant' })
-    })()`)
-    await wait('new Promise(done => { const at = pane.scrollTop; requestAnimationFrame(() => requestAnimationFrame(() => done(pane.scrollTop === at))) })')
-    return evaluate(look)
-  }
   // Pixels in the box that are not the white of the card.
   const ink = (img, [x, y, w, h]) => {
     let n = 0
@@ -145,31 +156,32 @@ renderTest('#476 手机上瓦片内存不够时先丢装饰：滚动、离屏暂
     }
     return n
   }
+  /** One picture of a screen that stands still, cut into the boxes read right before it: what is not painted, what is covered. */
+  const inspect = async before => {
+    const { data } = await send('Page.captureScreenshot', { format: 'png', optimizeForSpeed: true })
+    const after = new Map((await evaluate('look()')).map(part => [part.name, part]))
+    const img = decodePng(Buffer.from(data, 'base64'))
+    const parts = before.filter(({ name, box }) => q(after.get(name)?.box) === q(box)) // the others moved while the picture was taken
+    return { looked: parts.length, blank: parts.filter(({ box }) => ink(img, box) < 40).map(({ name }) => name), covered: parts.filter(({ over }) => over).map(({ name, over }) => ({ name, over })) }
+  }
   const states = Object.keys(STATES)
   const icons = { tool: '.lucide-wrench', thinking: '.is-thinking', waiting: '.ic-spin' }
   const blank = [], covered = []
-  let looked = 0
+  let looked = 0, expected
   for (let round = 0; round < 8; round++) {
     const swipe = [-900, -500, 1400][round % 3]
     await send('Input.synthesizeScrollGesture', { x: width / 2, y: height / 2, yDistance: swipe, speed: 3000, gestureSourceType: 'touch' }, 20_000)
     const target = round % 5
-    const isTitle = part => part.name === target + ' title'
     for (let shot = 0; shot < 3; shot++) {
       const next = cards.map((_, i) => states[(round + shot + i) % states.length])
       cards.forEach((id, i) => show(id, next[i]))
-      await wait(`${q(cards)}.every((id, i) => byId('todo-card-live-' + id)?.querySelector(${q(next.map(state => icons[state]))}[i]))`)
-      await settleFrames(evaluate, 12)
-      let before = await alignAndRead(target)
-      if (!before.some(isTitle)) before = await alignAndRead(target)
-      assert.ok(before.some(isTitle), `round ${round} shot ${shot}: title ${target} must be fully visible below the sticky row`)
-      const img = decodePng(Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'))
-      const after = new Map((await evaluate(look)).map(part => [part.name, part]))
-      for (const { name, box, over } of before) {
-        if (q(after.get(name)?.box) !== q(box)) continue // moved while the picture was taken
-        looked++
-        if (over) covered.push({ round, shot, name, over })
-        if (ink(img, box) < 40) blank.push(`${round}.${shot} ${name}`)
-      }
+      expected = cards.map((id, i) => [id, icons[next[i]]])
+      const before = await evaluate(`steady(${target}, ${q(expected)})`)
+      assert.ok(before.some(part => part.name === target + ' title'), `round ${round} shot ${shot}: title ${target} must be fully visible below the sticky row`)
+      const seen = await inspect(before)
+      looked += seen.looked
+      blank.push(...seen.blank.map(name => `${round}.${shot} ${name}`))
+      covered.push(...seen.covered.map(part => ({ round, shot, ...part })))
     }
   }
   t.diagnostic(`${looked} looks, ${await evaluate('pauses')} pauses, Chromium ran out of tile memory ${shortages} times`)
@@ -177,4 +189,18 @@ renderTest('#476 手机上瓦片内存不够时先丢装饰：滚动、离屏暂
   assert.ok(await evaluate('pauses') > 0, 'cards were paused off screen and came back')
   assert.deepEqual(covered, [], 'nothing lies over the text')
   assert.deepEqual(blank, [], 'text that was not painted')
+
+  // The counter-example: a number that is laid out but not painted, and a title under something else.
+  await evaluate(`(() => {
+    const [card] = document.querySelectorAll('.ic-todo-card.has-fx')
+    card.querySelector('.ic-todo-card-num').style.opacity = 0
+    const { parentElement } = card.querySelector('.ic-todo-card-title'), lid = document.createElement('i')
+    lid.className = 'lid'
+    lid.style.cssText = 'position: absolute; inset: 0; background: #fff'
+    parentElement.style.position = 'relative'
+    parentElement.append(lid)
+  })()`)
+  const caught = await inspect(await evaluate(`steady(0, ${q(expected)})`))
+  assert.ok(caught.blank.includes('0 num'), `a number that is not painted is found: ${q(caught)}`)
+  assert.ok(caught.covered.some(({ name, over }) => name === '0 title' && over[0] === 'lid'), `a title that is covered is found: ${q(caught)}`)
 })

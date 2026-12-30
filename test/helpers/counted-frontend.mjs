@@ -17,7 +17,7 @@ export async function buildCountedFrontend(outDir, probes) {
   await esbuild.build({
     entryPoints: [join(REPO, 'frontend/src/main.jsx')], outfile: join(outDir, 'app.js'),
     bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic', logLevel: 'silent',
-    define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.svg': 'dataurl' },
+    define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.svg': 'dataurl', '.png': 'dataurl' },
     plugins: [{
       name: 'count-renders',
       setup(build) {

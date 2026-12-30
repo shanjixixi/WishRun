@@ -14,6 +14,10 @@ export const MAX_TEST_GATE_TIMEOUT_SEC = 3600
 // (e.g. Hermes internally sleeping 600s on a dead 429 route), cut off and fail over within 2 minutes.
 export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 120000
 
+// One tool-free maintenance turn can analyze up to 200 snapshots at high effort.
+// Its deadline is independent of the MCP / launch handle budget (RUN_TIMEOUT_MS).
+export const DEFAULT_MEMORY_TIDY_TIMEOUT_MS = 3 * 60_000
+
 // #441 PRAGMA journal_size_limit of both databases. A long read keeps the WAL from being reused, so it grows, and without
 // a limit the file then stays at that size until the last connection closes. With one, the first write after the WAL starts
 // over cuts the file back to 64 MiB. It does not stop the growth while the read is still open.

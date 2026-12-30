@@ -2,15 +2,15 @@
 // #462 The run block of a live reply, frame by frame in a real browser: the status line hands over in place, the running
 // mark beside it never moves, panels grow out from under a head that stays put, and reduced motion goes straight to the end.
 import assert from 'node:assert/strict'
-import { setTimeout as sleep } from 'node:timers/promises'
-import { PHASE_DWELL_MS } from '../frontend/src/lib/phase-roll.js'
+import { PHASE_DWELL_MS, SWAP_REST_MS } from '../frontend/src/lib/phase-roll.js'
+import { waitCssSettled } from './helpers/deterministic.mjs'
 import { withLiveRun } from './helpers/live-run-page.mjs'
 import { findChromium, renderTest } from './helpers/real-render.mjs'
 
 const options = { skip: !findChromium() && 'no Chromium/Chrome binary found', timeout: 90_000 }
 const THINKING = '[data-testid=live-thinking-toggle]'
 const PILL = '[data-testid=tool-strip] [data-testid=tool-pill]'
-const MARK = '.ic-thinking-orbit'
+const MARK = '[data-testid=live-run-status] .ic-task-dots'
 const reasoning = { type: 'reasoning.delta', text: '先看现有的月相组件。\n'.repeat(12) }
 const started = (callId, name) => ({ type: 'tool.started', callId, name, input: { path: `src/${callId}.js` } })
 const completed = callId => ({ type: 'tool.completed', callId, result: '第一行\n第二行\n第三行' })
@@ -47,7 +47,7 @@ renderTest('#462 the status line hands over in one cell, both lines at once, and
           ['is-out', true, before, 150, 'is-in', false, line, 220, 0], `${name} at ${ms}`)
         assert.equal(out.x, into.x, 'one cell')
         assert.deepEqual(await evaluate(markAt), mark, `${name} at ${ms}: the mark did not move`)
-        assert.equal(await evaluate('live.loops(live.status())'), 1, 'one endless animation in the row')
+        assert.equal(await evaluate('live.loops(live.status())'), 9, 'only the nine points of one stationary mark')
         seen.push({ out, into })
       }
       assert.deepEqual([seen[0].out.opacity, seen[0].out.dy, seen[0].into.opacity, seen[0].into.dy, seen[0].into.blur], [1, 0, 0, 6, 2])
@@ -76,33 +76,51 @@ renderTest('#462 the status line hands over in one cell, both lines at once, and
 renderTest('#462 a burst of phases never flickers: every line stays long enough, the last one always arrives', options,
   signal => withLiveRun(signal, {}, async ({ evaluate, wait, emit }) => {
     await evaluate(`(() => {
-      window.lines = [{ text: live.line(), at: performance.now() }]
+      window.lines = [{ text: live.line() }]
       new MutationObserver(() => {
         const text = live.line()
-        if (text !== lines.at(-1).text) lines.push({ text, at: performance.now() })
+        if (text !== lines.at(-1).text) lines.push({ text })
         window.crowd = Math.max(window.crowd || 0, live.status().querySelectorAll('.ic-live-status-text > *').length)
       }).observe(live.status(), { childList: true, subtree: true, characterData: true })
     })()`)
+    const text = name => `正在调用工具 ${name}…`
+    const heard = name => wait(`live.q('[data-testid=chief-task-card] > .ic-sr-only').textContent === '${text(name)}'`)
+    // #585 The dwell runs on a clock of the test. Two times read in the page are as far apart as a busy machine makes them.
+    await wait(`!live.due(${PHASE_DWELL_MS}) && !live.due(${SWAP_REST_MS})`)
+    await evaluate('live.hold()')
+    const expected = ['总管正在思考…']
     for (let round = 1; round <= 3; round++) {
-      const names = Array.from({ length: 5 }, (_, i) => `step_${round}_${i + 1}`)
-      // Apart, so that the page hears of each one, and far closer together than a line stays.
-      for (const name of names) { emit(started(name, name)); await sleep(10) }
-      await wait(`live.line() === '正在调用工具 ${names.at(-1)}…' && !live.status().querySelector('.is-out')`)
-      assert.equal(await evaluate("live.q('.ic-live-status-text').textContent"), `正在调用工具 ${names.at(-1)}…`)
+      const [first, ...rest] = Array.from({ length: 5 }, (_, i) => `step_${round}_${i + 1}`)
+      // The line before has had its time, so the first phase is there at once and has a dwell of its own.
+      emit(started(first, first))
+      await wait(`live.line() === '${text(first)}'`)
+      expected.push(text(first))
+      // The page hears of every other phase, and the line stays as long as its time is not up.
+      for (const name of rest) {
+        emit(started(name, name))
+        await heard(name)
+        assert.deepEqual(await evaluate(`[live.line(), live.due(${PHASE_DWELL_MS})]`), [text(first), 1], `${first} stays when ${name} comes`)
+      }
+      await evaluate(`live.fire(${PHASE_DWELL_MS})`)
+      await wait(`live.line() === '${text(rest.at(-1))}'`)
+      expected.push(text(rest.at(-1)))
+      // The last one has a full dwell too. When that and the hand-over are over, nothing else is on its way.
+      assert.equal(await evaluate(`live.due(${PHASE_DWELL_MS})`), 1, `${rest.at(-1)} has its own dwell`)
+      await evaluate(`live.fire(${SWAP_REST_MS})`)
+      await wait("!live.status().querySelector('.is-out')")
+      await evaluate(`live.fire(${PHASE_DWELL_MS})`)
+      assert.deepEqual(await evaluate(`[live.q('.ic-live-status-text').textContent, live.due(${PHASE_DWELL_MS})]`), [text(rest.at(-1)), 0])
     }
-    const lines = await evaluate('lines')
-    // The first line was on screen before the page could take its time.
-    for (let i = 2; i < lines.length; i++) {
-      assert.ok(lines[i].at - lines[i - 1].at >= PHASE_DWELL_MS - 5, `${lines[i - 1].text} stayed ${lines[i].at - lines[i - 1].at}ms`)
-    }
-    assert.ok(lines.length <= 7, `at most one stop on the way to each last phase: ${lines.map(l => l.text)}`)
+    assert.deepEqual((await evaluate('lines')).map(line => line.text), expected, 'one stop on the way to each last phase, no line twice')
     assert.equal(await evaluate('crowd'), 2, 'never more than the old and the new line')
+    await evaluate('live.release()')
   }))
 
 renderTest('#462 panels grow out from under a head that stays put, turn round half-way, and are gone once closed', options,
   signal => withLiveRun(signal, {}, async ({ evaluate, wait, emit }) => {
     emit(reasoning, started('read', 'read_file'), completed('read'))
     await wait(`!!live.q('${THINKING}') && !!live.q('${PILL}[data-status=done]') && !live.block().querySelector('.is-out')`)
+    await waitCssSettled(evaluate, PILL)
     const heads = `['[data-testid=live-run-toggle]', '${THINKING}', '.ic-thinking-label'].map(sel => live.rect(sel).y)`
     const panels = [
       { head: THINKING, content: '[data-testid=live-thinking-content]', still: heads },
@@ -159,6 +177,7 @@ renderTest('#462 a reader who scrolled up keeps the head in place too, one at th
     const gap = `Math.abs(${chat}.scrollHeight - ${chat}.scrollTop - ${chat}.clientHeight)`
     await wait(`!!live.q('${THINKING}') && live.block().textContent.includes('已经读完') && ${gap} <= 1`)
 
+    await waitCssSettled(evaluate, '[data-testid=live-reply-task] .ic-task-action')
     await evaluate(`live.clickHeld('${THINKING}')`)
     for (const ms of [40, 100, 200]) {
       await evaluate(`live.seek(${ms})`)
@@ -183,23 +202,25 @@ renderTest('#462 a reader who scrolled up keeps the head in place too, one at th
     await evaluate('live.release()')
   }))
 
-renderTest('#462 a finished call turns its spinner into a check in the same place, and nothing is left spinning', options,
+renderTest('#462 a finished call replaces the stationary dots in place, with nothing left looping', options,
   signal => withLiveRun(signal, {}, async ({ evaluate, wait, emit }) => {
     const ICON = `${PILL} .ic-icon-swap`
     emit(started('read', 'read_file'))
     await wait(`!!live.q('${PILL}[data-status=running]')`)
+    await waitCssSettled(evaluate, PILL)
     const at = await evaluate(`live.rect('${ICON}')`)
     const strip = "live.loops(live.q('[data-testid=tool-strip]'))"
-    assert.deepEqual([at.w, at.h, await evaluate(strip)], [12, 12, 1])
+    assert.deepEqual([at.w, at.h, await evaluate(`live.loops(live.q('${ICON}'))`)], [18, 18, 9])
     await evaluate('live.hold()')
     emit(completed('read'))
     await wait(`!!live.q('${PILL}[data-status=done]')`)
-    for (const ms of [0, 40, 140]) {
+    for (const ms of [0, 40, 80, 140, 240]) {
       await evaluate(`live.seek(${ms})`)
       const [out, into] = await evaluate(cell(ICON))
-      assert.deepEqual([out.side, out.hidden, out.ms, into.side, into.ms], ['is-out', true, 140, 'is-in', 140])
-      near(out.opacity + into.opacity, 1, 0.01, `a cross-fade at ${ms}`)
-      assert.ok(into.scale >= 0.969 && into.scale <= 1, `no overshoot: ${into.scale}`)
+      assert.deepEqual([out.side, out.hidden, out.ms, into.side], ['is-out', true, 80, 'is-in'])
+      if (ms === 0) assert.equal(out.opacity, 1)
+      if (ms === 40) assert.ok(out.opacity > 0 && out.opacity < 1)
+      if (ms >= 80) assert.equal(out.opacity, 0)
       assert.deepEqual(await evaluate(`live.rect('${ICON}')`), at)
     }
     await evaluate('live.release()')

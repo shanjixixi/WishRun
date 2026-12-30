@@ -19,9 +19,11 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { findExecutable, pathDirs } from '../harness/cli-process.mjs'
 import { CHANGELOG_MARKER_SIZE, isChangelogPath, mergeChangelogEntries } from './changelog-merge.mjs'
 import { applyDiffBudget, clampDiffs } from './diff-budget.mjs'
+import { DEFAULT_TEST_FILE_RE, KNOWN_SKIPS_FILE, RUN_MANIFEST_FILES, parseKnownSkips } from './run-manifest.mjs'
 import { RUN_TIMEOUT_MS } from '../shared/limits.mjs'
 
 const GIT_SLOW_TIMEOUT_MS = 240_000
@@ -35,7 +37,6 @@ export const WORKTREE_BOOTSTRAP_LIMITS = Object.freeze({
 })
 
 const IGNORE_WALK_DIRS = new Set(['.git', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.cache', '__pycache__', 'target'])
-const STALE_LOCK_MS = 60_000
 const COMMIT_SHA_RE = /^[0-9a-fA-F]{4,64}$/
 const FULL_OID_RE = /^[0-9a-fA-F]{40,64}$/
 const MAX_DRIFT_CONFLICT_FILES = 20
@@ -268,30 +269,27 @@ export function cleanupBootstrapSymlinks(repoPath, worktreePath) {
   return removed
 }
 
-export function removeStaleIndexLock(repoOrWorktreePath, maxAgeMs = STALE_LOCK_MS) {
-  const target = resolveOptionalPath(repoOrWorktreePath)
-  if (!target) return false
-  const dotGit = join(target, '.git')
-  if (!existsSync(dotGit)) return false
-  let gitDir = dotGit
-  try {
-    const st = statSync(dotGit)
-    if (st.isFile()) {
-      const m = readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m)
-      if (m) gitDir = resolve(target, m[1].trim())
-    }
-  } catch {
-    return false
-  }
-  const lockFile = join(gitDir, 'index.lock')
-  try {
-    const st = statSync(lockFile)
-    if (Date.now() - st.mtimeMs >= maxAgeMs) {
-      unlinkSync(lockFile)
-      return true
-    }
-  } catch {}
+export class WorktreeSafetyError extends Error {}
+
+/** @deprecated Git's index.lock carries no owner information. Never unlink it on behalf of a caller. */
+export function removeStaleIndexLock() {
   return false
+}
+
+async function waitForIndex(cwd) {
+  // Ask Git for the per-worktree index. A live hook can hold its lock indefinitely, regardless of mtime.
+  const index = await gitTry(['rev-parse', '--path-format=absolute', '--git-path', 'index'], { cwd })
+  const path = index.stdout.trim()
+  if (!index.ok || !isAbsolute(path)) throw new WorktreeSafetyError('无法核对 Git 索引位置，请检查工作树')
+  for (const ms of [0, 25, 50, 100, 200, 400]) {
+    if (ms) await delay(ms)
+    try {
+      if (!lstatSync(`${path}.lock`, { throwIfNoEntry: false })) return
+    } catch {
+      throw new WorktreeSafetyError('无法读取 Git 索引锁 index.lock，请检查工作树权限')
+    }
+  }
+  throw new WorktreeSafetyError('Git 索引锁 index.lock 仍被占用，请等待 Git 操作结束后重试')
 }
 
 export async function ensureWorktree({ repoPath, worktreePath, branchName, baseBranch = 'main' }) {
@@ -301,7 +299,7 @@ export async function ensureWorktree({ repoPath, worktreePath, branchName, baseB
   const base = String(baseBranch || 'main').trim() || 'main'
   if (!root || !wt || !branch) throw new Error('ensureWorktree: repoPath, worktreePath, branchName 均为必填')
 
-  removeStaleIndexLock(root)
+  await waitForIndex(root)
   mkdirSync(dirname(wt), { recursive: true })
 
   // Resolve base SHA (prefer local baseBranch, fall back to HEAD)
@@ -312,6 +310,8 @@ export async function ensureWorktree({ repoPath, worktreePath, branchName, baseB
   }
 
   if (existsSync(wt) && existsSync(join(wt, '.git'))) {
+    await waitForIndex(wt)
+    await assertCardWorktree(root, wt, branch)
     const bootstrapped = bootstrapWorktreeDependencies(root, wt)
     const wtHead = await resolveCommitSha(wt, 'HEAD')
     const baseSha = (wtHead && await resolveMergeBase(wt, baseTipSha, wtHead)) || baseTipSha
@@ -363,17 +363,52 @@ export function isPathWithinRoot(target, root) {
   return within(canonicalPath(target), canonicalPath(root))
 }
 
-async function listRegisteredWorktrees(root) {
-  const res = await gitTry(['worktree', 'list', '--porcelain'], { cwd: root })
-  if (!res.ok) return []
-  return res.stdout.split(/\r?\n/).filter(l => l.startsWith('worktree ')).map(l => canonicalPath(l.slice('worktree '.length)))
+async function registeredWorktree(root, wt) {
+  const res = await gitTry(['worktree', 'list', '--porcelain', '-z'], { cwd: root })
+  if (!res.ok) return null
+  const target = canonicalPath(wt)
+  for (const record of res.stdout.split('\0\0')) {
+    const [path, ...fields] = record.split('\0')
+    if (!path.startsWith('worktree ') || relative(canonicalPath(path.slice('worktree '.length)), target)) continue
+    return {
+      branch: fields.find(f => f.startsWith('branch '))?.slice('branch '.length),
+      head: fields.find(f => f.startsWith('HEAD '))?.slice('HEAD '.length),
+      locked: fields.some(f => f === 'locked' || f.startsWith('locked ')),
+    }
+  }
+  return null
+}
+
+// A matching SHA alone cannot distinguish a different branch or a detached HEAD at the same commit.
+async function assertCardWorktree(root, wt, branchName) {
+  const [repo, tree, entry] = await Promise.all([
+    gitTry(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }),
+    gitTry(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], { cwd: wt }),
+    registeredWorktree(root, wt),
+  ])
+  const [common, top] = tree.stdout.trimEnd().split(/\r?\n/)
+  if (!tree.ok || !top || relative(canonicalPath(top), canonicalPath(wt))) {
+    throw new WorktreeSafetyError('工作树根目录与卡片登记路径不一致，已保留现场')
+  }
+  if (!repo.ok || !common || !repo.stdout.trim() || relative(canonicalPath(common), canonicalPath(repo.stdout.trim()))) {
+    throw new WorktreeSafetyError('工作树的 Git 公共目录与项目仓库不一致，已保留现场')
+  }
+  if (!entry) throw new WorktreeSafetyError('项目仓库未登记该工作树，已保留现场')
+  if (!FULL_OID_RE.test(entry.head)) throw new WorktreeSafetyError('无法核对登记工作树的 HEAD，已保留现场')
+  const ref = await gitTry(['symbolic-ref', '--quiet', 'HEAD'], { cwd: wt })
+  const actual = ref.ok ? ref.stdout.trim() : ''
+  // Standalone Git callers without a card can bind to the initial registration for this operation.
+  const expected = branchName === undefined ? entry.branch : `refs/heads/${branchName}`
+  if (!actual || !actual.startsWith('refs/heads/') || actual !== expected || entry.branch !== expected) {
+    const current = actual || (ref.error?.exitCode === 1 ? 'detached HEAD' : '不可读')
+    throw new WorktreeSafetyError(`工作树 HEAD（${current}）与登记分支（${expected || '无'}）不一致，已保留现场`)
+  }
+  return entry
 }
 
 /**
- * Remove a card worktree. With `allowedRoot`, a path outside it is left completely alone (no disk change, no
- * branch delete): cards migrated from other tools point at worktrees this kernel does not own.
- * The rmSync fallback (when `git worktree remove` fails) only runs on a path that is inside `allowedRoot`
- * (when given), is registered in this repository's `git worktree list`, and is not the repository itself.
+ * Explicit discard and disposable candidate worktrees may contain changes. Keep the ownership boundary
+ * and let Git have the final say even with --force. Post-merge cleanup uses removeWorktreeAfterMerge.
  */
 export async function removeWorktree({ repoPath, worktreePath, branchName = '', deleteBranch = false, allowedRoot = '' }) {
   const root = resolveOptionalPath(repoPath)
@@ -385,18 +420,13 @@ export async function removeWorktree({ repoPath, worktreePath, branchName = '', 
     return { ok: true, skipped: true, reason: 'outside-allowed-root', worktreePath: wt, worktreeRemoved: false, branchDeleted: false }
   }
   if (wt && existsSync(wt)) {
-    const target = canonicalPath(wt)
-    const registered = (await listRegisteredWorktrees(root)).some(p => relative(p, target) === '')
-    // Bootstrap symlinks are only ours to clean in a worktree git knows about.
-    if (registered) cleanupBootstrapSymlinks(root, wt)
-    const removed = await gitTry(['worktree', 'remove', '--force', wt], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
-    if (!removed.ok) {
-      const isRepoItself = relative(target, canonicalPath(root)) === ''
-      if (registered && !isRepoItself) {
-        try { rmSync(wt, { recursive: true, force: true }) } catch {}
-      }
-      await gitTry(['worktree', 'prune'], { cwd: root })
+    const registered = await registeredWorktree(root, wt)
+    if (!registered || registered.locked || !relative(canonicalPath(root), canonicalPath(wt))) {
+      return { ok: false, worktreePath: wt, worktreeRemoved: false, branchDeleted: false }
     }
+    cleanupBootstrapSymlinks(root, wt)
+    const removed = await gitTry(['worktree', 'remove', '--force', wt], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
+    if (!removed.ok) return { ok: false, worktreePath: wt, worktreeRemoved: false, branchDeleted: false }
   } else {
     await gitTry(['worktree', 'prune'], { cwd: root })
   }
@@ -407,6 +437,36 @@ export async function removeWorktree({ repoPath, worktreePath, branchName = '', 
     branchDeleted = (await gitTry(['branch', flag, '--end-of-options', String(branchName)], { cwd: root })).ok
   }
   return { ok: true, worktreePath: wt, worktreeRemoved: Boolean(wt) && !existsSync(wt), branchDeleted }
+}
+
+export async function removeWorktreeAfterMerge(root, wt, branch, sha, allowedRoot) {
+  if (allowedRoot && !isPathWithinRoot(wt, allowedRoot)) throw new WorktreeSafetyError('目录不在受管范围内')
+  if (!relative(canonicalPath(root), canonicalPath(wt))) throw new WorktreeSafetyError('不能移除项目仓库本身')
+  await waitForIndex(wt)
+  const check = async () => {
+    const entry = await assertCardWorktree(root, wt, branch)
+    if (entry.locked) throw new WorktreeSafetyError('Git 工作树已锁定')
+    if (entry.head !== sha) throw new WorktreeSafetyError('工作树 HEAD 已变化')
+  }
+  await check()
+  // Review tolerates some untracked caches. Removal must see all untracked files, even with status.showUntrackedFiles=no.
+  const status = await gitTry(['status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none'], { cwd: wt })
+  if (!status.ok) throw new WorktreeSafetyError('无法读取工作树状态')
+  await check()
+  // Only unlink the exact dependency links Git reported, and only after checking the entire list.
+  const links = []
+  for (const line of status.stdout.split('\0')) {
+    if (!line) continue
+    const rel = line.slice(3)
+    if (!line.startsWith('?? ') || !isBootstrapSymlinkEntry(wt, rel, root)
+        || relative(realpathSync(join(wt, rel)), realpathSync(join(root, rel)))) {
+      throw new WorktreeSafetyError('工作树有未提交内容')
+    }
+    links.push(join(wt, rel))
+  }
+  for (const link of links) unlinkSync(link)
+  const removed = await gitTry(['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', wt], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
+  if (!removed.ok || lstatSync(wt, { throwIfNoEntry: false })) throw new WorktreeSafetyError('Git 未能安全移除工作树')
 }
 
 export async function isWorktreeClean(worktreePath) {
@@ -509,21 +569,24 @@ export function reviewBindingProblem(todo, binding) {
   return ''
 }
 
-export async function commitWorktreeChanges(worktreePath, message, { repoPath = '' } = {}) {
+export async function commitWorktreeChanges(worktreePath, message, { repoPath = '', branchName } = {}) {
   const wt = resolveOptionalPath(worktreePath)
-  if (!wt || !existsSync(wt)) throw new Error(`工作树不存在: ${wt}`)
-  removeStaleIndexLock(wt)
+  if (!wt || !existsSync(wt)) throw new WorktreeSafetyError(`工作树不存在: ${wt}`)
+  if (branchName !== undefined && (!repoPath || !branchName)) throw new WorktreeSafetyError('缺少项目仓库或登记分支，无法核对工作树')
+  const root = resolveOptionalPath(repoPath) || wt
+  await waitForIndex(wt)
+  const entry = await assertCardWorktree(root, wt, branchName)
+  const branch = entry.branch.slice('refs/heads/'.length)
   if (repoPath) cleanupBootstrapSymlinks(repoPath, wt)
   const clean = (await readWorktreeState(wt, 'main', { repoPath })).clean
-  if (clean) {
-    const head = (await gitExec(['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim()
-    return { committed: false, headSha: head }
-  }
+  const current = await assertCardWorktree(root, wt, branch)
+  if (clean) return { committed: false, headSha: current.head }
   await gitExec(['add', '-A'], { cwd: wt, timeoutMs: GIT_SLOW_TIMEOUT_MS })
+  await assertCardWorktree(root, wt, branch)
   const commitMsg = String(message || 'feat: commit worktree changes').trim()
   await gitExec(['commit', '-m', commitMsg], { cwd: wt, timeoutMs: GIT_SLOW_TIMEOUT_MS })
-  const head = (await gitExec(['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim()
-  return { committed: true, headSha: head }
+  const committed = await assertCardWorktree(root, wt, branch)
+  return { committed: true, headSha: committed.head }
 }
 
 function parseNumstat(output) {
@@ -683,9 +746,59 @@ async function checkMergeTreeConflict(cwd, baseTipSha, headSha) {
   const unknown = { mergeable: null, conflictFiles: [], conflictCount: 0 }
   if (!baseTipSha || !headSha) return unknown
   const { tree, conflictFiles } = await computeMergeTree(cwd, baseTipSha, headSha).catch(() => ({ tree: '', conflictFiles: [] }))
-  if (tree) return { mergeable: true, conflictFiles: [], conflictCount: 0 }
+  if (tree) return { tree, mergeable: true, conflictFiles: [], conflictCount: 0 }
   if (!conflictFiles.length) return unknown
   return { mergeable: false, conflictFiles: conflictFiles.slice(0, MAX_DRIFT_CONFLICT_FILES), conflictCount: conflictFiles.length }
+}
+
+// Read exactly the local blob of the computed tree. Older Git versions may ignore GIT_NO_LAZY_FETCH;
+// disallow every transport as well. Missing objects must not trigger a fetch or a read from another checkout.
+const localObjectsEnv = () => ({ ...buildAugmentedEnv(), GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_NO_REPLACE_OBJECTS: '1' })
+
+async function readTreeFile(repoPath, tree, path) {
+  if (!repoPath || !FULL_OID_RE.test(tree)) return null
+  const res = await gitTry(['cat-file', 'blob', `${tree}:${path}`], { cwd: repoPath, env: localObjectsEnv() })
+  return res.ok ? res.stdout : null
+}
+
+export const readTreePackageJson = (repoPath, tree) => readTreeFile(repoPath, tree, 'package.json')
+
+// What a commit or tree says never changes, so each is asked once.
+const manifestTrees = new Map()
+const MANIFEST_TREES_KEPT = 500
+
+/** #573 Whether a commit or tree has the test runner that answers with a run manifest (run-manifest.mjs). */
+export async function hasRunManifest(repoPath, treeish) {
+  if (!repoPath || !FULL_OID_RE.test(treeish)) return false
+  const key = `${repoPath}\0${treeish}`
+  if (manifestTrees.has(key)) return manifestTrees.get(key)
+  const res = await gitTry(['ls-tree', '--full-tree', '--name-only', treeish, '--', ...RUN_MANIFEST_FILES], { cwd: repoPath, env: localObjectsEnv() })
+  // A Git that was killed or never started has not answered. Taking that for a no would drop the check.
+  if (!res.ok && typeof res.error.exitCode !== 'number') throw res.error
+  if (!res.ok) return false
+  const found = res.stdout.split('\n').filter(Boolean).length === RUN_MANIFEST_FILES.length
+  if (manifestTrees.size >= MANIFEST_TREES_KEPT) manifestTrees.delete(manifestTrees.keys().next().value)
+  manifestTrees.set(key, found)
+  return found
+}
+
+/**
+ * #573 What a full run of `headSha` has to cover, read from Git and not from the runner: { headSha, tree, files, knownSkips }.
+ * Null when the project is not bound to the run manifest, that is when neither the commit nor the base branch has the
+ * runner that writes one. The base counts, so that a card cannot drop the check for itself.
+ */
+export async function readFullRunDuty({ repoPath, headSha, baseSha = '' }) {
+  const onBase = await hasRunManifest(repoPath, baseSha)
+  if (!onBase && !await hasRunManifest(repoPath, headSha)) return null
+  const run = args => gitExec(args, { cwd: repoPath, env: localObjectsEnv() })
+  const tree = (await run(['rev-parse', '--verify', `${headSha}^{tree}`])).stdout.trim()
+  const listed = (await run(['ls-tree', '-r', '-z', '--full-tree', '--name-only', headSha, '--', 'test'])).stdout.split('\0')
+  return {
+    headSha,
+    tree,
+    files: listed.filter(file => DEFAULT_TEST_FILE_RE.test(file)),
+    knownSkips: parseKnownSkips(await readTreeFile(repoPath, onBase ? baseSha : headSha, KNOWN_SKIPS_FILE)),
+  }
 }
 
 function shortCommitSha(sha) {
@@ -825,6 +938,7 @@ export async function inspectBaseBranchDrift({
   baseBranch = 'main',
   baseSha = '',
   checkConflict = true,
+  onMergeTree = null,
 } = {}) {
   const wt = resolveOptionalPath(worktreePath)
   const root = resolveOptionalPath(repoPath)
@@ -862,9 +976,11 @@ export async function inspectBaseBranchDrift({
   if (!headSha) return unavailable
 
   const key = [root || wt, baseTipSha, recordedBaseSha, headSha, base, checkConflict].join('\0')
-  const { drift } = await cachedBaseDrift(key, () => (
+  const { drift, mergeTree } = await cachedBaseDrift(key, () => (
     computeBaseDrift({ wt, base, baseTipSha, recordedBaseSha, headSha, checkConflict, unavailable })
   ))
+  // Keep the already computed tree out of public drift records, including on a cache hit.
+  if (mergeTree) onMergeTree?.(mergeTree)
   return { ...drift, conflictFiles: [...drift.conflictFiles] } // callers never share an object with the cache
 }
 
@@ -964,12 +1080,14 @@ async function computeBaseDrift({ wt, base, baseTipSha, recordedBaseSha, headSha
   }
 
   let mergeable = null
+  let mergeTree = ''
   let conflictFiles = []
   let conflictCount = 0
   let conflictKnown = true
   if (status === 'diverged') {
     if (checkConflict) {
       const check = await checkMergeTreeConflict(wt, baseTipSha, headSha)
+      mergeTree = check.tree || ''
       mergeable = check.mergeable
       conflictFiles = check.conflictFiles
       conflictCount = check.conflictCount
@@ -1005,7 +1123,7 @@ async function computeBaseDrift({ wt, base, baseTipSha, recordedBaseSha, headSha
   }
   result.notice = formatBaseBranchDriftNotice(result)
   result.summary = formatBaseBranchDriftSummary(result)
-  return { drift: result, complete: !faults.length && conflictKnown }
+  return { drift: result, mergeTree, complete: !faults.length && conflictKnown }
 }
 
 export async function captureWorktreeSnapshot({ repoPath = '', worktreePath, baseBranch = 'main', baseSha = '' }) {
@@ -1292,7 +1410,7 @@ export async function readBranchTip(repoPath, branch) {
 }
 
 async function assertMainClean(root) {
-  removeStaleIndexLock(root)
+  await waitForIndex(root)
   if (!await isWorktreeClean(root)) {
     throw new MergeVerificationError('主仓库存在未提交改动，拒绝自动合并，请先清理主工作区', 'dirty_main')
   }
@@ -1380,13 +1498,12 @@ async function verifyLandingBranch(root, base, { worktreePath, branchName, commi
   let worktreeHead = ''
   if (wt) {
     if (!existsSync(wt)) throw new MergeVerificationError('工作树不存在，无法核对 HEAD', 'diverged')
-    cleanupBootstrapSymlinks(root, wt)
     const state = await readWorktreeState(wt, base, { repoPath: root })
     if (!state.headSha) throw new MergeVerificationError('无法读取工作树 HEAD', 'diverged')
     if (!state.clean) {
       if (expectedReviewSha) throw new MergeVerificationError('工作树在审查后产生了未提交改动，请提交并重新审查后再合入', 'diverged')
       if (expectedGateSha || confirmedHeadSha) throw new MergeVerificationError('工作树存在未提交改动，请提交并重新测试后再合入', 'diverged')
-      await commitWorktreeChanges(wt, commitMessage || `feat: commit ${branchName}`, { repoPath: root })
+      await commitWorktreeChanges(wt, commitMessage || `feat: commit ${branchName}`, { repoPath: root, branchName })
     }
     worktreeHead = (await gitExec(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: wt })).stdout.trim()
   } else if (expectedReviewSha || expectedGateSha || confirmedHeadSha) {
@@ -1481,16 +1598,18 @@ export async function mergeWorktreeBranches({ repoPath, baseBranch = 'main', lan
 
     // All of them have landed. What cannot be tidied up now is reported as left behind, not as a failed merge.
     for (const car of deleteBranchAfterMerge ? cars : []) {
+      const wt = resolveOptionalPath(car.worktreePath)
       try {
-        const wt = resolveOptionalPath(car.worktreePath)
-        if (await readBranchTip(root, car.branchName) !== car.branchHead) continue
-        const current = wt && await readReviewBinding(wt, { repoPath: root })
-        if (current?.clean && current.headSha === car.branchHead) {
-          const rmRes = await removeWorktree({ repoPath: root, worktreePath: wt, branchName: car.branchName, deleteBranch: false, allowedRoot })
-          car.worktreeRemoved = Boolean(rmRes?.worktreeRemoved)
+        if (wt) {
+          await removeWorktreeAfterMerge(root, wt, car.branchName, car.branchHead, allowedRoot)
+          car.worktreeRemoved = true
         }
-        if (originalRef !== car.branchName) car.branchDeleted = await deleteMergedBranch(root, car.branchName)
-      } catch {}
+        if (originalRef !== car.branchName && await readBranchTip(root, car.branchName) === car.branchHead) {
+          car.branchDeleted = await deleteMergedBranch(root, car.branchName)
+        }
+      } catch (err) {
+        car.cleanupNote = err instanceof WorktreeSafetyError ? err.message : '无法确认工作树状态'
+      }
     }
   } finally {
     if (needRestore) {
@@ -1499,7 +1618,7 @@ export async function mergeWorktreeBranches({ repoPath, baseBranch = 'main', lan
     }
   }
 
-  return cars.map(({ branchName, branchHead, candidate, worktreeRemoved = false, branchDeleted = false }) => ({
+  return cars.map(({ branchName, branchHead, candidate, worktreeRemoved = false, branchDeleted = false, cleanupNote }) => ({
     ok: true,
     outcome: 'merged',
     baseBranch: base,
@@ -1508,6 +1627,7 @@ export async function mergeWorktreeBranches({ repoPath, baseBranch = 'main', lan
     mergeCommitSha: candidate.sha,
     worktreeRemoved,
     branchDeleted,
+    ...(cleanupNote ? { cleanupNote } : {}),
     ...(candidate.autoMerged.length ? { autoMerged: candidate.autoMerged } : {}),
   }))
 }

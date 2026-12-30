@@ -17,6 +17,7 @@
 //                         src/shared/failure-classifier.mjs; availability by src/harness/status.mjs.
 // Interjecting into a running turn is not possible (stdin carries only the prompt): interject=false.
 import { spawnCli, killTree as signalTree } from '../cli-process.mjs'
+import { killRemainingGroup } from '../process-tree.mjs'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { effortFailure } from '../../shared/reasoning-effort.mjs'
@@ -38,6 +39,7 @@ export const STREAM_JSON_DEFAULT_TIMEOUTS = Object.freeze({
 /** Restart summary budget (characters). */
 export const RESTART_LIMITS = Object.freeze({ totalChars: 16000, userChars: 2000, assistantChars: 4000 })
 const TAIL_MAX = 4000
+const EXIT_FLUSH_MS = 500 // after exit: a descendant may keep either output pipe open
 
 /** Validated manifest → the settings this adapter runs on. */
 export function resolveStreamJsonManifest(manifest) {
@@ -175,12 +177,14 @@ export function createStreamJsonAdapter({
   const group = process.platform !== 'win32'
   const alive = child => child.exitCode === null && child.signalCode === null
 
-  /** SIGTERM to the process group now, SIGKILL after exitGraceMs if it is still there. */
-  function killTree(child) {
-    if (!alive(child)) return
-    signalTree(child, 'SIGTERM')
-    const t = setTimeout(() => { if (alive(child)) signalTree(child, 'SIGKILL') }, m.timeouts.exitGraceMs)
-    t.unref?.()
+  // Cancellation, timeouts and the exit guard share one deadline, even if close races them.
+  const stopping = new WeakMap()
+  function killTree(child, { force = false } = {}) {
+    if (!stopping.has(child)) {
+      if (!force) signalTree(child, 'SIGTERM')
+      stopping.set(child, killRemainingGroup(child, force ? 0 : m.timeouts.exitGraceMs))
+    }
+    return stopping.get(child)
   }
 
   // ── initialize equivalent: <command> --version ────────────────────────────────────────────────────────────
@@ -347,7 +351,10 @@ export function createStreamJsonAdapter({
     ]
     const dialect = createDialect(m.dialect)
     const spawnedAt = Date.now()
-    const turn = { text: [], tools: [], cancelled: false, timedOut: '', mcpRefused: false, mcpRevoked: false, result: null, notices: [], stdoutText: [], stderr: '', initSeen: false, mcpCheck: false, child: null }
+    const turn = {
+      text: [], tools: [], cancelled: false, timedOut: '', mcpRefused: false, mcpRevoked: false, result: null,
+      notices: [], stdoutText: [], stderr: '', initSeen: false, mcpCheck: false, child: null, finished: Promise.withResolvers(),
+    }
     entry.running = turn
 
     return new Promise((resolve, reject) => {
@@ -355,18 +362,25 @@ export function createStreamJsonAdapter({
       let initTimer = null
       let idleTimer = null
       let graceTimer = null
+      let flushTimer = null
       const listWait = new AbortController()
-      const clearTimers = () => { clearTimeout(initTimer); clearTimeout(idleTimer); clearTimeout(graceTimer) }
-      const finish = (err, value) => {
+      const finish = async (err, value) => {
         if (settled) return
         settled = true
-        clearTimers()
+        clearTimeout(initTimer)
+        clearTimeout(idleTimer)
+        clearTimeout(graceTimer)
+        clearTimeout(flushTimer)
         listWait.abort()
+        const cleanup = stopping.get(turn.child)
+        if (cleanup) await cleanup
+        children.delete(turn.child)
         entry.running = null
         const assistant = turn.text.join('')
         const outcome = err ? 'failed' : (value?.stopReason === 'cancelled' ? 'cancelled' : 'completed')
         if (!disposed && sessions.get(kernelId) === entry) entry.turns.push({ user: userText, assistant, tools: turn.tools, outcome })
         if (err) reject(err); else resolve(value)
+        turn.finished.resolve()
       }
 
       let child
@@ -464,9 +478,13 @@ export function createStreamJsonAdapter({
         if (t) log.warn?.('[stream-json] agent stderr', { harness: m.id, text: redactText(t, redactRe).slice(0, 400) })
       })
       child.stdin.on('error', err => log.warn?.('[stream-json] agent stdin closed', { error: String(err?.message || err) }))
-      child.once('error', err => { children.delete(child); failHealth(err, 'spawn'); finish(err) })
-      child.once('close', (exitCode, sig) => {
-        children.delete(child)
+      child.once('error', err => {
+        if (settled) return
+        failHealth(err, 'spawn')
+        finish(err)
+      })
+      const onExitCode = (exitCode, sig) => {
+        if (settled) return
         reader.end()
         record('exit', { exitCode, signal: sig })
         const stderr = redactText(turn.stderr.trim(), redactRe)
@@ -505,6 +523,18 @@ export function createStreamJsonAdapter({
         const avail = classifyHarnessAvailability(err).state
         if (avail === 'needs-auth' || avail === 'not-installed' || !turn.initSeen) failHealth(err, turn.initSeen ? 'prompt' : 'initialize')
         finish(err)
+      }
+      child.once('close', onExitCode)
+      child.once('exit', (exitCode, sig) => {
+        if (settled) return
+        clearTimeout(graceTimer)
+        flushTimer = setTimeout(() => {
+          killTree(child, { force: true })
+          child.stdin?.destroy()
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+          onExitCode(exitCode, sig)
+        }, EXIT_FLUSH_MS)
       })
 
       if (m.promptMode === 'stdin') {
@@ -588,15 +618,15 @@ export function createStreamJsonAdapter({
       if (!t || !t.child) return
       t.cancelled = true
       killTree(t.child)
+      await t.finished.promise
     },
     async dispose() {
       disposed = true
       const waits = []
       for (const c of children) {
-        if (!alive(c)) continue
-        waits.push(new Promise(r => { c.once('close', r); const t = setTimeout(r, m.timeouts.exitGraceMs + 1000); t.unref?.() }))
+        if (alive(c)) waits.push(new Promise(r => { c.once('close', r); const t = setTimeout(r, m.timeouts.exitGraceMs + 1000); t.unref?.() }))
         for (const e of sessions.values()) if (e.running?.child === c) e.running.cancelled = true
-        killTree(c)
+        waits.push(killTree(c))
       }
       await Promise.all(waits)
       sessions.clear()

@@ -36,10 +36,10 @@ export async function pathBytes(p, budget = { entries: 200_000 }) {
     if (budget.entries <= 0) { approx = true; return }
     budget.entries -= 1
     let st
-    try { st = await lstat(q) } catch { return }
+    try { st = await lstat(q) } catch { approx = true; return }
     if (st.isDirectory()) {
       let names = []
-      try { names = await readdir(q) } catch { return }
+      try { names = await readdir(q) } catch { approx = true; return }
       for (const n of names) {
         if (budget.entries <= 0) { approx = true; break }
         await walk(join(q, n))

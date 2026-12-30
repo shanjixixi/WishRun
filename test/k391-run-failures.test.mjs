@@ -3,12 +3,13 @@
 // crashed, and the reason of each failure as the last output, which is all a gate keeps.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { test } from 'node:test'
 import profileReporter from '../scripts/test-profile-reporter.mjs'
 import { RENDER_MARKER } from '../scripts/test-tiers.mjs'
 import { detailLines, problemLines, readTrack, trackProblems } from '../scripts/test-tracks.mjs'
+import { isProcessAlive } from '../src/lock.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const url = path => JSON.stringify(new URL(path, import.meta.url).href)
@@ -28,8 +29,45 @@ process.exitCode = await runTestSuite(process.argv.slice(2), { repoRoot: process
     cwd: root, env: { ...clean, IC_RENDER_GLOBAL_DIR: root, IC_RENDER_LOCK_KEY: root }, encoding: 'utf8', timeout: 60_000,
   })
   const said = stdout.trimEnd().split('\n').filter(line => line.startsWith('[run-tests] ')).map(line => line.slice(12))
-  return { status, stdout, said, output: `${stdout}\n${stderr}` }
+  return { root, status, stdout, said, output: `${stdout}\n${stderr}` }
 }
+
+test('#510 exit(0) inside a test cannot turn the remaining tests into a passing file', t => {
+  const file = 'test/early.test.mjs'
+  const early = `// @tier integration\n${TEST}test('early', () => process.exit(0))\ntest('lost', () => { throw Error('never reached') })\n`
+  for (const args of [[], ['--test-concurrency=2']]) {
+    const { status, output } = run(t, { [file]: early }, args)
+    assert.equal(status, 1, output)
+    assert.match(output, /失败 test\/early\.test\.mjs：没有测试汇总/)
+  }
+  // A filter that matches nothing still produces a real summary with zero tests.
+  const filtered = run(t, { [file]: `// @tier integration\n${TEST}test('other', () => {})\n` }, ['--test-name-pattern=selected'])
+  assert.equal(filtered.status, 0, filtered.output)
+})
+
+test('#510 a crashed worker leaves no child in the track process group', {
+  skip: process.platform === 'win32' && 'POSIX process groups',
+}, t => {
+  const child = `const fs = require('node:fs')
+    process.on('SIGTERM', () => fs.appendFileSync('signals', 'T'))
+    fs.writeFileSync('pid', String(process.pid))
+    setTimeout(() => process.exit(), 15000)
+    process.send('ready')`
+  const { root, status, output } = run(t, {
+    'test/crash.test.mjs': `// @tier integration
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+${TEST}test('crash', async () => {
+  const child = spawn(process.execPath, ['-e', ${JSON.stringify(child)}], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  await once(child, 'message')
+  process.kill(process.pid, 'SIGKILL')
+})`,
+  })
+  assert.equal(status, 1, output)
+  assert.match(output, /信号 SIGKILL/)
+  assert.equal(isProcessAlive(Number(readFileSync(join(root, 'pid')))), false)
+  assert.equal(readFileSync(join(root, 'signals'), 'utf8'), 'T')
+})
 
 test('#391 a failure inside a render test belongs to the test file that registered it, not to the helper and not to a crash', t => {
   const { status, stdout, said, output } = run(t, {

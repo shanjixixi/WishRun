@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { LOCALE_KEY, localeTag, readLocale, writeLocale, useI18n, t, tZh } from '../frontend/src/lib/i18n/index.js'
-import zh from '../frontend/src/lib/i18n/zh.js'
+import zh, { SHARED_ERROR_FORMATS } from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { cardErrorText, doctorText, gateSummary, scheduleDetail, kernelText, quotaName, reviewQuestion, roleName } from '../frontend/src/lib/i18n/kernel.js'
 import { defaultRoleLabel, ROLE_LABELS, ROLE_PRESETS } from '../frontend/src/lib/agent-avatar.js'
@@ -40,6 +40,21 @@ test('默认中文，无 Provider 的组件也使用中文', () => {
   assert.equal(t('board.scope.all'), '全部项目')
 })
 
+test('共享工具错误只在界面转换，保留原始协议、未知内容和多行日志', () => {
+  const args = { count: 42, id: 'codex-acp', actual: 'high', error: 'EINVAL', detail: 'detail', value: '2' }
+  const store = localStore()
+  try {
+    for (const locale of ['zh', 'en']) {
+      writeLocale(locale, store)
+      for (const [key, source] of Object.entries(SHARED_ERROR_FORMATS)) {
+        const raw = source.replace(/\{(\w+)\}/g, (_, name) => args[name])
+        assert.equal(kernelText(raw), t(key, args), key)
+        assert.equal(kernelText(raw + '\nstack'), raw + '\nstack', key)
+      }
+    }
+  } finally { writeLocale('zh', store) }
+})
+
 test('非法语言与存储读写异常都回落中文', () => {
   for (const invalid of [null, '', 'EN', 'en-US', 'de', '__proto__', 1]) {
     assert.equal(readLocale(localStore(invalid)), 'zh')
@@ -71,10 +86,10 @@ test('切换时持久化并更新已导入的导航、筛选、列头和状态�
     assert.equal(kernelText('用户名或密码错误'), 'Incorrect username or password')
     assert.equal(kernelText('日志原文 /tmp/项目'), '日志原文 /tmp/项目')
     // #130: both compaction-timeout texts the kernel writes (k56) are recognised; the templates follow the kernel text.
-    assert.equal(kernelText('压缩超时：引擎在 compactMs=300000 ms 内没有完成（耗时 300012 ms），未更新上下文用量，请稍后重试'),
-      'Compaction exceeded compactMs=300000 ms (300012 ms elapsed). Context usage was not updated; try again later.')
-    assert.equal(kernelText('压缩超时：引擎在 compactMs=300 ms 内没有完成（耗时 305 ms），该回合已转为未确认停止；请先在话题中「确认已停止」，确认前不会再压缩或发送'),
-      'Compaction exceeded compactMs=300 ms (305 ms elapsed). The turn is now an unconfirmed stop: confirm it stopped in the topic first. Nothing is compacted or sent until then.')
+    assert.equal(kernelText('压缩超时。时限 300000 毫秒，已用 300012 毫秒。上下文用量未更新，请稍后重试。'),
+      'Compression timed out after 300012 ms (limit: 300000 ms). Context usage is unchanged. Try again later.')
+    assert.equal(kernelText('压缩超时。时限 300 毫秒，已用 305 毫秒。请在引擎中核实回合已结束，再在话题中点「确认已停止」。确认前暂停压缩和发送。'),
+      'Compression timed out after 305 ms (limit: 300 ms). Verify the engine has stopped the turn, then select Confirm stopped in the topic. Compression and sending are paused until then.')
     assert.equal(quotaName({ id: 'qp-kimi', provider: 'kimi', label: '自定义额度' }), '自定义额度')
     assert.equal(roleName({ id: 'agent-builder', roleLabel: '自定义岗位' }), '自定义岗位')
   } finally {

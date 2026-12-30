@@ -420,7 +420,7 @@ test('#72 expired / forged / old-username cookies are 401; logout clears; logout
   assert.equal((await rawHttp({ port, path: '/api/system/info', headers: { cookie: third } })).status, 200)
 })
 
-test('#72 Secure flag: HTTPS via trusted proxy only; X-Forwarded-Proto ignored without trustProxy', async t => {
+test('#72 Secure flag: direct clients cannot spoof HTTPS even with the legacy flag', async t => {
   const plain = await startServer(t)
   await enableLogin(plain.core)
   const r1 = await rawHttp({ port: plain.port, method: 'POST', path: '/api/login', headers: jsonHeaders(plain.port, { 'x-forwarded-proto': 'https' }), body: { username: 'admin', password: PASSWORD } })
@@ -428,7 +428,7 @@ test('#72 Secure flag: HTTPS via trusted proxy only; X-Forwarded-Proto ignored w
   const proxied = await startServer(t, { trustProxy: true })
   await enableLogin(proxied.core)
   const r2 = await rawHttp({ port: proxied.port, method: 'POST', path: '/api/login', headers: jsonHeaders(proxied.port, { 'x-forwarded-proto': 'https' }), body: { username: 'admin', password: PASSWORD } })
-  assert.match([].concat(r2.headers['set-cookie'])[0], /; Secure$/)
+  assert.doesNotMatch([].concat(r2.headers['set-cookie'])[0], /; Secure$/)
   const r3 = await rawHttp({ port: proxied.port, method: 'POST', path: '/api/login', headers: jsonHeaders(proxied.port, { 'x-forwarded-proto': 'http' }), body: { username: 'admin', password: PASSWORD } })
   assert.equal(/;\s*Secure/.test([].concat(r3.headers['set-cookie'])[0]), false)
 })

@@ -9,7 +9,7 @@
 // first. Two removals have their own path: kernel logs (log-retention.mjs renames / unlinks only regular *.jsonl /
 // *.jsonl.1 files directly in the log dir — directory entries that are links or dirs are never touched) and orphan
 // worktrees (`git worktree remove` of their own repository through removeWorktree with allowedRoot = worktreesRoot,
-// only for a clean worktree, branch kept). safeRemove is the general-purpose primitive; these two are the only
+// only for a clean, merged worktree, branch kept). safeRemove is the general-purpose primitive; these two are the only
 // exceptions. Whatever cannot be established — ownership, a lock's content, a directory listing, a scan cut short by
 // its cap, whether a registered path is really gone — is skipped and reported, never treated as "free to delete". A failure is recorded and never
 // thrown: hygiene must not block a card transition or the maintenance tick.
@@ -17,7 +17,8 @@ import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { BACKUP_LOCK, BACKUP_MANAGED_NAME, BACKUP_SETS_DIRNAME, sweepBackupTemps } from './backup.mjs'
-import { gitExec, isBootstrapSymlinkEntry, removeWorktree } from './git-engine.mjs'
+import { measureMaintenanceSpace, workspaceScratch } from './maintenance-space.mjs'
+import { gitExec, isBootstrapSymlinkEntry, isCommitMergedInto, removeWorktreeAfterMerge } from './git-engine.mjs'
 import { DEFAULT_LOG_ROTATE_BYTES, logHygiene } from './log-retention.mjs'
 import { canonicalPathProblem, makeProtection, pathBytes, protectedReason, safeRemove, within } from '../shared/safe-remove.mjs'
 import {
@@ -231,7 +232,7 @@ async function registeredBlock(entry, name, { act, isAlive, isGroupAlive }) {
  * (#143) are never touched.
  */
 export async function sweepTemp({
-  roots = [], reportRoots = [], now = Date.now(), minAgeMs = DAY, registeredMinAgeMs = 10 * 60 * 1000, protect,
+  guard, limit = 100, roots = [], reportRoots = [], now = Date.now(), minAgeMs = DAY, registeredMinAgeMs = 10 * 60 * 1000, protect,
   dryRun = false, isAlive = isProcessAlive, isGroupAlive = processGroupAlive, budget = { entries: 200_000 }, active = null,
 } = {}) {
   const res = newResult({
@@ -275,6 +276,7 @@ export async function sweepTemp({
       }
       claimed.add(entry.path)
       const item = { root, name: basename(entry.path), kind: entry.kind, rule: 'registered' }
+      if (res.removed.length + res.wouldRemove.length >= limit) { res.skipped.push({ ...item, reason: 'batch-limit' }); continue }
       const state = await pathState(entry.path)
       if (state === 'gone') {
         if (dryRun) res.registry.wouldDrop += 1
@@ -285,7 +287,15 @@ export async function sweepTemp({
       const block = await registeredBlock(entry, item.name, { act, isAlive, isGroupAlive })
         || (now - Number(entry.createdAt || 0) < registeredMinAgeMs ? 'fresh' : '')
         || await kernelLockState(entry.path, isAlive)
+        || (guard && await guard(root, entry))
       if (block) { res.skipped.push({ ...item, reason: block }); continue }
+      if (guard) {
+        const plan = await safeRemove(entry.path, { root, protect, dryRun: true, expect: 'dir', budget })
+        if (!plan.wouldRemove || plan.approx) { res.skipped.push({ ...item, reason: plan.reason || 'scan-truncated' }); continue }
+        if (dryRun) { tally(res, item, plan); continue }
+        const changed = await guard(root, entry)
+        if (changed) { res.skipped.push({ ...item, reason: changed }); continue }
+      }
       const r = await safeRemove(entry.path, { root, protect, dryRun, expect: 'dir', budget })
       tally(res, item, r)
       if ((r.removed || r.reason === 'gone') && !dryRun) await dropEntry(res, item, file, reg.dir)
@@ -303,6 +313,7 @@ export async function sweepTemp({
         res.skipped.push({ root, name, kind: 'claimed', rule: 'name', reason: 'unconfirmed-claim' })
         continue
       }
+      if (guard) { res.skipped.push({ root, name, reason: 'unconfirmed-name' }); continue }
       if (CHROME_SINGLETON_NAME.test(name)) { res.report.chromeSingleton += 1; continue }
       if (OWNED_TEMP_NAME.test(name)) { await unconfirmedName(name, p); continue }
       if (TEMP_FAMILY_PREFIX.test(name)) manual(name)
@@ -431,6 +442,7 @@ export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, no
   const cutoff = now - Math.max(1, Number(retentionDays) || 30) * DAY
   const res = newResult({ dryRun, keep: keepN, retentionDays: Math.max(1, Number(retentionDays) || 30), dirs: [], kept: 0, managed: 0, unknown: [] })
   const backupProtection = { ...protect, requireCanonical: true }
+  let remaining = 50
   for (const path of new Set(dirs.filter(Boolean).map(d => resolve(d)))) {
     const dir = await backupRoot(path, res)
     if (!dir || res.dirs.includes(dir) || !await checkBackupPath(res, dir, 'backup-dir')) continue
@@ -503,18 +515,27 @@ export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, no
     }
     for (const g of groups) {
       g.mtime = 0
-      for (const m of g.members) {
-        try { g.mtime = Math.max(g.mtime, (await lstat(join(dir, m))).mtimeMs) } catch {}
+      if (g.dir) {
+        const age = await newestMtime(join(dir, g.name))
+        g.mtime = age.at
+        g.problem = age.unknown
+      } else {
+        for (const m of g.members) {
+          try { g.mtime = Math.max(g.mtime, (await lstat(join(dir, m))).mtimeMs) } catch { g.problem = 'stat-failed' }
+        }
       }
     }
     for (const kind of ['sqlite', 'trim', 'orphan-companion']) {
-      const list = groups.filter(g => g.kind === kind).sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? 1 : -1))
+      const list = groups.filter(g => g.kind === kind && !g.problem).sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? 1 : -1))
       list.forEach((g, i) => {
         g.keep = (kind !== 'orphan-companion' && i < keepN) ? 'newest' : g.mtime >= cutoff ? 'within-retention' : ''
       })
     }
     for (const g of groups) {
+      if (g.problem) { res.skipped.push({ name: g.name, reason: g.problem }); continue }
       if (g.keep) { res.kept += 1; continue }
+      if (remaining <= 0) { res.skipped.push({ name: g.name, reason: 'batch-limit' }); continue }
+      remaining--
       for (const m of g.members) {
         const item = { dir, name: m, kind: g.kind, group: g.name }
         tally(res, item, await safeRemove(join(dir, m), { root: dir, protect: backupProtection, dryRun, expect: g.dir ? 'dir' : 'file', budget }))
@@ -528,9 +549,10 @@ export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, no
         tally(res, { dir: sets, name: BACKUP_LOCK, kind: 'backup-lock' }, { reason })
         continue
       }
-      const { busy, entries: temps } = await sweepBackupTemps({ dir: sets, dryRun, protect: backupProtection, budget })
+      const { busy, entries: temps } = await sweepBackupTemps({ dir: sets, dryRun, protect: backupProtection, budget, limit: remaining })
       for (const { name, ...r } of temps) {
         if (sets === dir && links.has(name)) continue // already reported above
+        if (r.removed || r.wouldRemove) remaining--
         tally(res, { dir: sets, name, kind: 'backup-temp' }, busy ? { reason: 'backup-in-flight' } : r)
       }
     }
@@ -552,11 +574,17 @@ async function git(args, cwd) {
  * `busy` (a card is preparing its worktree right now) skips the whole pass. `terminal` lists terminal cards whose
  * worktree still exists: reported only (their worktree lifecycle stays with merge / discard / delete).
  */
-export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = DAY, now = Date.now(), dryRun = false, protect, busy = false, terminal = [], budget = { entries: 200_000 } } = {}) {
+export async function sweepOrphanWorktrees({ root, baseBranches = null, referenced = [], minAgeMs = DAY, now = Date.now(), dryRun = false, protect, busy = false, terminal = [], budget = { entries: 200_000 } } = {}) {
   const res = newResult({ dryRun, root: root || '', terminalResidue: [] })
   if (!root) return res
   let realRoot
-  try { realRoot = await realpath(root) } catch { return res }
+  try {
+    if (!(await lstat(root)).isDirectory()) { res.skipped.push({ name: '*', reason: 'unsafe' }); return res }
+    realRoot = await realpath(root)
+  } catch (err) {
+    if (err.code !== 'ENOENT') res.skipped.push({ name: '*', reason: 'scan-failed' })
+    return res
+  }
   res.root = realRoot
   for (const t of terminal) {
     if (t?.worktreePath && (await pathState(t.worktreePath)) !== 'gone' && res.terminalResidue.length < LIST_CAP) {
@@ -569,7 +597,10 @@ export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = D
   }
   const refs = new Set(referenced.filter(Boolean).map(p => canonicalPath(p)))
   let names = []
-  try { names = await readdir(realRoot) } catch { return res }
+  try { names = await readdir(realRoot) } catch {
+    res.skipped.push({ name: '*', reason: 'scan-failed' })
+    return res
+  }
   for (const name of names.sort()) {
     const p = join(realRoot, name)
     let st
@@ -577,6 +608,7 @@ export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = D
     const item = { name }
     if (st.isSymbolicLink()) { res.skipped.push({ ...item, reason: 'symlink' }); continue }
     if (!st.isDirectory() || refs.has(p)) continue
+    if (res.removed.length + res.wouldRemove.length >= 20) { res.skipped.push({ ...item, reason: 'batch-limit' }); continue }
     const age = await newestMtime(p)
     if (age.unknown || now - age.at < minAgeMs) { res.skipped.push({ ...item, reason: age.unknown || 'fresh' }); continue }
     const pr = protectedReason(p, protect)
@@ -597,7 +629,7 @@ export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = D
     let repoPath
     let branch = ''
     try {
-      status = await git(['status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], p)
+      status = await git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], p)
       const common = (await git(['rev-parse', '--path-format=absolute', '--git-common-dir'], p)).trim()
       repoPath = basename(common) === '.git' ? dirname(common) : common
     } catch (err) {
@@ -624,7 +656,16 @@ export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = D
       res.skipped.push({ ...item, reason: 'repository-inside' })
       continue
     }
+    // A clean checkout may still hold unpublished commits. Bind removal to the checked SHA and branch,
+    // and use Git's non-forced, post-merge path so a changed or locked worktree survives.
+    const base = baseBranches?.get(canonicalPath(repoPath)) || (!baseBranches ? 'main' : '')
+    const sha = await git(['rev-parse', 'HEAD'], p).then(s => s.trim(), () => '')
+    if (!base || !branch || branch === base || !await isCommitMergedInto(repoPath, sha, 'refs/heads/' + base)) {
+      res.skipped.push({ ...item, reason: 'unmerged' })
+      continue
+    }
     const size = await pathBytes(p, budget)
+    if (size.approx) { res.skipped.push({ ...item, reason: 'scan-truncated' }); continue }
     const row = { ...item, branch, rule: 'orphan-worktree', bytes: size.bytes, ...(size.approx ? { approx: true } : {}) }
     if (dryRun) {
       res.wouldRemove.push(row)
@@ -632,13 +673,9 @@ export async function sweepOrphanWorktrees({ root, referenced = [], minAgeMs = D
       continue
     }
     try {
-      const rmRes = await removeWorktree({ repoPath, worktreePath: p, deleteBranch: false, allowedRoot: realRoot })
-      if (rmRes.worktreeRemoved) {
-        res.removed.push(row)
-        res.bytesFreed += size.bytes
-      } else {
-        res.errors.push({ ...item, reason: rmRes.skipped ? rmRes.reason : 'remove-failed' })
-      }
+      await removeWorktreeAfterMerge(repoPath, p, branch, sha, realRoot)
+      res.removed.push(row)
+      res.bytesFreed += size.bytes
     } catch (err) {
       res.errors.push({ ...item, reason: 'remove-failed', error: String(err?.message || err).slice(0, 200) })
     }
@@ -666,10 +703,10 @@ function compactSection(sec) {
 export function compactHygieneReport(rep) {
   if (!rep) return null
   const out = { ...rep }
-  for (const k of ['temp', 'backups', 'worktrees']) if (out[k]) out[k] = compactSection(out[k])
+  for (const k of ['temp', 'backups', 'worktrees', 'workspace']) if (out[k]) out[k] = compactSection(out[k])
   if (out.logs && !out.logs.error) {
     out.logs = {
-      ...out.logs,
+      ...out.logs, summary: logSummary(out.logs),
       rotated: clip(out.logs.rotated), deleted: clip(out.logs.deleted),
       ...(out.logs.cap ? { cap: { ...out.logs.cap, deleted: clip(out.logs.cap.deleted) } } : {}),
     }
@@ -677,9 +714,24 @@ export function compactHygieneReport(rep) {
   return out
 }
 
+// Count before clipping persisted lists, including generations replaced by this rotation.
+export function logSummary(logs) {
+  if (Array.isArray(logs?.rotated) && Array.isArray(logs.deleted) && (!logs.cap || Array.isArray(logs.cap.deleted))) {
+    const replaced = logs.rotated.filter(row => row?.replacedBytes != null).map(row => ({ bytes: row.replacedBytes }))
+    const gone = [...(logs.deleted || []), ...(logs.cap?.deleted || []), ...replaced]
+    return {
+      rotated: logs.rotated.length + (logs.cap?.rotated?.length || 0),
+      removed: gone.length,
+      bytes: gone.reduce((n, row) => n + (row?.bytes || 0), 0),
+      errors: (logs.errors?.length || 0) + (logs.cap?.errors?.length || 0),
+    }
+  }
+  return null
+}
+
 function totalsOf(rep) {
   const t = { bytesFreed: 0, bytesWouldFree: 0, removed: 0, wouldRemove: 0, skipped: 0, errors: 0 }
-  for (const k of ['temp', 'backups', 'worktrees']) {
+  for (const k of ['temp', 'backups', 'worktrees', 'workspace']) {
     const s = rep[k]
     if (!s || s.error) { if (s?.error) t.errors += 1; continue }
     t.bytesFreed += s.bytesFreed || 0
@@ -691,12 +743,10 @@ function totalsOf(rep) {
   }
   const logs = rep.logs
   if (logs && !logs.error) {
-    // A rotation that replaces an older generation frees that file too (rotated[].replacedBytes).
-    const replaced = (logs.rotated || []).filter(r => r.replacedBytes > 0).map(r => ({ bytes: r.replacedBytes }))
-    const gone = [...(logs.deleted || []), ...(logs.cap?.deleted || []), ...replaced]
-    const bytes = gone.reduce((n, f) => n + (f.bytes || 0), 0)
-    if (rep.dryRun) { t.bytesWouldFree += bytes; t.wouldRemove += gone.length } else { t.bytesFreed += bytes; t.removed += gone.length }
-    t.errors += (logs.errors || []).length + (logs.cap?.errors || []).length
+    const summary = logSummary(logs)
+    if (rep.dryRun) { t.bytesWouldFree += summary.bytes; t.wouldRemove += summary.removed }
+    else { t.bytesFreed += summary.bytes; t.removed += summary.removed }
+    t.errors += summary.errors
   } else if (logs?.error) {
     t.errors += 1
   }
@@ -715,12 +765,14 @@ function totalsOf(rep) {
  */
 export function createHygieneService({
   db, dataDir, workspaceDir = '', logDir = '', logRotateBytes = DEFAULT_LOG_ROTATE_BYTES, tempRoots = [], reportRoots = [],
-  backupDirs = [], protectPaths = [], getActivity = () => ({ preparing: false, activeTodoIds: new Set(), activeWorktrees: [] }),
+  backupDirs = [], managedHome = '', protectPaths = [], getActivity = () => ({ preparing: false, activeTodoIds: new Set(), activeWorktrees: [] }),
   isAlive = isProcessAlive, isGroupAlive = processGroupAlive, log = console, clock = () => Date.now(),
   externalPaths = [join(homedir(), '.hermes'), process.env.HERMES_HOME].filter(Boolean),
 } = {}) {
   const worktreesRoot = join(dataDir, 'worktrees')
   const allBackupDirs = [join(dataDir, 'backups'), ...backupDirs]
+  const home = managedHome && resolve(dataDir) === resolve(managedHome, 'data') ? canonicalPath(managedHome) : ''
+  const workspace = home && workspaceDir && resolve(workspaceDir) === resolve(managedHome, 'workspace') ? join(home, 'workspace') : ''
   let inFlight = null
   let closed = false
   const cardPending = new Set()
@@ -733,12 +785,9 @@ export function createHygieneService({
   }
 
   function protection() {
-    const repos = []
-    try {
-      for (const p of db.listProjects()) if (p.repoPath) repos.push(p.repoPath)
-      const adhoc = db.getAdhocProject?.()
-      if (adhoc?.repoPath) repos.push(adhoc.repoPath)
-    } catch {}
+    const repos = db.listProjects().map(p => p.repoPath)
+    const adhoc = db.getAdhocProject?.()
+    if (adhoc?.repoPath) repos.push(adhoc.repoPath)
     return makeProtection({
       contain: [dataDir, logDir, workspaceDir, ...repos, ...externalPaths, ...protectPaths],
       inside: [...repos, workspaceDir, join(dataDir, 'attachments'), join(dataDir, 'project-avatars'), ...externalPaths, ...protectPaths],
@@ -776,6 +825,7 @@ export function createHygieneService({
         const rows = db.listTodoRunStates({ phases: ['todo', 'queued', 'confirm', 'building', 'reviewing', 'merging', 'review', 'failed', 'done', 'closed'] })
         rep.worktrees = await sweepOrphanWorktrees({
           root: worktreesRoot,
+          baseBranches: new Map(db.listProjects().filter(p => p.repoPath).map(p => [canonicalPath(p.repoPath), p.defaultBranch])),
           referenced: rows.map(r => r.worktreePath),
           terminal: rows.filter(r => (r.phase === 'done' || r.phase === 'closed') && r.worktreePath),
           minAgeMs: cfg.orphanWorktreeMinAgeHours * HOUR,
@@ -792,9 +842,31 @@ export function createHygieneService({
       } catch (err) {
         rep.temp = { error: String(err?.message || err) }
       }
+      if (workspace && await pathState(workspace) !== 'gone') {
+        try {
+          const reserved = [dataDir, logDir, ...db.listProjects().map(p => p.repoPath), ...externalPaths, ...protectPaths]
+          const scratchProtection = { ...makeProtection({ contain: reserved, inside: reserved }), requireCanonical: true }
+          const age = Math.max(30, settings.retentionDays) * DAY
+          const { roots, guard, skipped } = await workspaceScratch({
+            workspace, db, protect: scratchProtection, cutoff: now - age, active: getActivity,
+          })
+          rep.workspace = await sweepTemp({
+            roots, guard, limit: 20, protect: scratchProtection, now, registeredMinAgeMs: age,
+            active, isAlive, isGroupAlive, dryRun: dry, budget,
+          })
+          rep.workspace.skipped.push(...skipped)
+        } catch (err) {
+          rep.workspace = { error: String(err?.message || err) }
+        }
+      }
+      try {
+        rep.usage = await measureMaintenanceSpace({ dataDir, backupDirs: allBackupDirs, worktreesRoot, logDir, tempRoots, home, workspace })
+      } catch {
+        rep.usageError = true
+      }
       rep.totals = totalsOf(rep)
       rep.ms = Date.now() - started
-      if (!closed) { try { db.setKv(HYGIENE_LAST_KV, compactHygieneReport(rep)) } catch {} }
+      if (!closed && reason !== 'preview') { try { db.setKv(HYGIENE_LAST_KV, compactHygieneReport(rep)) } catch {} }
       const t = rep.totals
       if (t.removed || t.errors) {
         log?.info?.(`[core] hygiene ${reason}${dry ? ' (dry run)' : ''}: removed=${t.removed} freed=${t.bytesFreed}B skipped=${t.skipped} errors=${t.errors}`)
@@ -862,5 +934,5 @@ export function createHygieneService({
   // The owner is shutting down (its database closes next): pending work stops touching it.
   function close() { closed = true }
 
-  return { sweep, scheduleCard, flushCards, status, config, saveConfig, protection, close }
+  return { sweep, scheduleCard, flushCards, status, config, saveConfig, protection, close, get running() { return Boolean(inFlight) } }
 }

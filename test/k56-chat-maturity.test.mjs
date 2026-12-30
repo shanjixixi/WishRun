@@ -117,12 +117,14 @@ test('#56 wiring: ring button keeps the #40 testid, panel calls the real RPC, ed
   assert.match(wb, /composerExpanded \? <Minimize2 size=\{14\} \/> : <Maximize2 size=\{14\} \/>/)
   assert.match(wb, /data-expanded=\{composerExpanded \? 'true' : 'false'\}/)
   assert.doesNotMatch(wb, /ic-composer-expand-backdrop/, 'composer expands inline instead of opening a modal')
-  assert.match(wb, /setInput\(''\)\n\s+setComposerExpanded\(false\)/, 'a sent message folds the editor back')
+  assert.match(wb, /setInput\(current => current === input \? '' : current\)\n\s+setComposerExpanded\(false\)/, 'a sent message folds the editor back')
   assert.doesNotMatch(wb, /compact-topic-session[^\n]*auto/i)
-  for (const id of ['tool-strip', 'tool-strip-more', 'tool-strip-less', 'tool-pill', 'live-run-toggle', 'live-run-summary', 'msg-expand-toggle', 'msg-clamp']) {
+  // All rows are now directly reachable in the six-row scroll viewport.
+  for (const id of ['tool-strip', 'tool-pill', 'live-run-toggle', 'live-run-summary', 'msg-expand-toggle', 'msg-clamp']) {
     assert.match(cs, new RegExp(`data-testid="${id}"`), `${id} kept`)
   }
   assert.match(cs, /data-testid="tool-strip-all"/)
+  assert.match(cs, /className="ic-task-list"/)
   assert.match(cs, /data-testid="tool-detail"/)
   assert.match(cs, /'全部折叠' : '全部展开'/)
   // #56 block sits before #81, which stays the last block of app.css.

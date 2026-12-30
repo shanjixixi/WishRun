@@ -270,7 +270,7 @@ test('#60 repo project unchanged: local import needs git, creates worktree + bra
     const repo = await initRepo(join(ctx.root, 'repo'))
     await assert.rejects(
       ctx.engine.dispatchRpc('import-github-project', { mode: 'local', repoPath: join(ctx.root) }),
-      /不是 Git 仓库.*文件夹 workspace/,
+      /不是 Git 仓库.*文件夹工作区/,
     )
     const { project } = await ctx.engine.dispatchRpc('import-github-project', { mode: 'local', repoPath: repo })
     assert.equal(project.mode, 'repo')

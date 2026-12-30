@@ -1799,7 +1799,7 @@ for (const cause of ['timeout', 'exit']) test(`#130 第五轮 记忆整理${caus
   for (const title of ['甲', '乙']) first.core.db.saveMemory({ scope: 'global', title, content: title + '测试条目' })
   const sessions = rt => rt.listSessions({ limit: 500 }).length
   const prompts = () => read().filter(f => f.method === 'session/prompt').length
-  const tidy = first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: cause === 'timeout' ? 500 : 8000 })
+  const tidy = first.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: cause === 'timeout' ? 500 : 8000 })
   if (cause === 'exit') {
     await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'tidy turn in the gateway')
     process.kill(first.adapter.pid, 'SIGKILL')
@@ -1819,7 +1819,7 @@ for (const cause of ['timeout', 'exit']) test(`#130 第五轮 记忆整理${caus
   assert.deepEqual(await probeGatewayResume(t, root, agentEnv, original), {})
   assert.ok(read().some(f => f.method === 'resume-while-busy' && f.params.sessionId === original))
   const before = { sessions: sessions(first.runtime), prompts: prompts() }
-  await assert.rejects(first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 500 }), /尚未确认停止.*确认已停止/)
+  await assert.rejects(first.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 500 }), /尚未确认停止.*确认已停止/)
   assert.deepEqual({ sessions: sessions(first.runtime), prompts: prompts() }, before, 'no second session, no second prompt')
   assert.throws(() => first.runtime.remove(sid), /尚未确认停止/, 'the session is kept')
   const view = (await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
@@ -1829,7 +1829,7 @@ for (const cause of ['timeout', 'exit']) test(`#130 第五轮 记忆整理${caus
   const next = await boot()
   assert.equal(maintenance(next.core.db, 'tidy').sessionId, sid, 'found again after the kernel restart')
   assert.ok(next.runtime.pendingCancellation(sid))
-  await assert.rejects(next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 500 }), /尚未确认停止/)
+  await assert.rejects(next.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 500 }), /尚未确认停止/)
   assert.deepEqual({ sessions: sessions(next.runtime), prompts: prompts() }, before)
   const nextView = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
   assert.deepEqual(nextView.map(v => [v.kind, v.sessionId, v.held.map(h => h.reason)]), [['tidy', sid, ['kernel-restart']]])
@@ -1842,7 +1842,7 @@ for (const cause of ['timeout', 'exit']) test(`#130 第五轮 记忆整理${caus
   assert.equal(next.runtime.pendingCancellation(sid), null)
   assert.ok(!next.runtime.getSession(sid), 'the confirmed temporary session goes')
   assert.deepEqual((await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [])
-  await next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 })
+  await next.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 4000 })
   assert.equal(prompts(), before.prompts + 1, 'the next tidy-up runs only now')
   assert.equal(maintenance(next.core.db, 'tidy'), null)
   assert.equal(sessions(next.runtime), before.sessions - 1)
@@ -1996,7 +1996,7 @@ test('#130 第六轮 记忆整理的 prompt 在飞时整内核崩溃：新内核
   for (const title of ['甲', '乙']) first.core.db.saveMemory({ scope: 'global', title, content: title + '测试条目' })
   const sessions = rt => rt.listSessions({ limit: 500 }).length
   const prompts = () => read().filter(f => f.method === 'session/prompt').length
-  const tidy = first.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 3000 })
+  const tidy = first.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 3000 })
   tidy.catch(() => {})
   await waitFor(() => existsSync(busyFile) && readFileSync(busyFile, 'utf8'), 4000, 'tidy turn in the gateway')
   const [original] = readFileSync(busyFile, 'utf8').split(':')
@@ -2007,7 +2007,7 @@ test('#130 第六轮 记忆整理的 prompt 在飞时整内核崩溃：新内核
   const next = await boot()
   assert.equal(maintenance(next.core.db, 'tidy').sessionId, sid)
   const before = { sessions: sessions(next.runtime), prompts: prompts() }
-  await assert.rejects(next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 }), /尚未确认停止/)
+  await assert.rejects(next.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 4000 }), /尚未确认停止/)
   assert.deepEqual({ sessions: sessions(next.runtime), prompts: prompts() }, before, 'no second session, no second prompt')
   const [view, ...more] = (await next.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed
   assert.deepEqual(more, [])
@@ -2015,7 +2015,7 @@ test('#130 第六轮 记忆整理的 prompt 在飞时整内核崩溃：新内核
     ['tidy', sid, true, [[original, 'kernel-crash']]])
   writeFileSync(busyFile, '')
   await next.core.dispatchRpc('confirm-maintenance-stopped', { kind: 'tidy', sessionId: sid })
-  await next.core.orchestrator.tidyMemories({ dryRun: true, timeoutMs: 4000 })
+  await next.core.orchestrator.tidyMemories({ scope: 'global', dryRun: true, timeoutMs: 4000 })
   assert.equal(prompts(), before.prompts + 1, 'the next tidy-up runs only now')
   assert.equal(maintenance(next.core.db, 'tidy'), null)
 })
@@ -3116,7 +3116,7 @@ test('记忆整理经 runtime 删除临时会话，取消后关闭且不删历�
   const { core, close, forwarder } = await openCore(root, adapter)
   defer(close)
   for (const title of ['甲', '乙']) core.db.saveMemory({ scope: 'global', title, content: title + '测试条目' })
-  const tidy = core.orchestrator.tidyMemories({ dryRun: true })
+  const tidy = core.orchestrator.tidyMemories({ scope: 'global', dryRun: true })
   await tick(0)
   const { sessionId } = calls.at(-1)
   hooks.onNotification('session/update', { sessionId, update: {
@@ -3147,12 +3147,12 @@ test('记忆整理只接受 completed 的操作，即使失败或关停前已有
   const { core, runtime, close, forwarder } = await openCore(root, adapter)
   defer(close)
   const { db, orchestrator } = core
-  const rows = ['保留', '重复'].map(title => db.saveMemory({ scope: 'global', title, content: title + '测试条目' }))
+  const rows = ['保留', '重复'].map(title => db.saveMemory({ scope: 'global', title, content: '相同测试条目' }))
   const snapshots = snapshotMemoriesForTidy(db.listMemories({ status: 'approved', archived: 'exclude' }))
   const refs = rows.map(row => snapshots.find(s => s.id === row.id).ref)
   reply = JSON.stringify([{ op: 'merge', refs, keep: refs[0], reason: 'duplicate' }])
   reason = 'end_turn'
-  const preview = await orchestrator.tidyMemories({ dryRun: true })
+  const preview = await orchestrator.tidyMemories({ scope: 'global', dryRun: true })
   assert.equal(preview.accepted.length, 1)
   for (reason of ['refusal', 'max_tokens', 'max_turn_requests', 'shutdown']) {
     const tidy = orchestrator.tidyMemories({})

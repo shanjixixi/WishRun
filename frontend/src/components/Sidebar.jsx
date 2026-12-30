@@ -17,8 +17,8 @@ import {
   Link2,
   MessageSquarePlus,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
+  PanelLeft,
+  PanelRight,
   Trash2,
   X,
   Zap,
@@ -290,6 +290,9 @@ export default function Sidebar({
   }
 
   const runNewAction = fn => () => {
+    // The menu item leaves before the form closes. Give the dialog a
+    // persistent trigger to return to, as the phone's More sheet already does.
+    if (!isMobile && fn === onOpenCreateTodo) newBtnRef.current?.focus({ preventScroll: true })
     setNewMenu(null)
     onCloseMobile?.()
     fn?.()
@@ -687,8 +690,8 @@ export default function Sidebar({
             >
               <span className="ic-topic-scope-label">{translate('common.all')}</span>{' '}<span className="ic-topic-scope-n">{liveTotal}</span>
             </button>
-            {/* #309 The head stays one row down to 196px: if a wider fallback font still runs out of room, this count
-                drops out whole (it stays in the title); the word itself never truncates. */}
+            {/* Keep both words whole. Below 196px both counts move into the titles.
+                At larger widths this count can still drop out if a fallback font needs more room. */}
             <button
               type="button"
               className={`ic-topic-scope-btn ic-topic-scope-fit ${effectiveScope === 'project' ? 'active' : ''}`}
@@ -879,7 +882,8 @@ export default function Sidebar({
               title={isRail ? undefined : translate('sidebar.collapseSidebarB')}
               {...tipAttr(translate('sidebar.expandSidebarB'))}
             >
-              {isRail ? <PanelLeftOpen size={16} strokeWidth={1.6} /> : <PanelLeftClose size={16} strokeWidth={1.6} />}
+              <PanelLeft size={16} strokeWidth={1.6} aria-hidden="true" />
+              <PanelRight size={16} strokeWidth={1.6} aria-hidden="true" />
             </button>
             <span className="ic-sb-head-title ic-sb-label">{translate('sidebar.workspace')}</span>
           </>
@@ -901,7 +905,7 @@ export default function Sidebar({
         >
           <OrbitPlusIcon size={16} strokeWidth={1.8} />
           <span className="ic-sb-label">{translate('sidebar.new')}</span>
-          {!isRail && <ChevronDown size={13} className="ic-sb-new-caret" aria-hidden="true" />}
+          <ChevronDown size={13} className="ic-sb-new-caret" aria-hidden="true" />
         </button>
       </div>
 

@@ -1,8 +1,7 @@
-// The processes below an engine: who they are, where they work, and ending them one PID at a time (#414).
+// Process trees below an engine (#414) and detached CLI process groups (#524).
 //
-// Never by process group: an ACP engine runs in the kernel's own group, and so does most of what it starts, so a
-// signal to that group ends the kernel. A PID alone proves nothing either, it is reused: a process is `pid` + `start`,
-// and every signal follows a fresh reading of the process table that still shows this pair.
+// An ACP engine shares the kernel's group. Never signal that group. For individual processes a PID
+// alone proves nothing, it is reused: check `pid` + `start` against a fresh reading of the table.
 import { ChildProcess, execFile } from 'node:child_process'
 import { readdir, readFile, readlink } from 'node:fs/promises'
 import { killTree } from './cli-process.mjs'
@@ -112,6 +111,39 @@ async function within(ms, done) {
     await new Promise(resolve => setTimeout(resolve, Math.min(POLL_MS, left)))
   }
   return true
+}
+
+/**
+ * Only for children spawned with detached: true on POSIX. After SIGTERM give the whole group the
+ * remaining grace, then kill survivors. Neither the leader's exit nor pipe closure proves it is empty.
+ */
+export async function killRemainingGroup(child, graceMs = 0) {
+  if (process.platform === 'win32') {
+    const exited = await within(graceMs, () => child.exitCode != null || child.signalCode != null)
+    if (!exited) killTree(child, 'SIGKILL')
+    return
+  }
+  if (!isOwnChild(child) || child.pid <= 1 || child.pid === process.pid) return
+  const pgid = child.pid
+  async function drained(ms) {
+    const deadline = performance.now() + ms
+    let pause = POLL_MS
+    while (exists(-pgid)) {
+      // Signal 0 can still see zombies. Only read the table for groups that outlive their leader.
+      if (child.exitCode != null || child.signalCode != null) {
+        const table = await listProcesses({ timeoutMs: KILL_WAIT_MS })
+        if (table && !table.some(p => p.pgid === pgid)) return true
+      }
+      const left = deadline - performance.now()
+      if (left <= 0) return false
+      await new Promise(resolve => setTimeout(resolve, Math.min(pause, left)))
+      pause = Math.min(250, pause * 2)
+    }
+    return true
+  }
+  if (await drained(graceMs)) return
+  send(-pgid, 'SIGKILL')
+  await drained(KILL_WAIT_MS)
 }
 
 /**

@@ -227,10 +227,10 @@ function hintForHarness(manifest, command, available, platform) {
   }
   if (manifest.id === 'dsh-acp' && command !== 'npx') return '使用本机 dsh --profile acp，运行 dsh 可登录账号'
   if (manifest.id === 'codex-acp' && npxPkg) {
-    return `首次使用建议先暖缓存：npx -y ${npxPkg} --version（认证见 docs/archive/04-oss-alignment.md §4.6）`
+    return `可先在终端运行 npx -y ${npxPkg} --version 检查版本。登录请运行 codex login。`
   }
   if (manifest.id === 'claude-acp' && npxPkg) {
-    return `首次使用建议先暖缓存：npx -y ${npxPkg} <${platform === 'win32' ? 'NUL' : '/dev/null'}（认证见 docs/archive/04-oss-alignment.md §4.6）`
+    return `先在终端运行 npx -y ${npxPkg} <${platform === 'win32' ? 'NUL' : '/dev/null'} 下载并启动引擎。请在 Claude Code 中登录。`
   }
   if (npxPkg) {
     return `通过 npx 按需拉起 ${npxPkg}`
@@ -284,7 +284,7 @@ function checkHarnesses({ harnessesDir, selectedHarness, env, platform, which })
       required: true,
       summary: `未发现任何有效 harness.json（目录：${harnessesDir}，跳过 ${skipped.length} 项）`,
       details: { harnessesDir, registered: [], skipped },
-      fix: `确认 ${harnessesDir} 下至少存在一份合法的 */harness.json（字段规格见 docs/archive/04-oss-alignment.md §4.2）。`,
+      fix: `请在 ${harnessesDir} 下添加至少一份有效的 */harness.json，可参考 harnesses/ 中的示例。`,
     }
   } else if (!defaultManifest) {
     const availableIds = manifests.map(m => `${m.id}(${engineOf(m)})`).join(', ')
@@ -371,7 +371,7 @@ function checkHarnesses({ harnessesDir, selectedHarness, env, platform, which })
         companion: followed.companion ? { env: followed.companion.env, path: followed.companion.path, explicit: followed.companion.explicit } : null,
       } : null,
       resolveError,
-      hint: resolveError ? `manifest 启动方式不可解析：${resolveError}` : hintForHarness(m, command, available, platform),
+      hint: resolveError ? `无法读取引擎启动配置：${resolveError}` : hintForHarness(m, command, available, platform),
     }
   })
 

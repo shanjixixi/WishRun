@@ -16,7 +16,7 @@ export const PANE_DRAG_THRESHOLD = 2
 // Sidebar: the expanded desktop column only. The 68px rail and the phone drawer keep their own widths.
 export const SIDEBAR_WIDTH_STORAGE_KEY = 'infinite-code:sidebar-width'
 export const SIDEBAR_WIDTH_DEFAULT = SIDEBAR_WIDTH
-export const SIDEBAR_WIDTH_MIN = 196
+export const SIDEBAR_WIDTH_MIN = 160
 export const SIDEBAR_WIDTH_MAX = 420
 /**
  * Growing the sidebar past its default stops where the main canvas would get narrower than this. Shrinking is

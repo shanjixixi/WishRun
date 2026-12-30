@@ -12,6 +12,8 @@
 //   {"type":"fail","file":<abs path>,"name":<test name>,"line","column","message","frames":["<abs path>:<line>:<column>",...]}
 //     for a failed test that has no failed subtest of its own (#367, what the runner lists at the end of a run). The
 //     position is where the test was registered, the frames are those of the thrown error, innermost first (#391).
+//   {"type":"skip","file":<abs path>,"name":<test name>,"reason":<text or "">}
+//     for a skipped or todo test or suite (#573). A todo test counts as passed even when it throws.
 //   {"type":"stderr","file":<abs path>,"text":<last output>}
 //     at the end, for a failed file without a failed test: all that says why its process ended (#391).
 // A file that dies before reporting (syntax error, process.exit) still gets its "file" line with passed=false, then also
@@ -67,6 +69,10 @@ export function profileLine(event) {
   }
   if ((event.type === 'test:pass' || event.type === 'test:fail') && Number.isInteger(data.testNumber) && isFileWrapper(data)) {
     return { type: 'wrapper', file: data.file, passed: event.type === 'test:pass' }
+  }
+  const marked = data.skip ?? data.todo
+  if ((event.type === 'test:pass' || event.type === 'test:fail') && data.file && marked !== undefined && marked !== false) {
+    return { type: 'skip', file: data.file, name: String(data.name || ''), reason: typeof marked === 'string' ? marked : '' }
   }
   if (event.type === 'test:fail' && data.file && data.todo === undefined && data.skip === undefined
     && data.details?.error?.failureType !== 'subtestsFailed') {

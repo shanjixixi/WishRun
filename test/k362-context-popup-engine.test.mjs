@@ -108,7 +108,7 @@ function setup(t, { engines = ['dsh', 'kimi'] } = {}) {
   }
 }
 
-const DSH_REASON = 'dsh-acp 的清单声明 capabilities.compaction=false（引擎不支持主动压缩）'
+const DSH_REASON = 'dsh-acp 不支持主动压缩上下文'
 const onKimi = basis => ({ basis, harness: 'kimi-acp', engine: 'kimi', supported: true, reason: '', hasSession: basis === 'session' })
 const onDsh = basis => ({ basis, harness: 'dsh-acp', engine: 'dsh', supported: false, reason: DSH_REASON, hasSession: basis === 'session' })
 
@@ -152,7 +152,7 @@ test('no session yet: the config of the next turn decides, before and after a pi
   assert.deepEqual(await h.check(), onDsh('next-turn'))
   await h.rpc('set-topic-model', KIMI_PICK)
   assert.deepEqual(await h.check(), onKimi('next-turn'))
-  await assert.rejects(h.rpc('compact-topic-session'), { code: 'COMPACT_NO_SESSION', message: /尚未和总管对话过/ })
+  await assert.rejects(h.rpc('compact-topic-session'), { code: 'COMPACT_NO_SESSION', message: '话题还没有可压缩的对话。请先给总管发消息。' })
   await h.send('hi')
   assert.equal(h.session().agent, 'kimi', 'the pre-check named the engine the turn really started on')
   assert.deepEqual(await h.check(), onKimi('session'))
@@ -191,7 +191,7 @@ test('picked while idle: a session the next turn leaves behind is neither descri
   await h.finish()
   assert.deepEqual(await h.check(), onDsh('session'))
   await h.rpc('set-topic-model', KIMI_PICK)
-  await assert.rejects(h.rpc('compact-topic-session'), { code: 'COMPACT_NO_SESSION', message: /已换用其他引擎/ })
+  await assert.rejects(h.rpc('compact-topic-session'), { code: 'COMPACT_NO_SESSION', message: '已换用其他引擎，无法压缩原会话。下一条消息会新开会话。' })
   assert.deepEqual([h.adapters.get('kimi').calls, h.adapters.get('dsh').calls], [[], []])
 })
 

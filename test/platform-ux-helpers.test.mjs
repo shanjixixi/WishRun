@@ -30,7 +30,7 @@ test('new agents and backup routes use the global harness independent of discove
 })
 
 test('settings tabs expose primary tabs plus secondary diagnostics with legacy aliases', () => {
-  assert.deepEqual(SETTINGS_TABS.map(t => t.id), ['general', 'agents', 'projects', 'memory', 'notifications', 'security'])
+  assert.deepEqual(SETTINGS_TABS.map(t => t.id), ['general', 'agents', 'projects', 'memory', 'notifications', 'remote', 'security'])
   assert.equal(SETTINGS_ADVANCED_TAB.id, 'diagnostics')
   assert.equal(normalizeSettingsTab('chief'), 'agents')
   assert.equal(normalizeSettingsTab('charter'), 'agents')
@@ -183,11 +183,11 @@ test('composer and agent offer only the selected model’s reported effort level
       assert.deepEqual(choices.levels.map(l => l.value), ['', 'low', 'high'])
       const absent = effortChoicesForSelection({ currentConfig: { ...currentConfig, effort: 'max' }, catalogModels: [other] })
       assert.deepEqual(absent.levels.map(l => l.label), ['default'])
-      assert.deepEqual(absent.levels.map(l => l.optionText), [locale === 'zh' ? 'default（引擎决定）' : 'default (engine decides)'])
+      assert.deepEqual(absent.levels.map(l => l.optionText), [locale === 'zh' ? '默认（由引擎决定）' : 'Default (set by engine)'])
       assert.deepEqual(effortOptionsForModel({ reasoningEfforts: ['off'] }).map(l => l.value), ['', 'off'])
-      assert.equal(t('models.effortUnreported'), locale === 'zh' ? '该引擎未上报档位' : 'This engine did not report effort levels.')
+      assert.equal(t('models.effortUnreported'), locale === 'zh' ? '引擎未提供推理深度选项' : 'No effort levels reported by this engine.')
       const error = 'effort high 未生效（codex-acp 未提供 reasoning_effort 控制面）'
-      assert.equal(kernelText(error), locale === 'zh' ? error : 'effort high was not applied (codex-acp does not expose reasoning_effort controls)')
+      assert.equal(kernelText(error), locale === 'zh' ? '推理深度 high 未生效（codex-acp 未提供推理深度选项）' : 'Reasoning effort high wasn’t applied (codex-acp offers no reasoning effort setting)')
       assert.equal(formatActiveModelLabel({ requestedModel: 'test', requestedEffort: '', currentEffort: 'high' }, { effort: 'off' }).effortLabel, 'default')
       assert.equal(formatActiveModelLabel({ requestedModel: 'test', requestedEffort: 'off' }).effortLabel, 'off')
     }

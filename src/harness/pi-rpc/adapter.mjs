@@ -265,7 +265,7 @@ export function createPiRpcAdapter({
       proc = createPiRpcProcess({
         id: m.id, command: l.command, args: [...l.args, ...SESSION_ARGS, '--session-id', entry.piSessionId],
         cwd: entry.cwd, env: childEnv({ [PI_GATE_ENV]: JSON.stringify({ key: PI_GATE_KEY, servers: entry.servers }) }),
-        log, redact, record: recorder(entry.kernelId), maxLineBytes, spawnImpl,
+        log, redact, record: entry.sessionRole === 'memory-proposal' ? undefined : recorder(entry.kernelId), maxLineBytes, spawnImpl,
         onFrame: frame => { if (entry.proc === proc) onFrame(entry, frame) },
         onExit: err => onProcessExit(entry, proc, err),
       })
@@ -479,7 +479,8 @@ export function createPiRpcAdapter({
       const { effectivePolicy, reason } = judge(entry, call)
       const allowed = effectivePolicy === 'allow'
       answer({ confirmed: allowed })
-      const decision = `permission ${allowed ? 'allowed' : 'rejected'}: ${call ? redactText(callLabel(call), redact) : 'unknown tool'}${reason ? ` — ${reason}` : ''}`
+      const decision = entry.sessionRole === 'memory-proposal' ? 'permission rejected: memory proposal'
+        : `permission ${allowed ? 'allowed' : 'rejected'}: ${call ? redactText(callLabel(call), redact) : 'unknown tool'}${reason ? ` — ${reason}` : ''}`
       log.info?.(`[pi-rpc] ${decision}`, { harness: m.id, policy: effectivePolicy, sessionRole: entry.sessionRole, sessionId: entry.kernelId })
       status(entry, decision)
       return
@@ -584,8 +585,10 @@ export function createPiRpcAdapter({
       await opening?.catch(() => {})
       if (turn) settle(entry, turn)
       clearTimeout(entry.idleTimer)
-      // A connection check leaves nothing in the user's Pi history: its session file, and only that one, is removed.
-      if (probe && entry.sessionFile && basename(entry.sessionFile).includes(entry.piSessionId)) rmSync(entry.sessionFile, { force: true })
+      // A probe or a one-shot proposal does not belong in the user's Pi conversation history.
+      if ((probe || entry.sessionRole === 'memory-proposal') && entry.sessionFile && basename(entry.sessionFile).includes(entry.piSessionId)) {
+        rmSync(entry.sessionFile, { force: true })
+      }
       if (sessions.get(entry.kernelId) === entry) sessions.delete(entry.kernelId)
     })()
     await entry.closing
@@ -595,6 +598,8 @@ export function createPiRpcAdapter({
   return {
     id: m.id,
     protocol: 'pi-rpc',
+    // open() refuses to prompt without the extension that gates every tool through evaluatePermissionPolicy.
+    gatesAllTools: true,
     get usageScope() { return USAGE_SCOPES.turn },
     manifest: m,
     get agentInfo() { return agentInfo },

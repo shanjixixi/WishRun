@@ -56,7 +56,7 @@ const invalid = () => { throw Object.assign(new Error('Invalid notification sett
 // Errors whose message never contains the input and can pass the RPC boundary as is.
 const safeError = (message, extra = {}) => Object.assign(new Error(message), { status: 400, safe: true, ...extra })
 const retired = () => {
-  throw safeError('通用 Webhook 已下线，请使用 Server酱 通道', { code: 'NOTIFY_CHANNEL_RETIRED' })
+  throw safeError('通用 Webhook 不可用，请改用 Server酱。', { code: 'NOTIFY_CHANNEL_RETIRED' })
 }
 const badSendKey = () => {
   throw safeError('只填 SendKey（SCT 开头）或整条 .send 链接，不要填 sct.ftqq.com 网页地址', { code: 'NOTIFY_SENDKEY_INVALID' })
@@ -71,7 +71,7 @@ function endpoint(value) {
 }
 
 // Accept a bare SendKey or the whole `https://sctapi.ftqq.com/<KEY>.send` address. The web console
-// (sct.ftqq.com) and referral pages are not the API and are rejected with a message saying so.
+// (sct.ftqq.com) is rejected with a message explaining where to get an API credential.
 function sendKey(value) {
   if (value === '') return ''
   if (typeof value !== 'string' || value.length > 512 || value.includes(MASK)) badSendKey()
@@ -384,6 +384,7 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
   const controllers = new Map(CHANNELS.map(name => [name, new AbortController()]))
   let disposed = false
   let settings
+  let linked = false
   // The retired generic webhook row is carried through every save unchanged and never sent. Its
   // payload shape differs from Server酱, so it is not migrated (#77).
   let legacyWebhook
@@ -414,6 +415,9 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
 
   function save(patch) {
     if (patch && typeof patch === 'object' && Object.hasOwn(patch, 'webhook')) retired()
+    if (linked && patch?.boardOrigin !== undefined && patch.boardOrigin !== settings.boardOrigin) {
+      throw safeError('请在远程访问中设置看板地址', { status: 409, code: 'RPC_BAD_INPUT' })
+    }
     let next
     try { next = normalize(patch, settings) } catch (err) { if (err?.safe) throw err; invalid() }
     const stored = legacyWebhook ? { ...next, webhook: legacyWebhook } : next
@@ -489,6 +493,8 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
       const started = performance.now()
       if (!manual) lastAttempt.set(channel, clock())
       attempts++
+      // Re-evaluate even after a queue wait or a retry. Keep the original card/topic query.
+      data.link = (settings.boardOrigin || boardOrigin) + '/' + new URL(data.link).search
       result = await post(channel, target, data, clock(), signal)
       elapsed += Math.round(performance.now() - started)
       if (manual || result.outcome === 'sent' || attempts >= 4) break
@@ -587,5 +593,18 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
     for (const controller of controllers.values()) controller.abort()
   }
 
-  return { get, save, enqueue, test, dispose, setOrigin(origin) { boardOrigin = origin } }
+  // Do not replace the channel snapshot or cancel any queue just because the public address changed.
+  const address = {
+    read: () => settings.boardOrigin,
+    write(origin) {
+      if (origin !== settings.boardOrigin) {
+        sql.prepare("UPDATE settings SET notifications_json = json_set(notifications_json, '$.boardOrigin', ?) WHERE id = 1").run(origin)
+      }
+    },
+    committed(origin) {
+      linked = true
+      settings.boardOrigin = origin
+    },
+  }
+  return { get, save, enqueue, test, dispose, address, setOrigin(origin) { boardOrigin = origin } }
 }

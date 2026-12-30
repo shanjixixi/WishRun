@@ -3,8 +3,8 @@ import { openCoreDb } from '../../src/core/db.mjs'
 import { seedFonts } from './k460-font-scale.mjs'
 import { seedMobile } from './k472-mobile.mjs'
 import { seedTail } from './k474-copy-tail.mjs'
+import { atRest } from './page-at-rest.mjs'
 import { openPhonePage } from './phone-page.mjs'
-import { settleFrames, waitCssSettled } from './deterministic.mjs'
 
 export function seedPolish(dataDir) {
   seedFonts(dataDir)
@@ -98,16 +98,48 @@ function install() {
     const r = box(el)
     return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
   }
+
+  // The live hit area, including transparent padding outside a swatch.
+  const area = el => {
+    const b = box(el), extra = getComputedStyle(el, '::after')
+    return { x: b.x + b.width / 2, y: b.y + b.height / 2, w: Math.max(b.width, parseFloat(extra.width) || 0), h: Math.max(b.height, parseFloat(extra.height) || 0) }
+  }
+  // The centre and both ends of each axis must hit this control and no neighbour.
+  const target = (el, _, peers) => {
+    const { x, y, w, h } = area(el)
+    const miss = [[0, 0], [-19, 0], [19, 0], [0, -19], [0, 19]].filter(([a, b]) => !el.contains(document.elementFromPoint(x + a, y + b)))
+    const overlap = peers.some(peer => {
+      if (peer === el) return false
+      const next = area(peer)
+      return Math.abs(next.x - x) < (w + next.w) / 2 && Math.abs(next.y - y) < (h + next.h) / 2
+    })
+    return { ok: w >= 40 && h >= 40 && !overlap && !miss.length, miss, overlap, x, y, w, h }
+  }
+  /**
+   * Every control behind `selector`, in its order. The first one left is scrolled to the middle, and one reading takes
+   * in all that can be touched from there. A control only counts as failed where it was in the middle itself.
+   */
+  window.targets = async selector => {
+    const found = []
+    let count = 1
+    for (let i = 0; i < count; i++) {
+      if (found[i]) continue
+      const seen = await look(selector, () => {
+        all(selector)[i].scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
+        return all(selector).map(target)
+      })
+      count = seen.length
+      seen.forEach((one, at) => { if (at === i || one.ok) found[at] ||= one })
+    }
+    return found
+  }
 }
 
 export const id = name => '[data-testid="' + name + '"]'
-export async function setup(page) {
-  const { evaluate, wait, go, tap, send } = page
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + install + ')()' })
-  const ready = async sel => {
-    await wait('!!one(' + JSON.stringify(sel) + ')?.getClientRects().length', sel)
-    await waitCssSettled(evaluate, sel)
-  }
+export const shown = selector => 'one(' + JSON.stringify(selector) + ')?.getClientRects().length'
+export async function setup(phone) {
+  const page = await atRest(phone, install)
+  const { evaluate, wait, go, tap } = page
   const open = async (view, { scale = false, locale = 'zh', dark = false } = {}) => {
     const routes = { chat: 'topic=tp-harbor', brief: 'topic=tp-aurora', drawer: 'todo=td-review', plan: 'card=card-plan', long: 'card=card-long', decision: 'card=card-tiles' }
     await go('&welcome=0&' + (routes[view] || ''), locale)
@@ -118,7 +150,6 @@ export async function setup(page) {
         root.style.setProperty(key, parseFloat(css.getPropertyValue(key)) * 1.3 + 'px')
       }
     })()`)
-    if (scale) await settleFrames(evaluate, 3)
     if (dark) await evaluate("document.documentElement.dataset.scheme = document.documentElement.dataset.theme = 'dark'")
     if (view === 'palette') await tap(id('topbar-search-trigger'))
     else if (view === 'project') {
@@ -126,8 +157,7 @@ export async function setup(page) {
       await tap(id('sidebar-new-btn'))
       await tap(id('new-menu-project'))
     } else if (!routes[view]) await openPhonePage(page, view)
-    await evaluate('document.fonts.ready.then(() => true)')
-    if (view === 'settings') await ready(id('settings-tab-projects'))
   }
+  const ready = selector => wait(shown(selector), selector)
   return { ...page, ready, open, press: name => tap(id(name)) }
 }

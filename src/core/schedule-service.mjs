@@ -1,16 +1,20 @@
 // Schedule writes and polling share a lazy runner per kernel. The orchestrator owns the poll timer.
+import { migrationState } from './migration/safety.mjs'
 import { assertScheduleTarget, computeNextRunAt, createScheduleRunner, MAX_SCHEDULES, normalizeScheduleInput } from './schedule-engine.mjs'
 
 export function createScheduleService({
   db, wallClock, isStopping, assertAdhocAgentUnchanged, validateChiefAgentDispatch,
   startBuild, sendTopicMessage, emit, chiefAgentFor, builderAgentFor, quotaPaused, probeQuota, canAutoRun,
 }) {
+  if (canAutoRun?.()) db.reconcileScheduleWakes()
+
   function saveSchedule(input = {}, { caller = 'user' } = {}) {
     const existing = input.id ? db.getSchedule(input.id) : null
     if (!existing && db.listSchedules({ withRuns: false }).length >= MAX_SCHEDULES) {
       throw new Error(`定时规则数量已达上限（${MAX_SCHEDULES}）`)
     }
     const normalized = normalizeScheduleInput(input, existing)
+    if (normalized.enabled && migrationState(db)?.timers.includes(input.id)) throw new Error('请在备份与迁移中单独恢复这条定时规则。')
     // #61: card target → the card must exist; topic target → the topic must exist and not be archived. An archived topic
     // is never (re)saved as the target, projectId follows a retarget, and a stale "target gone" auto-disable reason is cleared.
     const { projectId, todo, targetFix } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic }, { existing, input })
@@ -22,7 +26,7 @@ export function createScheduleService({
     } else if (caller === 'chief' && normalized.target === 'card' && normalized.agentId) {
       const schProj = projectId ? db.getProject(projectId) : null
       const explicitAgentInput = input.agentId !== undefined && String(input.agentId).trim() !== ''
-      const resolvedInput = explicitAgentInput ? db.findAgentByRef(String(input.agentId).trim()) : null
+      const resolvedInput = explicitAgentInput ? db.findAgentByRef(String(input.agentId).trim(), schProj?.accountId) : null
       const resolvedInputId = resolvedInput ? resolvedInput.id : String(input.agentId || '').trim()
       const agentChanged = !existing || (explicitAgentInput && resolvedInputId !== existing.agentId)
       const check = validateChiefAgentDispatch({
@@ -51,6 +55,10 @@ export function createScheduleService({
     const lifecycle = normalized.enabled
       ? (existing && !existing.enabled ? { disabledReason: '', failCount: 0, probeChecks: 0, retryAt: 0 } : {})
       : { retryAt: 0, checkAt: 0 }
+    if (existing && (isReenabling || existing.topicId !== normalized.topicId || existing.todoId !== normalized.todoId)) {
+      // The previous target's outstanding turn cannot settle against the new one.
+      Object.assign(lifecycle, { checkAt: 0, lastWakeId: '', retryAt: 0 })
+    }
     const savedSchedule = db.saveSchedule({
       ...(existing ? { id: existing.id } : {}),
       ...normalized,
@@ -78,6 +86,7 @@ export function createScheduleService({
   }
 
   async function triggerSchedule(scheduleId, now = wallClock()) {
+    if (migrationState(db)?.timers.includes(scheduleId)) throw new Error('迁入的定时规则仍处于暂停状态。')
     return getScheduleRunner().trigger(scheduleId, now, { mode: 'manual' })
   }
 

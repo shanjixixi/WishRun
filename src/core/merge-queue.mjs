@@ -40,7 +40,9 @@ export function createMergeQueue({ publish = () => {} } = {}) {
 
   function drop(repoKey, ticket) {
     const line = lines.get(repoKey)
-    line.splice(line.indexOf(ticket), 1)
+    const index = line?.indexOf(ticket) ?? -1
+    if (index < 0) return
+    line.splice(index, 1)
     if (!line.length) lines.delete(repoKey)
     publish(ticket.todoId, '')
   }
@@ -131,12 +133,18 @@ export function createMergeQueue({ publish = () => {} } = {}) {
 
     /** The end of the ride: back to waiting at the same place, or out of the line with a result. */
     alight(ticket, { landed = null, error = null } = {}) {
-      const { repoKey } = find(ticket.todoId)
+      const found = find(ticket?.todoId)
+      // A former rider may now be waiting, running its own turn, or back with a new ticket.
+      if (!found?.running || found.ticket !== ticket || found.position === 1) return
+      const { repoKey } = found
       Object.assign(ticket, { running: false, waited: true, note: '' })
-      if (landed || error) drop(repoKey, ticket)
-      show(lines.get(repoKey) || [])
-      if (landed) ticket.resolve(landed)
-      else if (error) ticket.reject(error)
+      try {
+        if (landed || error) drop(repoKey, ticket)
+        show(lines.get(repoKey) || [])
+      } finally {
+        if (landed) ticket.resolve(landed)
+        else if (error) ticket.reject(error)
+      }
     },
 
     /** Take a waiting card out of the line. The running one cannot leave: whoever stops it stops its turn. */

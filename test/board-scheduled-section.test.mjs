@@ -632,7 +632,8 @@ renderTest('E real render: mixed card + topic schedule section (membership / cou
     await evaluate(`localStorage.setItem('infinite-code:board-scope', 'all')`)
 
     // ⑦ narrow board pane (wide chat split) and a 360px phone: same two-row entries, no overflow
-    await evaluate(`localStorage.setItem('infinite-code:workbench-split', '1100')`)
+    // 602px of chat leave 420px here, the narrowest board that still has its lanes side by side (#576).
+    await evaluate(`localStorage.setItem('infinite-code:workbench-split', '602')`)
     await viewport(1280, 860)
     await load()
     await waitFor(async () => (await section()).present, 'narrow split')

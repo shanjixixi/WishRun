@@ -11,6 +11,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { armInPageObserver, createDeferredGate, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { atRest } from './helpers/page-at-rest.mjs'
 import { DESKTOP_MOUSE_ARGS, findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -45,6 +46,9 @@ const VISIBLE_ROWS = `(() => {
     return r.top >= list.top - 0.5 && r.bottom <= Math.min(list.bottom, innerHeight) + 0.5
   }).length
 })()`
+
+// The top bar has its button and even its count while the rest of the page still waits for the main state (#579).
+const READY = `document.readyState === 'complete' && !!byId('approval-inbox-btn') && !!document.querySelector('.ic-shell[data-ic-ready="true"]')`
 
 const PAGE_SETUP = `
   localStorage.setItem('infinite-code:locale', 'zh')
@@ -94,13 +98,13 @@ function deskTest(name, body, { extraArgs } = {}) {
           await tab.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 })
           await tab.send('Page.navigate', { url: `http://127.0.0.1:${port}/?theme=light&welcome=0&${query}` })
           const waitTab = expr => waitFor(() => tab.evaluate(expr), expr)
-          await waitTab("document.readyState === 'complete' && !!byId('approval-inbox-btn')")
+          await waitTab(READY)
           return { ...tab, wait: waitTab }
         },
         size: (width, height) => send('Emulation.setDeviceMetricsOverride', { width, height, mobile: width < 700, deviceScaleFactor: 1 }),
         open: async query => {
           await send('Page.navigate', { url: `http://127.0.0.1:${port}/?theme=light&welcome=0&${query}` })
-          await wait("document.readyState === 'complete' && !!byId('approval-inbox-btn')")
+          await wait(READY)
         },
         settle: async (selector = '[data-testid="card-deck-stage"]') => {
           await waitCssSettled(evaluate, selector)
@@ -361,7 +365,7 @@ for (const autoMergeAfterReview of [true, false]) {
 }
 
 // The summary of the board opens on hover. Headless Chromium on a CI runner reports no mouse, and the board then waits for a tap.
-deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Esc 不误提交，顶栏/侧栏/聊天区/看板/通知同源', async ({ core, evaluate, send, wait, size, open, settle, click, focus, press, shot }) => {
+deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Esc 不误提交，顶栏/侧栏/聊天区/看板/通知同源', async ({ core, page, evaluate, send, wait, size, open, settle, click, focus, press, shot }) => {
   const { db } = core
   const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
   const [here, there] = ['离线地图', '导入观测点'].map(title => db.createTopic({ projectId: project.id, title, autopilot: false }).id)
@@ -379,13 +383,16 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
   const effects = ask(here, '要不要动效', one)
   const note = db.createCard({ kind: 'note', projectId: project.id, title: '第 1 批观测点已合入' }).id
 
+  // #579 The desk reads its page of cards, the counters read all that wait, and either answer can be the first one here.
+  // What the two say together is only settled once nothing is on its way any more.
+  const { still } = await atRest(page)
   await size(1440, 900)
   await open(`topic=${here}`)
   // Every place that counts what waits, read at once: they are drawn from the same cards.
   const badge = id => `!!document.querySelector('[data-testid="topic-row-${id}"] .ic-badge.warn')`
   const counters = async () => {
-    const r = await evaluate("(r => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 }))(byId('board-tab').getBoundingClientRect())")
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 720, y: 890 })
+    const r = await still("(r => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 }))(byId('board-tab').getBoundingClientRect())")
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...r })
     await wait("!!byId('board-summary')")
     const seen = await evaluate(`({
@@ -404,9 +411,9 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
   // ── One click on the topbar opens the desk on the longest wait; the arrows move through the list.
   await focus('approval-inbox-btn')
   await click('approval-inbox-btn')
-  await wait(`shown() === ${q(split)}`)
-  await settle()
-  const focusedRow = "document.activeElement.dataset.rowId || ''"
+  // It opens with the cards the page knows already. The note, which End goes to, comes with the desk's own answer.
+  await still('true', `shown() === ${q(split)}`)
+  const focusedRow = "(document.activeElement.dataset.rowId || '')"
   assert.equal(await evaluate(focusedRow), split)
   await press('ArrowDown', { vk: 40 })
   await wait(`shown() === ${q(icons)} && ${focusedRow} === ${q(icons)}`)
@@ -552,7 +559,7 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
     return button.contains(document.elementFromPoint(left + width / 2, top + height / 2))
   })()`), true, '连续拍板的提示不遮住下一张的提交按钮')
   await press('2', { code: 'Digit2', vk: 50, modifiers: 4 })
-  await wait("!!byId('deck-empty-state')")
+  await still('true', "!!byId('deck-empty-state')")
   assert.equal(db.getCard(source).resolution.optionId, 'opt-2')
   assert.match(await evaluate("byId('deck-empty-state').innerText"), /没有等你的事/)
   assert.equal(await evaluate("byId('deck-empty-state').querySelectorAll('svg').length > 0"), true)
@@ -573,7 +580,7 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
   })
   const { card: asking } = await core.orchestrator.askUser({ topicId: there, title: '要不要今晚发布', options: ['发布', '再等等'] })
   assert.equal((await toast.wait()).ok, true, '新决策弹出可打开的通知')
-  await wait(`shown() === ${q(asking.id)}`)
+  await still('true', `shown() === ${q(asking.id)}`)
   assert.equal(await evaluate("document.querySelector('.ic-inbox-pill-count').innerText"), '1')
 }, { extraArgs: DESKTOP_MOUSE_ARGS })
 
@@ -681,6 +688,8 @@ deskTest('#351 真渲染：「全部已读」一次请求清空说明区，点�
     const same = `JSON.stringify(${LIST}) === ${q(JSON.stringify(left))}`
     await wait(same)
     await wait(`${TOASTS}.includes('6 条说明已读。刚到的 1 条仍是未读。刚更新的 1 条仍是未读。')`)
+    // #585 The count of the notes is a request of its own. An event that comes in while it is under way sends it out again.
+    await wait(`(el => el.querySelector('.ic-deck-group-count').innerText === String(el.querySelectorAll('[data-row-id]').length))(byId('deck-group-note'))`)
     await settle()
     await shot('after-2-read', notesShots)
 
@@ -696,7 +705,7 @@ deskTest('#351 真渲染：「全部已读」一次请求清空说明区，点�
     await second.wait(same)
     assert.deepEqual(await second.evaluate(`[${badge}, byId('deck-count-open').innerText]`), ['2', '2'])
 
-    assert.match(await evaluate("byId('deck-new-arrival-pill').innerText"), /新到达 1 张/)
+    assert.match(await evaluate("byId('deck-new-arrival-pill').innerText"), /有 1 张新卡片/)
 
     // ── Again: the two that were left. The section goes away in both tabs and the focus stays inside the desk.
     await evaluate("byId('deck-read-all').focus()")

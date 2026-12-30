@@ -232,7 +232,7 @@ renderTest('#130 真渲染：重启后中英文待确认停止，按视图独立
 
       await openKnowledge('theme=light&lang=zh')
       const zh = await evaluate(`notice('tidy').innerText`)
-      for (const text of ['上一次记忆整理的引擎回合未确认停止', '内核在原回合运行中退出', 'acp-tidy-1', tidy.id, '确认已停止', '不会再开新的临时会话']) {
+      for (const text of ['上次记忆整理尚未确认停止，已暂停整理', '内核在原回合运行中退出', 'acp-tidy-1', tidy.id, '确认已停止', '不会再开新的临时会话']) {
         assert.ok(zh.includes(text), `${text} in ${zh}`)
       }
       assert.equal(await evaluate(`document.querySelector('[data-testid="btn-tidy-memories"]').disabled`), true, 'tidy-up stays disabled')
@@ -241,7 +241,7 @@ renderTest('#130 真渲染：重启后中英文待确认停止，按视图独立
 
       await openKnowledge('theme=dark&lang=en')
       const en = await evaluate(`notice('tidy').innerText`)
-      for (const text of ['Last memory tidy-up turn not confirmed stopped', 'The kernel exited while this turn was running', tidy.id, 'Confirm stopped']) {
+      for (const text of ['Memory cleanup paused. The last run may still be active.', 'The kernel exited while this turn was running', tidy.id, 'Confirm stopped']) {
         assert.ok(en.includes(text), `${text} in ${en}`)
       }
       assert.doesNotMatch(en, /\p{Script=Han}/u)
@@ -261,7 +261,7 @@ renderTest('#130 真渲染：重启后中英文待确认停止，按视图独立
 
       await openEngines('theme=dark&lang=en')
       const probe = await evaluate(`notice('probe:hermes-acp').innerText`)
-      for (const text of ['hermes-acp', 'connection check not confirmed stopped', 'acp-probe-1', 'probe-hermes-acp-1', 'Confirm stopped']) {
+      for (const text of ['hermes-acp', 'hermes-acp connection checks paused. The last check may still be active.', 'acp-probe-1', 'probe-hermes-acp-1', 'Confirm stopped']) {
         assert.ok(probe.includes(text), `${text} in ${probe}`)
       }
       assert.doesNotMatch(probe, /\p{Script=Han}/u)

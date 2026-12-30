@@ -228,12 +228,12 @@ test('#364 清单跟着卡片到终态：进展同步、RPC、详情工具、快
   const reads = async core => [
     core.db.getTodo(id).agentTodos,
     (await core.dispatchRpc('get-todo-detail', { todoId: id })).todo.agentTodos,
-    (await core.tools.get('get_todo_detail').execute({ todo_id: id }, { identity: { sessionId: '' } })).data.todo.agentTodos,
+    (await core.tools.get('get_todo_detail').execute({ todo_id: id })).data.todo.agentTodos,
     core.orchestrator.getStateSnapshot({ activeTopicId: topic.id }).todos.find(todo => todo.id === id).agentTodos,
     core.orchestrator.getStateSnapshot({ full: true }).todos.find(todo => todo.id === id).agentTodos,
   ]
   assert.deepEqual(await reads(k.core), Array(5).fill(PLAN))
-  const listed = await k.tools.get('list_todos').execute({ project_id: project.id }, { identity: { sessionId: '' } })
+  const listed = await k.tools.get('list_todos').execute({ project_id: project.id })
   assert.equal(listed.data.todos.find(todo => todo.id === id).progress, '接入分片下载')
 
   // The line follows the plan. An empty plan leaves it, and update_todo_progress leaves the plan.

@@ -133,7 +133,7 @@ export function buildMemoryHome(rows, {
     else withheld = plan.matched.size
   }
   const { ordered, matched, count, clipped, totalChars, text } = home
-  for (const entry of home.entries) onEntry?.(entry.id, entry.rendered, entry.cut ? ['body_budget'] : [])
+  for (const entry of home.entries) onEntry?.(entry.id, entry.rendered, entry.cut ? ['body_budget'] : [], entry.size)
   const memories = ordered.slice(0, count)
   return {
     text, memories,

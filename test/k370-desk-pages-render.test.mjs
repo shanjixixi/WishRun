@@ -174,7 +174,7 @@ pagesTest('#370 真渲染：已处理逐页看得到最后一张，归档与恢�
   const basemaps = db.createTopic({ projectId: project.id, title: '底图', autopilot: false })
   const ask = title => core.orchestrator.askUser({ topicId: basemaps.id, title, options: ['合并', '保留'] })
   const { card } = await ask('合并两份底图？')
-  const came = title => wait(`info().startsWith('共 4 条') && /新到达 1 张/.test(byId('deck-new-arrival-pill')?.innerText) && byId('deck-row-${card.id}')?.innerText.includes(${q(title)})`)
+  const came = title => wait(`info().startsWith('共 4 条') && /有 1 张新卡片/.test(byId('deck-new-arrival-pill')?.innerText) && byId('deck-row-${card.id}')?.innerText.includes(${q(title)})`)
   await came('合并两份底图？')
   await core.orchestrator.putAsideCard({ cardId: card.id, offerId: card.offerId, caller: 'user' })
   await wait("info().startsWith('共 3 条') && !byId('deck-new-arrival-pill')")

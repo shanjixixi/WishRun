@@ -1,0 +1,167 @@
+/* Keep the wrapping summary above the editor from changing rows while dragging. */
+.ic-effort-summary {
+  min-width: min(100%, 11ch);
+  justify-content: center;
+}
+
+.ic-effort-slider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: var(--space-10);
+  border: 1px solid var(--border-field);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-control) 44%, var(--surface-raised));
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+
+.ic-effort-slider:active { cursor: grabbing; }
+
+/* Align the two field borders with the model label's small refresh button. */
+.ic-agent-chain-list .ic-label-row:has(+ .ic-effort-slider) {
+  min-height: 28px;
+}
+
+.ic-composer-effort {
+  flex: none;
+  grid-column: 1 / -1;
+  padding: var(--space-1) 0 var(--space-2);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.ic-effort-ends {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
+.ic-effort-ends span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-effort-rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1;
+  height: 2px;
+  background: var(--border-strong);
+  border-radius: var(--radius-full);
+}
+
+.ic-effort-rail::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--text-accent);
+  transform: scaleX(var(--progress));
+  transform-origin: left;
+}
+
+.ic-effort-rail > span {
+  position: relative;
+  margin-inline: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--border-indicator);
+}
+
+.ic-effort-rail > .is-passed {
+  background: var(--text-accent);
+}
+
+.ic-effort-slider canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  color: var(--text-accent);
+}
+
+.ic-effort-dust {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 91;
+}
+
+.ic-effort-slider[aria-valuemax="0"] {
+  padding-inline: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.ic-effort-single,
+.ic-effort-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ic-effort-name {
+  flex: 1;
+  position: relative;
+  color: var(--text-accent);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: right;
+}
+
+.ic-effort-name .is-old {
+  position: absolute;
+  right: 0;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ic-effort-name .is-old { opacity: 1; }
+  .ic-effort-name [data-letter] {
+    position: relative;
+    animation: ic-effort-in 72ms var(--lag) both;
+  }
+  .ic-effort-name .is-old [data-letter] {
+    animation-name: ic-effort-out;
+  }
+  .ic-effort-name [data-letter]::after {
+    content: attr(data-letter);
+    position: absolute;
+    left: 0;
+    color: transparent;
+    text-shadow: 0 0 3px var(--text-accent);
+    animation: ic-effort-soft 72ms var(--lag) both;
+  }
+}
+
+@keyframes ic-effort-in {
+  0%, 25% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes ic-effort-out {
+  0% { opacity: 1; }
+  75%, 100% { opacity: 0; }
+}
+
+@keyframes ic-effort-soft {
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
+}
+
+@container chat-shell (max-height: 520px) {
+  .ic-composer-effort { padding-block: 0; }
+  .ic-effort-ends { display: none; }
+}

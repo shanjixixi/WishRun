@@ -334,10 +334,17 @@ export function createStateViews({
 
   function getStateSnapshot(input = {}) {
     const view = { ...(rpcView.getStore() || {}), ...(input && typeof input === 'object' ? input : {}) }
-    const settings = db.getSettings()
+    // #578 Whose workspace this is. It comes from the login, never from the page. Undefined: a workbench with one account.
+    const accountId = rpcView.getStore()?.accountId
+    const only = { accountId }
+    const mine = row => accountId === undefined || row?.accountId === accountId
+    // A browser that changed accounts may still ask for the topic or project the last person had open.
+    if (view.activeTopicId && !mine(db.getTopic(view.activeTopicId))) view.activeTopicId = ''
+    if (view.projectId && !mine(db.getProject(view.projectId))) view.projectId = ''
+    const settings = db.getAccountSettings(accountId)
     const warnPercent = settings.contextWarnPercent
     const modelWindows = collectKnownModelWindows()
-    const projectsList = db.listProjects()
+    const projectsList = db.listProjects(only)
     const projectById = new Map(projectsList.map(p => [p.id, p]))
     const ctx = { warnPercent, modelWindows, projectById }
     const queueOf = queue => ({ queueCount: queue.length, queue: queue.slice(0, MAX_QUEUED_ITEMS_IN_VIEW) })
@@ -368,8 +375,8 @@ export function createStateViews({
     let page
     if (full) {
       const includeArchived = Boolean(view.includeArchived)
-      topics = db.listTopics({ includeArchived }).map(t => withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW))
-      todos = db.listTodos({ includeArchived }).map(t => stateTodoView(t, ctx))
+      topics = db.listTopics({ includeArchived, accountId }).map(t => withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW))
+      todos = db.listTodos({ includeArchived, accountId }).map(t => stateTodoView(t, ctx))
       page = { mode: 'full' }
     } else {
       const now = clock()
@@ -382,15 +389,15 @@ export function createStateViews({
       let livePage = { hasMore: false }
       let termPage
       if (phase) {
-        termPage = db.listTodosPage({ projectId, phases: [phase], limit: todoLimit, cursor: view.todoCursor || '', projection: 'card' })
+        termPage = db.listTodosPage({ projectId, phases: [phase], limit: todoLimit, cursor: view.todoCursor || '', projection: 'card', accountId })
         push(termPage.todos)
       } else {
-        livePage = db.listTodosPage({ phases: LIVE_PHASES, limit: LIVE_TODO_CAP, projection: 'card' })
+        livePage = db.listTodosPage({ phases: LIVE_PHASES, limit: LIVE_TODO_CAP, projection: 'card', accountId })
         push(livePage.todos)
-        termPage = db.listTodosPage({ projectId, phases: TERMINAL_PHASES, limit: todoLimit, cursor: view.todoCursor || '', projection: 'card' })
+        termPage = db.listTodosPage({ projectId, phases: TERMINAL_PHASES, limit: todoLimit, cursor: view.todoCursor || '', projection: 'card', accountId })
         push(termPage.todos)
         if (projectId) {
-          push(db.listTodosPage({ phases: TERMINAL_PHASES, limit: 100, projection: 'card' }).todos.filter(t => now - Number(t.updatedAt || 0) <= RECENT_TERMINAL_MS))
+          push(db.listTodosPage({ phases: TERMINAL_PHASES, limit: 100, projection: 'card', accountId }).todos.filter(t => now - Number(t.updatedAt || 0) <= RECENT_TERMINAL_MS))
         }
       }
       todos = rows.map(t => stateTodoView(t, ctx))
@@ -399,14 +406,14 @@ export function createStateViews({
       const includeArchivedTopics = Boolean(view.includeArchivedTopics ?? view.includeArchived)
       // Live topics are one page; 「显示已归档」 adds a separate page of archived topics (an archived topic keeps its
       // old updated_at, so mixing both in one ordering would push it out of the first page).
-      const tp = db.listTopicsPage({ limit: topicLimit, cursor: view.topicCursor || '' })
-      const ap = includeArchivedTopics ? db.listTopicsPage({ limit: topicLimit, archivedOnly: true }) : { topics: [], hasMore: false }
+      const tp = db.listTopicsPage({ limit: topicLimit, cursor: view.topicCursor || '', accountId })
+      const ap = includeArchivedTopics ? db.listTopicsPage({ limit: topicLimit, archivedOnly: true, accountId }) : { topics: [], hasMore: false }
       const activeTopicId = String(view.activeTopicId || '') || tp.topics[0]?.id || ''
       const inPage = new Set([...tp.topics, ...ap.topics].map(t => t.id))
       const extraIds = [activeTopicId, ...rows.map(t => t.topicId)].filter(id => id && !inPage.has(id))
       // Referenced-only topics follow the archive filter (a card's badge reads a missing and an archived topic alike);
       // the active topic always comes along so an archived topic opened from search still renders.
-      const extra = db.getTopicsByIds(extraIds).filter(t => includeArchivedTopics || !t.archived || t.id === activeTopicId)
+      const extra = db.getTopicsByIds(extraIds).filter(t => mine(t) && (includeArchivedTopics || !t.archived || t.id === activeTopicId))
       // #185: newest message, message count and queue of every non-active topic of the page in three statements
       // (was three per topic on every refresh).
       const tails = db.listTopicTails(tp.topics.filter(t => t.id !== activeTopicId).map(t => t.id))
@@ -435,7 +442,7 @@ export function createStateViews({
           ? { ...withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW), outOfPage: true }
           : { ...slim(t), outOfPage: true })),
       ]
-      const counts = db.countTopics()
+      const counts = db.countTopics(only)
       page = {
         mode: 'page',
         topics: {
@@ -449,28 +456,32 @@ export function createStateViews({
         },
       }
     }
+    const agents = db.listAgents(only)
+    const myRun = todoId => accountId === undefined || db.accounts.ownerOf({ todoId }) === accountId
     const snapshot = {
       brand: BRAND_NAME,
       version: VERSION,
+      // The page reloads when this is no longer the account it was opened with (a sign-in in another tab).
+      ...(accountId === undefined ? {} : { accountId }),
       settings,
       modelWindows,
       projects: projectsList,
-      agents: db.listAgents(),
+      agents,
       topics,
       todos,
-      todoCounts: db.todoCounts(),
+      todoCounts: db.todoCounts(only),
       page,
-      todoQueue: db.listTodoQueue(),
-      watches: db.listTodoWatches(),
-      schedules: db.listSchedules(),
+      todoQueue: db.listTodoQueue(undefined, only),
+      watches: db.listTodoWatches('', only),
+      schedules: db.listSchedules(only),
       quotaProviders: db.listQuotaProviders().map(sanitizeQuotaProviderForUi),
       harnesses: snapshotHarnesses(),
-      activeBuilds: [...activeBuilds.keys()],
-      activeReviews: [...activeReviews.keys()],
+      activeBuilds: [...activeBuilds.keys()].filter(myRun),
+      activeReviews: [...activeReviews.keys()].filter(myRun),
       // #130: maintenance sessions (memory tidy-up, harness probes) whose engine turn is unconfirmed; [] when none.
-      maintenanceStopUnconfirmed: maintenanceStopView(),
+      maintenanceStopUnconfirmed: accountId ? [] : maintenanceStopView(),
       // #75: live quota pauses (one per paused agent): reason, agent, pausedAt, untilMs (ETA), queuedCount.
-      quotaPauses: quotaGateSnapshot(),
+      quotaPauses: accountId === undefined ? quotaGateSnapshot() : quotaGateSnapshot().filter(p => agents.some(a => a.id === p.agentId)),
       // #188: strictly increasing within this kernel, so "built later" is decidable between any two answers.
       updatedAt: (lastStateStamp = Math.max(Date.now(), lastStateStamp + 1)),
     }

@@ -32,8 +32,10 @@ export const SITE_TOOLING = Object.freeze([
 ])
 const underSiteTooling = p => SITE_TOOLING.some(x => (x.endsWith('/') ? p.startsWith(x) : p === x || p.startsWith(`${x}/`)))
 
-/** Release tooling only the maintainer runs (#383), and its test. They stay in the dev repo. */
-export const RELEASE_TOOLING = Object.freeze(['scripts/publish-public-release.mjs', 'test/public-release-gate.test.mjs'])
+/** Release tooling only the maintainer runs (#383), and its tests. They stay in the dev repo. */
+export const RELEASE_TOOLING = Object.freeze([
+  'scripts/publish-public-release.mjs', 'test/audit-c-publish-safety.test.mjs', 'test/public-release-gate.test.mjs',
+])
 
 /**
  * Ordered exclusion rules; the first match wins. `paths: true` lists every excluded path in the manifest. `dirs` are the

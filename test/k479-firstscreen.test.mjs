@@ -2,16 +2,17 @@
 // Real app, local fixture data. Simulate the soft keyboard, GitHub availability and engine events.
 import assert from 'node:assert/strict'
 import { openCoreDb } from '../src/core/db.mjs'
-import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { startRuns } from './helpers/k459-askfirst.mjs'
 import { openView, seedFonts } from './helpers/k460-font-scale.mjs'
 import { seedMobile } from './helpers/k472-mobile.mjs'
 import { withLiveRun } from './helpers/live-run-page.mjs'
+import { atRest } from './helpers/page-at-rest.mjs'
 import { openPhonePage, shows, withPhonePage } from './helpers/phone-page.mjs'
 import { findChromium, renderTest } from './helpers/real-render.mjs'
 
 const options = { skip: !findChromium() && '未找到 Chromium 或 Chrome' }
 const phones = [[390, 844, 508], [375, 667, 407], [320, 568, 352]]
+const desktop = [1280, 900]
 const id = name => `[data-testid="${name}"]`
 const q = JSON.stringify
 function seed(dataDir) {
@@ -26,7 +27,7 @@ function seed(dataDir) {
   }
 }
 const check = (name, body, fill = seed) => renderTest('#479 ' + name, options,
-  signal => withPhonePage(signal, fill, body))
+  signal => withPhonePage(signal, fill, async phone => body(await atRest(phone, geometry))))
 
 function geometry() {
   window.one = s => document.querySelector(s)
@@ -43,10 +44,15 @@ function geometry() {
     for (const type of ['resize', 'scroll']) visualViewport.dispatchEvent(new Event(type))
   }
 }
-const observe = async ({ evaluate }) => {
-  await evaluate(`(${geometry})()`)
-  await evaluate('document.fonts.ready.then(() => true)')
-  await settleFrames(evaluate)
+/** Shows a view of openView() on a screen of that size and waits until the page is at rest. */
+async function onScreen(page, [width, height], view, ready) {
+  await page.size(width, height)
+  // openView() loads a topic first, only to find out whether it is on a phone.
+  if (width <= 860 && ['board', 'knowledge'].includes(view)) {
+    await page.go('&welcome=0')
+    await openPhonePage(page, view)
+  } else await openView(page, view)
+  await page.still('true', ready)
 }
 
 const forms = [
@@ -71,18 +77,17 @@ function holdRepoList() {
 }
 
 check('六处键盘避让、上下边界命中、焦点与收键盘还原', async page => {
-  const { size, go, wait, tap, evaluate } = page
+  const { size, go, wait, look, tap, evaluate } = page
   const failures = []
   for (const [width, height, left] of [...phones, [390, 664, 328]]) {
     await size(width, height)
     for (const [name, view, trigger, field] of forms) {
+      const at = `${width}×${height} ${name}`
       await go('&welcome=0' + (view ? '' : '&topic=tp-atlas&card=card-tiles'))
       if (view) await openPhonePage(page, view)
       if (name === 'project') await evaluate(`(${holdRepoList})()`)
       if (trigger) await tap(id(trigger))
       if (name === 'project') await tap(id('new-menu-project'))
-      await observe(page)
-      await wait(`!!one(${q(field)})`)
       const button = view ? '.ic-modal-foot .primary' : id('deck-btn-submit')
       const read = `(() => {
         const input = one(${q(field)}), save = one('${button}'), panel = input.closest('.ic-modal, .ic-deck-stage')
@@ -94,21 +99,22 @@ check('六处键盘避让、上下边界命中、焦点与收键盘还原', asyn
       })()`
       await tap(field)
       await wait(`one(${q(field)}) === document.activeElement`)
-      await waitCssSettled(evaluate, button)
-      const rest = await evaluate(read)
+      const rest = await look(button, read)
       for (const [h, y] of [[left, 0], [left - 36, 24]]) {
         await evaluate(`keyboard(${h}, ${y})`)
         if (name === 'project' && y === 0) {
-          await wait('!!window.failRepoList')
+          await wait('window.failRepoList')
           await evaluate('failRepoList()')
           await wait(shows('gh-fallback'))
         }
-        await waitCssSettled(evaluate, button)
-        const state = await evaluate(read)
+        const state = await look(button, read)
         const inside = b => b.hit && b.width > 0 && b.height > 0 && b.top >= y - 1 && b.bottom <= h + y + 1 && b.left >= 0 && b.right <= width
-        if (!(inside(state.button) && inside(state.field) && state.focused && state.edges && state.panel.top >= y - 1
-          && state.panel.bottom <= h + y + 1)) failures.push({ name, width, h, y, state })
-        assert.deepEqual(state.scroll, rest.scroll, '底层页面不滚动')
+        const missed = Object.entries({
+          button: inside(state.button), field: inside(state.field), focused: state.focused, edges: state.edges,
+          panel: state.panel.top >= y - 1 && state.panel.bottom <= h + y + 1,
+        }).filter(([, ok]) => !ok).map(([what]) => what)
+        if (missed.length) failures.push({ at, h, y, missed, state })
+        assert.deepEqual(state.scroll, rest.scroll, at + ' 底层页面不滚动')
         assert.equal(await evaluate(`(() => {
           const observer = new MutationObserver(() => {})
           observer.observe(one(${q(field)}).closest('.ic-backdrop'), { attributes: true })
@@ -116,29 +122,22 @@ check('六处键盘避让、上下边界命中、焦点与收键盘还原', asyn
           const n = observer.takeRecords().length
           observer.disconnect()
           return n
-        })()`), 0, '视口不变时不重写遮罩位置')
+        })()`), 0, at + ' 视口不变时不重写遮罩位置')
       }
-      await evaluate('keyboard(0)')
-      await waitCssSettled(evaluate, button)
-      const restored = await evaluate(read)
-      for (const edge of ['top', 'bottom']) assert.equal(restored.panel[edge], rest.panel[edge], name + ' ' + edge)
-      assert.deepEqual(await evaluate('pageErrors'), [])
+      const restored = await look(button, read, 'keyboard(0)')
+      for (const edge of ['top', 'bottom']) assert.equal(restored.panel[edge], rest.panel[edge], at + ' ' + edge)
+      assert.deepEqual(await evaluate('pageErrors'), [], at)
     }
   }
-  await size(1280, 900)
-  await openView(page, 'form')
-  await observe(page)
-  await waitCssSettled(evaluate, '.ic-modal')
-  const desktop = "box(one('.ic-modal'))"
-  const centered = await evaluate(desktop)
-  await evaluate('keyboard(508, 24)')
-  await waitCssSettled(evaluate, '.ic-modal')
-  assert.deepEqual(await evaluate(desktop), centered, '桌面弹窗位置和尺寸不变')
-  assert.equal(failures.length, 0, q(failures))
+  await onScreen(page, desktop, 'form', "one('.ic-modal')")
+  const modal = "box(one('.ic-modal'))"
+  const centered = await evaluate(modal)
+  assert.deepEqual(await look('.ic-modal', modal, 'keyboard(508, 24)'), centered, '桌面弹窗位置和尺寸不变')
+  assert.equal(failures.length, 0, failures.map(f => q(f)).join('\n'))
 })
 
 check('手机消息始终在页头及暂停条下面，连发只留最新一条，查看进入最新话题', async page => {
-  const { dataDir, size, send, evaluate, tap, wait } = page
+  const { dataDir, send, evaluate, look, tap, wait } = page
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `{
     const set = window.setTimeout
     window.setTimeout = (f, ms, ...args) => ms === 4200 ? 0 : set(f, ms, ...args)
@@ -148,11 +147,8 @@ check('手机消息始终在页头及暂停条下面，连发只留最新一条�
   try {
     let n = 0
     for (const [width, height] of [phones[0], phones[2]]) {
-      await size(width, height)
       for (const view of ['topics', 'chat', 'board']) {
-        await openView(page, view)
-        await observe(page)
-        await wait(shows('approval-inbox-btn'))
+        await onScreen(page, [width, height], view, shows('approval-inbox-btn'))
         const header = view === 'chat' ? '.ic-chat-header' : '.ic-topbar'
         const heads = `[...document.querySelectorAll('${header}, .ic-quota-pause, .ic-quota-strip, .ic-board-pane > .ic-subtabs, .ic-lane-switch')].filter(el => el.offsetHeight)`
         const end = `Math.max(...${heads}.map(el => box(el).bottom))`
@@ -165,8 +161,7 @@ check('手机消息始终在页头及暂停条下面，连发只留最新一条�
           await evaluate("window.dispatchEvent(new Event('online'))")
           await wait(`[...document.querySelectorAll('${live}')].some(el => el.textContent.includes('${error}'))`, error)
         }
-        await waitCssSettled(evaluate, live)
-        const seen = await evaluate(`(() => {
+        const seen = await look(live, `(() => {
           const buttons = [...one('${header}').querySelectorAll('button')].filter(el => el.offsetHeight)
           return { end: ${end}, count: document.querySelectorAll('${live}').length, toast: box(one('${live}')),
             total: buttons.length, blocked: buttons.filter(el => !box(el).hit).map(el => el.dataset.testid) }
@@ -184,12 +179,10 @@ check('手机消息始终在页头及暂停条下面，连发只留最新一条�
 }, dir => seedMobile(dir, { paused: true }))
 
 check('看板工具行与泳道切换各一行，切执行中能直接看第一张卡', async page => {
-  const { size, tap, evaluate, dataDir, wait } = page
+  const { tap, evaluate, still, dataDir, wait } = page
   startRuns(dataDir)
-  for (const [width, height] of [...phones, [1280, 900]]) {
-    await size(width, height)
-    await openView(page, 'board')
-    await observe(page)
+  for (const [width, height] of [...phones, desktop]) {
+    await onScreen(page, [width, height], 'board', "one('.ic-kanban-col')")
     const layout = await evaluate(`(() => {
       const buttons = [...document.querySelectorAll('.ic-lane-switch-btn')]
       const bar = one('.ic-board-pane > .ic-subtabs')
@@ -208,32 +201,24 @@ check('看板工具行与泳道切换各一行，切执行中能直接看第一�
     assert.deepEqual(layout.chips[2], ['lane-switch-active', 2])
     await tap(id('lane-switch-todo'))
     await wait(shows('lane-todo'))
-    await evaluate("one('.ic-board-pane').scrollTop = 1500")
-    await settleFrames(evaluate)
+    await still('true', 'true', "one('.ic-board-pane').scrollTop = 1500")
     await tap(id('lane-switch-active'))
-    await wait(shows('todo-card-td-run-a'))
-    await settleFrames(evaluate)
-    const active = await evaluate(`({ tab: box(one('.ic-lane-switch-btn.is-active')), card: box(one('.col-active .ic-todo-card')),
-      y: one('.ic-board-pane').scrollTop, overflow: document.documentElement.scrollWidth - innerWidth })`)
+    const active = await still(`({ tab: box(one('.ic-lane-switch-btn.is-active')), card: box(one('.col-active .ic-todo-card')),
+      y: one('.ic-board-pane').scrollTop, overflow: document.documentElement.scrollWidth - innerWidth })`, shows('todo-card-td-run-a'))
     assert.ok(active.tab.left >= 0 && active.tab.right <= width && active.tab.hit && active.card.hit
       && active.card.top > active.tab.bottom && active.card.top < height * 0.65 && !active.y && !active.overflow, q(active))
     // Programmatic activation, so the tap helper cannot scroll the chip into view for us.
     for (const lane of ['done', 'review']) {
-      await evaluate(`one('[data-testid=lane-switch-${lane}]').click()`)
-      await wait(shows('lane-' + lane))
-      await settleFrames(evaluate)
-      const chip = await evaluate("box(one('.ic-lane-switch-btn.is-active'))")
+      const chip = await still("box(one('.ic-lane-switch-btn.is-active'))", shows('lane-' + lane), `one('[data-testid=lane-switch-${lane}]').click()`)
       assert.ok(chip.left >= 0 && chip.right <= width && chip.hit, q(chip))
     }
   }
 })
 
 check('知识库标题首屏可点，筛选有计数并生效，历史标签不截断', async page => {
-  const { size, tap, evaluate, wait, key } = page
-  for (const [width, height] of [...phones, [1280, 900]]) {
-    await size(width, height)
-    await openView(page, 'knowledge')
-    await observe(page)
+  const { tap, evaluate, still, wait, key } = page
+  for (const [width, height] of [...phones, desktop]) {
+    await onScreen(page, [width, height], 'knowledge', "one('.ic-kb-row-title')")
     const folded = `['.ic-kb-subtitle', '.ic-kb-overview', '.ic-kb-filters'].map(s => !!one(s)?.offsetHeight)`
     if (width > 860) {
       assert.deepEqual(await evaluate(folded), [true, true, true])
@@ -263,8 +248,7 @@ check('知识库标题首屏可点，筛选有计数并生效，历史标签不�
     await wait(`!!one('${badge}')`)
     assert.ok(await evaluate(`[...document.querySelectorAll('${badge}')].every(el => el.scrollWidth <= el.clientWidth)`))
     await tap(id('kb-tab-documents'))
-    await wait("!!one('[data-testid=kb-document-list] .ic-kb-row-title')")
-    const doc = await evaluate(first)
+    const doc = await still(first, "one('[data-testid=kb-document-list] .ic-kb-row-title')")
     assert.ok(doc.fits && doc.above && doc.title.hit && doc.badges, q(doc))
   }
 })

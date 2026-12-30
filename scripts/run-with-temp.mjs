@@ -10,8 +10,10 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyTempEnv, releaseGateTemp } from '../src/core/gate-runner.mjs'
+import { admitTestRunner, limitNodeTestArgs } from '../src/core/test-admission.mjs'
 import { killTree } from '../src/harness/cli-process.mjs'
 import {
   buildCardTempPrefix,
@@ -140,6 +142,13 @@ export async function runWithTempCli(argv = [], {
   const { todoNumber, todoId } = resolveCardIdentity({ card: parsed.card, todoId: parsed.todoId, cwd, env, readBranch })
   const prefix = buildCardTempPrefix({ todoNumber, todoId, role: parsed.role || 'test' })
 
+  // Keep the native CLI's file discovery, flags and reporters for targeted checks.
+  let admission
+  if (/^node(?:\.exe)?$/i.test(basename(parsed.cmd[0])) && parsed.cmd[1] === '--test') {
+    admission = await admitTestRunner({ env, stderr })
+    parsed.cmd = [parsed.cmd[0], ...limitNodeTestArgs(parsed.cmd.slice(1), admission.limit)]
+  }
+
   // #474 The handlers come before the temp dir and the command. A signal that finds none ends the wrapper on the spot:
   // the command runs on in its own process group and the dir stays. Everything up to the promise below is synchronous,
   // so a signal that comes in meanwhile is handled once `child` and `finish` are there.
@@ -165,10 +174,16 @@ export async function runWithTempCli(argv = [], {
   const unhook = () => { for (const sig of signals) process.off(sig, onSignal) }
   for (const sig of signals) process.on(sig, onSignal)
 
-  const tempDir = makeRegisteredTemp(prefix, { base, worktree: cwd, todoId, kind: 'script-temp' })
-  const childEnv = applyTempEnv({ ...env }, tempDir, windows)
-
+  let tempDir
   try {
+    tempDir = makeRegisteredTemp(prefix, { base, worktree: cwd, todoId, kind: 'script-temp' })
+  } catch (err) {
+    unhook()
+    admission?.release()
+    throw err
+  }
+  try {
+    const childEnv = applyTempEnv({ ...env, ...admission?.env, ...admission?.workerEnv }, tempDir, windows)
     child = spawn(parsed.cmd[0], parsed.cmd.slice(1), {
       cwd,
       env: childEnv,
@@ -177,7 +192,10 @@ export async function runWithTempCli(argv = [], {
       stdio,
       windowsHide: true,
     })
+    admission?.track(child.pid)
   } catch (err) {
+    if (child?.pid) killTree(child, 'SIGKILL')
+    admission?.release()
     stderr.write(`[run-with-temp] failed to spawn ${parsed.cmd[0]}: ${err?.message || err}\n`)
     if (parsed.keep) unregisterTemp(tempDir)
     else releaseGateTemp(tempDir)
@@ -214,6 +232,7 @@ export async function runWithTempCli(argv = [], {
         }
       }
       unhook() // after the cleanup, which a signal must not cut short either
+      admission?.release()
       resolvePromise(exitCode)
     }
 

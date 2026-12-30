@@ -325,8 +325,8 @@ renderTest('#261 真渲染：工作树自动挂载 before/after 对比图与流�
       after: document.querySelector('[data-testid="compare-after-badge-ba-0"]')?.textContent || '',
       pairsBadge: document.querySelector('[data-testid="deck-evidence-pairs-badge"]')?.textContent || '',
     }))()`)
-    assert.match(badgesText.before, /改前/)
-    assert.match(badgesText.after, /改后/)
+    assert.equal(badgesText.before, '改前')
+    assert.equal(badgesText.after, '改后')
     assert.match(badgesText.pairsBadge, /1 组对比/)
 
     // Switch to Curtain Slider & Toggle
@@ -357,8 +357,8 @@ renderTest('#261 真渲染：工作树自动挂载 before/after 对比图与流�
       after: document.querySelector('[data-testid="compare-after-badge-ba-0"]')?.textContent || '',
       toggleBtn: document.querySelector('[data-testid="deck-body-toggle"]')?.textContent || '',
     }))()`)
-    assert.equal(enBadges.before, 'Before')
-    assert.equal(enBadges.after, 'After')
+    assert.equal(enBadges.before, 'Before change')
+    assert.equal(enBadges.after, 'After change')
     assert.match(enBadges.toggleBtn, /Expand details/)
     await capture('02-after-wishdesk-en-light.png', 'After (en/light): auto-mounted visual diff in English')
 

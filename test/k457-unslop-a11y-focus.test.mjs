@@ -15,6 +15,7 @@ import { REPO_ROOT } from './helpers/evidence-out.mjs'
 import { FOCUS_SURFACES, focusRingMatrix } from './helpers/k49-palette-contrast.mjs'
 import { installIntercept } from './helpers/k456-truth.mjs'
 import { RING_CONTROLS, measureRing, seedFocus } from './helpers/k457-focus-ring.mjs'
+import { LOOKS, wearLook } from './helpers/palette-looks.mjs'
 import { drawerOpen, withPhonePage } from './helpers/phone-page.mjs'
 import { DESKTOP_MOUSE_ARGS, findChromium, renderTest } from './helpers/real-render.mjs'
 
@@ -84,15 +85,16 @@ focusTest('#457 on screen the ring reaches 3:1 around every kind of control, in 
   const low = []
   // Every control in the standard palette, the ones named here in all of them: the matrix above has the rest.
   const measure = async (where, everywhere = []) => {
-    for (const { id } of PALETTES) {
-      for (const theme of ['light', 'dark']) {
-        await evaluate(`Object.assign(document.documentElement.dataset, { palette: '${id}', theme: '${theme}' })`)
-        for (const [label, expr] of RING_CONTROLS[where].filter(([label]) => id === DEFAULT_PALETTE || everywhere.includes(label))) {
-          await wait(`!!(${expr})`, `${where} ${label}`)
-          const { ratio, name } = await measureRing(page, expr)
-          assert.ok(name !== false, `${label} takes the keyboard focus`)
-          if (ratio < 3) low.push(`${id} ${theme} ${where} ${label} ${ratio}`)
-        }
+    for (const look of LOOKS) {
+      const controls = RING_CONTROLS[where].filter(([label]) => look.palette === DEFAULT_PALETTE || everywhere.includes(label))
+      if (!controls.length) continue
+      await evaluate(wearLook(look))
+      const still = new Map()
+      for (const [label, expr] of controls) {
+        await wait(`!!(${expr})`, `${where} ${label}`)
+        const { ratio, name } = await measureRing(page, expr, { still })
+        assert.ok(name !== false, `${label} takes the keyboard focus`)
+        if (ratio < 3) low.push(`${look.palette} ${look.theme} ${where} ${label} ${ratio}`)
       }
     }
   }
@@ -100,9 +102,12 @@ focusTest('#457 on screen the ring reaches 3:1 around every kind of control, in 
   await go(HOME)
   await measure('workbench')
   // The same measurement sees a ring as faint as the one before #457 (1.7:1 to 2.1:1), one that is cut off, and none.
+  // Seen in the last look, where it was at its faintest.
+  await evaluate(wearLook(LOOKS.at(-1)))
+  const still = new Map()
   const spoiled = async css => {
     await evaluate(`document.head.append(Object.assign(document.createElement('style'), { id: 'k457-spoil', textContent: ${JSON.stringify(css)} }))`)
-    const { ratio } = await measureRing(page, RING_CONTROLS.workbench[0][1])
+    const { ratio } = await measureRing(page, RING_CONTROLS.workbench[0][1], { still })
     await evaluate("document.getElementById('k457-spoil').remove()")
     return ratio
   }

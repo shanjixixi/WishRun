@@ -60,6 +60,14 @@ export function buildAuthPatch(draft = {}, auth = {}, { enabled } = {}) {
   return { patch, credentialChange }
 }
 
+/** #578 The body that adds an account, or renames `account` and resets its password. Same rules, no current password. */
+export function buildAccountPatch(draft = {}, account = null) {
+  const { patch, error } = buildAuthPatch({ ...draft, sessionDays: 7 }, { username: account?.username })
+  if (error) return { error }
+  if (!account && !(patch.username && patch.newPassword)) return { error: translate('account.needsBoth') }
+  return { patch: { username: patch.username, password: patch.newPassword } }
+}
+
 export function hasAuthDraftChanges(draft = {}, auth = {}) {
   return String(draft.username ?? '').trim() !== (auth?.username || '')
     || Boolean(draft.newPassword)

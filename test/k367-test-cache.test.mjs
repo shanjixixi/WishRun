@@ -35,7 +35,10 @@ const FILES = {
     "assert.equal(add(...JSON.parse(fs.readFileSync(new URL('../data/table.json', import.meta.url), 'utf8')).slice(0, 2)), 3)",
     "import { add } from '../src/add.mjs'"),
   // 结果由仓外的状态决定，用来制造「同样的输入，这次不过」。
-  'test/flaky.test.mjs': suite('integration', 'flaky', "assert.equal(fs.existsSync(process.env.K367_LOG + '.fail'), false)"),
+  'test/flaky.test.mjs': suite('integration', 'flaky', `
+    assert.equal(fs.existsSync(process.env.K367_LOG + '.fail'), false)
+    if (fs.existsSync(process.env.K367_LOG + '.skip')) t.skip('no longer available')
+  `),
   'test/skipped.test.mjs': suite('unit', 'skipped', "t.skip('not here')"),
   'test/hidden.test.mjs': suite('unit', 'hidden', "fs.readFileSync(['data', 'hidden.txt'].join('/'))"),
   'test/lists.test.mjs': suite('unit', 'lists', "fs.readdirSync(['.', 'src'].join('/'))"),
@@ -203,6 +206,14 @@ test('#367 失败绝不沿用；抽检发现同样输入这次不过，整场不
   assert.match(checked.out, /缓存抽检不符 test\/flaky\.test\.mjs/)
   assert.deepEqual([f.run().rc, f.entries().length], [1, 1], '记录已删，不会再被沿用')
   rmSync(`${f.log}.fail`)
+  f.run()
+
+  writeFileSync(`${f.log}.skip`, '')
+  const skipped = f.run(['--cache', '--verify-hits', '2'])
+  assert.equal(skipped.rc, 1, skipped.out)
+  assert.match(skipped.out, /缓存抽检不符 test\/flaky\.test\.mjs/)
+  assert.equal(f.entries().length, 1)
+  rmSync(`${f.log}.skip`)
   f.run()
 
   const tamper = change => {

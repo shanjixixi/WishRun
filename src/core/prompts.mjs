@@ -784,7 +784,7 @@ function buildWorkerVisualEvidenceRule(todo, { project = null, workspace = false
 // not repeat the full run. Without a testCommand that counts as a full run there is no such gate to rely on.
 function workerTestRule(project) {
   return [
-    '- 完工前必须运行与本次改动相关的定向测试（改动对应或受影响的测试文件，如 `node --test <相关测试文件>`，或仓库提供的分层测试命令），确认真实通过，并如实汇报改动文件、执行命令与退出码；不得跳过测试或伪造结果。',
+    '- 完工前必须运行与本次改动相关的定向测试（改动对应或受影响的测试文件，如 `node --test <相关测试文件>`，或仓库提供的分层测试命令。仓库有共享测试闸时，通过下文的受管入口执行，排队期间不要另起测试），确认真实通过，并如实汇报改动文件、执行命令与退出码；不得跳过测试或伪造结果。',
     gateScope(project?.testCommand) === 'full'
       ? `- 默认无需自行运行全量测试（\`${project.testCommand.trim()}\`），平台门禁会自动执行：项目提供 \`test:affected\` 时，审查前先跑受影响的测试（选不出时跑全量），否则审查前直接跑全量；合入前内核确保待合入提交有全量通过记录，没有就补跑。自己再跑一遍全量只是重复耗时，仅当任务书明确要求，或改动属于跨模块 / 基础设施、无法定位受影响的测试时才运行。平台门禁是兜底，不能代替定向测试自验。`
       : '- 本项目没有可用的全量测试门禁（未配置测试命令，或配置的只是选测 / 预览命令），平台不会代跑全量：定向测试通过后，请再运行项目的完整测试；项目没有测试时如实说明。',

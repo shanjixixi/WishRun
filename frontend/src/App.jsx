@@ -7,6 +7,7 @@ import {
   Keyboard,
   LogOut,
   Menu,
+  UserRound,
 } from 'lucide-react'
 import {
   LampMoonIcon,
@@ -51,15 +52,8 @@ import {
 } from './lib/state-view.js'
 import { boardProjectIdFor, readBoardScope, writeBoardScope } from './lib/board-view.js'
 import { readSidebarRail, writeSidebarRail } from './lib/sidebar.js'
-import {
-  SIDEBAR_WIDTH_DEFAULT,
-  SIDEBAR_WIDTH_MIN,
-  clampSidebarWidth,
-  readSidebarWidth,
-  sidebarWidthBounds,
-  sidebarWidthCss,
-  writeSidebarWidth,
-} from './lib/pane-resize.js'
+import { sidebarWidthCss } from './lib/pane-resize.js'
+import useSidebarMotion from './components/useSidebarMotion.js'
 
 // #57 Human-readable live-stream state for the top-bar dot (status values come from openWorkbenchStream).
 const SSE_STATUS_LABELS = { connected: 'stream.connected', reconnecting: 'stream.reconnecting', disconnected: 'stream.disconnected' }
@@ -101,7 +95,7 @@ import {
   unreadTopicIds,
   writeTopicReadCursors,
 } from './lib/topic-unread.js'
-import { newTopicPayload, shouldFollowTopicProject } from './lib/topic-ownership.js'
+import { newTopicPayload, shouldFollowTopicProject, topicProject } from './lib/topic-ownership.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -131,6 +125,7 @@ import QuotaView from './components/QuotaView.jsx'
 import { QUOTA_VIEW_ID } from './lib/quota-view.js'
 import SchedulesView from './components/SchedulesView.jsx'
 import SettingsView from './components/SettingsView.jsx'
+import { ACCOUNT_STORAGE_KEY, accountSwitched, isForeignSnapshot, isMember } from './lib/account.js'
 import { sidebarUpdate, useSelfUpdate } from './lib/self-update.js'
 import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
 import ShortcutsDialog from './components/ShortcutsDialog.jsx'
@@ -202,6 +197,15 @@ export default function App() {
   const loadAuth = useCallback(async () => {
     try {
       const st = await fetchAuthState()
+      // With SameSite=Strict, a cross-site visit can first land on the login shell.
+      if (st.enabled && st.authenticated && window.location.pathname === '/go') {
+        window.location.replace('/go')
+        return
+      }
+      if (accountSwitched(st)) {
+        window.location.replace('/')
+        return
+      }
       setAuth(st)
       setAuthError('')
     } catch (err) {
@@ -210,6 +214,13 @@ export default function App() {
   }, [])
 
   useEffect(() => { loadAuth() }, [loadAuth])
+
+  // #578 Someone else signed in on another tab. This one still shows the work of whoever was here before.
+  useEffect(() => {
+    const onStorage = e => { if (e.key === ACCOUNT_STORAGE_KEY) window.location.replace('/') }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   // #481 A page that was opened while the kernel restarted finds it by itself. The button stays for the impatient.
   const waitingForKernel = !auth && Boolean(authError)
@@ -256,11 +267,13 @@ export default function App() {
 function Workbench({ auth, onAuthChanged, onLogout }) {
   const WORKBENCH_NAME = translate('brand.name')
   const WORKBENCH_SLOGAN = translate('brand.slogan')
+  const accountId = auth?.accountId
+  const member = isMember(auth) // #578 does not manage what everybody shares
   const [state, setState] = useState(null)
   const updates = useUpdateCheck()
   const { confirmSettings, load: loadUpdateStatus } = updates
-  const release = updates.enabled ? updates.status : null
-  const selfUpdate = useSelfUpdate(release)
+  const release = updates.enabled && !member ? updates.status : null
+  const selfUpdate = useSelfUpdate(release, { allowed: !member })
   const { load: loadSelfUpdate } = selfUpdate
   const [systemInfo, setSystemInfo] = useState(null)
   const [bootError, setBootError] = useState('')
@@ -284,9 +297,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [view, setView] = useState(resumed.view || 'workbench')
   const [selectedAgentId, setSelectedAgentId] = useState('')
   const [knowledgeTab, setKnowledgeTab] = useState('memories')
+  const [tidyOwner, setTidyOwner] = useState(null)
   const [knowledgeFocus, setKnowledgeFocus] = useState(null) // { tab, id, seq }
   const [incomingCardRef, setIncomingCardRef] = useState(null) // { card, seq }
-  const [settingsTab, setSettingsTab] = useState(resumed.settingsTab || 'general')
+  const [settingsTab, setSettingsTab] = useState(() => normalizeSettingsTab(resumed.settingsTab, member))
   const [settingsFocus, setSettingsFocus] = useState(null) // { id } of the section to scroll to, new for every request
   const viewDirtyRef = useRef(false)
   const handleViewDirtyChange = useCallback(isDirty => {
@@ -379,8 +393,15 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // Phones: leaving a page with unsaved edits asks first, whatever leads away from it. leaveFor is defined below.
   const leaveForRef = useRef(null)
   const leavePhonePage = useCallback(go => (isMobileRef.current ? leaveForRef.current('workbench', go) : go()), [])
-  const openChat = useCallback(topicId => leavePhonePage(() => {
+  // Every way into a topic ends here: the topic lists, a card's topic badge, a notification, ⌘K, the Wish Desk, the phone's
+  // forward key. The project goes along (#577), also when the topic is already open and another project was picked by hand.
+  // A topic the snapshot does not hold yet brings its project once it is there, see `followed` below.
+  const listedRef = useRef({ topics: [], projects: [] })
+  const openChat = useCallback((topicId, { keepProject = false } = {}) => leavePhonePage(() => {
     projectSettledRef.current = true
+    const { topics, projects } = listedRef.current
+    const project = keepProject ? null : topicProject(topics.find(t => t.id === topicId), projects)
+    if (project) setActiveProjectId(project.id)
     setView('workbench')
     setActiveTopicId(topicId)
     setPhone({ panel: 'topics', chat: topicId })
@@ -391,14 +412,15 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     if (!isMobileRef.current) setView('workbench')
     setSelectedTodoId(id)
   }, [])
-  // Dragged sidebar width: the expanded desktop sidebar only (not the 68px rail, not the phone drawer). It lives
-  // here, outside the keyed view panel, so switching views never resets it; the browser re-clamps it to the window
-  // (sidebarWidthCss) and a drag writes --sidebar-w straight onto .ic-body without a render per move.
+  // Keep the sidebar and its gesture outside the keyed panel across view switches.
   const bodyRef = useRef(null)
-  const [sidebarWidthPref, setSidebarWidthPref] = useState(() => readSidebarWidth())
-  const [sidebarResizing, setSidebarResizing] = useState(false)
-  const sidebarResizable = !isMobile && !sidebarRail
-  const sidebarWidth = sidebarResizable && sidebarWidthPref != null ? clampSidebarWidth(sidebarWidthPref) : null
+  const sidebar = useSidebarMotion(bodyRef, isMobile, sidebarRail, next => {
+    setSidebarRail(next)
+    writeSidebarRail(next)
+  })
+  const sidebarWidth = sidebar.width
+  const toggleRef = useRef(sidebar.toggle)
+  toggleRef.current = sidebar.toggle
   const [manualGuideOpen, setManualGuideOpen] = useState(false)
   const [cmdOpen, setCmdOpen] = useState(false)
   const [deckOpen, setDeckOpen] = useState(() => resumed.deckOpen ?? Boolean(new URLSearchParams(window.location.search).get('card')))
@@ -511,14 +533,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // #49 palette is independent of light/dark; index.html already set it before first paint, this keeps state in sync.
   const [palette, setPalette] = useState(() => applyPalette(readStoredPalette()))
 
-  const toggleSidebarRail = useCallback(() => {
-    setSidebarRail(prev => {
-      const next = !prev
-      writeSidebarRail(next)
-      return next
-    })
-  }, [])
-
   const handlePaletteChange = useCallback(nextId => {
     const applied = applyPalette(nextId)
     setPalette(applied)
@@ -592,7 +606,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         setCmdOpen(v => !v)
       } else if (matchesSidebarToggleKey(e) && !window.matchMedia?.(MOBILE_QUERY).matches) {
         e.preventDefault()
-        toggleSidebarRail()
+        toggleRef.current()
       } else if (e.key === 'Escape') {
         setCmdOpen(false)
         setSidebarOpen(false)
@@ -600,7 +614,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, selectedTodoId, toggleSidebarRail])
+  }, [cmdOpen, selectedTodoId])
 
   // #67 Snapshot diff → popup (the toasts above) / chime / desktop notification. Every snapshot enters through
   // applySnapshot (SSE refreshes are already debounced to one get-state per burst), so the diff runs once per
@@ -646,6 +660,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }, [])
   const applySnapshot = useCallback(snap => {
     if (!snap) return
+    if (isForeignSnapshot(snap, accountId)) {
+      window.location.replace('/')
+      return
+    }
     // Settings have their own committed revision, independent of the snapshot's wall time.
     confirmSettings(snap.settings)
     // Slow RPCs can arrive after the next SSE refresh. Ignore them before diffing notifications, too.
@@ -677,13 +695,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       ...next,
       quotaProviders: mergeQuotaRows(next.quotaProviders || [], { providers: prev?.quotaProviders }),
     }))
-    const opened = projectSettledRef.current ? null
-      : (snap.topics || []).find(t => t.id === nextActiveTopicId(wantedTopicIdRef.current, snap))
-    if (opened) projectSettledRef.current = true
-    setActiveProjectId(prev => [opened?.projectId, prev].find(id => id && (snap.projects || []).some(p => p.id === id))
-      || snap.projects?.[0]?.id || '')
+    const open = (snap.topics || []).find(t => t.id === nextActiveTopicId(wantedTopicIdRef.current, snap))
+    const settles = open && !projectSettledRef.current
+    if (settles) projectSettledRef.current = true
+    // When the active project is gone, the open topic's project takes its place.
+    setActiveProjectId(prev => (settles ? [open.projectId, prev] : [prev, open?.projectId])
+      .find(id => id && (snap.projects || []).some(p => p.id === id)) || snap.projects?.[0]?.id || '')
     setActiveTopicId(prev => nextActiveTopicId(prev, snap))
-  }, [notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements, scheduleDeckRefresh])
+  }, [accountId, notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements, scheduleDeckRefresh])
 
   applySnapshotRef.current = applySnapshot
 
@@ -830,6 +849,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const projects = state?.projects || []
   const topics = state?.topics || []
   const todos = state?.todos || []
+  listedRef.current = { topics, projects }
   const selectedCard = selectedTodoId ? todos.find(card => card.id === selectedTodoId) : null
   const todoPage = state?.page?.todos
   const completeList = Array.isArray(state?.todos) && !todoPage?.hasMore && !todoPage?.liveTruncated
@@ -839,6 +859,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     () => projects.find(p => p.id === activeProjectId) || null,
     [projects, activeProjectId],
   )
+  // Only the explicit choice follows the user between Settings and Knowledge, never plans or sources.
+  const tidyScope = {
+    choice: tidyOwner?.projectId === activeProject?.id ? tidyOwner?.choice : null,
+    select: choice => setTidyOwner({ projectId: activeProject?.id, choice }),
+  }
+  useEffect(() => { setTidyOwner(null) }, [activeProject?.id])
 
   // #80 The topic list is independent of the selected project.
   const activeTopic = useMemo(
@@ -953,17 +979,17 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
   }, [applySnapshot, refreshState, notify, projects])
 
-  // The board follows the active topic once its ownership moves to a project (the lead's set_topic_project, or a
-  // change from the chat header pill / the sidebar) while that topic stays open. Switching topics, the first snapshot
-  // and un-assigning leave the board alone, so a project the user picked by hand is never pulled away.
-  const ownershipFollowRef = useRef({ topicId: '', projectId: '' })
-  useEffect(() => {
-    const next = { topicId: activeTopic?.id || '', projectId: String(activeTopic?.projectId || '') }
-    const prev = ownershipFollowRef.current
-    ownershipFollowRef.current = next
-    if (!shouldFollowTopicProject(prev, next)) return
-    if (projects.some(p => p.id === next.projectId)) setActiveProjectId(next.projectId)
-  }, [activeTopic?.id, activeTopic?.projectId, projects])
+  // The active project is the open topic's project (#577): it goes along when the lead's set_topic_project or the sidebar
+  // moves that topic, when the topic opened only now arrived in a snapshot, and when another topic took the place of a
+  // deleted one. A project picked by hand holds as long as the same topic stays open. Only the topic asked for counts,
+  // not the first row that stands in for it. Set while rendering, so no frame and no request mixes topic and project.
+  const [followed, setFollowed] = useState({ topicId: '', projectId: '' })
+  const openedTopic = topics.find(t => t.id === activeTopicId)
+  const opened = openedTopic ? { topicId: openedTopic.id, projectId: String(openedTopic.projectId || '') } : followed
+  if (opened.topicId !== followed.topicId || opened.projectId !== followed.projectId) {
+    setFollowed(opened)
+    if (shouldFollowTopicProject(followed, opened) && topicProject(openedTopic, projects)) setActiveProjectId(opened.projectId)
+  }
 
   // #77 Pin / unpin from the sidebar (user preference, stored in topics.pinned).
   const handlePinTopic = useCallback(async (topic, pinned) => {
@@ -1011,20 +1037,16 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     try { window.history.replaceState(window.history.state, '', next) } catch {}
   }, [urlTopicId, isMobile])
 
-  // #80 Card → topic jump: select the topic without touching the active project (the board stays put).
+  // #80 Card → topic jump. The scope the user chose stays: 「全部项目」 keeps showing the same cards. A board on one project
+  // goes to the topic's project (#577). That only changes something for a card whose project is not the topic's.
   // #349 Reads the topics through a ref: a new message must not hand the memoized board a new callback.
-  const topicsRef = useRef(topics)
-  topicsRef.current = topics
   const activeTopicIdRef = useRef('')
   activeTopicIdRef.current = activeTopic?.id || ''
   const handleJumpToTopic = useCallback(topicId => {
-    if (!topicId || !topicsRef.current.some(t => t.id === topicId)) return
+    if (!topicId || !listedRef.current.topics.some(t => t.id === topicId)) return
     openChat(topicId)
   }, [openChat])
-  const openTopic = tp => leavePhonePage(() => {
-    if (tp.projectId) setActiveProjectId(tp.projectId)
-    openChat(tp.id)
-  })
+  const openTopic = tp => openChat(tp.id)
   // The selected project filters the board, so a phone goes there and shows that project's cards.
   const openProjectBoard = id => leavePhonePage(() => {
     projectSettledRef.current = true
@@ -1100,18 +1122,19 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     if (targetView === 'workbench') setPhone(prev => (opts.panel ? { ...prev, panel: opts.panel } : { panel: 'topics', chat: '' }))
     if (targetView === 'diagnostics') {
       setView('settings')
-      setSettingsTab('diagnostics')
+      setSettingsTab(normalizeSettingsTab('diagnostics', member))
       setSidebarOpen(false)
       return
     }
     setView(targetView)
     if (targetView === 'knowledge') {
       if (opts.tab) setKnowledgeTab(opts.tab)
-      if (opts.id) setKnowledgeFocus({ tab: opts.tab || 'memories', id: opts.id, seq: Date.now() })
-      else if (opts.fromMore || opts.backTo !== undefined) setKnowledgeFocus(null)
+      if (opts.proposals) setKnowledgeFocus({ tab: 'memories', proposals: true })
+      else if (opts.id) setKnowledgeFocus({ tab: opts.tab || 'memories', id: opts.id, seq: Date.now() })
+      else if (knowledgeFocus?.proposals || opts.fromMore || opts.backTo !== undefined || opts.tab === 'memories' || opts.tab === 'skills') setKnowledgeFocus(null)
     }
     if (targetView === 'settings') {
-      setSettingsTab(normalizeSettingsTab(opts.tab))
+      setSettingsTab(normalizeSettingsTab(opts.tab, member))
     }
     setSettingsFocus(opts.focus ? { id: opts.focus } : null)
     setSidebarOpen(false)
@@ -1143,7 +1166,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const handleReferenceCardToChat = useCallback(card => {
     if (!card?.id) return
     leavePhonePage(() => {
-      openChat(activeTopicIdRef.current)
+      openChat(activeTopicIdRef.current, { keepProject: true })
       setIncomingCardRef({ card, seq: Date.now() })
     })
   }, [leavePhonePage, openChat])
@@ -1221,7 +1244,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // write onboardingCompleted; finishing the wizard still saves onboardingCompleted: true and closes it (onCompleted).
   const onboardingCompleted = state?.settings?.onboardingCompleted
   const autoShowOnboarding = Boolean(state && state.settings && onboardingCompleted === false)
-  const showGuideCard = autoShowOnboarding || manualGuideOpen
+  const showGuideCard = (autoShowOnboarding && !member) || manualGuideOpen
   const openOnboardingGuide = useCallback(() => setManualGuideOpen(true), [])
 
   const activeView = ['workbench', 'agents', 'schedules', 'knowledge', QUOTA_VIEW_ID].includes(view) ? view : 'settings'
@@ -1246,6 +1269,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }
 
   const phoneTab = phoneTabOf({ view: activeView, panel: phone.panel })
+  // #578 With one person here, the workbench says nothing about accounts.
+  const several = typeof state?.accountId === 'string'
+  const logoutLabel = !auth?.enabled || !auth.authenticated ? ''
+    : translate(several ? 'account.switch' : 'app.signOut2', { username: auth.username })
   // Without a number to show, the button says whether that is because nothing waits, or because nobody knows yet.
   const pendingFailed = pendingCardCount === 0 && Boolean(deckError)
   const pendingLabel = pendingCardCount > 0 ? translate('approvalInbox.decisionsNeeded', { count: pendingCardCount })
@@ -1332,7 +1359,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
               {view === 'workbench'
                 ? (activeProject ? (activeProject.displayName || activeProject.name) : translate('app.projectsWorkspace'))
                 : view === 'settings'
-                  ? translate('settings.breadcrumb', { tab: settingsTabLabel(settingsTab) })
+                  ? translate('settings.breadcrumb', { tab: settingsTabLabel(settingsTab, member) })
                   : (ALL_NAV.find(n => n.id === view)?.label || WORKBENCH_NAME)}
             </div>
             {view === 'workbench' && activeProject?.mode === 'workspace' ? (
@@ -1397,13 +1424,20 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
             <LanguageSwitch compact />
 
-            {auth?.enabled && auth?.authenticated && (
+            {several && (
+              <button type="button" className="ic-btn sm ghost ic-topbar-account" title={translate('account.current', { username: auth.username })}
+                onClick={() => handleNavigate('settings', { tab: 'security', focus: 'settings-auth' })} data-testid="topbar-account">
+                <UserRound size={14} strokeWidth={1.7} aria-hidden="true" />
+                <span>{auth.username}</span>
+              </button>
+            )}
+            {logoutLabel && (
               <button
                 type="button"
                 className="ic-btn icon"
                 onClick={onLogout}
-                aria-label={translate('app.signOut')}
-                title={translate('app.signOut2', { username: auth.username })}
+                aria-label={several ? logoutLabel : translate('app.signOut')}
+                title={logoutLabel}
                 data-testid="topbar-logout"
               >
                 <LogOut size={16} strokeWidth={1.6} />
@@ -1427,7 +1461,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       {/* Main Workspace Body */}
       <div
         ref={bodyRef}
-        className={`ic-body${sidebarWidth != null || sidebarResizing ? ' has-sidebar-width' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
+        className={`ic-body${sidebarWidth != null ? ' has-sidebar-width' : ''}`}
         style={sidebarWidth != null ? { '--sidebar-w': sidebarWidthCss(sidebarWidth) } : undefined}
       >
         {sidebarOpen && (
@@ -1464,7 +1498,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           isMobile={isMobile}
           mobileOpen={sidebarOpen}
           projectsFirst={drawerProjects}
-          onToggleRail={toggleSidebarRail}
+          onToggleRail={sidebar.toggle}
           onCloseMobile={closeSidebar}
           onNavigate={id => handleNavigate(id)}
           onSelectProject={id => {
@@ -1487,29 +1521,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             setCmdOpen(true)
           }}
         />
-        {sidebarResizable && (
+        {!isMobile && (
           <PaneResizeHandle
             className="ic-sidebar-resize"
             testId="sidebar-resize-handle"
             label={translate('paneResize.sidebarLabel')}
-            title={translate('paneResize.sidebarTitle')}
-            valueNow={clampSidebarWidth(sidebarWidth ?? SIDEBAR_WIDTH_DEFAULT, window.innerWidth)}
-            valueMin={SIDEBAR_WIDTH_MIN}
-            valueMax={sidebarWidthBounds(window.innerWidth).max}
-            getStart={() => bodyRef.current?.querySelector('.ic-sidebar')?.getBoundingClientRect().width || SIDEBAR_WIDTH_DEFAULT}
-            clamp={w => clampSidebarWidth(w, window.innerWidth)}
-            onPreview={w => bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(w))}
-            onCommit={w => setSidebarWidthPref(writeSidebarWidth(w))}
-            onCancel={() => {
-              // A press without movement: put back exactly what the last render applied.
-              if (sidebarWidth == null) bodyRef.current?.style.removeProperty('--sidebar-w')
-              else bodyRef.current?.style.setProperty('--sidebar-w', sidebarWidthCss(sidebarWidth))
-            }}
-            onReset={() => {
-              bodyRef.current?.style.removeProperty('--sidebar-w')
-              setSidebarWidthPref(writeSidebarWidth(null))
-            }}
-            onDragChange={setSidebarResizing}
+            hint={translate('paneResize.sidebarTitle')}
+            {...sidebar.handle}
           />
         )}
 
@@ -1552,7 +1570,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                       onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID, isMobile ? { focus: 'quota-gate-card' } : {})}
                     />
                     {/* The topic list keeps its first screen for topics; a phone has a tab for quotas. */}
-                    {!(isMobile && phoneTab === 'topics' && !phoneChat) && <QuotaStrip
+                    {!(isMobile && phoneTab === 'topics' && !phoneChat) && !(member && !state?.quotaProviders?.length) && <QuotaStrip
                       providers={state?.quotaProviders || []}
                       refreshing={refreshingQuotas}
                       onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
@@ -1654,25 +1672,29 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     )}
                   </div>
                 ) : view === 'agents' ? (
-                  <AgentsView state={state} phone={isMobile} catalogRevision={catalogRevision} onStateUpdated={applySnapshot}
+                  <AgentsView state={state} readOnly={member} several={several && !member} phone={isMobile} catalogRevision={catalogRevision} onStateUpdated={applySnapshot}
                     selectedId={selectedAgentId} setSelectedId={setSelectedAgentId} onDirtyChange={handleViewDirtyChange}
                     onConfirmLeave={confirmLeave} notify={notify} />
                 ) : view === 'schedules' ? (
                   <SchedulesView phone={isMobile} state={state} notify={notify} />
                 ) : view === 'knowledge' ? (
-                  <DocsMemoriesView phone={isMobile} state={state} activeProject={activeProject} initialTab={knowledgeTab} initialFocus={knowledgeFocus}
+                  <DocsMemoriesView phone={isMobile} state={state} activeProject={activeProject} tidyScope={tidyScope} initialTab={knowledgeTab} initialFocus={knowledgeFocus}
                     onChangeTab={isMobile ? setKnowledgeTab : undefined} artifactRevision={artifactRevision} notify={notify} onStateUpdated={applySnapshot} />
                 ) : view === QUOTA_VIEW_ID ? (
-                  <QuotaView state={state} phone={isMobile} focus={settingsFocus} onStateUpdated={applySnapshot} notify={notify}
+                  <QuotaView state={state} readOnly={member} phone={isMobile} focus={settingsFocus} onStateUpdated={applySnapshot} notify={notify}
                     autoRefreshError={autoQuotaRefreshError} onQuotaResult={publishQuota} onResumePause={handleResumeQuotaPause} />
                 ) : (
                   <SettingsView
                     state={state}
+                    activeProject={activeProject}
+                    tidyScope={tidyScope}
+                    onOpenMemories={target => handleNavigate('knowledge', { tab: 'memories', proposals: target === 'proposals', fromMore: isMobile })}
                     phone={isMobile}
                     updates={updates}
                     selfUpdate={selfUpdate}
                     focus={settingsFocus}
                     themePref={themePref}
+                    sidebarMotion={sidebar.settings}
                     activeTab={settingsTab}
                     onChangeTab={setSettingsTab}
                     onChangeTheme={handleThemeChange}
@@ -1681,7 +1703,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     onStateUpdated={applySnapshot}
                     onAddProject={() => setProjectModal({ open: true, project: null })}
                     onEditProject={p => setProjectModal({ open: true, project: p })}
-                    onNavigate={target => handleNavigate(target)}
+                    onNavigate={handleNavigate}
                     onOpenTopic={handleJumpToTopic}
                     onOpenOnboarding={openOnboardingGuide}
                     notify={notify}
@@ -1741,7 +1763,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           onCreateTodo={openCreateTodo}
           dark={resolvedTheme === 'dark'}
           onToggleTheme={e => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark', e)}
-          username={auth?.enabled && auth?.authenticated ? auth.username : ''}
+          logoutLabel={logoutLabel}
           onLogout={onLogout}
         />
       )}
@@ -1783,9 +1805,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         todoId={selectedTodoId}
         todos={todos}
         onSelectTodo={setSelectedTodoId}
-        hasQuestion={selectedCard?.hasQuestion}
+        snapshot={selectedCard}
         missingFromSnapshot={completeList && !selectedCard}
-        questionUpdatedAt={selectedCard?.hasQuestion ? selectedCard.updatedAt : undefined}
         onRemoved={closeRemovedTodo}
         agents={state?.agents || []}
         modelWindows={state?.modelWindows || {}}
@@ -1795,11 +1816,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         deckCards={deckCards}
         onOpenDeck={openDeck}
         onStateUpdated={applySnapshot}
+        onRefreshState={refreshState}
         notify={notify}
         phone={isMobile}
       />
 
       <CommandPalette
+        member={member}
         phone={isMobile}
         open={cmdOpen}
         projectId={activeProjectId}

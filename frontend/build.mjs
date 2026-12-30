@@ -94,6 +94,7 @@ const buildOptions = {
   loader: {
     '.css': 'css',
     '.svg': 'dataurl',
+    '.png': 'dataurl',
   },
 }
 

@@ -11,10 +11,11 @@ import { MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
 import { MERGE_PLACE_RE } from './merge-queue.mjs'
 import { topicOwnsSession } from './outbox-helpers.mjs'
 import { TODO_PHASES, canTransition, isTerminalPhase, transitionPhase } from './state-machine.mjs'
+import { recoverTopicQueueHandoffs } from './topic-queue.mjs'
 import { lastMergeMark, pendingMergeFailure } from './two-stage-gate.mjs'
 
 export function createStartupRecovery({
-  db, runtime, clock, setImmediate, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed,
+  db, runtime, clock, setImmediate, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed, testAdmission,
   INTERRUPTIBLE_PHASES, RESTART_INTERRUPTION,
   activeTopicRuns, activeBuilds, activeReviews, activeGates, reservingBuilds, reservingReviews, cancellingTodos,
   inFlightMerges, stallWatch, settlingRuns, todoOutboxInFlight, parkedRuns,
@@ -63,11 +64,12 @@ export function createStartupRecovery({
   // and a gate that keeps dying with the kernel (restartResumeMax tries).
   async function resumeOwedMerges() {
     await sweepMergeWorktrees()
+    if (isStopping()) return
     const owed = []
     for (const { id } of db.listTodoRunStates({ phases: ['review', 'failed'] })) {
       const todo = db.getTodo(id)
       if (!todo) continue
-      if (MERGE_PLACE_RE.test(todo.progress || '')) db.setTodoProgress(id, { progress: '' }) // drawn anew when it queues again
+      if (MERGE_PLACE_RE.test(todo.progress || '') || todo.progress?.startsWith('测试排队第 ')) db.setTodoProgress(id, { progress: '' })
       const mark = lastMergeMark(todo.timeline)
       if (todo.phase !== 'review' || (mark?.kind !== 'merge.queued' && mark?.kind !== 'merge.interrupted')) continue
       owed.push({ todo, mark, queuedAt: Number(mark.queuedAt || mark.at || 0) })
@@ -394,7 +396,7 @@ export function createStartupRecovery({
     for (const t of db.listTodos({ phase: 'queued' })) {
       if (queuedIds.has(t.id)) continue
       try {
-        if (t.projectId === db.getAdhocProject().id) requireAdhocAgent(t.agentId)
+        if (t.projectSystemKey === 'adhoc') requireAdhocAgent(t.agentId)
         // Older kernels could move a held rework to queued without releasing its row.
         const prior = db.getTodoQueueItem(t.id)
         if (prior?.status === 'held') {
@@ -671,6 +673,9 @@ export function createStartupRecovery({
     // #256 (OPT-5 Slice 2): inspect/replay pending task-card outbox rows BEFORE reconcileInterruptedRunsAtBoot
     // so committed merge/build/review results are never misclassified as KERNEL_RESTART_INTERRUPTED.
     const preBootErrors = []
+    // Reconcile dead tickets and detached groups before replay can ask for another run. A live
+    // group (or an unreadable record) still owns the machine, even if its kernel has gone.
+    if (testAdmission?.status().reason === 'unknown') log?.warn?.('[core] 测试预算状态未知，暂停新测试')
     let todoOutboxBoot = { replayed: [], conflicts: [], heldTodoIds: new Set(), heldRunIds: new Set(), asyncQueue: [] }
     try {
       todoOutboxBoot = replayPendingTodoOutboxAtBootSync(preBootErrors)
@@ -686,6 +691,13 @@ export function createStartupRecovery({
     if (preBootErrors.length) report.errors.unshift(...preBootErrors)
     try {
       syncWorkJournal()
+    } catch (err) {
+      report.errors.push({ error: String(err?.message || err) })
+    }
+    // Restore accepted user input before its reply or interruption notice. This does not settle
+    // the run, claim its session, or dispatch any queue items (including unaccepted reservations).
+    try {
+      recoverTopicQueueHandoffs(db, runtime, report.errors)
     } catch (err) {
       report.errors.push({ error: String(err?.message || err) })
     }

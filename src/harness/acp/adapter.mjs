@@ -384,7 +384,7 @@ function antigravityReadOnlyMcpTool(toolCall) {
 // Shared by the orchestrator, the persisted runtime and ACP. A reviewer agent may also act as chief or tidy.
 export function isReadOnlySession(sessionRole, config, readOnly = false) {
   const role = String(sessionRole || '').trim().toLowerCase()
-  if (role === 'reviewer') return true
+  if (role === 'reviewer' || role === 'memory-proposal') return true
   if (role !== 'builder' && role !== 'executor') return false
   return readOnly === true || String(config?.sandbox ?? config?.sandboxMode ?? '').trim() === 'read-only'
 }
@@ -403,6 +403,7 @@ export function isReadOnlySession(sessionRole, config, readOnly = false) {
  */
 export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allow', toolCall = {}, engine = '', readOnly = false, allowWorkerTools = false } = {}) {
   const role = String(sessionRole || 'chief').trim().toLowerCase()
+  if (role === 'memory-proposal') return { effectivePolicy: 'reject', reason: '记忆提案会话禁用所有工具' }
   const locked = readOnly === true && role !== 'chief' && role !== 'tidy'
   const guarded = role === 'reviewer' || locked
   const toolName = String(toolCall?.name || toolCall?.toolName || toolCall?.tool || toolCall?.rawInput?.tool || '').trim()
@@ -1055,7 +1056,7 @@ function createSingleAcpAdapter({
       }
       agentInfo = info
       agentCapabilities = result.agentCapabilities || {}
-      if (health.state !== 'available') setHealth('unknown', 'initialize 握手成功，尚未打开会话（登录态在 session/new 时才校验）', 'initialize')
+      if (health.state !== 'available') setHealth('unknown', '已连接引擎，首次打开会话时验证登录。', 'initialize')
       const initMeta = extractSessionModelMeta(result)
       if (initMeta.models.length) {
         lastModels = mergeModelEntries(lastModels, initMeta.models)

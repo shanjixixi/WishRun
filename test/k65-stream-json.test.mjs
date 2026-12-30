@@ -296,9 +296,10 @@ test('stream-json (模拟器): missing effortArgs is translated inside the full 
     const result = await adapter.setModel('effort', { effort: 'HIGH' })
     assert.equal(result.effort.unsupported, true)
     assert.equal(result.reason, result.effort.reason)
-    assert.equal(kernelText(result.reason), 'effort high 未生效（mock-stream 未声明 streamJson.effortArgs）')
+    assert.equal(result.reason, 'effort high 未生效（mock-stream 未声明 streamJson.effortArgs）')
+    assert.equal(kernelText(result.reason), '推理深度 high 未生效（mock-stream 未配置推理深度选项）')
     writeLocale('en')
-    assert.equal(kernelText(result.reason), 'effort high was not applied (mock-stream has no streamJson.effortArgs)')
+    assert.equal(kernelText(result.reason), 'Reasoning effort high wasn’t applied (Reasoning effort isn’t configured for mock-stream)')
   } finally {
     writeLocale('zh')
     await adapter.dispose()

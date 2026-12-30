@@ -10,7 +10,8 @@ if (!files.length) {
   console.error('usage: render-lock-trace <npm-test.log>...  (logs of `IC_RENDER_TRACE=lock npm test > log 2>&1`)')
   process.exit(2)
 }
-const LINE = /^(?:# )?\[render (\S+) \+\d+ms pid=(\d+) ([^\]]*)\] lock (\w+) (.*)$/
+// Older logs can have "+-63ms" after a wall clock adjustment. That is still a real lock event.
+const LINE = /^(?:# )?\[render (\S+) \+-?\d+ms pid=(\d+) ([^\]]*)\] lock (\w+) (.*)$/
 const seconds = ms => Math.round(ms / 100) / 10
 
 function mergeIntervals(spans) {
@@ -50,15 +51,20 @@ const runs = files.map(file => {
     // The #249 suite reserves its real capacity once. Its inner test quota and worktree are private fixtures.
     if (source === 'k249-shared-chromium.test.mjs'
       && !(kind === 'quota' && (rest.includes('reservation=probe') || rest.startsWith('released ')))) continue
+    // #365 takes two more tokens on a private, deliberately saturated machine. Only the
+    // outer reservation counts against the real quota, even though both roots have the same basename.
+    if (source === 'k253-render-slots.test.mjs' && /\b(?:wt|ns)=other-\d+\.lock\b/.test(rest)) continue
     pids.add(pid)
+    const mono = / monoMs=(\d+)$/.exec(rest)
+    const t = mono ? Number(mono[1]) : Date.parse(iso)
     if (kind === 'quota') {
       // #318 machine-wide quota: `lock quota acquired|released owner=… token=i/K …`
       const [, event, detail] = /^(\w+) (.*)$/.exec(rest) || []
       const owner = /owner=(\S+)/.exec(detail || '')?.[1]
       const tokens = Number(/token=\d+\/(\d+)/.exec(detail || '')?.[1] ?? /tokens=(\d+)/.exec(detail || '')?.[1] ?? 0)
-      quotaTokens = Math.max(quotaTokens, tokens)
-      if (event === 'acquired' && owner) quotaAcquired.push({ t: Date.parse(iso), owner, waited: Number(/waited=(\d+)ms/.exec(detail)?.[1] ?? 0) })
-      else if (event === 'released' && owner) quotaReleased.set(owner, Date.parse(iso))
+      if (event === 'acquired') quotaTokens = Math.max(quotaTokens, tokens)
+      if (event === 'acquired' && owner) quotaAcquired.push({ t, owner, waited: Number(/waited=(\d+)ms/.exec(detail)?.[1] ?? 0) })
+      else if (event === 'released' && owner) quotaReleased.set(owner, t)
       continue
     }
     const space = /ns=(\S+)/.exec(rest)?.[1] ?? 'legacy-global'
@@ -71,9 +77,9 @@ const runs = files.map(file => {
     if (kind === 'acquired') {
       spaces.add(space)
       slotsUsed.add(slot)
-      acquired.push({ t: Date.parse(iso), owner, space, slot, waited: Number(/waited=(\d+)ms/.exec(rest)?.[1] ?? 0) })
+      acquired.push({ t, owner, space, slot, waited: Number(/waited=(\d+)ms/.exec(rest)?.[1] ?? 0) })
     } else if (kind === 'released') {
-      released.set(owner, { t: Date.parse(iso), held: Number(/held=(\d+)ms/.exec(rest)?.[1] ?? 0), slot })
+      released.set(owner, { t, held: Number(/held=(\d+)ms/.exec(rest)?.[1] ?? 0), slot })
     } else if (kind === 'queued') {
       const ownersList = /owners=(\S+)/.exec(rest)?.[1]
       if (ownersList) {

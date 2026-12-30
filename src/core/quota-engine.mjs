@@ -1219,7 +1219,7 @@ async function probeDeepSeekDirect(secret, endpoint, opts) {
     }
     const parsed = parseDeepSeekBalancePayload(res.data)
     if (parsed.empty) {
-      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已认证，但未返回余额明细', checkedAt }
+      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '认证成功，未读到余额明细', checkedAt }
     }
     const out = {
       configured: true,
@@ -1310,7 +1310,7 @@ async function probeKimiDirect(secret, endpoint, opts) {
     }
     const parsed = parseKimiUsagePayload(res.data)
     if (parsed.empty) {
-      return { configured: true, status: 'empty', source, sourceLabel, plan: parsed.plan, windows: [], balance: '', exhausted: false, error: '已认证，但接口未返回额度窗口', checkedAt }
+      return { configured: true, status: 'empty', source, sourceLabel, plan: parsed.plan, windows: [], balance: '', exhausted: false, error: '认证成功，未读到额度周期', checkedAt }
     }
     const wMain = parsed.windows.find(w => w.windowMinutes === 10080) || parsed.windows[0]
     const paceSummary = wMain ? formatCyclePaceSummary(wMain.usedPct, wMain.resetsAt, wMain.windowMinutes) : ''
@@ -1369,7 +1369,7 @@ async function probeAntigravityDirect(secret, endpoint, opts) {
       }))
     }
     if (windows.length === 0) {
-      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已连接，但未返回模型配额信息', checkedAt }
+      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '连接成功，未读到模型额度', checkedAt }
     }
     const out = {
       configured: true,
@@ -1418,7 +1418,7 @@ async function probeGrokWithToken(secret, endpoint, opts) {
         userRes.ok ? userRes.data : (emailHint ? { email: emailHint } : null),
       )
       if (parsed.empty) {
-        return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已认证，但未解析到额度字段', checkedAt }
+        return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '认证成功，未读到额度信息', checkedAt }
       }
       const wMain = parsed.windows[0]
       const out = {
@@ -1472,7 +1472,7 @@ async function probeGrokWithToken(secret, endpoint, opts) {
       out.exhausted = computeProbeExhausted(out)
       return out
     }
-    return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已认证，但未解析到额度字段', checkedAt }
+    return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '认证成功，未读到额度信息', checkedAt }
   } catch (err) {
     return { configured: true, status: 'error', source, sourceLabel, windows: [], balance: '', exhausted: false, error: `请求失败：${err?.message || err}`, checkedAt }
   }
@@ -1498,7 +1498,7 @@ async function probeCodexDirect(token, accountId, endpoint, opts) {
     }
     const parsed = parseCodexUsagePayload(res.data)
     if (parsed.empty) {
-      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已连接，但未返回配额窗口', checkedAt }
+      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '连接成功，未读到配额周期', checkedAt }
     }
     const wMain = parsed.windows.find(w => w.windowMinutes === 10080) || parsed.windows[0]
     const out = {
@@ -1540,7 +1540,7 @@ async function probeClaudeDirect(token, endpoint, opts) {
     }
     const parsed = parseClaudeUsagePayload(res.data)
     if (parsed.empty) {
-      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '已连接，但未返回额度窗口', checkedAt }
+      return { configured: true, status: 'empty', source, sourceLabel, windows: [], balance: '', exhausted: false, error: '连接成功，未读到额度周期', checkedAt }
     }
     const wMain = parsed.windows.find(w => w.windowMinutes === 10080) || parsed.windows[0]
     const out = {
@@ -1587,7 +1587,7 @@ async function probeOpenRouterDirect(secret, endpoint, opts) {
       balanceDetail: parsed.balanceDetail,
       numericBalance: parsed.numericBalance,
       windows: parsed.windows,
-      error: parsed.empty ? '已连接，但未返回额度字段' : '',
+      error: parsed.empty ? '连接成功，未读到额度信息' : '',
       checkedAt,
     }
     out.exhausted = computeProbeExhausted(out)
@@ -1623,7 +1623,7 @@ async function probeCustomBalanceEndpoint(endpoint, secret, opts) {
       balance: bal !== undefined ? String(bal) : '',
       ...(numVal !== null ? { numericBalance: numVal } : {}),
       windows: [],
-      error: bal !== undefined ? '' : '返回 200，但未检测到 balance/quota 字段',
+      error: bal !== undefined ? '' : '连接成功，未读到余额或额度信息',
       checkedAt,
     }
     out.exhausted = computeProbeExhausted(out)
@@ -1836,7 +1836,7 @@ export async function probeSingleQuotaProvider(
           sourceLabel: '本机 Codex API Key',
           accountHint: maskAccountHint(auth.email),
           plan: auth.plan,
-          note: '本机 Codex auth.json 仅含 API Key；订阅配额窗口需执行 codex login',
+          note: '本机仅配置了 Codex API Key。要查看订阅额度，请运行 codex login。',
           checkedAt: Date.now(),
         }, { credentialFile: auth.file || '', sourceRef: auth.ref })
       }
@@ -1852,7 +1852,7 @@ export async function probeSingleQuotaProvider(
             status: 'ready',
             source: explicitSource,
             sourceLabel: 'Claude 凭据已配置',
-            note: 'Claude 订阅配额窗口需要 OAuth Token（sk-ant-oat…），普通 API Key 仅支持凭据探活',
+            note: '查看 Claude 订阅额度需要 OAuth Token。普通 API Key 只能用于检查凭据。',
             checkedAt: Date.now(),
           })
         }
@@ -1869,7 +1869,7 @@ export async function probeSingleQuotaProvider(
           sourceLabel: auth.sourceLabel || '本机 Claude 凭据',
           accountHint: auth.accountHint || '',
           plan: auth.plan || '',
-          note: '已检测到 Claude 凭据；订阅配额窗口需本机执行 claude login（OAuth 登录态）',
+          note: '已找到 Claude 凭据。要查看订阅额度，请在本机运行 claude login。',
           checkedAt: Date.now(),
         }, { credentialFile: auth.file || '', envVar: auth.envVar || '', sourceRef: auth.ref })
       }
@@ -1930,8 +1930,8 @@ export async function probeSingleQuotaProvider(
   const selected = provider === 'hermes' ? selectedHermesProfile(over) : undefined
   const fileRef = detectedFile === credPath ? 'credential-path' : (selected ? `hermes:${selected.name}` : `native:${provider}`)
   let note = ''
-  if (provider === 'hermes' && !selected) note = '所选 Hermes profile 无效或不存在，未读取其凭据'
-  else if (detectedFile && fileRef.startsWith('hermes:')) note = '仅检测到所选 Hermes profile 的配置线索，未读取余额，也不代表实际推理路由或可用性'
+  if (provider === 'hermes' && !selected) note = '指定的 Hermes 环境无效或不存在，未读取凭据。'
+  else if (detectedFile && fileRef.startsWith('hermes:')) note = '已找到 Hermes 环境配置。未查询余额，实际使用的线路和可用性尚未确认。'
   return finalizeProbeEnvelope(providerConfig, {
     configured,
     status: configured ? 'ready' : 'unconfigured',

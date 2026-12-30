@@ -674,7 +674,7 @@ test('Copy helpers fall back cleanly in non-secure context (HTTP LAN) and report
     assert.equal(imgFallback.ok, true)
     assert.equal(imgFallback.mode, 'url')
     assert.equal(copiedBuffer, 'http://192.168.0.20:47100/api/attachments/att-123456')
-    assert.ok(imgFallback.message.includes('非安全上下文'))
+    assert.equal(imgFallback.message, '复制图片需要安全连接，已复制链接。')
 
     const linkRes = await copyImageLink('attachment://att-123456')
     assert.equal(linkRes.ok, true)

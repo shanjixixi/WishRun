@@ -117,7 +117,7 @@ test('#78 helpers: rows, remedies, reset time, summary line, edit payload', () =
 
   const ready = describeQuotaProvider({ id: 'h', provider: 'hermes', label: 'Hermes CLI', status: { configured: true, status: 'ready', source: 'credential_file', checkedAt: now } })
   assert.equal(ready.problem, null)
-  assert.equal(ready.remainingText, '未读取余额（仅凭据探活）', 'native probe never invents a balance')
+  assert.equal(ready.remainingText, '仅检查了凭据，未读取余额', 'native probe never invents a balance')
 
   const win = { status: 'ok', windows: [{ name: '5h', remainingPct: 12, resetAt: now + 3600e3 }, { name: '周', usedPct: 40, resetAt: now + 86400e3 }] }
   assert.equal(quotaRemainingText(win), '5h 剩余 12% · 周 剩余 60%')
@@ -142,8 +142,8 @@ test('#78 helpers: rows, remedies, reset time, summary line, edit payload', () =
     { id: 'd', enabled: false },
   ])
   assert.deepEqual(ov, { total: 4, enabled: 2, abnormal: 1, unconfigured: 1 })
-  assert.equal(quotaOverviewText(ov), '额度：4 个 provider，1 个异常，1 个未配置')
-  assert.equal(quotaOverviewText({ total: 2, abnormal: 0, unconfigured: 0 }), '额度：2 个 provider，0 个异常')
+  assert.equal(quotaOverviewText(ov), '额度：4 个监控源，1 个异常，1 个未配置')
+  assert.equal(quotaOverviewText({ total: 2, abnormal: 0, unconfigured: 0 }), '额度：2 个监控源，0 个异常')
   assert.equal(quotaOverviewText(summarizeQuotaOverview([])), '额度：尚未添加监控源')
 
   const row = { id: 'qp-1', provider: 'kimi', label: 'Kimi', harness: '', authMode: 'custom', credentialPath: '/x', baseUrl: 'https://b', enabled: false }
@@ -257,7 +257,7 @@ renderTest('#78 real render: every strip target, the rail, the phone tab and the
       await page.evaluate(`document.querySelector('.ic-rail-btn[aria-label="设置"]').click(), true`)
       await waitFor(() => page.evaluate(`!!document.querySelector('[data-testid="settings-tab-diagnostics"]')`), 'settings')
       await page.evaluate(`document.querySelector('[data-testid="settings-tab-diagnostics"]').click(), true`)
-      await waitFor(() => page.evaluate(`/5 个 provider/.test(document.querySelector('[data-testid="settings-quota-summary-row"]')?.innerText || '')`), 'summary row')
+      await waitFor(() => page.evaluate(`/5 个监控源/.test(document.querySelector('[data-testid="settings-quota-summary-row"]')?.innerText || '')`), 'summary row')
       const inSettings = await page.evaluate(`(() => ({
         summary: document.querySelector('[data-testid="settings-quota-summary-row"]').innerText,
         cards: document.querySelectorAll('[data-testid^="quota-provider-"]').length,
@@ -265,7 +265,7 @@ renderTest('#78 real render: every strip target, the rail, the phone tab and the
         gate: !!document.querySelector('[data-testid="quota-gate-card"]'),
         diag: !!document.querySelector('[data-testid="diagnostics-view"]'),
       }))()`)
-      assert.match(inSettings.summary, /额度：5 个 provider，2 个异常，1 个未配置/)
+      assert.match(inSettings.summary, /额度：5 个监控源，2 个异常，1 个未配置/)
       assert.deepEqual([inSettings.cards, inSettings.usage, inSettings.gate, inSettings.diag], [0, false, false, true])
       await clickAndExpectQuota('[data-testid="settings-open-quota"]', 'settings link')
 

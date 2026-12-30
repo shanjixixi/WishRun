@@ -10,7 +10,7 @@
 //   • stdin EOF ends Pi in order. On SIGTERM it first kills the shell commands it started. Those run in process groups
 //     of their own, so a bare SIGKILL of Pi would leave them behind: terminate() collects the descendants first.
 import { killTree, spawnCli } from '../cli-process.mjs'
-import { listDescendants } from '../process-tree.mjs'
+import { killRemainingGroup, listDescendants } from '../process-tree.mjs'
 import { createJsonLineReader } from '../stream-json/lines.mjs'
 import { redactText } from '../../shared/redact.mjs'
 
@@ -136,10 +136,14 @@ export function createPiRpcProcess({
   function terminate(graceMs) {
     terminating ??= (async () => {
       if (ended) return true
+      const deadline = performance.now() + graceMs
       killTree(child, 'SIGTERM')
-      if (await waitExit(graceMs)) return true
-      const left = await listDescendants(child.pid, { timeoutMs: KILL_WAIT_MS }) || []
-      if (ended) return true
+      const exitedEarly = await waitExit(graceMs)
+      const left = exitedEarly ? [] : await listDescendants(child.pid, { timeoutMs: KILL_WAIT_MS }) || []
+      if (ended) {
+        await killRemainingGroup(child, deadline - performance.now())
+        return true
+      }
       log.warn?.(`[pi-rpc] ${id}: pid ${child.pid} ignored SIGTERM for ${graceMs} ms; killing it`, { descendants: left.length })
       killTree(child, 'SIGKILL')
       for (const { pid } of left) { try { process.kill(pid, 'SIGKILL') } catch {} }

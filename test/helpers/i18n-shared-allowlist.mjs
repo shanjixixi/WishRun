@@ -69,9 +69,8 @@ export const allowedSharedKeys = {
   // 缺少话题标题时的单项占位
   'app.untitledTopic': ['App.jsx', 'components/MobileHome.jsx', 'lib/command-palette.js', 'lib/topic-scope.js'],
   // 缺少任务标题时的单项占位
-  // 桌面顶栏与手机「更多」里是同一组动作：搜索、退出、切换主题（#423）
+  // 桌面顶栏与手机「更多」里是同一组动作：搜索、切换主题（#423）
   'app.searchWorkspace': ['App.jsx', 'components/MobileMoreSheet.jsx'],
-  'app.signOut2': ['App.jsx', 'components/MobileMoreSheet.jsx'],
   'app.useDarkTheme': ['App.jsx', 'components/MobileMoreSheet.jsx'],
   'app.useLightTheme': ['App.jsx', 'components/MobileMoreSheet.jsx'],
   // 顶栏许愿台按钮、手机话题角标与「更多」里的许愿台显示同一个待拍板数（#423）
@@ -130,6 +129,8 @@ export const allowedSharedKeys = {
   'chat.expandAll': ['components/ChatStream.jsx', 'components/TodoDetailDrawer.jsx'],
   // 对话流与执行日志都标识思考过程
   'chat.reasoning': ['components/ChatStream.jsx', 'components/RunLogPanel.jsx'],
+  // 运行摘要等待工具快照、回复交接等待正式消息，都表示本轮对话正在与服务端同步
+  'chat.syncing': ['components/ChatStream.jsx', 'lib/chat-stream.js'],
   // 操作按钮所在表格列标题
   'common.actions': ['components/HarnessMatrix.jsx', 'components/SchedulesView.jsx'],
   // 均是取消范围、时间或状态限制的全量选项
@@ -144,7 +145,7 @@ export const allowedSharedKeys = {
   // 引擎已可用的状态与计数
   'common.available': ['components/HarnessMatrix.jsx', 'components/SettingsView.jsx', 'lib/harness-matrix.js'],
   // 取消尚未提交的操作
-  'common.cancel': ['components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
+  'common.cancel': ['components/AccountsSection.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
   // 调度对象和导出标题均指单张任务卡
   'common.card': ['lib/markdown-export.js', 'lib/schedule-view.js'],
   // 看板和知识库都清除当前筛选条件
@@ -160,7 +161,7 @@ export const allowedSharedKeys = {
   // 复制当前内容的动作
   'common.copy': ['components/DocsMemoriesView.jsx', 'components/FilePreviewDrawer.jsx', 'components/RichContent.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/TodoDetailDrawer.jsx'],
   // 触发删除操作，确认步骤另有标签
-  'common.delete': ['components/DocsMemoriesView.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
+  'common.delete': ['components/AccountsSection.jsx', 'components/DocsMemoriesView.jsx', 'components/QuotaView.jsx', 'components/SchedulesView.jsx'],
   // 说明性字段或列标题
   'common.description': ['components/DiagnosticsView.jsx', 'components/HarnessMatrix.jsx', 'components/SchedulesView.jsx', 'components/SettingsView.jsx'],
   // 在主标签后追加相同的分隔符和补充信息
@@ -192,9 +193,9 @@ export const allowedSharedKeys = {
   // 执行中的实时状态
   'common.running': ['components/ChatStream.jsx', 'components/KanbanBoard.jsx', 'components/RunLogPanel.jsx', 'components/Sidebar.jsx', 'components/TodoDetailDrawer.jsx'],
   // 提交表单的保存动作
-  'common.save': ['components/AgentsView.jsx', 'components/MemorySettings.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
+  'common.save': ['components/AccountsSection.jsx', 'components/AgentsView.jsx', 'components/MemorySettings.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
   // 提交后等待保存的进行态
-  'common.saving': ['components/AgentsView.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
+  'common.saving': ['components/AccountsSection.jsx', 'components/AgentsView.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
   // 表格或清单状态字段
   'common.status': ['components/DiagnosticsView.jsx', 'components/SchedulesView.jsx', 'components/WorkbenchView.jsx'],
   // 调度和提醒都指单个话题
@@ -208,7 +209,7 @@ export const allowedSharedKeys = {
   // 仅表示模型上下文窗口，额度周期已独立
   'common.window': ['components/AgentsView.jsx', 'components/WorkbenchView.jsx'],
   // 标签后以括号包裹单项补充说明
-  'common.withDetail': ['components/DocsMemoriesView.jsx', 'lib/context-ring.js', 'lib/kb-governance.js', 'lib/quota-view.js'],
+  'common.withDetail': ['lib/context-ring.js', 'lib/kb-governance.js', 'lib/quota-view.js'],
   // 确认操作尚在处理的忙碌状态
   'confirmDialog.working': ['components/ConfirmDialog.jsx', 'components/SettingsView.jsx'],
   // 文档集合、总量或数据表名称，单篇另用 Document
@@ -258,15 +259,18 @@ export const allowedSharedKeys = {
   // 记忆列表与记忆数据表均为集合
   'knowledge.memories2': ['components/DocsMemoriesView.jsx', 'lib/storage-view.js'],
   // 正在执行本地扫描的状态
-  'knowledge.scanning': ['components/DocsMemoriesView.jsx', 'components/HarnessMatrix.jsx', 'components/SettingsView.jsx'],
+  'knowledge.scanning': ['components/HarnessMatrix.jsx', 'components/SettingsView.jsx'],
   // 任务、文档或记忆的标题字段
   'knowledge.title': ['components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx', 'components/WorkbenchView.jsx'],
   // 撤销上一次操作或本次修改
   'knowledge.undo': ['components/DocsMemoriesView.jsx', 'components/SettingsView.jsx'],
   // 分段选择与所在设置行使用同一双语标题
   'locale.label': ['components/LanguageSwitch.jsx', 'components/SettingsView.jsx'],
-  // 登录及账号设置的用户名字段
-  'login.username': ['components/LoginView.jsx', 'components/SettingsView.jsx'],
+  // 普通账号的设置标签与分区标题都指自己的账号（#578）
+  'account.mine': ['components/SettingsView.jsx', 'lib/settings-view.js'],
+  // 登录、账号设置与添加账号的表单字段（#578）
+  'login.password': ['components/AccountsSection.jsx', 'components/LoginView.jsx'],
+  'login.username': ['components/AccountsSection.jsx', 'components/LoginView.jsx', 'components/SettingsView.jsx'],
   // 渲染图像加载失败的错误
   'messageAttachments.cannotLoadImage': ['components/MessageAttachments.jsx', 'components/RichContent.jsx'],
   // 文件内容读取中的提示

@@ -4,7 +4,7 @@ import CopyMark, { useCopied } from './CopyMark.jsx'
 import DecisionNotice from './DecisionNotice.jsx'
 import { isWaitingFolded, waitingInstanceKey, writeWaitingFolded } from '../lib/waiting-card.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
-import React, { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import {
   AlertTriangle,
@@ -92,6 +92,7 @@ import {
 } from '../lib/attachments.js'
 import { AssistantMessage, ChatHistory, LiveRunBlock } from './ChatStream.jsx'
 import ModelPicker from './ModelPicker.jsx'
+import EffortSlider, { UnlistedEffort } from './EffortSlider.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
 import useHoldPage from './useHoldPage.js'
@@ -110,6 +111,7 @@ import {
   mergeReferencedCard,
   parseDraggedCard,
   readComposerDraft,
+  readComposerDraftSnapshot,
   orderedTopicQueue,
   draftAfterReject,
   draftAfterSend,
@@ -153,6 +155,8 @@ import {
 import {
   BOARD_PANE_ID,
   DEFAULT_BOARD_FILTERS,
+  SPLIT_CHAT_MIN,
+  SPLIT_CSS_VARS,
   SPLIT_KEY_STEP,
   applyBoardFilters,
   activeFilterChips,
@@ -165,6 +169,7 @@ import {
   readSplitChatWidth,
   writeSplitChatWidth,
 } from '../lib/board-view.js'
+import { boardSingleLane } from '../lib/board-single-lane.js'
 
 const PHONE_QUERY = '(max-width: 860px)'
 const NO_MODEL_WINDOWS = {}
@@ -325,11 +330,10 @@ export default function WorkbenchView({
     stored: readBriefExpanded(),
   }))
   const [expandedBriefFields, setExpandedBriefFields] = useState(() => new Set())
-  const initialDraftRef = useRef(null)
-  if (!initialDraftRef.current) initialDraftRef.current = readComposerDraft(activeTopic?.id)
-  const currentDraftRef = useRef(initialDraftRef.current)
-  const [input, setInput] = useState(() => initialDraftRef.current.text)
-  const [referencedCards, setReferencedCards] = useState(() => initialDraftRef.current.cards)
+  const currentDraftRef = useRef(null)
+  if (!currentDraftRef.current) currentDraftRef.current = readComposerDraftSnapshot(activeTopic?.id)
+  const [input, setInput] = useState(() => currentDraftRef.current.draft.text)
+  const [referencedCards, setReferencedCards] = useState(() => currentDraftRef.current.draft.cards)
   const [sendPress, setSendPress] = useState('idle') // 'idle' | 'pressing' | 'rebounding'
   const sendPressRef = useRef('idle')
   const sendPressTimerRef = useRef(0)
@@ -382,7 +386,6 @@ export default function WorkbenchView({
   const [expandedWakes, setExpandedWakes] = useState('')
   const hasQueue = activeTopic?.queue?.length > 0 || queueEchoes.length > 0
   const [queueCollapsed, setQueueCollapsed] = useState(isPhone)
-  const [liveCollapsed, setLiveCollapsed] = useState(false)
   const [archive, setArchive] = useState(null) // the last list that was read: { projectId, todos }
   const [archiveFailure, setArchiveFailure] = useState(null) // { projectId, message }
   const [archiveLoading, setArchiveLoading] = useState(false)
@@ -390,7 +393,7 @@ export default function WorkbenchView({
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [copiedMsgId, markCopied] = useCopied()
-  const [pendingAttachments, setPendingAttachments] = useState(() => initialDraftRef.current.attachments)
+  const [pendingAttachments, setPendingAttachments] = useState(() => currentDraftRef.current.draft.attachments)
   const [dragActive, setDragActive] = useState(false)
   const [cardDragOver, setCardDragOver] = useState(false)
   const draftTopicIdRef = useRef(activeTopic?.id || '')
@@ -427,11 +430,7 @@ export default function WorkbenchView({
   // #68 composer model picker
   const [modelPicker, setModelPicker] = useState(false)
   const modelPickerPresence = usePresence(Boolean(modelPicker && activeTopic), 150, 'ic-modal-exit')
-  const [effortMenu, setEffortMenu] = useState(null) // null | { left, bottom }
-  const lastEffortMenuRef = useRef(null)
-  if (effortMenu) lastEffortMenuRef.current = effortMenu
-  const effortMenuPresence = usePresence(Boolean(effortMenu && activeTopic), 130, 'ic-pop-exit')
-  const shownEffortMenu = effortMenu || lastEffortMenuRef.current
+  const [effortMenu, setEffortMenu] = useState(false)
   const [modelCatalog, setModelCatalog] = useState(null)
   const catalogRetryAfter = useRef(0)
   const [catalogRefreshing, setCatalogRefreshing] = useState(false)
@@ -474,9 +473,17 @@ export default function WorkbenchView({
   useLayoutEffect(() => {
     const tid = activeTopic?.id || ''
     if (!tid || draftTopicIdRef.current !== tid) return
-    currentDraftRef.current = { text: input, cards: referencedCards, attachments: pendingAttachments }
-    if (input || referencedCards.length || pendingAttachments.length) writeComposerDraft(tid, currentDraftRef.current)
-    else clearComposerDraft(tid)
+    const { draft: previous, stored } = currentDraftRef.current
+    // Restoring on mount or topic switch must not give a shared draft a new timestamp.
+    if (previous.text === input && previous.cards === referencedCards && previous.attachments === pendingAttachments) return
+    const draft = { text: input, cards: referencedCards, attachments: pendingAttachments }
+    if (input || referencedCards.length || pendingAttachments.some(file => file.status === 'ready' && file.attachment?.id)) {
+      currentDraftRef.current = { draft, stored: writeComposerDraft(tid, draft) }
+    } else {
+      // Sending frees this input immediately. Another tab may already own the shared draft.
+      if (stored) clearComposerDraft(tid, undefined, stored)
+      currentDraftRef.current = { draft, stored: null }
+    }
   }, [activeTopic?.id, input, referencedCards, pendingAttachments])
 
   useLayoutEffect(() => {
@@ -488,12 +495,12 @@ export default function WorkbenchView({
         try { URL.revokeObjectURL(item.previewUrl) } catch {}
       }
     }
-    const restored = readComposerDraft(nextTopicId)
+    const restored = readComposerDraftSnapshot(nextTopicId)
     draftTopicIdRef.current = nextTopicId
     currentDraftRef.current = restored
-    setInput(restored.text)
-    setReferencedCards(restored.cards)
-    setPendingAttachments(restored.attachments)
+    setInput(restored.draft.text)
+    setReferencedCards(restored.draft.cards)
+    setPendingAttachments(restored.draft.attachments)
     setExpandedWakes('')
     setEditingTitle(false)
   }, [activeTopic?.id])
@@ -525,7 +532,7 @@ export default function WorkbenchView({
   const changeExecutor = async agentId => {
     setSwitchingExecutor(true)
     setModelPicker(false)
-    setEffortMenu(null)
+    setEffortMenu(false)
     setCtxPanel(null)
     try {
       const res = await rpc('set-topic-executor', { topicId: activeTopic.id, agentId })
@@ -584,10 +591,19 @@ export default function WorkbenchView({
     const block = liveBlockRef.current
     if (!box?.clientHeight || !previous.runId || block?.dataset.chatId !== previous.runId) return
     const moving = hasPendingScroll(box, lastScrollTopRef.current)
-    if (stickRef.current) {
-      if (!moving || followAfterResize(lastScrollTopRef.current, bottomTargetRef.current, box)) return
+    if (stickRef.current && moving && !followAfterResize(lastScrollTopRef.current, bottomTargetRef.current, box)) {
       stickRef.current = false
       setAtBottom(false)
+    }
+    // The terminal frame retires the live cursor before get-state returns. A
+    // follower needs the text too, just not the reader's reserved scroll range.
+    const meta = lastRun.current
+    const showLabel = Boolean(block.querySelector('.ic-reply-name'))
+    if (stickRef.current) {
+      if (previous.text || previous.tools.length || previous.reasoning) {
+        setHandoffs(prev => new Map(prev).set(previous.runId, { activity: previous, at, meta, showLabel }))
+      }
+      return
     }
     // Both A → placeholder and A → B pass here before setLive. Capture the
     // outgoing message, retaining its pre-layout offset if the queue already shifted.
@@ -601,8 +617,7 @@ export default function WorkbenchView({
       setReadingReplyId(previous.runId)
     }
     const height = block.getBoundingClientRect().height
-    const meta = lastRun.current
-    if (height) setHandoffs(prev => new Map(prev).set(previous.runId, { text: previous.text, height, at, meta }))
+    if (height) setHandoffs(prev => new Map(prev).set(previous.runId, { activity: previous, height, at, meta, showLabel }))
   }, [])
   const { live, liveRunning, liveSynced, runTimings, toolDetails, refreshState, cursor, connectSent } =
     useTopicStream(streamTopic, state?.[snapshotSubmittedAt], onStateUpdated, holdReply)
@@ -722,8 +737,10 @@ export default function WorkbenchView({
   }
 
   const handleSplitKeyDown = e => {
-    const current = chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 400
     const total = workbenchRef.current?.clientWidth || 0
+    // From the chosen width, as far as it fits. The one on screen may be a step behind while a key is held: with reduced
+    // motion every style change is a 0.01ms transition, so it only shows in the next frame (#576).
+    const current = chatWidth ? clampSplitChatWidth(chatWidth, total) : chatPaneRef.current?.getBoundingClientRect().width || 400
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault()
       const delta = (e.key === 'ArrowLeft' ? -1 : 1) * SPLIT_KEY_STEP * (e.shiftKey ? 4 : 1)
@@ -735,7 +752,6 @@ export default function WorkbenchView({
   }
 
   useEffect(() => {
-    setLiveCollapsed(false)
     setExpandedFailureGroups(new Set())
   }, [activeTopic?.id])
 
@@ -772,7 +788,7 @@ export default function WorkbenchView({
     setPhoneOptions(false)
     setComposerExpanded(false)
     setModelPicker(false)
-    setEffortMenu(null)
+    setEffortMenu(false)
     setCtxPanel(null)
   }, [])
 
@@ -1036,7 +1052,7 @@ export default function WorkbenchView({
     // replaces the placeholder, before either change reaches the screen.
     restoreReading()
     if (holdingReplies.size !== handoffs.size) setHandoffs(holdingReplies)
-  }, [live.runId, topicMessages, handoffs, holdingReplies, restoreReading])
+  }, [live.runId, Boolean(live.text), topicMessages, handoffs, holdingReplies, restoreReading])
 
   // New content: follow when stuck, otherwise count it for the button.
   useLayoutEffect(() => {
@@ -1050,7 +1066,7 @@ export default function WorkbenchView({
     if (stickRef.current) {
       // #349 A message of one's own lands at the end at once. Its turn is about to stream, and the browser would add
       // what is left of a smooth scroll to the reader's next one.
-      scrollToBottom(followBehavior({ streaming: liveRunning || topicSends.length > 0 }))
+      scrollToBottom(followBehavior({ streaming: liveRunning || handoffs.size > 0 || topicSends.length > 0 }))
     } else if (added > 0) {
       setUnread(prev => prev + added)
     }
@@ -1349,7 +1365,7 @@ export default function WorkbenchView({
   const readyAttachments = pendingAttachments.filter(it => it.status === 'ready' && it.attachment)
 
   const clearSubmittedText = () => {
-    setInput('')
+    setInput(current => current === input ? '' : current)
     setComposerExpanded(false)
     setPhoneOptions(false)
   }
@@ -1426,7 +1442,7 @@ export default function WorkbenchView({
       queueAnswers.current.set(id, { topicId, promise, resolve })
     }
     updateSends(list => addSend(list, send))
-    const rest = draftAfterSend(currentDraftRef.current, sent)
+    const rest = draftAfterSend(currentDraftRef.current.draft, sent)
     clearSubmittedText()
     setReferencedCards(rest.cards)
     setPendingAttachments(rest.attachments)
@@ -1593,7 +1609,7 @@ export default function WorkbenchView({
       writeComposerDraft(topicId, change(readComposerDraft(topicId)))
       return false
     }
-    const draft = change(currentDraftRef.current)
+    const draft = change(currentDraftRef.current.draft)
     const ta = textareaRef.current
     const caret = ta && document.activeElement === ta
       ? [ta.selectionStart, ta.selectionEnd].map(at => ta.value.length - at) : null
@@ -1798,51 +1814,38 @@ export default function WorkbenchView({
       setCatalogRefreshing(false)
     }
   }
-  const placeEffortMenu = useCallback(() => {
-    const btn = effortButtonRef.current
-    if (!btn) return null
-    const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0
-    const width = Math.min(216, vw - 16)
-    const left = Math.min(Math.max(8, rect.left), Math.max(8, vw - width - 8))
-    const boxTop = btn.closest('[data-testid=chat-composer-box]')?.getBoundingClientRect?.().top ?? rect.top
-    return { left, width, ...composerPanelBounds(workbenchRef.current, boxTop, { minimum: 160, gap: 6 }) }
-  }, [])
   const toggleEffortMenu = () => {
-    if (effortMenu) { setEffortMenu(null); return }
+    if (effortMenu) { setEffortMenu(false); return }
     setModelPicker(false)
     setCtxPanel(null)
-    setEffortMenu(placeEffortMenu())
+    setEffortMenu(true)
   }
-  useEffect(() => { setEffortMenu(null) }, [modelTopicId])
+  useEffect(() => { setEffortMenu(false) }, [modelTopicId, executorId, isPhone])
   useEffect(() => {
     if (!effortMenu) return undefined
+    effortMenuRef.current?.querySelector('[role="slider"]')?.focus({ preventScroll: true })
     const onDown = e => {
       if (effortMenuRef.current?.contains(e.target) || effortButtonRef.current?.contains(e.target)) return
-      setEffortMenu(null)
+      setEffortMenu(false)
     }
     const onKey = e => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        setEffortMenu(null)
+        setEffortMenu(false)
         effortButtonRef.current?.focus?.()
       }
     }
-    const onResize = () => setEffortMenu(prev => (prev ? placeEffortMenu() || prev : prev))
-    document.addEventListener('mousedown', onDown)
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('focusin', onDown)
     document.addEventListener('keydown', onKey)
-    window.addEventListener('resize', onResize)
-    window.visualViewport?.addEventListener('resize', onResize)
     return () => {
-      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('focusin', onDown)
       document.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', onResize)
-      window.visualViewport?.removeEventListener('resize', onResize)
     }
-  }, [Boolean(effortMenu), placeEffortMenu])
+  }, [effortMenu])
   const handleSelectEffort = async nextEffort => {
-    setEffortMenu(null)
     if (!modelTopicId || !effortChoices || modelSwitchBusy) return
     if (nextEffort === effortChoices.currentEffort) return
     setModelSwitchBusy(`effort:${nextEffort}`)
@@ -1872,7 +1875,7 @@ export default function WorkbenchView({
   }, [])
   const toggleModelPicker = () => {
     if (modelPicker) { setModelPicker(false); return }
-    setEffortMenu(null)
+    setEffortMenu(false)
     setCtxPanel(null)
     setModelPicker(true)
   }
@@ -1935,7 +1938,7 @@ export default function WorkbenchView({
   const toggleCtxPanel = () => {
     if (ctxPanel) { setCtxPanel(null); return }
     setModelPicker(false)
-    setEffortMenu(null)
+    setEffortMenu(false)
     setCtxPanel(placeCtxPanel())
     loadCompactInfo(activeTopicId)
   }
@@ -2134,23 +2137,29 @@ export default function WorkbenchView({
         ? translate('workbench.estimatedFromThePrecedingUserMessage', { clock })
         : clock
       return (
-        <AssistantMessage
-          key={msg.id}
+        <LiveRunBlock
+          key={msg.runId || msg.id}
           chatId={msg.runId || msg.id}
-          initiallyExpanded={handoffs.has(msg.runId) || Boolean(readingReplyId && readingReplyId === msg.runId)}
+          latest={msgIndex === shownMessages.length - 1 && !live.runId}
+          lastActivity={handoffs.get(msg.runId)?.activity}
+          reading={Boolean(readingReplyId && readingReplyId === msg.runId)}
           showLabel={shownMessages[msgIndex - 1]?.role !== 'assistant' || shownMessages[msgIndex - 1]?.meta?.agentId !== msg.meta?.agentId}
           sender={senderOf(msg.meta)}
-          statusLabel={statusLabel}
-          statusTitle={statusTitle}
-          copied={copiedMsgId === msg.id}
-          onCopy={handleCopyMsg}
-          footer={attachmentList}
-          lengthInfo={replyLengthInfo(msg.meta)}
         >
-          {displayContent && (
-            <RichContent content={displayContent} {...replyLocation(msg.meta)} notify={notify} />
-          )}
-        </AssistantMessage>
+          <AssistantMessage
+            initiallyExpanded={handoffs.has(msg.runId) || Boolean(readingReplyId && readingReplyId === msg.runId)}
+            statusLabel={statusLabel}
+            statusTitle={statusTitle}
+            copied={copiedMsgId === msg.id}
+            onCopy={handleCopyMsg}
+            footer={attachmentList}
+            lengthInfo={replyLengthInfo(msg.meta)}
+          >
+            {displayContent && (
+              <RichContent content={displayContent} {...replyLocation(msg.meta)} notify={notify} />
+            )}
+          </AssistantMessage>
+        </LiveRunBlock>
       )
     }
     const isErrorMsg = Boolean(msgRemedy || msgErrorCode || msg.meta?.kind === 'run_failed' || msg.meta?.error)
@@ -2262,14 +2271,57 @@ export default function WorkbenchView({
     live.runId, runTimings, handoffs, readingReplyId, agents, chiefAgent, activeTopic, activeProject?.id, notify,
   ])
 
+  // A key only identifies siblings in the same array. Keep the memoized
+  // history, pending replies, local echoes and the running turn at one level.
+  const chatRows = [...historyRows]
+  let tailIndex = 1
+  for (const [runId, entry] of holdingReplies) {
+    chatRows.push(
+      <LiveRunBlock key={runId} chatId={runId} holding={entry} showLabel={entry.showLabel} sender={senderOf(entry.meta)}>
+        {entry.activity.text && (
+          <AssistantMessage pending initiallyExpanded>
+            <RichContent content={entry.activity.text} {...replyLocation(entry.meta)} notify={notify} />
+          </AssistantMessage>
+        )}
+      </LiveRunBlock>,
+      ...echoesUnder[tailIndex++].map(row => renderTopicMessage(row)),
+    )
+  }
+  if (showLiveBlock) {
+    chatRows.push(
+      <LiveRunBlock
+        key={live.runId || 'live'}
+        chatId={live.runId || undefined}
+        blockRef={liveBlockRef}
+        live={live}
+        effortLabel={liveExecutor ? '' : topicModelBadge?.effortLabel}
+        running={liveRunning}
+        synced={liveSynced || !streamTopic?.sessionId}
+        fallbackStartedAt={liveFallbackStart}
+        showLabel={shownMessages[shownMessages.length - 1]?.role !== 'assistant'}
+        sender={activeSender}
+        toolDetails={toolDetails}
+      >
+        {live.text && (
+          <AssistantMessage pending initiallyExpanded>
+            <RichContent content={live.text} {...replyLocation(liveExecutor)} notify={notify} />
+          </AssistantMessage>
+        )}
+      </LiveRunBlock>,
+    )
+    for (const row of echoesUnder[tailIndex] || []) chatRows.push(renderTopicMessage(row))
+  }
+
   // On a phone the pane is as wide as the screen, so the toolbar has its final form before the pane is measured.
   const headWidth = boardWidth || (isPhone ? window.innerWidth : 0)
   const headNarrow = boardHeadNarrow(headNarrowRef.current, headWidth)
   headNarrowRef.current = headNarrow
   const headCompact = boardHeadCompact(headCompactRef.current, headWidth)
   headCompactRef.current = headCompact
-  // A phone keeps the board toolbar in one row (#472): two-letter tabs, their full names stay on the buttons.
-  const headShort = isPhone && headCompact
+  // As wide as one lane: a phone, or a desktop split dragged that narrow (#576).
+  const oneLane = boardSingleLane(headWidth, isPhone)
+  // There the toolbar has two-letter tabs (#472), their full names stay on the buttons.
+  const headShort = oneLane && headCompact
   const boardExpanded = layoutMode === 'board'
 
   return (
@@ -2277,7 +2329,7 @@ export default function WorkbenchView({
       ref={workbenchRef}
       data-phone-panel={isPhone ? phonePanel : undefined}
       className={`ic-workbench ${layoutMode === 'board' ? 'board-only' : layoutMode === 'chat' ? 'chat-only' : 'is-split'} ${splitDragging ? 'is-resizing' : ''}`}
-      style={layoutMode === 'split' && chatWidth ? { '--ic-chat-w': `${chatWidth}px` } : undefined}
+      style={layoutMode === 'split' ? { ...SPLIT_CSS_VARS, ...(chatWidth && { '--ic-chat-w': `${chatWidth}px` }) } : undefined}
     >
       {/* Stays mounted behind the chat, so the list keeps its scroll position. */}
       {isPhone && phoneHome}
@@ -2557,40 +2609,7 @@ export default function WorkbenchView({
             ) : (
               <ChatHistory historyRef={historyRef}>
                 <OlderMessagesLoader history={history} />
-                {historyRows}
-
-                {[...holdingReplies].map(([runId, handoff], i) => (
-                  <Fragment key={runId}>
-                    <div data-chat-id={runId} className="ic-msg assistant" style={{ height: handoff.height, overflow: 'hidden' }}>
-                      <div className="ic-msg-bubble">
-                        <RichContent content={handoff.text} {...replyLocation(handoff.meta)} notify={notify} />
-                      </div>
-                    </div>
-                    {echoesUnder[i + 1].map(row => renderTopicMessage(row))}
-                  </Fragment>
-                ))}
-                {showLiveBlock && (
-                  <LiveRunBlock
-                    blockRef={liveBlockRef}
-                    live={live}
-                    effortLabel={liveExecutor ? '' : topicModelBadge?.effortLabel}
-                    running={liveRunning}
-                    synced={liveSynced || !streamTopic?.sessionId}
-                    fallbackStartedAt={liveFallbackStart}
-                    showLabel={shownMessages[shownMessages.length - 1]?.role !== 'assistant'}
-                    sender={activeSender}
-                    collapsed={liveCollapsed}
-                    onToggle={() => setLiveCollapsed(v => !v)}
-                    toolDetails={toolDetails}
-                  >
-                    {live.text && (
-                      <div className="ic-msg-bubble">
-                        <RichContent content={live.text} {...replyLocation(liveExecutor)} notify={notify} />
-                      </div>
-                    )}
-                  </LiveRunBlock>
-                )}
-                {echoesUnder[holdingReplies.size + 1]?.map(row => renderTopicMessage(row))}
+                {chatRows}
               </ChatHistory>
             )}
             <div aria-hidden="true" />
@@ -2985,6 +3004,41 @@ export default function WorkbenchView({
               data-expanded={composerExpanded ? 'true' : 'false'}
               data-testid="chat-composer-box"
             >
+              {effortMenu && activeTopic && !executorId && effortChoices && (
+                <div
+                  ref={effortMenuRef}
+                  className="ic-field ic-composer-effort"
+                  id="composer-effort-menu"
+                  role="group"
+                  aria-label={translate('workbench.changeReasoningEffort')}
+                  data-testid="composer-effort-menu"
+                  data-presence="open"
+                >
+                  <EffortSlider
+                    key={JSON.stringify([modelTopicId, effortChoices.harness, effortChoices.provider, effortChoices.targetModel])}
+                    id="composer-effort-slider"
+                    testId="composer-effort-slider"
+                    label={translate('agents.reasoningEffort')}
+                    options={effortChoices.levels}
+                    value={effortChoices.currentEffort}
+                    disabled={Boolean(modelSwitchBusy)}
+                    onCommit={handleSelectEffort}
+                  />
+                  {effortChoices.levels.length === 1
+                    ? <div className="ic-hint">{translate('models.effortUnreported')}</div>
+                    : <div className="ic-effort-ends" aria-hidden="true">
+                        <span>{effortChoices.levels[0].label}</span>
+                        <span>{effortChoices.levels.at(-1).label}</span>
+                      </div>}
+                  {!effortChoices.levels.some(lv => lv.value === effortChoices.currentEffort) && (
+                    <UnlistedEffort
+                      effort={formatEffortLabel(effortChoices.currentEffort)}
+                      disabled={Boolean(modelSwitchBusy)}
+                      onReset={() => handleSelectEffort('')}
+                    />
+                  )}
+                </div>
+              )}
               {(activeTopic || isPhone) && (
                 <div className="ic-composer-top" data-testid="chat-composer-top">
                   {isPhone && (
@@ -3065,7 +3119,7 @@ export default function WorkbenchView({
                         ref={effortButtonRef}
                         disabled={Boolean(modelSwitchBusy)}
                         className={`ic-composer-capsule ic-effort-pill${effortMenu ? ' is-open' : ''}`}
-                        aria-haspopup="menu"
+                        aria-controls={effortMenu ? 'composer-effort-menu' : undefined}
                         aria-expanded={Boolean(effortMenu)}
                         aria-label={translate('workbench.reasoningClickToChange', { fullText })}
                         title={translate('workbench.reasoningClickToChange2', { fullText })}
@@ -3340,39 +3394,6 @@ export default function WorkbenchView({
               </div>
             </div>
           </form>
-          {effortMenuPresence.mounted && shownEffortMenu && activeTopic && effortChoices && (
-            <div
-              ref={effortMenuRef}
-              className={`ic-effort-menu${effortMenuPresence.closing ? ' is-closing' : ''}`}
-              role="menu"
-              aria-label={translate('workbench.changeReasoningEffort')}
-              style={{ left: `${shownEffortMenu.left}px`, bottom: `${shownEffortMenu.bottom}px`, width: shownEffortMenu.width, maxHeight: shownEffortMenu.maxHeight }}
-              data-testid="composer-effort-menu"
-              data-presence={effortMenuPresence.closing ? 'closing' : 'open'}
-              inert={effortMenuPresence.closing ? true : undefined}
-              onAnimationEnd={effortMenuPresence.onAnimationEnd}
-            >
-              <div className="ic-effort-menu-head">{translate('agents.reasoningEffort')}</div>
-              {effortChoices.levels.length === 1 && <div className="ic-effort-menu-head">{translate('models.effortUnreported')}</div>}
-              {effortChoices.levels.map(lv => {
-                const active = effortChoices.currentEffort === lv.value
-                return (
-                  <button
-                    key={lv.value}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    className={`ic-effort-menu-item${active ? ' is-active' : ''}`}
-                    onClick={() => handleSelectEffort(lv.value)}
-                    data-testid={`composer-effort-${lv.value || 'default'}`}
-                  >
-                    <span>{lv.optionText}</span>
-                    {active && <Check size={12} aria-hidden="true" />}
-                  </button>
-                )
-              })}
-            </div>
-          )}
           {modelPickerPresence.mounted && activeTopic && chiefAgent && (
             <ModelPicker
               overlayRef={modelPickerRef}
@@ -3490,7 +3511,7 @@ export default function WorkbenchView({
           role="separator"
           aria-orientation="vertical"
           aria-label={translate('workbench.resizeChatAndBoard')}
-          aria-valuemin={360}
+          aria-valuemin={SPLIT_CHAT_MIN}
           aria-valuenow={Math.round(chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 0) || undefined}
           tabIndex={0}
           title={translate('workbench.dragToResizeChatAndBoard')}
@@ -3507,7 +3528,7 @@ export default function WorkbenchView({
           ref={setBoardPaneEl}
           id={BOARD_PANE_ID}
           tabIndex={-1}
-          className={`ic-board-pane ${headCompact ? 'is-compact' : ''} ${headNarrow ? 'is-narrow' : ''}`}
+          className={`ic-board-pane ${headCompact ? 'is-compact' : ''} ${headNarrow ? 'is-narrow' : ''} ${oneLane ? 'is-one-lane' : ''}`}
           aria-label={translate('workbench.boardRepository')}
           data-board-width={boardWidth}
         >
@@ -3708,7 +3729,7 @@ export default function WorkbenchView({
           )}
 
           {rightTab === 'repo' && (
-            <RepoBrowser project={activeProject} notify={notify} />
+            <RepoBrowser project={activeProject} notify={notify} short={headShort} />
           )}
         </section>
       )}

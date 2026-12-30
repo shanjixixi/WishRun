@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { dragFrame, sidebarFrame, SIDEBAR_STYLES } from '../frontend/src/lib/sidebar-motion.js'
 
 import {
   SIDEBAR_ICON_X,
@@ -33,6 +34,69 @@ function memoryStore(initial = {}) {
     map,
   }
 }
+
+test('dragging the sidebar: only the band below 160 fades, all labels are gone at 90', () => {
+  for (const mode of SIDEBAR_STYLES) {
+    for (const w of [160, 252, 420]) assert.deepEqual(dragFrame(w, mode).hidden, Array(10).fill(0))
+    for (const w of [68, 90]) assert.deepEqual(dragFrame(w, mode).hidden, Array(10).fill(1))
+  }
+  assert.deepEqual(dragFrame(125, 'scrub').hidden, Array(10).fill(0.5))
+  const rows = dragFrame(125, 'cascade').hidden
+  assert.equal(rows[0], 1)
+  assert.ok(Math.abs(rows[4] - 0.568) < 1e-6)
+  assert.equal(rows[9], 0)
+  assert.ok(rows.slice(1).every((q, i) => q <= rows[i]))
+})
+
+test('below the expanded minimum the panel follows the pointer and the main area waits at 160 until release (#575)', () => {
+  for (const mode of SIDEBAR_STYLES) {
+    for (const w of [68, 90, 125, 159]) {
+      const held = dragFrame(w, mode, { expanded: true })
+      assert.deepEqual([held.width, held.main], [w, 160])
+      assert.deepEqual(held.hidden, mode === 'ease' ? Array(10).fill(0) : dragFrame(w, mode).hidden)
+      const rail = dragFrame(w, mode)
+      assert.deepEqual([rail.width, rail.main], [w, w], 'out of the rail both edges move together')
+      const fold = ms => sidebarFrame(held, 68, ms, mode, mode === 'ease' ? { detach: true } : { release: true })
+      assert.equal(fold(0).main, 160)
+      assert.ok(fold(90).main < 160 && fold(90).main > 68)
+      assert.deepEqual(fold(400), { ...dragFrame(68, 'scrub'), done: true })
+    }
+    for (const w of [160, 252, 420]) assert.deepEqual(dragFrame(w, mode, { expanded: true }), dragFrame(w, mode))
+  }
+})
+
+test('button and drag clocks, including reduced motion and reversing from a partial frame', () => {
+  const open = dragFrame(252, 'cascade')
+  const rail = dragFrame(68, 'cascade')
+  const close = (ms, mode, options) => sidebarFrame(open, 68, ms, mode, options)
+  const show = (ms, mode) => sidebarFrame(rail, 252, ms, mode)
+  for (const mode of SIDEBAR_STYLES) {
+    let last = open
+    for (let ms = 0; ms < 400; ms += 10) {
+      const frame = close(ms, mode)
+      assert.ok(frame.width <= last.width && frame.width >= 68 && !frame.done)
+      assert.ok(frame.hidden.every((q, i) => q >= last.hidden[i] && q <= 1))
+      const reversed = sidebarFrame(frame, 252, 0, mode)
+      assert.equal(reversed.width, frame.width)
+      assert.deepEqual(reversed.hidden, frame.hidden)
+      last = frame
+    }
+    assert.deepEqual(close(400, mode), { ...rail, done: true })
+    assert.deepEqual(show(450, mode), { ...open, done: true })
+    assert.deepEqual(close(50, mode, { reduced: true }), { width: 68, main: 68, hidden: Array(10).fill(0.5), done: false })
+    assert.deepEqual(sidebarFrame(rail, 252, 100, mode, { reduced: true }), { ...open, done: true })
+  }
+  assert.deepEqual(close(130, 'ease').hidden, rail.hidden)
+  assert.ok(close(130, 'ease', { detach: true }).hidden[0] < 1)
+  assert.deepEqual(close(160, 'ease', { detach: true }).hidden, rail.hidden)
+  assert.deepEqual(show(100, 'ease').hidden, rail.hidden)
+  assert.deepEqual(show(200, 'ease').hidden, open.hidden)
+  const halfway = close(200, 'cascade')
+  assert.ok(halfway.width > 230 && halfway.hidden[0] === 1 && halfway.hidden[9] === 0)
+  assert.equal(show(300, 'cascade').width, 252)
+  assert.equal(show(315, 'cascade').hidden[9], 1)
+  assert.ok(show(400, 'cascade').hidden[9] > 0)
+})
 
 test('geometry constants mirror the legacy plugin (252 / 68, icon on the 26px guide, 32px rows)', () => {
   assert.equal(SIDEBAR_WIDTH, 252)

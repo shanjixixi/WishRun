@@ -1,6 +1,9 @@
+import Migration from './Migration.jsx'
+import { MaintenanceHeader, MaintenanceSpace, MaintenanceSteps, ManualResult } from './MaintenanceReport.jsx'
 import { kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import MemorySettings from './MemorySettings.jsx'
+import RemoteAccessSettings from './RemoteAccessSettings.jsx'
 import NotificationSettings from './NotificationSettings.jsx'
 import LanguageSwitch from './LanguageSwitch.jsx'
 import { WORKBENCH_NAME } from '../lib/brand.js'
@@ -18,6 +21,7 @@ import {
   Cpu,
   FolderGit2,
   FolderOpen,
+  Globe,
   Info,
   LogOut,
   Monitor,
@@ -31,6 +35,7 @@ import {
 } from 'lucide-react'
 import { LampMoonIcon, LampSunIcon, OrbitKnowledgeIcon, OrbitPaletteIcon } from './Icons.jsx'
 import { isReducedMotion, usePresence } from '../lib/motion.js'
+import { SIDEBAR_STYLES } from '../lib/sidebar-motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useHoldPage, { isChanged } from './useHoldPage.js'
@@ -48,7 +53,6 @@ import {
   ADV_JUMP_HOLD_MS,
   SETTINGS_ADV_SECTIONS,
   SETTINGS_ADVANCED_TAB,
-  SETTINGS_TABS,
   buildSettingsPatch,
   computeAdvJumpTop,
   computeAdvNavEdges,
@@ -61,7 +65,7 @@ import {
   normalizeSettingsTab,
   projectDeleteGuard,
   projectDeletedNotice,
-  allowedHostsNeedRestart,
+  settingsTabs,
 } from '../lib/settings-view.js'
 import {
   audioStatusLabel,
@@ -74,6 +78,8 @@ import {
   subscribeAudioStatus,
   unlockAudio,
 } from '../lib/notifications.js'
+import { isMember } from '../lib/account.js'
+import AccountsSection from './AccountsSection.jsx'
 import BusyButton from './BusyButton.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import SelfUpdatePanel from './SelfUpdatePanel.jsx'
@@ -103,14 +109,9 @@ const TAB_ICONS = {
   projects: FolderGit2,
   memory: OrbitKnowledgeIcon,
   notifications: Bell,
+  remote: Globe,
   security: Shield,
   diagnostics: SlidersHorizontal,
-}
-
-function isLoopbackHost() {
-  if (typeof window === 'undefined') return true
-  const h = String(window.location?.hostname || '').toLowerCase()
-  return !h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
 }
 
 /** Accessible on/off switch (single clean control instead of raw checkbox). */
@@ -297,6 +298,7 @@ function StorageSection({ notify }) {
   const deleted = maint?.retention?.documentsDeleted
   return (
     <div className="ic-set-list" data-testid="settings-storage">
+      <Row title={translate('migration.title')} desc={translate('migration.subtitle')}><Migration /></Row>
       {loadError && (
         <div className="ic-set-pad-row ic-storage-error-wrap">
           <div className="ic-diag-state-banner is-error" role="alert" data-testid="storage-error">
@@ -541,7 +543,7 @@ function NotificationsSection({ settings, savingKey, saveNow, notify }) {
   )
 }
 
-function AuthSection({ auth, onAuthChanged, notify }) {
+function AuthSection({ auth, several, onAuthChanged, notify }) {
   const [draft, setDraft] = useState(() => authDraftFrom(auth))
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -549,6 +551,7 @@ function AuthSection({ auth, onAuthChanged, notify }) {
   const { confirm, dialog: confirmDialog } = useConfirm()
   const set = (k, v) => { setDraft(prev => ({ ...prev, [k]: v })); setError('') }
   const enabled = Boolean(auth?.enabled)
+  const member = isMember(auth)
   const dirty = hasAuthDraftChanges(draft, auth)
   // #481 On its own: saving the other settings of the page says nothing about this form, nor about ProjectEditor's.
   useHoldPage('settings-auth', dirty)
@@ -578,7 +581,7 @@ function AuthSection({ auth, onAuthChanged, notify }) {
   const handleLogoutAll = async () => {
     const ok = await confirm({
       title: translate('settings.signOutEverywhere'),
-      message: translate('settings.rotateTheSigningKeyAndSign'),
+      message: translate(several ? 'account.signOutEverywhere' : 'settings.rotateTheSigningKeyAndSign'),
       confirmLabel: translate('settings.signOutEverywhere2'),
       testId: 'confirm-logout-all',
     })
@@ -597,15 +600,17 @@ function AuthSection({ auth, onAuthChanged, notify }) {
 
   return (
     <Section
-      title={translate('settings.loginProtection')}
+      title={translate(member ? 'account.mine' : 'settings.loginProtection')}
       actions={auth?.hasPassword ? (
         <button type="button" className="ic-btn ghost sm" onClick={() => setShowCreds(v => !v)}>
-          {showCreds ? translate('settings.hideCredentials') : translate('settings.editCredentials')}
+          {translate(showCreds ? 'settings.hideCredentials' : member ? 'account.changePassword' : 'settings.editCredentials')}
         </button>
       ) : null}
       testId="settings-auth"
     >
-      <Row
+      {member ? (
+        <Row title={auth.username} desc={translate('account.signedInUntil', { value: formatShanghaiTime(auth.expiresAt) })} testId="account-current" />
+      ) : <Row
         title={translate('settings.requireLogin')}
         desc={enabled
           ? translate('settings.enabled', { username: auth?.username || '—', second: auth?.expiresAt ? translate('settings.expiry', { value: formatShanghaiTime(auth.expiresAt) }) : '' })
@@ -619,10 +624,10 @@ function AuthSection({ auth, onAuthChanged, notify }) {
           label={translate('settings.requireLogin')}
           testId="switch-auth-enabled"
         />
-      </Row>
+      </Row>}
       {(showCreds || dirty || Boolean(error)) && (
         <>
-          <Row title={translate('login.username')}>
+          {!member && <Row title={translate('login.username')}>
             <input
               className="ic-input ic-set-input"
               value={draft.username}
@@ -632,7 +637,7 @@ function AuthSection({ auth, onAuthChanged, notify }) {
               aria-label={translate('login.username')}
               data-testid="input-auth-username"
             />
-          </Row>
+          </Row>}
           <Row title={translate('settings.newPassword')} desc={translate('settings.atLeast8CharactersLeaveBlank')} stacked>
             <div className="ic-auth-pw-grid">
               <input
@@ -657,11 +662,11 @@ function AuthSection({ auth, onAuthChanged, notify }) {
               />
             </div>
           </Row>
-          <Row title={translate('settings.sessionLifetime')}>
+          {!member && <Row title={translate('settings.sessionLifetime')}>
             <NumberField value={draft.sessionDays} onChange={v => set('sessionDays', v)} min={1} max={365} unit={translate('settings.days')} label={translate('settings.sessionLifetime')} testId="input-auth-session-days" />
-          </Row>
+          </Row>}
           {enabled && (
-            <Row title={translate('settings.currentPassword')} desc={translate('settings.requiredToChangeCredentialsOrDisable')}>
+            <Row title={translate('settings.currentPassword')} desc={member ? '' : translate('settings.requiredToChangeCredentialsOrDisable')}>
               <input
                 className="ic-input ic-set-input"
                 type="password"
@@ -689,7 +694,7 @@ function AuthSection({ auth, onAuthChanged, notify }) {
         </>
       )}
       {enabled && (
-        <Row title={translate('settings.signOutEverywhere2')} desc={translate('settings.rotateTheSigningKeyAndInvalidate')}>
+        <Row title={translate('settings.signOutEverywhere2')} desc={translate(several ? 'account.signOutEverywhere' : 'settings.rotateTheSigningKeyAndInvalidate')}>
           <button
             type="button"
             className="ic-btn sm"
@@ -1263,7 +1268,7 @@ const PROJECT_SWITCHES = [
   { key: 'requireUiConfirm', get title() { return translate('settings.requireUiConfirmation') }, get desc() { return translate('settings.requireUiConfirmationDesc') }, getter: p => Boolean(p.requireUiConfirm) },
 ]
 
-function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEditProject, onStateUpdated, notify }) {
+function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProject, onEditProject, onStateUpdated, notify }) {
   const projects = state?.projects || []
   const agents = state?.agents || []
   const todos = state?.todos || []
@@ -1288,7 +1293,7 @@ function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEd
 
   return (
     <>
-      <Section title={translate('settings.importDirectory')}>
+      {!member && <Section title={translate('settings.importDirectory')}>
         <Row title={translate('settings.defaultCloneDirectory')} desc={translate('settings.defaultDestinationForGithubImports')}>
           <div className="ic-input-row ic-set-dir-row">
             <input
@@ -1305,7 +1310,7 @@ function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEd
             </button>
           </div>
         </Row>
-      </Section>
+      </Section>}
 
       <Section
         title={translate('settings.projects', { count: projects.length })}
@@ -1434,11 +1439,15 @@ function roomUnderStrip(scroller, strip) {
 
 export default function SettingsView({
   state,
+  activeProject,
+  tidyScope,
+  onOpenMemories,
   phone = false,
   updates,
   selfUpdate,
   focus = null,
   themePref,
+  sidebarMotion,
   activeTab: controlledTab,
   onChangeTab,
   onChangeTheme,
@@ -1457,11 +1466,13 @@ export default function SettingsView({
 }) {
   const settings = state?.settings || {}
   const harnesses = state?.harnesses || []
-  const [localTab, setLocalTab] = useState(() => normalizeSettingsTab(controlledTab))
-  const activeTab = controlledTab ? normalizeSettingsTab(controlledTab) : localTab
+  const member = isMember(auth)
+  const tabs = settingsTabs(member)
+  const [localTab, setLocalTab] = useState(() => normalizeSettingsTab(controlledTab, member))
+  const activeTab = controlledTab ? normalizeSettingsTab(controlledTab, member) : localTab
   const isAdvanced = activeTab === SETTINGS_ADVANCED_TAB.id
   const [lastPrimaryTab, setLastPrimaryTab] = useState(() => {
-    const init = normalizeSettingsTab(controlledTab)
+    const init = normalizeSettingsTab(controlledTab, member)
     return init === SETTINGS_ADVANCED_TAB.id ? 'general' : init
   })
   useEffect(() => {
@@ -1469,16 +1480,16 @@ export default function SettingsView({
   }, [activeTab])
   // On a phone a section that is short, or still loading, must not pull the tabs down from the top of the page.
   const [panelRoom, setPanelRoom] = useState(0)
-  const selectTab = useCallback(next => {
-    const normalized = normalizeSettingsTab(next)
+  const selectTab = useCallback((next, fromFooter = false) => {
+    const normalized = normalizeSettingsTab(next, member)
     if (phone && tabStripRef.current) setPanelRoom(roomUnderStrip(scrollRef.current, tabStripRef.current))
     if (activeTab !== SETTINGS_ADVANCED_TAB.id && normalized === SETTINGS_ADVANCED_TAB.id) {
       setLastPrimaryTab(activeTab)
-      openedFromRef.current = scrollRef.current.scrollTop
+      openedFromRef.current = { top: scrollRef.current.scrollTop, fromFooter }
     }
     setLocalTab(normalized)
     onChangeTab?.(normalized)
-  }, [activeTab, onChangeTab, phone])
+  }, [activeTab, member, onChangeTab, phone])
   const exitAdvanced = useCallback(() => {
     selectTab(lastPrimaryTab || 'general')
   }, [lastPrimaryTab, selectTab])
@@ -1496,7 +1507,11 @@ export default function SettingsView({
     })
     baseRef.current = base
   }, [base])
-  const setDraft = (k, v) => setDrafts(prev => ({ ...prev, [k]: v }))
+  const editedHosts = useRef(null)
+  const setDraft = (k, v) => {
+    if (k === 'allowedHosts') editedHosts.current = v === base.allowedHosts ? null : editedHosts.current ?? base.allowedHosts
+    setDrafts(prev => ({ ...prev, [k]: v }))
+  }
   const dirtyKeys = diffDraftKeys(drafts, base)
   const [notificationDirty, setNotificationDirty] = useState(false)
   const hasDirty = dirtyKeys.length > 0 || notificationDirty
@@ -1509,6 +1524,8 @@ export default function SettingsView({
   }, [focus])
 
   const [retentionInfo, setRetentionInfo] = useState(null)
+  const [manualResult, setManualResult] = useState(null)
+  const retentionRequest = useRef(0)
   const [saving, setSaving] = useState(false)
   const [savingKey, setSavingKey] = useState('')
   const [cleaning, setCleaning] = useState(false)
@@ -1557,12 +1574,22 @@ export default function SettingsView({
   }, [phone, isAdvanced, activeTab])
 
   // There 高级与诊断 is a page of its own: it opens at its back button and leads back to where it was opened.
-  const openedFromRef = useRef(0)
+  const openedFromRef = useRef({ top: 0, fromFooter: false })
+  const advancedEntry = useRef(null)
+  const advancedFooter = useRef(null)
+  const advancedBack = useRef(null)
   const wasAdvancedRef = useRef(isAdvanced)
   useLayoutEffect(() => {
     if (wasAdvancedRef.current === isAdvanced) return
     wasAdvancedRef.current = isAdvanced
-    if (phone) scrollRef.current.scrollTop = isAdvanced ? 0 : openedFromRef.current
+    const { top, fromFooter } = openedFromRef.current
+    scrollRef.current.scrollTop = isAdvanced ? 0 : top
+    // Both sides replace the navigation. Restore the actual entry point
+    // without taking focus away from a dialog or another active control.
+    if (document.activeElement === document.body) {
+      const target = isAdvanced ? advancedBack : fromFooter ? advancedFooter : advancedEntry
+      target.current?.focus({ preventScroll: true })
+    }
   }, [phone, isAdvanced])
 
   const measureAdvJump = useCallback(anchorId => {
@@ -1723,21 +1750,15 @@ export default function SettingsView({
   }, [isAdvanced, pickerOpen, exitAdvanced])
 
   useEffect(() => {
-    if (activeTab !== 'security') return
-    rpc('get-retention-status', {}).then(setRetentionInfo).catch(() => {})
+    if (activeTab !== 'security' || member) return
+    const request = ++retentionRequest.current
+    rpc('get-retention-status', {}).then(info => {
+      if (request === retentionRequest.current) setRetentionInfo(info)
+    }).catch(() => {
+      if (request === retentionRequest.current) notify?.(translate('settings.maintenanceUnavailable'), 'error')
+    })
+    return () => { retentionRequest.current++ }
   }, [activeTab])
-
-  const [access, setAccess] = useState(null)
-  useEffect(() => {
-    if (activeTab !== 'security') return undefined
-    let alive = true
-    fetch('/api/system/info', { credentials: 'same-origin' })
-      .then(res => (res.ok ? res.json() : null))
-      .then(info => { if (alive && info?.access) setAccess(info.access) })
-      .catch(() => {})
-    return () => { alive = false }
-  }, [activeTab])
-  const hostsNeedRestart = allowedHostsNeedRestart(settings.allowedHosts || '', access ? access.fromSettings : null)
 
   const saveNow = async (patch, okText) => {
     const key = Object.keys(patch)[0] || ''
@@ -1760,7 +1781,10 @@ export default function SettingsView({
     if (dirtyKeys.length === 0) return
     setSaving(true)
     try {
-      const res = await rpc('save-settings', buildSettingsPatch(drafts, dirtyKeys))
+      const patch = buildSettingsPatch(drafts, dirtyKeys)
+      if (dirtyKeys.includes('allowedHosts')) patch.expectedAllowedHosts = editedHosts.current ?? base.allowedHosts
+      const res = await rpc('save-settings', patch)
+      if (dirtyKeys.includes('allowedHosts')) editedHosts.current = null
       if (res.state) onStateUpdated?.(res.state)
       setDrafts(prev => syncDraftsAfterSave(prev, dirtyKeys, res.state?.settings || res.settings))
       notify?.(translate('settings.settingsSaved'), 'success')
@@ -1773,12 +1797,15 @@ export default function SettingsView({
 
   const handleRetentionCleanup = async () => {
     setCleaning(true)
+    setManualResult(null)
     try {
       const days = Math.max(1, Math.min(365, Number(drafts.retentionDays) || 30))
       const res = await rpc('run-retention-cleanup', { retentionDays: days })
+      setManualResult(res)
       notify?.(translate('settings.archivedCardsClearedLogsAndAttachments', { archivedTodos: res.archivedTodos || 0, cardsArchived: res.cardsArchived || 0, wakeDeleted: res.wakeDeleted || 0, documentsDeleted: res.documentsDeleted || 0, attachmentsDeleted: res.attachmentsDeleted || 0 }), 'success')
+      const request = ++retentionRequest.current
       const next = await rpc('get-retention-status', {})
-      setRetentionInfo(next)
+      if (request === retentionRequest.current) setRetentionInfo(next)
       const st = await rpc('get-state', {})
       onStateUpdated?.(st)
     } catch (err) {
@@ -1792,9 +1819,8 @@ export default function SettingsView({
 
   const currentTab = isAdvanced
     ? SETTINGS_ADVANCED_TAB
-    : (SETTINGS_TABS.find(t => t.id === activeTab) || SETTINGS_TABS[0])
-  const prevPrimaryLabel = (SETTINGS_TABS.find(t => t.id === lastPrimaryTab) || SETTINGS_TABS[0]).label
-  const hostsDefaultOpen = hostsNeedRestart || Boolean(String(drafts.allowedHosts || '').trim()) || !isLoopbackHost()
+    : (tabs.find(t => t.id === activeTab) || tabs[0])
+  const prevPrimaryLabel = (tabs.find(t => t.id === lastPrimaryTab) || tabs[0]).label
   const updateSection = (
     <UpdateSection updates={updates} selfUpdate={selfUpdate} version={state.version} saving={savingKey === 'updateCheckEnabled'}
       onOpenTopic={onOpenTopic} notify={notify} onChange={value => saveNow({ updateCheckEnabled: value })} />
@@ -1814,6 +1840,7 @@ export default function SettingsView({
             <div className="ic-settings-subhead" data-testid="settings-advanced-header">
               <div className="ic-settings-subhead-bar">
                 <button
+                  ref={advancedBack}
                   type="button"
                   className="ic-btn ghost sm ic-settings-back-btn"
                   onClick={exitAdvanced}
@@ -1881,7 +1908,7 @@ export default function SettingsView({
               }}
             >
               <div className="ic-tab-group ic-settings-tabs" role="tablist" aria-label={translate('settings.settingsSections')}>
-                {SETTINGS_TABS.map(t => {
+                {tabs.map(t => {
                   const Icon = TAB_ICONS[t.id] || Activity
                   return (
                     <button
@@ -1899,7 +1926,8 @@ export default function SettingsView({
                   )
                 })}
               </div>
-              <button
+              {!member && <button
+                ref={advancedEntry}
                 type="button"
                 className="ic-btn ghost sm ic-settings-adv-tab"
                 onClick={() => selectTab(SETTINGS_ADVANCED_TAB.id)}
@@ -1908,12 +1936,21 @@ export default function SettingsView({
                 <SlidersHorizontal size={13} />
                 <span>{SETTINGS_ADVANCED_TAB.label}</span>
                 <ChevronRight size={13} aria-hidden="true" />
-              </button>
+              </button>}
             </div>
           </>
         )}
 
-        <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}
+        {/* The channel form owns its draft. Keep it outside the keyed panel when editing the linked address. */}
+        {(activeTab === 'notifications' || notificationDirty) && (
+          <div hidden={activeTab !== 'notifications'} data-settings-panel={activeTab === 'notifications' ? activeTab : undefined}
+            className={activeTab === 'notifications' && settingsTabAnim ? 'ic-tab-panel-anim' : undefined}
+            style={phone ? { minHeight: panelRoom } : undefined}>
+            <NotificationSettings onRemote={() => selectTab('remote')} Switch={Switch} notify={notify} onDirtyChange={setNotificationDirty} />
+          </div>
+        )}
+
+        {activeTab !== 'notifications' && <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}
           style={phone && !isAdvanced ? { minHeight: panelRoom } : undefined}>
         {activeTab === 'general' && (
           <>
@@ -1943,6 +1980,29 @@ export default function SettingsView({
                   ))}
                 </div>
               </Row>
+              {!phone && (
+                <Row title={translate('settings.sidebarMotion')} testId="sidebar-motion"
+                  desc={{
+                    ease: translate('settings.sidebarEase'),
+                    cascade: translate('settings.sidebarCascade'),
+                    scrub: translate('settings.sidebarScrub'),
+                  }[sidebarMotion.style]}>
+                  <div className="ic-tab-group" role="group" aria-label={translate('settings.sidebarMotion')}>
+                    {SIDEBAR_STYLES.map(id => (
+                      <button key={id} type="button" aria-pressed={sidebarMotion.style === id}
+                        className={`ic-tab-btn${sidebarMotion.style === id ? ' active' : ''}`}
+                        onClick={() => sidebarMotion.select(id)}>
+                        {{ ease: 'Ease out', cascade: 'Cascade', scrub: 'Scrub' }[id]}
+                      </button>
+                    ))}
+                  </div>
+                  <button type="button" className="ic-btn sm" disabled={sidebarMotion.isDefault}
+                    onClick={sidebarMotion.reset} data-testid="sidebar-width-reset">
+                    <Undo2 size={14} aria-hidden="true" />
+                    {translate('settings.resetSidebarWidth')}
+                  </button>
+                </Row>
+              )}
               <Row
                 title={translate('settings.colorPalette')}
                 desc={translate('settings.allPalettesSupportLightAndDark', { count: PALETTES.length })}
@@ -1981,6 +2041,7 @@ export default function SettingsView({
               </Row>
             </Section>
 
+            {!member && <>
             {updateSection}
 
             <Section title={translate('settings.chatDefaults')}>
@@ -2035,9 +2096,10 @@ export default function SettingsView({
 
             <div className="ic-settings-footer-link">
               <button
+                ref={advancedFooter}
                 type="button"
                 className="ic-btn ghost sm"
-                onClick={() => selectTab('diagnostics')}
+                onClick={() => selectTab('diagnostics', true)}
                 data-testid="settings-open-diagnostics"
               >
                 <SlidersHorizontal size={13} />
@@ -2045,6 +2107,7 @@ export default function SettingsView({
                 <ChevronRight size={13} />
               </button>
             </div>
+            </>}
           </>
         )}
 
@@ -2063,6 +2126,7 @@ export default function SettingsView({
 
         {activeTab === 'projects' && (
           <ProjectsTab
+            member={member}
             state={state}
             drafts={drafts}
             setDraft={setDraft}
@@ -2074,17 +2138,19 @@ export default function SettingsView({
           />
         )}
 
-        {activeTab === 'memory' && <MemorySettings state={state} notify={notify} />}
+        {activeTab === 'memory' && <MemorySettings state={state} activeProject={activeProject} tidyScope={tidyScope} Switch={Switch}
+          onOpenMemories={onOpenMemories} notify={notify} onStateUpdated={onStateUpdated} />}
 
-        {(activeTab === 'notifications' || notificationDirty) && (
-          <div hidden={activeTab !== 'notifications'}>
-            <NotificationSettings Switch={Switch} notify={notify} onDirtyChange={setNotificationDirty} />
-          </div>
+        {activeTab === 'remote' && (
+          <RemoteAccessSettings Switch={Switch} notify={notify} onSecurity={() => selectTab('security')}
+            hosts={drafts.allowedHosts} setHosts={value => setDraft('allowedHosts', value)} />
         )}
 
         {activeTab === 'security' && (
           <>
-            {auth && <AuthSection auth={auth} onAuthChanged={onAuthChanged} notify={notify} />}
+            {auth && <AuthSection auth={auth} several={typeof state?.accountId === 'string'} onAuthChanged={onAuthChanged} notify={notify} />}
+            {!member && <>
+            {auth && <AccountsSection Section={Section} Row={Row} enabled={auth.enabled} onStateUpdated={onStateUpdated} notify={notify} />}
             <Section title={translate('settings.dataArchives')}>
               <Row
                 title={translate('settings.dataRetention')}
@@ -2094,13 +2160,15 @@ export default function SettingsView({
               >
                 <div className="ic-notify-control">
                   <NumberField value={drafts.retentionDays} onChange={v => setDraft('retentionDays', v)} min={1} max={365} unit={translate('settings.days')} label={translate('settings.retention')} testId="input-retention-days" />
-                  <button type="button" className="ic-btn ghost sm" disabled={cleaning} onClick={handleRetentionCleanup} data-testid="btn-retention-cleanup">
-                    <Trash2 size={13} />
-                    <span>{cleaning ? translate('settings.cleaning') : translate('settings.cleanNow')}</span>
-                  </button>
+                  <BusyButton className="ghost sm" busy={cleaning} icon={Trash2} label={translate('settings.cleanNow')}
+                    busyLabel={translate('settings.cleaning')} onClick={handleRetentionCleanup} data-testid="btn-retention-cleanup" />
                 </div>
               </Row>
-              {retentionInfo && <DailyDocumentRetention report={retentionInfo.lastDailyRetention} />}
+              {manualResult && <ManualResult result={manualResult} />}
+              {retentionInfo && <>
+                <DailyDocumentRetention report={retentionInfo.lastDailyRetention} daily={retentionInfo.dailyMaintenance} />
+                <MaintenanceSpace key={manualResult?.cutoff || 0} daily={retentionInfo.dailyMaintenance} disabled={cleaning} />
+              </>}
               <Row
                 title={translate('settings.archiveIdleTopics')}
                 desc={translate('settings.archivedTopicsKeepTheirDataRestore')}
@@ -2121,42 +2189,10 @@ export default function SettingsView({
               )}
             </Section>
 
-            <CollapsibleGroup
-              title={translate('settings.allowedHosts')}
-              summary={hostsNeedRestart ? translate('settings.restartRequired') : (access?.allowedHosts?.length ? translate('settings.hosts', { count: access.allowedHosts.length }) : translate('settings.localLanOnly'))}
-              defaultOpen={hostsDefaultOpen}
-              testId="settings-allowed-hosts"
-            >
-              <div className="ic-set-list">
-                <Row
-                  title={translate('settings.allowedDomains')}
-                  desc={translate('settings.separateWithCommasOrNewlinesWithout')}
-                  hint={translate('settings.enterPublicDomainsUsedByA')}
-                  stacked
-                >
-                  <textarea
-                    className="ic-textarea ic-mono ic-hosts-input"
-                    rows={2}
-                    value={drafts.allowedHosts}
-                    onChange={e => setDraft('allowedHosts', e.target.value)}
-                    placeholder="ic.example.com, ic.example.net:8443"
-                    aria-label={translate('settings.allowedDomains')}
-                    spellCheck={false}
-                    data-testid="input-allowed-hosts"
-                  />
-                  <div className="ic-set-row-desc" data-testid="allowed-hosts-active">
-                    {access
-                      ? (access.allowedHosts.length
-                          ? translate('settings.active', { first: access.allowedHosts.join(translate('punctuation.list')), second: access.fromCli.length ? translate('settings.includesStartupFlags', { value: access.fromCli.join(translate('punctuation.list')) }) : '' })
-                          : translate('settings.activeLocalOnly', { value: access.allowLan ? translate('settings.lan') : '' }))
-                      : translate('settings.loadingActiveHosts')}
-                  </div>
-                  {hostsNeedRestart && (
-                    <div className="ic-badge warn" data-testid="allowed-hosts-restart">{translate('settings.savedRestartTheKernelToApply')}</div>
-                  )}
-                </Row>
-              </div>
-            </CollapsibleGroup>
+            <button type="button" data-testid="remote-link" className="ic-btn ghost ic-ra-link" onClick={() => selectTab('remote')}>
+              <Globe size={15} />{translate('remote.securityLink')}<ChevronRight size={14} />
+            </button>
+            </>}
           </>
         )}
 
@@ -2270,17 +2306,17 @@ export default function SettingsView({
 
             <section id="adv-diagnostics" className="ic-adv-group" data-testid="adv-section-diagnostics" aria-label={translate('settings.environmentChecksWakeLog')}>
               <div className="ic-adv-group-eyebrow">{translate('settings.advDiagnosticsEyebrow')}</div>
-              <DiagnosticsView embedded notify={notify} />
+              <DiagnosticsView embedded notify={notify} onOpenSkills={id => onNavigate('knowledge', { tab: 'skills', id, fromMore: phone })} />
             </section>
           </div>
         )}
-        </div>
+        </div>}
 
         {dirtyKeys.length > 0 && (
           <div className="ic-set-savebar" role="status" data-testid="settings-savebar">
             <span>{translate('settings.youHave')} {dirtyKeys.length} {translate('settings.unsavedChanges')}</span>
             <span className="ic-spacer" />
-            <button type="button" className="ic-btn ghost sm" onClick={() => setDrafts(base)} disabled={saving}>
+            <button type="button" className="ic-btn ghost sm" onClick={() => { editedHosts.current = null; setDrafts(base) }} disabled={saving}>
               <Undo2 size={13} />
               <span>{translate('knowledge.undo')}</span>
             </button>
@@ -2307,9 +2343,10 @@ const retentionReasonLabels = {
   active_todo: 'settings.retentionTask',
   active_topic: 'settings.retentionTopic',
   referenced: 'settings.retentionReferenced',
+  batch_limit: 'settings.retentionLimit',
 }
 
-function DailyDocumentRetention({ report }) {
+function DailyDocumentRetention({ report, daily }) {
   const title = translate('settings.retentionLastRun')
   if (!report) return <Row title={title} desc={translate('settings.retentionEmpty')} testId="last-daily-retention" />
 
@@ -2321,10 +2358,12 @@ function DailyDocumentRetention({ report }) {
   const incomplete = skipped > recorded.reduce((sum, key) => sum + reasons[key], 0)
   return (
     <div className="ic-set-row is-stacked ic-retention" data-testid="last-daily-retention">
+      <MaintenanceHeader daily={daily} title={report.at == null ? translate('settings.retentionNoTime') : translate('settings.retentionTime', { time: time(report.at) })} />
       <div>
         <div className="ic-retention-head">
           <span className="ic-set-row-title">{title}</span>
-          <span>{report.at == null ? translate('settings.retentionNoTime') : translate('settings.retentionTime', { time: time(report.at) })}</span>
+          {report.cutoff != null && report.documentsDeleted === 0 && skipped === 0 && !daily?.retention.error &&
+            <span className="ic-maintenance-clear">{translate('settings.retentionNoExpired')}</span>}
         </div>
         <div className="ic-set-row-desc">
           {report.cutoff == null
@@ -2354,6 +2393,7 @@ function DailyDocumentRetention({ report }) {
           {incomplete && <div>{translate('settings.retentionPartial')}</div>}
         </>
       ) : skipped !== 0 && <div>{translate('settings.retentionReasonsUnknown')}</div>}
+      <MaintenanceSteps daily={daily} />
     </div>
   )
 }

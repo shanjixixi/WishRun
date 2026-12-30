@@ -33,13 +33,20 @@ export const DONE_WINDOW_MODES = Object.freeze(['7d', 'all'])
 /** Local display step within the selected window, independent of the kernel's terminal page. */
 export const DONE_LANE_PAGE_SIZE = 50
 
-/** Chat column bounds while dragging the chat/board divider (desktop split view only). */
+/** Chat column of the desktop split view: no upper limit of its own, it may grow until the board is at its minimum. */
 export const SPLIT_CHAT_MIN = 360
-export const SPLIT_CHAT_MAX = 720
-/** The board keeps at least this much room so four folded/open lanes never collapse to nothing. */
+/** Narrowest board pane: one lane and its switch still read well. A window too small for both keeps the chat's 360px. */
+export const BOARD_WIDTH_MIN = 280
+/** Narrowest board with its lanes side by side. Below this it shows one lane and a lane switch, as on a phone. */
 export const SPLIT_BOARD_MIN = 420
 export const SPLIT_HANDLE_WIDTH = 6
 export const SPLIT_KEY_STEP = 16
+/** The same limits for `.ic-workbench.is-split` in app.css, which clamps again when the window changes size. */
+export const SPLIT_CSS_VARS = Object.freeze({
+  '--split-chat-min': `${SPLIT_CHAT_MIN}px`,
+  '--split-board-min': `${BOARD_WIDTH_MIN}px`,
+  '--split-handle-w': `${SPLIT_HANDLE_WIDTH}px`,
+})
 
 /**
  * Board head forms (with hysteresis against flicker while dragging the divider):
@@ -368,14 +375,12 @@ export function writeSplitChatWidth(width, s) {
   return n
 }
 
-/** Clamp a dragged chat width so both the chat (≥360px) and the board (≥420px) stay usable. */
+/** Clamp a dragged chat width so both the chat (≥360px) and the board (≥280px) stay usable. */
 export function clampSplitChatWidth(width, containerWidth = 0) {
-  const total = Number(containerWidth) || 0
-  const max = total > 0
-    ? Math.max(SPLIT_CHAT_MIN, Math.min(SPLIT_CHAT_MAX, total - SPLIT_BOARD_MIN - SPLIT_HANDLE_WIDTH))
-    : SPLIT_CHAT_MAX
   const n = Number(width)
   if (!Number.isFinite(n)) return SPLIT_CHAT_MIN
+  const total = Number(containerWidth) || 0
+  const max = total > 0 ? total - BOARD_WIDTH_MIN - SPLIT_HANDLE_WIDTH : Infinity
   return Math.round(Math.max(SPLIT_CHAT_MIN, Math.min(max, n)))
 }
 

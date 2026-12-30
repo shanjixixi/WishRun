@@ -2,7 +2,8 @@
 // #478 Back is a real history traversal. Taps are measured and delivered by Chromium, including over the floating bar.
 import assert from 'node:assert/strict'
 import { openCoreDb } from '../src/core/db.mjs'
-import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
+import { settleFrames } from './helpers/deterministic.mjs'
+import { atRest } from './helpers/page-at-rest.mjs'
 import { gone, shows, withPhonePage } from './helpers/phone-page.mjs'
 import { findChromium, renderTest } from './helpers/real-render.mjs'
 
@@ -38,43 +39,42 @@ function seed(dataDir) {
 }
 
 function check(name, body) {
-  renderTest('#478 ' + name, { skip, timeout: 110_000 }, signal => withPhonePage(signal, seed, async page => {
-    const { evaluate, send, tap, size, go, wait } = page
+  renderTest('#478 ' + name, { skip, timeout: 110_000 }, signal => withPhonePage(signal, seed, async phone => {
+    const page = await atRest(phone)
+    const { evaluate, send, tap, key, size, go, wait, look } = page
     const press = id => tap(sel(id))
     const tab = id => press('mobile-tab-' + id)
     const more = async id => {
       await tab('more')
       await press('more-' + id)
-      await wait(`${view(id)} && ${gone('more-sheet')}`)
+      await wait(`${view(id)} && ${gone('more-sheet')}`, 'more: ' + id)
     }
     const load = async (width = 390, height = 844, query = '') => {
       await size(width, height)
       await go('&welcome=0' + query)
     }
     const back = () => evaluate('history.back()')
-    const type = async (selector, text = draft) => {
-      await wait(`!!${el(selector)}`)
+    const Escape = () => key('Escape')
+    const type = async (selector, text = draft, wait = page.wait) => {
+      await wait(`!!${el(selector)}`, selector)
       await evaluate(`(e => { e.scrollIntoView({ block: 'center' }); e.focus(); e.select() })(${el(selector)})`)
       if (text) await send('Input.insertText', { text })
-      else await page.key('Backspace', 8)
-      await wait(`${el(selector)}?.value === ${JSON.stringify(text)}`)
+      else await key('Backspace', 8)
+      await wait(`${el(selector)}?.value === ${JSON.stringify(text)}`, selector + ' typed')
     }
     const bottom = async () => {
-      await evaluate(`${el(sel('agents-view'))}.scrollTop = 100000`)
-      await settleFrames(evaluate, 3)
-      assert.ok(await evaluate(`(e => e.scrollTop > 0 && e.scrollHeight - e.scrollTop - e.clientHeight < 1)(${el(sel('agents-view'))})`))
+      const pane = el(sel('agents-view'))
+      assert.ok(await look(sel('agents-view'), `(e => e.scrollTop > 0 && e.scrollHeight - e.scrollTop - e.clientHeight < 1)(${pane})`, `${pane}.scrollTop = 100000`))
     }
     const agent = async () => {
       await tab('agents')
       await press('agent-list-item-weaver')
-      await wait(`${shows('btn-delete-agent-trigger')} && ${depth} === 1`)
+      await wait(`${shows('btn-delete-agent-trigger')} && ${depth} === 1`, 'agent')
       await bottom()
     }
-    const asked = async (id, level) => {
-      await wait(`${shows(id)} && ${depth} === ${level} && document.activeElement === ${el(sel(id + '-cancel'))}`, id + ' focused on cancel')
-      await waitCssSettled(evaluate, sel(id))
-    }
-    await body({ ...page, load, press, tab, more, back, type, bottom, agent, asked })
+    /** The question is on top with the focus on its cancel button. A tap on it waits for it to come to rest. */
+    const asked = (id, level) => wait(`${shows(id)} && ${depth} === ${level} && document.activeElement === ${el(sel(id + '-cancel'))}`, id + ' focused on cancel')
+    await body({ ...page, poll: phone.wait, load, press, tab, more, back, Escape, type, bottom, agent, asked })
   }))
 }
 
@@ -101,42 +101,54 @@ check('团队在页尾改字后按返回，取消保留原稿，确认才回到�
   assert.equal(await evaluate(el(prompt) + '.value'), '')
 })
 
-check('删除 Agent 的确认键没有被底栏遮挡，取消、Esc、返回都不删，确认只发一次请求', async ({ load, agent, press, evaluate, wait, asked, back, key, tap }) => {
+// The bar in the page that used to ask before a dialog did.
+const INLINE = "!!document.querySelector('.ic-delete-confirm-bar')"
+// The question where it can be tapped: the whole button on the screen, over the bar, and nothing on top of it.
+const ASKED = `(() => {
+  const button = ${el(sel('confirm-delete-agent-confirm'))}
+  const r = button.getBoundingClientRect(), target = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+  const bar = document.querySelector('.ic-tabbar').getBoundingClientRect()
+  return { top: r.top, bottom: r.bottom, whole: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight,
+    own: target?.closest('button') === button, bar: r.bottom > bar.top || !!target?.closest('.ic-tabbar'),
+    inline: ${INLINE}, text: ${el(sel('confirm-delete-agent'))}.innerText }
+})()`
+
+/** In the page: deletions are counted, and answered when the test says so. */
+function holdDeletes() {
+  const original = window.fetch
+  window.deletes = []
+  window.fetch = (url, opts) => {
+    if (url !== '/api/rpc/delete-agent') return original(url, opts)
+    window.deletes.push(JSON.parse(opts.body).input.id)
+    return new Promise(resolve => { window.release = () => resolve(Response.json({ ok: true, result: { deleted: true } })) })
+  }
+}
+
+check('删除 Agent 的确认键没有被底栏遮挡，取消、Esc、返回都不删，确认只发一次请求', async ({ load, agent, press, evaluate, wait, look, asked, back, Escape }) => {
   const id = 'confirm-delete-agent'
+  const cancel = () => press(id + '-cancel')
   for (const [width, height] of [[390, 844], [375, 667], [320, 568]]) {
     await load(width, height)
     await agent()
-    await evaluate(`(() => {
-      const original = window.fetch
-      window.deletes = []
-      window.fetch = (url, opts) => {
-        if (url !== '/api/rpc/delete-agent') return original(url, opts)
-        window.deletes.push(JSON.parse(opts.body).input.id)
-        return new Promise(resolve => { window.release = () => resolve(Response.json({ ok: true, result: { deleted: true } })) })
-      }
-    })()`)
-    const open = async () => {
+    await evaluate(`(${holdDeletes})()`)
+    const open = async how => {
+      const where = `${width}×${height} ${how}`
       await press('btn-delete-agent-trigger')
-      await waitCssSettled(evaluate, '[role=alertdialog], .ic-delete-confirm-bar')
-      const hit = await evaluate(`(() => {
-        const button = document.querySelector('[data-testid="confirm-delete-agent-confirm"], [data-testid="btn-confirm-delete-agent"]')
-        const r = button.getBoundingClientRect(), target = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-        const bar = document.querySelector('.ic-tabbar').getBoundingClientRect()
-        return { top: r.top, bottom: r.bottom, whole: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight,
-          own: target?.closest('button') === button, bar: r.bottom > bar.top || !!target?.closest('.ic-tabbar'), inline: !!document.querySelector('.ic-delete-confirm-bar') }
-      })()`)
-      assert.ok(hit.whole && hit.own && !hit.bar && !hit.inline, width + ' ' + JSON.stringify(hit))
+      await wait("!!document.querySelector('[role=alertdialog], .ic-delete-confirm-bar')", where)
+      assert.equal(await evaluate(INLINE), false, where)
       await asked(id, 2)
-      assert.match(await evaluate(el(sel(id)) + '.innerText'), /织光/)
+      const hit = await look(sel(id), ASKED)
+      assert.ok(hit.whole && hit.own && !hit.bar && !hit.inline, `${where} ${JSON.stringify(hit)}`)
+      assert.match(hit.text, /织光/)
     }
-    for (const close of [() => press(id + '-cancel'), () => key('Escape'), back]) {
-      await open()
+    for (const close of [cancel, Escape, back]) {
+      await open(close.name)
       await close()
-      await wait(`${gone(id)} && ${depth} === 1 && ${shows('agents-detail-pane')}`)
-      assert.deepEqual(await evaluate('window.deletes'), [])
+      const deletes = await wait(`${gone(id)} && ${depth} === 1 && ${shows('agents-detail-pane')} && window.deletes`, `${width} ${close.name}`)
+      assert.deepEqual(deletes, [], close.name)
     }
-    await open()
-    await tap(sel(id + '-confirm'))
+    await open('confirm')
+    await press(id + '-confirm')
     await wait('!!window.release')
     await evaluate(`${el(sel(id + '-confirm'))}.click(); window.release()`)
     await wait(`${shows('agents-overview')} && ${depth} === 0`)
@@ -144,47 +156,55 @@ check('删除 Agent 的确认键没有被底栏遮挡，取消、Esc、返回都
   }
 })
 
-for (const [name, page, trigger, field, close] of [
+// Where the form is, what opens it, the field to type into, and its own close button.
+const FORMS = [
   ['添加记忆', 'knowledge', 'kb-btn-add-memory', sel('kb-memory-modal') + ' textarea', sel('kb-memory-modal') + ' .ic-modal-head button'],
   ['新建定时', 'schedules', 'btn-new-schedule', scheduleNote, sel('schedule-modal') + ' .ic-modal-foot button'],
   ['编辑额度', 'quota', 'quota-provider-edit-demo', sel('quota-form-label'), sel('quota-provider-modal') + ' .ic-modal-head button'],
   ['追发指令', 'board', 'todo-card-one', sel('drawer-note'), sel('drawer-close')],
-]) {
-  check(name + '未改直接关，有改动时返回只关一层，取消保留，确认丢弃', async ({ load, more, tab, press, wait, evaluate, type, back, asked, key, tap }) => {
+]
+
+for (const [name, page, trigger, field, close] of FORMS) {
+  check(name + '未改直接关，有改动时返回只关一层，取消保留，确认丢弃', async ({ load, more, tab, press, wait, evaluate, type, back, Escape, asked, tap }) => {
     await load()
     if (page === 'quota' || page === 'board') await tab(page)
     else await more(page)
     const level = await evaluate(depth)
+    const value = el(field) + '.value'
     const open = async () => {
       await press(trigger)
-      await wait(`!!${el(field)} && ${depth} === ${level + 1}`)
+      await wait(`!!${el(field)} && ${depth} === ${level + 1}`, name + ' open')
+      return evaluate(value)
     }
-    const closed = () => wait(`!${el(field)} && ${depth} === ${level} && ${gone(discard)}`)
-    await open()
-    const original = await evaluate(el(field) + '.value')
+    const closed = () => wait(`!${el(field)} && ${depth} === ${level} && ${gone(discard)}`, name + ' closed')
+    const x = () => tap(close)
+    const cancel = () => press(discard + '-cancel')
+
+    const original = await open()
     await back()
     await closed()
     await open()
     await type(field)
-    for (const [ask, cancel] of [[back, back], [() => key('Escape'), () => press(discard + '-cancel')], [() => tap(close), () => key('Escape')]]) {
+    // Every way to leave asks first, and every way to answer "keep it" leaves the form as it was.
+    for (const [ask, keep] of [[back, back], [Escape, cancel], [x, Escape]]) {
+      const how = `${name} ${ask.name} → ${keep.name}`
       await ask()
-      await wait(`!${el(field)} || ${shows(discard)}`)
-      assert.ok(await evaluate(shows(discard)), name + ' closed without asking')
+      await wait(`!${el(field)} || ${shows(discard)}`, how)
+      assert.ok(await evaluate(shows(discard)), how + ': closed without asking')
       await asked(discard, level + 2)
-      await cancel()
-      await wait(`${gone(discard)} && ${depth} === ${level + 1}`)
-      assert.equal(await evaluate(el(field) + '.value'), draft)
+      await keep()
+      await wait(`${gone(discard)} && ${depth} === ${level + 1}`, how)
+      assert.equal(await evaluate(value), draft, how)
     }
     await back()
     await asked(discard, level + 2)
     await press(discard + '-confirm')
     await closed()
-    await open()
-    assert.equal(await evaluate(el(field) + '.value'), original)
+    assert.equal(await open(), original)
   })
 }
 
-check('定时表单的首帧晚于返回确认，焦点仍停在取消', async ({ load, more, type, back, evaluate, wait }) => {
+check('定时表单的首帧晚于返回确认，焦点仍停在取消', async ({ load, more, type, back, evaluate, wait, poll }) => {
   await load()
   await more('schedules')
   await wait(shows('btn-new-schedule'))
@@ -198,11 +218,12 @@ check('定时表单的首帧晚于返回确认，焦点仍停在取消', async (
     }
     ${el(sel('btn-new-schedule'))}.click()
   })()`)
-  await wait(`${shows('schedule-modal')} && ${depth} === 2`)
-  await type(scheduleNote)
+  // The waits of the page itself need its frames: ask from here while they are held.
+  await poll(`${shows('schedule-modal')} && ${depth} === 2`)
+  await type(scheduleNote, draft, poll)
   await back()
   const focus = `document.activeElement === ${el(sel(discard + '-cancel'))}`
-  await wait(`${shows(discard)} && ${depth} === 3 && ${focus}`)
+  await poll(`${shows(discard)} && ${depth} === 3 && ${focus}`)
   await evaluate('window.resumeFrames()')
   await settleFrames(evaluate, 3)
   assert.ok(await evaluate(focus), await evaluate('document.activeElement.outerHTML.slice(0, 140)'))
@@ -257,22 +278,22 @@ check('更多返回原聊天、看板和团队，设置保留保存条，子页�
   await wait(`${chat} && ${depth} === 1`)
   await back()
   await wait(`${shows('mobile-home')} && ${depth} === 0`)
-  await tab('board')
-  await wait(board)
-  await more('knowledge')
-  await back()
-  await wait(`${board} && ${depth} === 0`)
-  await tab('agents')
-  await more('schedules')
-  await back()
-  await wait(`${shows('agents-overview')} && ${depth} === 0`)
-  await tab('quota')
-  await more('settings')
-  await more('schedules')
-  await back()
-  await wait(`${view('settings')} && ${depth} === 1`)
-  await press('more-page-back')
-  await wait(`${view('quota')} && ${depth} === 0`)
+  // A root tab, the pages opened on top of it, and what each step back shows. The last step is the button of the page.
+  const agents = shows('agents-overview')
+  const button = () => press('more-page-back')
+  for (const [root, shown, pages, steps] of [
+    ['board', board, ['knowledge'], [[back, board, 0]]],
+    ['agents', agents, ['schedules'], [[back, agents, 0]]],
+    ['quota', view('quota'), ['settings', 'schedules'], [[back, view('settings'), 1], [button, view('quota'), 0]]],
+  ]) {
+    await tab(root)
+    await wait(`${shown} && ${depth} === 0`, root)
+    for (const page of pages) await more(page)
+    for (const [leave, expected, level] of steps) {
+      await leave()
+      await wait(`${expected} && ${depth} === ${level}`, `${root}: ${leave.name} to ${level}`)
+    }
+  }
 })
 
 check('嵌套的更多页保留知识库页签、团队成员，横竖屏切换不丢来源', async ({ load, agent, more, press, wait, back, size }) => {

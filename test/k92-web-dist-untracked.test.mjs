@@ -21,6 +21,7 @@ function makeRepo({ dist = true } = {}) {
   const files = {
     'frontend/src/App.jsx': 'export default 1\n',
     'frontend/src/lib/x.js': 'export const x = 1\n',
+    'frontend/assets/engines/amp.svg': '<svg/>\n',
     'frontend/build.mjs': '// build\n',
     'frontend/package.json': '{}\n',
     'frontend/package-lock.json': '{}\n',
@@ -93,7 +94,7 @@ test('#92 CI installs frontend deps and builds before npm test', () => {
   assert.match(ci, /runs-on: \$\{\{ matrix\.os \}\}/)
   assert.match(ci, /os: \[ubuntu-26\.04\]/)
   assert.doesNotMatch(ci, /windows|core\.autocrlf/i)
-  assert.match(ci, /^    timeout-minutes: 25$/m)
+  assert.match(ci, /^    timeout-minutes: 35$/m)
   const iSyntax = ci.indexOf('run: node --check main.mjs')
   assert.ok(iSyntax > 0 && iSyntax < iInstall)
 })
@@ -108,7 +109,7 @@ test('#92 freshness: missing / fresh / stale per input class, equal mtime counts
     assert.deepEqual(r.missing, ['index.html', 'app.js', 'app.css'])
   } finally { missing.cleanup() }
 
-  for (const rel of ['frontend/src/lib/x.js', 'frontend/build.mjs', 'frontend/package.json', 'frontend/package-lock.json', 'src/shared/s.mjs']) {
+  for (const rel of ['frontend/src/lib/x.js', 'frontend/assets/engines/amp.svg', 'frontend/build.mjs', 'frontend/package.json', 'frontend/package-lock.json', 'src/shared/s.mjs']) {
     const repo = makeRepo()
     try {
       assert.equal(checkWebDistFreshness({ repoRoot: repo.root }).status, 'fresh')

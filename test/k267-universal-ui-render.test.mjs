@@ -304,7 +304,7 @@ renderTest('#267 真渲染：decision/plan 通用证据、交互对比、项目 
     await load({ cardId: created.baseline.id, lang: 'en' })
     await capture('02-before-decision-en-light.png', 'Before: English text-only decision')
     await load({ cardId: created.decision.id, lang: 'en' })
-    assert.equal(await evaluate(`document.querySelector('[data-testid="compare-before-badge-ba-fact-0"]')?.textContent`), 'Before')
+    assert.equal(await evaluate(`document.querySelector('[data-testid="compare-before-badge-ba-fact-0"]')?.textContent`), 'Before change')
     await capture('02-after-decision-en-light.png', 'After: English decision evidence')
     await load({ cardId: created.baseline.id, theme: 'dark' })
     await capture('03-before-decision-zh-dark.png', 'Before: dark text-only decision')
@@ -347,7 +347,7 @@ renderTest('#267 真渲染：decision/plan 通用证据、交互对比、项目 
     await evaluate(`document.querySelector('#sidebar-projects .ic-hover-action').click(); true`)
     const modalSwitch = '[data-testid="project-require-ui-confirm"]'
     await wait(`document.querySelector('${modalSwitch}')?.checked === true`)
-    assert.match(await evaluate(`document.querySelector('[data-testid="project-require-ui-confirm-hint"]').textContent`), /默认关闭.*非 UI 改动不受影响/)
+    assert.equal(await evaluate(`document.querySelector('[data-testid="project-require-ui-confirm-hint"]').textContent`), '默认关闭。开启后，涉及界面文件的改动需经你确认才能自动合入。其他改动不受影响。')
     await evaluate(`document.querySelector('${modalSwitch}').scrollIntoView({ block: 'center' }); true`)
     await settleFrames(evaluate, 3)
     await capture('08-after-project-modal-require-ui-confirm-zh-light.png', 'Project edit modal reflects enabled policy')
@@ -386,7 +386,7 @@ renderTest('#267 真渲染：decision/plan 通用证据、交互对比、项目 
     await wait(`!!document.querySelector('[data-testid="btn-edit-project-atlas"]')`)
     await evaluate(`document.querySelector('[data-testid="btn-edit-project-atlas"]').click(); true`)
     await wait(`document.querySelector('${settingsSwitch}')?.getAttribute('aria-checked') === 'false'`)
-    assert.match(await evaluate(`document.querySelector('${settingsSwitch}').closest('.ic-project-switch').textContent`), /Off by default.*non-UI changes are unaffected/)
+    assert.match(await evaluate(`document.querySelector('${settingsSwitch}').closest('.ic-project-switch').textContent`), /Off by default\. When enabled, only changes to UI files need your approval before automatic merge\./)
     await capture('09-after-settings-require-ui-confirm-en-light.png', 'English project switch and policy description')
 
     if (evidence) {

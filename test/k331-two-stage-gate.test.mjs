@@ -2,14 +2,16 @@
 // #331 两段式测试门禁：审查前跑受影响的测试，合入前补跑全量。真 Git、真 SQLite、真子进程，夹具见 helpers/merge-kernel.mjs。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { rmSync, writeFileSync } from 'node:fs'
+import diagnostics from 'node:diagnostics_channel'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildDeliverySnapshot } from '../src/core/cards.mjs'
 import { runDeterministicTestGate } from '../src/core/gate-runner.mjs'
+import { readTreePackageJson } from '../src/core/git-engine.mjs'
 import {
-  MAX_MERGE_GATE_RUNS, SNAPSHOT_BLOCKERS, affectedGateNote, isNonFullTestCommand, lastMergeMark, mergeEligibility, preReviewGate,
-  selectAffectedTests, stampGateScope, testCommandDigest,
+  MAX_MERGE_GATE_RUNS, SNAPSHOT_BLOCKERS, affectedGateNote, gateScope, isNonFullTestCommand, lastMergeMark, mergeEligibility, preReviewGate,
+  readTestScripts, selectAffectedTests, stampGateScope, testCommandDigest, traceTestCommand,
 } from '../src/core/two-stage-gate.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
 import { SUBSET, clickMerge, git, head, setup } from './helpers/merge-kernel.mjs'
@@ -905,6 +907,208 @@ const judge = (gate, over = {}) => mergeEligibility({
   gate, testCommand: 'npm test', headSha: HEAD_SHA, clean: true, baseBranch: 'main', baseTip: TIP, ...APPROVED, ...over,
 })
 
+test('#507 直接入口与一层、两层 npm 转发同样不能用作全量，旧 full 记录也不能放行', () => {
+  for (const [command, scripts] of [
+    ['npm run test:affected', {}],
+    ['npm test', { test: 'npm run test:affected' }],
+    ['npm run test', { test: 'npm run verify', verify: 'npm run --silent test:affected' }],
+    ['npm run --silent "ci"', { ci: 'npm test', test: 'node scripts/test-affected.mjs' }],
+    ['npm test', { test: 'npm run verify -- --list', verify: 'node scripts/run-tests.mjs' }],
+    ['npm test', { test: 'npm run --silent ci', ci: 'pytest --collect-only' }],
+    ['npm run ci -- --version', { ci: 'node test.mjs' }],
+    ['npm test', { test: 'npm run check -- -h' }],
+  ]) {
+    const label = JSON.stringify([command, scripts])
+    assert.equal(gateScope(command, null, scripts), 'partial', label)
+    assert.equal(isNonFullTestCommand(command, scripts), true, label)
+    assert.equal(stampGateScope(FULL_GATE, { command, scripts }).scope, 'partial', label)
+    for (const scope of ['full', undefined, 'partial', 'affected']) {
+      const gate = { ...FULL_GATE, scope, testCommandDigest: testCommandDigest(command) }
+      const v = judge(gate, { testCommand: command, scripts })
+      assert.deepEqual([v.ok, v.needsFullRun, v.reasonCode, v.fullCommand], [false, false, 'test_command_not_full', ''], label)
+    }
+  }
+})
+
+test('#507 正常 runner、无上下文和内核选测保留原口径', () => {
+  const own = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts
+  for (const scripts of [undefined, null, {}, own, { test: 'npm run all', all: 'node --test' },
+    { test: 'node --test one.test.mjs' }, { test: 'echo hello' }, { test: 'node scripts\\run-tests.mjs' }]) {
+    assert.equal(gateScope('npm test', null, scripts), 'full')
+    assert.equal(judge(FULL_GATE, { scripts }).ok, true)
+    assert.equal(gateScope('npm test -- --test-reporter=tap --test-reporter-destination "prints --list"', null, scripts), 'full')
+  }
+  const scripts = { test: 'npm run test:affected' }
+  assert.equal(gateScope('npm test', { command: 'npm run test:affected' }, scripts), 'affected')
+  assert.equal(gateScope('npm test', { reason: 'fallback' }, scripts), 'partial')
+  assert.equal(gateScope('npm test'), 'full')
+  assert.equal(gateScope('sh -c "npm run test:affected"', null, scripts), 'partial')
+})
+
+test('#507 静态追踪不执行脚本，环、过深、复杂 shell 和缺失脚本可诊断，未知不产生通过证据', t => {
+  const { root } = tempDir(t, 'ic-k507-static-')
+  const file = join(root, 'package.json')
+  const mark = join(root, 'started')
+  assert.equal(readTestScripts(root), null)
+  writeFileSync(file, '{')
+  assert.equal(readTestScripts(root), null)
+  writeFileSync(file, JSON.stringify({ scripts: { test: 'npm run ci', ci: 'node touch.cjs --list' } }))
+  writeFileSync(join(root, 'touch.cjs'), "require('node:fs').writeFileSync('started', 'started')")
+  const children = []
+  const watch = ({ process }) => children.push(process.spawnfile)
+  diagnostics.subscribe('child_process', watch)
+  try {
+    assert.equal(gateScope('npm test', null, readTestScripts(root)), 'partial')
+  } finally {
+    diagnostics.unsubscribe('child_process', watch)
+  }
+  assert.deepEqual(children, [])
+  assert.equal(existsSync(mark), false)
+  const chain = { test: 'npm run s2' }
+  for (let i = 2; i < 8; i++) chain['s' + i] = 'npm run s' + (i + 1)
+  assert.equal(gateScope('npm test', null, { ...chain, s8: 'pytest --collect-only' }), 'partial')
+  for (const [test, rest, reason] of [
+    ['npm test', {}, 'cycle'],
+    ['npm run a', { a: 'npm run b', b: 'npm run a' }, 'cycle'],
+    [chain.test, { ...chain, s8: 'npm run next', next: 'pytest --collect-only' }, 'depth'],
+    ['npm run missing', {}, 'missing'],
+    ['npm run constructor', {}, 'missing'],
+    ['npm run check | cat', { check: 'pytest --collect-only' }, 'shell'],
+    ['sh -c "npm run check"', { check: 'pytest --collect-only' }, 'shell'],
+    ['npm run "$TARGET"', { '$TARGET': 'npm run test:affected' }, 'shell'],
+    ['npm --prefix sub run check', { check: 'pytest --collect-only' }, 'unsupported'],
+  ]) {
+    const scripts = { test, ...rest }
+    const trace = traceTestCommand('npm test', scripts)
+    assert.deepEqual([trace.status, trace.reason], ['unknown', reason], test)
+    assert.ok(trace.chain.length <= 8)
+    assert.equal(isNonFullTestCommand('npm test', scripts), false)
+    assert.equal(stampGateScope({ executed: false, exitCode: 0 }, { command: 'npm test', scripts }).scope, 'partial')
+    assert.equal(judge(null, { scripts }).needsFullRun, true)
+  }
+})
+
+const aliasPackage = (test, verify = 'npm run --silent test:affected') =>
+  JSON.stringify({ scripts: { test, 'test:affected': 'node select.cjs', verify } }, null, 2)
+
+test('#507 两侧单独都是全量，只有合并树把两处改动连成选测，快照和实际合入都阻断', async t => {
+  const env = await setup(t, { autoMerge: false })
+  const { repo, ctl } = env
+  const runner = 'node full.cjs'
+  env.commit(repo, 'package.json', aliasPackage(runner, runner))
+  env.set({ testCommand: 'npm test' })
+  const { id, worktreePath } = await env.build('alias-composed')
+  env.commit(worktreePath, 'package.json', aliasPackage('npm run verify', runner))
+  const tip = env.commit(repo, 'package.json', aliasPackage(runner))
+  for (const dir of [repo, worktreePath]) assert.equal(gateScope('npm test', null, readTestScripts(dir)), 'full')
+  await env.review(id)
+  const stored = env.openCard(id).facts
+  const { snapshot } = await env.o.getDeliverySnapshot({ todoId: id })
+  for (const snap of [stored, snapshot]) {
+    assert.equal(snap.deliveryState.readyToMerge, false)
+    assert.equal(snap.deliveryState.mergeCheck.reasonCode, 'test_command_not_full')
+    assert.equal(snap.deliveryState.mergeCheck.needsFullRun, false)
+    assert.ok(!JSON.stringify(snap).includes('npm run verify'), '脚本内容不写入公开快照')
+  }
+  await assert.rejects(env.o.mergeBuild({ todoId: id }), /不能作为全量门禁/)
+  assert.equal(head(repo), tip)
+  assert.equal(ctl.runs().length, 1)
+  assert.equal(await readTreePackageJson(repo, 'f'.repeat(40)), null, '对象缺失时不能读主仓兜底')
+})
+
+test('#507 同树复用旧 full 记录也要先检查候选树中的别名', async t => {
+  const env = await setup(t, { autoMerge: false })
+  const base = env.commit(env.repo, 'package.json', aliasPackage('npm run verify'))
+  env.set({ testCommand: 'npm test' })
+  const { id, testGate } = await env.approved('alias-legacy')
+  env.db.updateTodo(id, { testGate: { ...testGate, scope: 'full' } })
+  await assert.rejects(env.o.mergeBuild({ todoId: id }), /不能作为全量门禁/)
+  assert.equal(head(env.repo), base)
+  assert.equal(env.ctl.runs().length, 1, '只执行了审查前的内核选测')
+})
+
+test('#507 选测未执行时按实际项目命令盖章，交付卡与守卫拒绝用预览补跑', async t => {
+  const env = await setup(t, { autoMerge: false })
+  const { repo, ctl } = env
+  const base = env.commit(repo, 'package.json', aliasPackage('npm run --silent test:affected -- --list'))
+  env.set({ testCommand: 'npm test' })
+  ctl.set('affected.rc', 2)
+  const { id, testGate } = await env.approved('alias-partial')
+  assert.deepEqual(env.events.filter(e => e.type === 'core.todo.gate.started').map(e => e.data.scope), ['affected', 'partial'])
+  assert.deepEqual([testGate.exitCode, testGate.scope], [0, 'partial'])
+  assert.match(env.openCard(id).body, /不能作为全量门禁/)
+  assert.equal(ctl.previewsAsGate(), 1)
+  const { ready, check, blockers } = await env.readiness(id)
+  assert.deepEqual([ready, check.ok, check.needsFullRun, blockers], [false, false, false, ['test_command_not_full']])
+  await assert.rejects(env.o.mergeBuild({ todoId: id }), /不能作为全量门禁/)
+  assert.equal(ctl.previewsAsGate(), 1)
+  assert.equal(head(repo), base)
+})
+
+test('#507 合入列车改用 npm test 时，队首也按队尾修复后的最终脚本复核', async t => {
+  const env = await setup(t, { autoMerge: false, coreOptions: { mergeTrainLimit: 2 } })
+  const { repo, ctl } = env
+  env.commit(repo, 'package.json', aliasPackage('npm run verify'))
+  const first = await env.approved('alias-first')
+  const lead = await env.approved('alias-lead')
+  const rider = await env.build('alias-fix')
+  env.commit(rider.worktreePath, 'package.json', aliasPackage('node full.cjs'))
+  await env.review(rider.id)
+  const merges = []
+  ctl.set('full.hold')
+  try {
+    for (const { id } of [first, lead, rider]) {
+      merges.push(env.o.mergeBuild({ todoId: id, onHold() {
+        // The lead calls onHold both on queueing and just before boarding the rider.
+        if (id === lead.id && env.todo(first.id).phase === 'done') env.set({ testCommand: 'npm test' })
+      } }).catch(err => err))
+      if (id === first.id) await ctl.fullStarted(1)
+      else await waitUntil(() => env.marks(id).at(-1) === 'merge.queued', { label: 'queued before the train departs' })
+    }
+  } finally {
+    ctl.clear('full.hold')
+  }
+  for (const result of await Promise.all(merges)) assert.equal(result.ok, true, result.message)
+  assert.equal(ctl.fullRuns(), 2)
+  for (const { id } of [lead, rider]) {
+    const gate = env.todo(id).testGate
+    assert.equal(gate.testCommandDigest, testCommandDigest('npm test'))
+    assert.equal(gate.merge.sha, head(repo))
+    assert.equal(gate.merge.train.length, 2)
+  }
+})
+
+for (const partial of [true, false]) {
+  test(`#507 工作树${partial ? '全量、候选树选测' : '选测、候选树恢复全量'}时快照与落仓一致`, async t => {
+    const env = await setup(t, { autoMerge: false })
+    const { repo, ctl } = env
+    const full = aliasPackage('node full.cjs')
+    const subset = aliasPackage('npm run verify')
+    env.commit(repo, 'package.json', partial ? full : subset)
+    env.set({ testCommand: 'npm test' })
+    const { id, testGate } = await env.approved('alias-drift')
+    assert.equal(testGate.scope, 'affected')
+    const before = await env.readiness(id)
+    assert.equal(before.ready, partial)
+    const tip = env.commit(repo, 'package.json', partial ? subset : full)
+    const { ready, check, blockers } = await env.readiness(id)
+    assert.deepEqual([ready, check.ok, check.needsFullRun], [!partial, false, !partial])
+    if (partial) {
+      assert.deepEqual(blockers, ['test_command_not_full'])
+      assert.equal(check.reasonCode, 'test_command_not_full')
+      await assert.rejects(env.o.mergeBuild({ todoId: id }), /不能作为全量门禁/)
+      assert.equal(head(repo), tip)
+      assert.equal(ctl.runs().length, 1)
+    } else {
+      assert.deepEqual(blockers, [])
+      await env.o.mergeBuild({ todoId: id })
+      assert.equal(env.todo(id).phase, 'done')
+      assert.equal(ctl.fullRuns(), 1)
+      assert.equal(ctl.runs().at(-1), 'full ' + head(repo))
+    }
+  })
+}
+
 test('#331 规则：一条门禁记录在合入时还值多少', () => {
   const full = FULL_GATE
   const clear = { ok: true, reasonCode: '', message: '', needsFullRun: false, fullCommand: '', unreviewed: false, reasons: [] }
@@ -975,6 +1179,7 @@ test('#331 规则：哪些命令不可能是全量测试', () => {
     'npm --prefix app run --silent "test:affected"', "npm run 'test:aff'ected -- --all", 'CI=1 npm run test:affected',
     'npm run test:affected:ci', 'node ./scripts/test-affected.mjs', '"/opt/node 22/bin/node" "/w t/scripts/test-affected.mjs" --base main',
     'node scripts\\test-affected.mjs', 'node scripts/test-affected.mjs --help',
+    'node scripts/run-tests.mjs --suite unit',
     'npm test -- --json', 'npm test -- --list', 'npm test -- --list=true', 'npx jest --listTests', 'pytest --collect-only',
     'npm test -- --help', 'npm test -- --version', 'npm test -- -h',
     'npm run lint && npm run test:affected -- --json', 'npm run test:affected;npm test', '(npm test -- --list)', 'npm ci\nnpm run test:affected',
@@ -982,10 +1187,10 @@ test('#331 规则：哪些命令不可能是全量测试', () => {
   ]
   const canBeFull = [
     '', 'npm test', 'npm run test', 'npm run test:unit', 'npm run test:render', 'npm run --silent ci', 'pnpm -r test', 'make test',
-    'node scripts/run-tests.mjs', 'node scripts/run-tests.mjs --suite unit', 'node --test --test-reporter=tap', FULL_V2,
+    'node scripts/run-tests.mjs', 'node scripts/run-tests.mjs --suite all', 'node --test --test-reporter=tap', FULL_V2,
     'node --version && npm test', 'npm ci && npm test', 'pytest -v', 'go test ./... -json', 'cargo test --message-format=json',
     'npx jest --coverage --coverageReporters=json-summary --outputFile=out.json', 'npx vitest run --reporter=json',
-    'npm test -- --test-name-pattern "prints --json and --list"', 'npm test # not npm run test:affected -- --json',
+    'npm test -- --test-reporter=tap --test-reporter-destination "prints --json and --list"', 'npm test # not npm run test:affected -- --json',
     'npm run test:affected-areas-docs', 'node scripts/listing.mjs --listen 0',
   ]
   for (const command of nonFull) assert.equal(isNonFullTestCommand(command), true, command)

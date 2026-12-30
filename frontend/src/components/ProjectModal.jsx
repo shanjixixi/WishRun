@@ -9,6 +9,7 @@ import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 import useHoldPage, { isChanged } from './useHoldPage.js'
+import BusyButton from './BusyButton.jsx'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 
@@ -71,6 +72,7 @@ export default function ProjectModal({
   const [avatarError, setAvatarError] = useState('')
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
   const [saving, setSaving] = useState(false)
+  const submittingRef = useRef(false)
   const [pickerTarget, setPickerTarget] = useState(null)
   // GitHub list state
   const [query, setQuery] = useState('')
@@ -244,7 +246,8 @@ export default function ProjectModal({
 
   const handleSubmit = async e => {
     e.preventDefault()
-    if (saving) return
+    // Two submit events can arrive before React commits the busy state.
+    if (saving || submittingRef.current) return
     // Enter on the GitHub list with nothing picked yet = pick the highlighted repo (second Enter creates).
     if (!isEdit && sourceMode === 'github-list' && !ghFallback && !selectedRepo) {
       const target = visibleRepos[highlight] || visibleRepos[0]
@@ -252,6 +255,7 @@ export default function ProjectModal({
       else notify?.(gh.loading ? translate('project.loadingGithubRepositories') : translate('project.noMatchesTryAnotherKeywordOr'), 'error')
       return
     }
+    submittingRef.current = true
     setSaving(true)
     setAvatarError('')
     try {
@@ -304,6 +308,7 @@ export default function ProjectModal({
       if (pendingAvatarFile || pendingAvatarReset) setAvatarError(msg)
       notify?.(msg, 'error')
     } finally {
+      submittingRef.current = false
       setSaving(false)
     }
   }
@@ -435,10 +440,9 @@ export default function ProjectModal({
     </div>
   )
 
-  const submitLabel = saving
-    ? (sourceMode === 'github-list' || sourceMode === 'github' ? translate('project.cloning') : translate('common.saving'))
-    : isEdit ? translate('project.saveChanges')
-      : (sourceMode === 'github-list' && !ghFallback && !selectedRepo) ? translate('project.selectHighlightedRepository') : translate('project.confirmCreation')
+  const submitLabel = isEdit ? translate('project.saveChanges')
+    : (sourceMode === 'github-list' && !ghFallback && !selectedRepo) ? translate('project.selectHighlightedRepository') : translate('project.confirmCreation')
+  const busyLabel = sourceMode === 'github-list' || sourceMode === 'github' ? translate('project.cloning') : translate('common.saving')
 
   const handleBackdropClose = () => dismissRef.current?.()
 
@@ -714,9 +718,8 @@ export default function ProjectModal({
 
             <div className="ic-modal-foot">
               <button type="button" className="ic-btn" onClick={onClose}>{translate('common.cancel')}</button>
-              <button type="submit" className="ic-btn primary" disabled={saving} data-testid="project-submit">
-                {submitLabel}
-              </button>
+              <BusyButton type="submit" className="primary" data-testid="project-submit"
+                busy={saving} label={submitLabel} busyLabel={busyLabel} />
             </div>
           </form>
         </div>

@@ -33,7 +33,12 @@ export default function useTopicStream(topic, submittedAt, onStateUpdated, onHan
 
   const [live, setLive] = useState(emptyLiveStream)
   const [liveSynced, setLiveSynced] = useState(false)
-  const [toolDetails, setToolDetails] = useState({})
+  // The final tool result and run.completed can share a React batch. Capture
+  // details with the outgoing cursor before clearing it for the next run.
+  const details = useRef({})
+  const handoff = useCallback((previous, at) => {
+    onHandoff({ ...previous, toolDetails: details.current, endedAt: Date.now() }, at)
+  }, [onHandoff])
   const [runTimings, setRunTimings] = useState({})
   const [syncPending, setSyncPending] = useState(false)
   const pendingEnd = useRef(null)
@@ -51,17 +56,17 @@ export default function useTopicStream(topic, submittedAt, onStateUpdated, onHan
   const cursor = useMemo(() => createLiveCursor((next, previous, at, source) => {
     if (previous.runId && previous.runId !== next.runId) {
       if (source === 'session' || source === 'terminal') awaitReply(previous.runId)
-      onHandoff(previous, source === 'topic' ? at : performance.now())
+      handoff(previous, source === 'topic' ? at : performance.now())
     }
-    if (next.runId !== previous.runId) setToolDetails({})
+    if (next.runId !== previous.runId) details.current = {}
     setLive(next)
-  }), [topicId, sessionId, onHandoff])
+  }), [topicId, sessionId, handoff])
 
   const previousTopic = useRef(topicId)
   useLayoutEffect(() => {
     // A model change can replace the session before its last terminal arrives.
     if (previousTopic.current === topicId && live.runId) {
-      onHandoff(live, awaitingTopic ? performance.now() : submittedAt)
+      handoff(live, awaitingTopic ? performance.now() : submittedAt)
     }
     previousTopic.current = topicId
     lastFrame.current = 0
@@ -70,7 +75,7 @@ export default function useTopicStream(topic, submittedAt, onStateUpdated, onHan
     setLiveSynced(false)
     pendingEnd.current = null
     setSyncPending(false)
-    setToolDetails({})
+    details.current = {}
   }, [cursor])
 
   // A new snapshot can be idle again even if the whole turn was missed by get-state.
@@ -104,7 +109,7 @@ export default function useTopicStream(topic, submittedAt, onStateUpdated, onHan
       if (ignored) return
       lastFrame.current = performance.now()
       if (evt.event === 'resumed' || evt.event === 'run.started') setLiveSynced(true)
-      if (evt.call_id) setToolDetails(prev => applyToolDetailEvent(prev, evt))
+      if (evt.call_id) details.current = applyToolDetailEvent(details.current, evt)
       if (endedRunId) {
         awaitReply(endedRunId)
         refreshState().catch(() => {})
@@ -159,5 +164,5 @@ export default function useTopicStream(topic, submittedAt, onStateUpdated, onHan
   }, [sessionId, topicRunId, needsPoll, cursor, refreshState])
 
   const liveRunning = live.running || Boolean(topic?.running && (!sessionId || !topicRunId))
-  return { live, liveRunning, liveSynced, runTimings, toolDetails, refreshState, cursor, connectSent }
+  return { live, liveRunning, liveSynced, runTimings, toolDetails: details.current, refreshState, cursor, connectSent }
 }

@@ -61,26 +61,26 @@ const brokenStore = {
   removeItem() { throw new Error('SecurityError') },
 }
 
-test('sidebar width: 196-420, grows past 252px only while the main canvas keeps 640px, never dragged keeps the token', () => {
+test('sidebar width: 160-420, grows past 252px only while the main canvas keeps 640px, never dragged keeps the token', () => {
   assert.equal(pane.SIDEBAR_WIDTH_STORAGE_KEY, 'infinite-code:sidebar-width')
   assert.equal(pane.SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH)
-  assert.deepEqual(pane.sidebarWidthBounds(1440), { min: 196, max: 420, default: 252 })
+  assert.deepEqual(pane.sidebarWidthBounds(1440), { min: 160, max: 420, default: 252 })
   assert.equal(pane.sidebarWidthBounds(900).max, 260, '900 - 640')
   assert.equal(pane.sidebarWidthBounds(861).max, 252, 'the default stays reachable on the narrowest desktop')
   assert.equal(pane.clampSidebarWidth(300, 861), 252)
   assert.equal(pane.clampSidebarWidth(200, 861), 200, 'shrinking always works')
-  assert.equal(pane.clampSidebarWidth(100, 1440), 196)
+  assert.equal(pane.clampSidebarWidth(100, 1440), 160)
   assert.equal(pane.clampSidebarWidth(999, 1440), 420)
   assert.equal(pane.clampSidebarWidth(301.6, 1440), 302)
   assert.equal(pane.clampSidebarWidth('garbage', 1440), 252)
   // The browser re-clamps a stored width with the same bounds, so a window resize needs no render.
   assert.equal(pane.sidebarWidthCss(300), 'min(300px, max(252px, 100vw - 640px))')
   assert.equal(pane.sidebarWidthCss(5000), 'min(420px, max(252px, 100vw - 640px))', 'a stored value is capped first')
-  assert.equal(pane.sidebarWidthCss(10), 'min(196px, max(252px, 100vw - 640px))')
+  assert.equal(pane.sidebarWidthCss(10), 'min(160px, max(252px, 100vw - 640px))')
   // Same numbers as the JS clamp the drag uses, at every desktop width.
   const css = (w, vw) => Math.min(pane.clampSidebarWidth(w), Math.max(252, vw - 640))
   for (const vw of [861, 892, 900, 1060, 1440, 2560]) {
-    for (const w of [196, 230, 252, 300, 420]) assert.equal(css(w, vw), pane.clampSidebarWidth(w, vw), `${w}@${vw}`)
+    for (const w of [160, 196, 230, 252, 300, 420]) assert.equal(css(w, vw), pane.clampSidebarWidth(w, vw), `${w}@${vw}`)
   }
 })
 
@@ -208,7 +208,7 @@ test('wiring: sidebar handle outside the keyed view panel, drawer handle on the 
   hasNot(read('frontend/src/lib/pane-resize.js'), /<[A-Z][A-Za-z]*[\s/>]/, 'the lib has no JSX')
 
   // Sidebar: state and handle in App, inside .ic-body, before <main> and the keyed view panel.
-  has(app, /const sidebarResizable = !isMobile && !sidebarRail/)
+  has(app, /\{!isMobile && \(\s*<PaneResizeHandle\s+className="ic-sidebar-resize"/, 'both desktop modes expose the edge')
   has(app, /style=\{sidebarWidth != null \? \{ '--sidebar-w': sidebarWidthCss\(sidebarWidth\) \} : undefined\}/)
   const body = app.indexOf('ref={bodyRef}')
   const sidebarHandle = app.indexOf('testId="sidebar-resize-handle"')
@@ -536,12 +536,12 @@ renderTest('桌面分隔条拖动、键盘、持久化和手机回退', {
     }, signal)
     await waitFor(() => evaluate(ready), 'workbench after reset')
 
-    // Sidebar: outside the keyed view panel, follows the pointer frame by frame, clamps at 196 / 420.
+    // Pause at 196 to exercise the existing narrow layout independently of the new 160px threshold.
     const sbHandle = '[data-testid=sidebar-resize-handle]'
     assert.equal(await width('.ic-sidebar'), 252)
     assert.equal(await evaluate(`Boolean(document.querySelector('${sbHandle}').closest('.ic-body') && !document.querySelector('${sbHandle}').closest('.ic-view-panel'))`), true)
     const widths = []
-    await drag(sbHandle, -80, 0, async () => widths.push(await width('.ic-sidebar')))
+    await drag(sbHandle, -56, 0, async () => widths.push(await width('.ic-sidebar')))
     assert.ok(widths[0] < 252 && widths.every((w, i) => i === 0 || w <= widths[i - 1]), `sidebar follows the pointer: ${widths.join(' > ')}`)
     assert.equal(await width('.ic-sidebar'), 196)
     assert.equal(await width('.ic-sb-scroll'), 196)

@@ -4,7 +4,7 @@
 // Files held open by someone else (launchd's kernel.out.log / kernel.err.log) are listed but never renamed.
 // #150: capLogFiles enforces a hard total for the JSONL family. Age only ever expires rotated generations (*.jsonl.1):
 // a current *.jsonl is never deleted for being old; it leaves only through rotation (by size or by the cap).
-import { readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { lstatSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
@@ -85,6 +85,14 @@ export function rotateLogFiles({ dir, maxBytes = DEFAULT_LOG_ROTATE_BYTES, reten
  * Returns the rotateLogFiles result with the capLogFiles result under `cap`.
  */
 export function logHygiene({ dir, maxBytes = DEFAULT_LOG_ROTATE_BYTES, retentionDays = 30, maxTotalBytes = DEFAULT_LOG_MAX_TOTAL_BYTES, now = Date.now(), dryRun = false } = {}) {
+  // Never turn a linked logs directory into a new deletion root. Report an unreadable root as a failure.
+  const root = dir && lstatSync(dir, { throwIfNoEntry: false })
+  if (root && !root.isDirectory()) {
+    return {
+      ...rotateLogFiles({ maxBytes, dryRun }), cap: capLogFiles({ maxTotalBytes, dryRun }),
+      error: 'unsafe-log-directory',
+    }
+  }
   const rotated = rotateLogFiles({ dir, maxBytes, retentionDays, now, dryRun })
   return { ...rotated, cap: capLogFiles({ dir, maxTotalBytes, dryRun, after: rotated }) }
 }

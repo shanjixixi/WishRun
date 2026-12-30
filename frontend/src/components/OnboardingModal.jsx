@@ -1,3 +1,4 @@
+import Migration from './Migration.jsx'
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { Activity, AlertTriangle, Bot, Check, CheckCircle2, ChevronRight, Copy, Cpu, Database, FolderGit2, FolderOpen, ListChecks, PackageOpen, RefreshCw, X } from 'lucide-react'
@@ -394,6 +395,7 @@ export default function OnboardingModal({
               {renderStepHead(0, translate('guide.engineCheck'))}
               {step === 0 ? (
                 <div className="ic-guide-inset">
+                  <Migration first/>
                   <div className="ic-row">
                     <span className={`ic-badge ${diagReady ? 'success' : diagStatus === 'error' ? 'danger' : ''}`}>
                       <Activity size={11} />

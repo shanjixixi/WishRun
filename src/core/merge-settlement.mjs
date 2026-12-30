@@ -127,6 +127,7 @@ export function createMergeSettlement({
       mergeCommitSha: mergeRes.mergeCommitSha,
       worktreeRemoved: Boolean(mergeRes.worktreeRemoved),
       branchDeleted: Boolean(mergeRes.branchDeleted),
+      ...(mergeRes.cleanupNote ? { cleanupNote: mergeRes.cleanupNote } : {}),
       mergedSkills,
       skillsLine,
       acceptanceResults,
@@ -239,6 +240,7 @@ export function createMergeSettlement({
             mergeCommitSha: mergeSha,
             worktreeRemoved: Boolean(payload.worktreeRemoved),
             branchDeleted: Boolean(payload.branchDeleted),
+            ...(payload.cleanupNote ? { cleanupNote: payload.cleanupNote } : {}),
           }
           if (cur.phase === 'done' && mergeSha && cur.mergeCommitSha === mergeSha) {
             if (rid) {
@@ -254,9 +256,9 @@ export function createMergeSettlement({
             : (canTransition(cur.phase, 'MERGE_COMPLETED')
                 ? transitionPhase(cur.phase, 'MERGE_COMPLETED')
                 : (canTransition(cur.phase, 'APPROVE_MERGE') ? transitionPhase(cur.phase, 'APPROVE_MERGE') : 'done'))
-          const cleanupSuffix = payload.worktreeRemoved && payload.branchDeleted
-            ? '（已自动清理工作树与分支）'
-            : (payload.worktreeRemoved ? '（已自动清理工作树）' : '')
+          const cleanupSuffix = payload.worktreeRemoved
+            ? (payload.branchDeleted ? '（已自动清理工作树与分支）' : '（已自动清理工作树）')
+            : (payload.cleanupNote ? `（已保留工作树与分支，${payload.cleanupNote}）` : '')
           const skillsLine = String(payload.skillsLine || '')
           const mergedSkills = Array.isArray(payload.mergedSkills) ? payload.mergedSkills : []
           const acceptanceResults = Array.isArray(payload.acceptanceResults) ? payload.acceptanceResults : []

@@ -11,9 +11,11 @@ import path from 'node:path'
 
 import {
   BOARD_LANES_STORAGE_KEY,
+  BOARD_WIDTH_MIN,
   DONE_WINDOW_MS,
   LANE_RAIL_WIDTH,
   SPLIT_CHAT_MIN,
+  SPLIT_CSS_VARS,
   WORKBENCH_SPLIT_STORAGE_KEY,
   activeFilterChips,
   applyBoardFilters,
@@ -120,12 +122,18 @@ test('board filters combine keyword, stage, kind and agent; chips are readable',
   assert.equal(activeFilterChips({}, { todos, agents }).length, 0)
 })
 
-test('split width clamps chat >= 360 and board >= 420, persists and resets', () => {
+test('split width clamps chat >= 360 and board >= 280, persists and resets', () => {
+  assert.equal(BOARD_WIDTH_MIN, 280)
   assert.equal(clampSplitChatWidth(200, 1200), SPLIT_CHAT_MIN)
-  assert.equal(clampSplitChatWidth(1000, 1000), 1000 - 420 - 6)
-  assert.equal(clampSplitChatWidth(2000, 3000), 720)
-  assert.equal(clampSplitChatWidth(500, 1200), 500)
-  assert.equal(clampSplitChatWidth(500, 700), 360)
+  assert.equal(clampSplitChatWidth(1000, 1000), 1000 - 280 - 6)
+  // Only the board's minimum stops the chat, on any screen.
+  assert.equal(clampSplitChatWidth(5000, 3000), 3000 - 280 - 6)
+  assert.equal(clampSplitChatWidth(900, 1200), 900)
+  // No room for both minimums: the chat keeps its own.
+  assert.equal(clampSplitChatWidth(500, 646), 360)
+  assert.equal(clampSplitChatWidth(500, 609), 360)
+  assert.equal(clampSplitChatWidth(500), 500)
+  assert.equal(clampSplitChatWidth(NaN, 1200), SPLIT_CHAT_MIN)
   const s = memStore()
   assert.equal(readSplitChatWidth(s), null)
   writeSplitChatWidth(512.4, s)
@@ -179,7 +187,12 @@ test('board JSX: fold rails, window toggle, split handle, expand shortcut, filte
   assert.match(wb, /⌘⇧↵/)
   assert.match(wb, /matchesBoardExpandKey\(e\)/)
   assert.match(wb, /<ProgressRing\b/)
-  assert.match(css, /\.ic-workbench\.is-split \{\s*grid-template-columns: clamp\(360px, var\(--ic-chat-w/)
+  // CSS clamps the split again with the constants of the drag, which reach it as custom properties.
+  assert.deepEqual(SPLIT_CSS_VARS, { '--split-chat-min': '360px', '--split-board-min': '280px', '--split-handle-w': '6px' })
+  assert.match(wb, /style=\{layoutMode === 'split' \? \{ \.\.\.SPLIT_CSS_VARS,/)
+  const split = /\.ic-workbench\.is-split \{\s*grid-template-columns:([^;]+);/.exec(css)[1]
+  assert.deepEqual([...new Set(split.match(/--split-[\w-]+/g))].sort(), Object.keys(SPLIT_CSS_VARS).sort())
+  assert.deepEqual(split.match(/\d+px/g), ['410px'], 'the only literal is the cap of the default width')
   assert.match(css, /\.ic-kanban-rail \{[^}]*width: 44px/)
   assert.match(css, /\.ic-todo-card-head \{[^}]*flex-wrap: nowrap/)
   assert.doesNotMatch(css, /repeat\(2, minmax\(210px, 1fr\)\)/, 'the 2x2 kanban breakpoint is gone')
@@ -189,7 +202,7 @@ test('board JSX: fold rails, window toggle, split handle, expand shortcut, filte
 })
 
 test('settings: primary tabs, deep-link aliases, drafts only patch changed fields', () => {
-  assert.deepEqual(SETTINGS_TABS.map(t => t.label), ['常规', '智能体与引擎', '项目', '记忆', '通知', '安全与数据'])
+  assert.deepEqual(SETTINGS_TABS.map(t => t.label), ['常规', '智能体与引擎', '项目', '记忆', '通知', '远程访问', '安全与数据'])
   assert.equal(normalizeSettingsTab('chief'), 'agents')
   assert.equal(normalizeSettingsTab('diagnostics'), 'diagnostics')
   assert.equal(normalizeSettingsTab('runtime'), 'diagnostics')

@@ -327,9 +327,9 @@ artifactTest('#359 知识库产物中心：与文件同列、筛选、预览、�
       }
     })()`)
   }
-  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 15, page: true })
+  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 16, page: true })
   await phone.click('kb-filter-toggle')
-  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 18, page: true })
+  assert.deepEqual(await measure('.ic-kb-page'), { small: [], out: [], count: 19, page: true })
   await phone.click('kb-filter-toggle')
   assert.deepEqual(await phone.evaluate(`[...document.querySelectorAll('.ic-artifact-open .ic-kb-row-meta > *')].filter(el => {
     const text = document.createRange()

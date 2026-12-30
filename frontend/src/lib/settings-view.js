@@ -13,8 +13,17 @@ export const SETTINGS_TABS = Object.freeze([
   { id: 'projects', get label() { return translate('settings.projectsTab') }, get desc() { return translate('settings.cloneDirectoryAndLinkedRepositories') } },
   { id: 'memory', get label() { return translate('memory.tab') }, get desc() { return translate('memory.desc') } },
   { id: 'notifications', get label() { return translate('push.tab') }, get desc() { return translate('push.desc') } },
+  { id: 'remote', get label() { return translate('remote.tab') }, get desc() { return translate('remote.desc') } },
   { id: 'security', get label() { return translate('settings.securityData') }, get desc() { return translate('settings.loginRetentionAndAllowedDomains') } },
 ])
+
+/** #578 Tabs of someone who is not the administrator: the look of this browser, their projects, their password. */
+const MEMBER_TABS = Object.freeze([
+  { id: 'general', get label() { return translate('settings.general') }, get desc() { return translate('account.generalDesc') } },
+  { id: 'projects', get label() { return translate('settings.projectsTab') }, get desc() { return translate('account.projectsDesc') } },
+  { id: 'security', get label() { return translate('account.mine') }, get desc() { return translate('account.mineDesc') } },
+])
+export const settingsTabs = member => (member ? MEMBER_TABS : SETTINGS_TABS)
 
 /** Secondary entry keeping the `diagnostics` id so deep links (quota strip, ⌘K) keep working. */
 export const SETTINGS_ADVANCED_TAB = Object.freeze({
@@ -110,15 +119,15 @@ const TAB_ALIASES = {
   auth: 'security',
 }
 
-export function normalizeSettingsTab(raw) {
+export function normalizeSettingsTab(raw, member = false) {
   const v = String(raw || '').trim()
-  if (TAB_IDS.includes(v)) return v
-  return TAB_ALIASES[v] || 'general'
+  const id = TAB_IDS.includes(v) ? v : TAB_ALIASES[v] || 'general'
+  return !member || MEMBER_TABS.some(t => t.id === id) ? id : 'general'
 }
 
-export function settingsTabLabel(raw) {
-  const id = normalizeSettingsTab(raw)
-  return ALL_TABS.find(t => t.id === id)?.label || translate('nav.settings')
+export function settingsTabLabel(raw, member = false) {
+  const id = normalizeSettingsTab(raw, member)
+  return (member ? MEMBER_TABS : ALL_TABS).find(t => t.id === id)?.label || translate('nav.settings')
 }
 
 const MIN = 60000
@@ -222,22 +231,6 @@ export function buildSettingsPatch(drafts = {}, keys = DRAFT_SAVE_KEYS) {
   // #71: validated by the kernel (bad entries reject the save); stored canonical, applied on the next start.
   if (set.has('allowedHosts')) patch.allowedHosts = String(drafts.allowedHosts || '').trim()
   return patch
-}
-
-/** Canonical host list of a comma/whitespace separated setting value (display only; the kernel validates). */
-export function splitAllowedHosts(value) {
-  return String(value || '').split(/[,，;；\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
-}
-
-/**
- * #71: whether the saved allowlist differs from what the running kernel enforces (it is read once at start).
- * `active` is `/api/system/info` → `access.fromSettings`; null while unknown.
- */
-export function allowedHostsNeedRestart(saved, active) {
-  if (!Array.isArray(active)) return false
-  const a = [...new Set(splitAllowedHosts(saved))].sort().join(',')
-  const b = [...new Set(active.map(h => String(h).toLowerCase()))].sort().join(',')
-  return a !== b
 }
 
 function exactCount(v) {

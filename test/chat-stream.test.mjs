@@ -138,8 +138,8 @@ test('WorkbenchView renders tools via the strip and replies via the clamped Assi
   assert.doesNotMatch(view, /ic-tool-chip/, 'old one-block-per-tool chips are gone')
   assert.match(view, /<LiveRunBlock/)
   assert.match(view, /<AssistantMessage/)
-  assert.match(parts, /splitToolStrip\(list\)\.visible/)
-  assert.match(parts, /fitToolStrip\(widths, strip\.clientWidth/)
+  assert.match(parts, /tools\.map\(\(tool, index\)/)
+  assert.match(parts, /<ToolStrip tools=\{calls\} details=\{activity.toolDetails\}/)
   assert.match(parts, /aria-expanded=\{!collapsed\}/)
   assert.equal(MESSAGE_CLAMP_PX, 248)
   // The action bar is a sibling of the bubble, never inside the clamped wrapper.

@@ -20,7 +20,8 @@ import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createHarnessRegistry } from '../src/harness/registry.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
-import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
+import { createFileGate, settleFrames, waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
+import { TRAVEL_MS } from '../frontend/src/lib/effort-slider.js'
 import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
 import { makeTempRoot, removeTempRoot, tempDir } from './helpers/temp-dir.mjs'
@@ -635,7 +636,12 @@ function pageSetup(catalog) {
   localStorage.setItem('infinite-code:locale', 'zh')
   const original = window.fetch
   window.fetch = async (url, init) => {
+    if (String(url).endsWith('/api/rpc/set-topic-model')) {
+      (window.__switches ||= []).push(JSON.parse(init.body).input)
+      if (window.__failSwitch) return Response.json({ ok: false, error: '切档失败' }, { status: 409 })
+    }
     if (/\/api\/rpc\/(get-model-catalog|refresh-harnesses)/.test(String(url))) {
+      if (JSON.parse(init.body).input?.refresh) window.__refreshes = (window.__refreshes || 0) + 1
       return new Response(JSON.stringify({ ok: true, result: catalog }), { headers: { 'content-type': 'application/json' } })
     }
     const response = await original(url, init)
@@ -653,7 +659,7 @@ function pageSetup(catalog) {
 }
 
 /** One topic open in a real page, its lead on the fake engine at `max`. Every launch is registered through renderTest here. */
-function pageTest(name, models, body) {
+function pageTest(name, models, body, prepare) {
   renderTest(name, { skip: !binary && '未找到 Chromium 或 Chrome', timeout: 110000 }, async (signal, t) => {
     const root = makeTempRoot('ic-k486-effort-page-')
     const f = engine(t)
@@ -663,6 +669,7 @@ function pageTest(name, models, body) {
       w = await workbench(f, { emitEvent(type, data) { web?.broadcast({ type, data }) } })
       w.core.db.updateSettings({ onboardingCompleted: true })
       seedChief(w.core, 'max')
+      prepare?.(w.core.db)
       const { id } = w.core.db.createTopic({ title: '思考深度', autopilot: false })
       web = createStandaloneServer({ core: w.core, runtime: w.runtime, log: quiet })
       const { port } = await web.listen(0)
@@ -680,7 +687,20 @@ function pageTest(name, models, body) {
       const menu = async () => {
         await click(at('composer-effort-btn'))
         await until(`${at('composer-effort-menu')}?.dataset.presence === 'open'`, 'effort menu')
-        return evaluate(`[...${at('composer-effort-menu')}.querySelectorAll('[role=menuitemradio]')].map(b => [b.dataset.testid.replace('composer-effort-', ''), b.getAttribute('aria-checked') === 'true'])`)
+        await waitCssSettled(evaluate, '#composer-effort-slider')
+        return evaluate(`(() => {
+          const slider = ${at('composer-effort-slider')}
+          return [...slider.querySelectorAll('[data-level]')].map(b => [b.dataset.level || 'default', b.dataset.level === slider.dataset.value])
+        })()`)
+      }
+      const pickLevel = async value => {
+        const dot = `#composer-effort-slider [data-level="${value === 'default' ? '' : value}"]`
+        const r = await evaluate(`document.querySelector('${dot}').getBoundingClientRect().toJSON()`)
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, x: r.x + r.width / 2, y: r.y + r.height / 2 })
+        }
+        await escape()
+        await until(`!${at('composer-effort-menu')}`, 'effort slider collapsed')
       }
       const post = async (text, turns) => {
         await evaluate(`${at('chat-composer-input')}.focus()`)
@@ -722,7 +742,7 @@ function pageTest(name, models, body) {
         }
       }
       const escape = () => send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      await body({ w, f, id, send, evaluate, at, until, click, pill, menu, post, say, agentForm, dialog, escape })
+      await body({ w, f, id, send, evaluate, at, until, click, pill, menu, pickLevel, post, say, agentForm, dialog, escape })
       assert.deepEqual(await evaluate('window.__pageErrors || []'), [])
     } finally {
       unwatch()
@@ -738,16 +758,17 @@ function pageTest(name, models, body) {
 /** Page-side: the model id a picker row stands for is the first part of its tooltip. */
 const PICKED = `[...document.querySelectorAll('[data-testid="model-picker-option"]')].map(b => ({ model: b.title.split(' · ')[0], sub: b.querySelector('.ic-model-option-sub').textContent, on: b.getAttribute('aria-selected') === 'true' }))`
 
-pageTest('推理档位 C2 真实页面：首选的档位在输入框菜单与 Agent 表单里都能看到、全部档位可选；切回默认后引擎依次收到 max、default；选择器勾选与胶囊一致', CATALOG.models, async ({ w, f, id, evaluate, at, until, pill, menu, say, agentForm, dialog, escape }) => {
+pageTest('推理档位 C2 真实页面：首选的档位在输入框滑块与 Agent 表单里都能看到、全部档位可选；切回默认后引擎依次收到 max、default；选择器勾选与胶囊一致', CATALOG.models, async ({ w, f, id, evaluate, at, until, pill, menu, pickLevel, say, agentForm, dialog, escape }) => {
   await pill('max')
   assert.deepEqual(await menu(), [['default', false], ...LEVELS.map(l => [l, l === 'max'])], 'every level Hermes takes')
-  assert.ok(await evaluate("[...document.querySelectorAll('.ic-effort-menu-item')].every(el => el.offsetHeight >= 40)"))
-  await evaluate(`${at('composer-effort-max')}.click()`) // the level in force: closes the menu, switches nothing
+  assert.ok(await evaluate(`${at('composer-effort-slider')}.offsetHeight >= 40`))
+  await pickLevel('max')
+  assert.deepEqual(await evaluate('window.__switches || []'), [])
   await say('第一轮', 1)
   assert.deepEqual(f.levels(), ['max'])
 
   assert.deepEqual((await menu()).filter(([, on]) => on), [['max', true]])
-  await evaluate(`${at('composer-effort-default')}.click()`)
+  await pickLevel('default')
   await pill('default')
   await say('第二轮', 2)
   assert.deepEqual(f.levels(), ['max', 'default'])
@@ -764,7 +785,7 @@ pageTest('推理档位 C2 真实页面：首选的档位在输入框菜单与 Ag
   // The agent form reads its levels through the same lookup; a model typed by hand keeps a level every Hermes model takes.
   await agentForm()
   const level = "document.querySelector('#agent-effort-0')"
-  const form = () => evaluate(`(() => { const s = ${level}; return [s.value, [...s.options].map(o => o.value)] })()`)
+  const form = () => evaluate(`(() => { const s = ${level}; return [s.dataset.value, [...s.querySelectorAll('[data-level]')].map(o => o.dataset.level)] })()`)
   assert.deepEqual(await form(), ['max', ['', ...LEVELS]])
   const field = dialog(0)
   await field.open()
@@ -779,7 +800,7 @@ pageTest('推理档位 C2 真实页面：首选的档位在输入框菜单与 Ag
 })
 
 pageTest('推理档位 C3 真实页面：同一模型在选择器、Agent 表单、⌘K 里都只有一行；行上的档位跟着切换与「下一轮」走；选回当前行不改配置', [PLAIN, OWN, XENON],
-  async ({ w, f, id, send, evaluate, at, until, click, pill, menu, post, agentForm, dialog, escape }) => {
+  async ({ w, f, id, send, evaluate, at, until, click, pill, menu, pickLevel, post, agentForm, dialog, escape }) => {
     const PICK = 'model-picker'
     /** [id, second line, on] of every row that shows the model, in either spelling. */
     const rows = async () => (await evaluate(PICKED)).filter(row => row.model.endsWith('acme:lab/neon')).map(row => [row.model, row.sub, row.on])
@@ -790,7 +811,7 @@ pageTest('推理档位 C3 真实页面：同一模型在选择器、Agent 表单
     }
     const level = async value => {
       await menu()
-      await click(at(`composer-effort-${value}`))
+      await pickLevel(value)
     }
     const shown = async expected => {
       await open()
@@ -877,6 +898,116 @@ pageTest('推理档位 C3 真实页面：同一模型在选择器、Agent 表单
     assert.deepEqual([kept.provider, kept.model, kept.effort, kept.label], ['custom:acme', 'lab/neon', 'low', '实验线路'])
   })
 
+async function assertFramedSlider(evaluate, slider) {
+  const frame = await evaluate(`(() => {
+    const el = ${slider}, style = getComputedStyle(el)
+    const box = el.getBoundingClientRect(), canvas = el.querySelector('canvas').getBoundingClientRect()
+    const dots = Array.from(el.querySelectorAll('[data-level]'), dot => dot.getBoundingClientRect())
+    return {
+      border: [style.borderLeftStyle, style.borderLeftWidth], fill: style.backgroundColor,
+      height: box.height, inset: [canvas.left - box.left, canvas.top - box.top, box.right - canvas.right, box.bottom - canvas.bottom],
+      ends: [dots[0].x + dots[0].width / 2 - box.left, box.right - dots.at(-1).x - dots.at(-1).width / 2],
+    }
+  })()`)
+  assert.deepEqual(frame.border, ['solid', '1px'])
+  assert.notEqual(frame.fill, 'rgba(0, 0, 0, 0)')
+  assert.equal(frame.height, 40)
+  assert.deepEqual(frame.inset, [1, 1, 1, 1])
+  assert.ok(frame.ends.every(x => x >= 19 && x <= 21), '球在两端与边框都有留白')
+}
+
+pageTest('聊天框滑块：框内展开，跨多档只预览，松手仅提交一次，键盘到顶、失败回退、Esc 收起，保留 Agent 预设', CATALOG.models,
+  async ({ w, id, send, evaluate, at, until, pill, menu, escape }) => {
+    await pill('max')
+    await menu()
+    const s = at('composer-effort-slider')
+    const button = at('composer-effort-btn')
+    await assertFramedSlider(evaluate, s)
+    assert.deepEqual(await evaluate(`[${button}.getAttribute('aria-controls'), ${button}.ariaExpanded,
+      ${s}.closest('#composer-effort-menu').role, ${s}.closest('.ic-composer-box') === ${at('chat-composer-box')}, ${s} === document.activeElement,
+      ${s}.role, ${s}.ariaValueNow, ${s}.ariaValueText, !!document.querySelector('.ic-effort-dust')]`),
+    ['composer-effort-menu', 'true', 'group', true, true, 'slider', '5', 'max', false])
+    const mouse = async (type, value) => {
+      const r = await evaluate(`${s}.querySelector('[data-level="${value}"]').getBoundingClientRect().toJSON()`)
+      await send('Input.dispatchMouseEvent', {
+        type, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, x: r.x + r.width / 2, y: r.y + r.height / 2, clickCount: 1,
+      })
+    }
+    await mouse('mousePressed', 'high')
+    await mouse('mouseMoved', 'medium')
+    await mouse('mouseMoved', 'low')
+    await until(`${s}.dataset.value === 'low'`, '预览中')
+    assert.deepEqual(await evaluate(`[${button}.textContent, window.__switches || []]`), ['max', []])
+    await mouse('mouseReleased', 'low')
+    await pill('low')
+    assert.deepEqual(await evaluate('window.__switches.map(r => [r.topicId, r.model, r.effort])'), [[id, NEON, 'low']])
+    assert.equal(w.core.db.listAgents().find(a => a.role === 'chief').modelConfigs[0].effort, 'max')
+    const key = key => send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key })
+    await evaluate('window.__failSwitch = true')
+    await key('ArrowUp')
+    await until(`window.__switches.length === 2 && ${s}.ariaDisabled === 'false' && ${s}.ariaValueText === 'low'`, '请求失败恢复原档')
+    assert.equal(await evaluate(`${button}.textContent`), 'low')
+    await evaluate('window.__failSwitch = false')
+    await key('End')
+    await until("document.querySelector('.ic-effort-dust')", '最高档可见爆散')
+    await pill('max')
+    assert.deepEqual(await evaluate('window.__switches.map(r => r.effort)'), ['low', 'medium', 'max'])
+    await escape()
+    await until(`!${s} && !document.querySelector('.ic-effort-dust') && document.activeElement === ${button}`, '收起清理并返回焦点')
+  })
+
+pageTest('聊天框滑块：手机暗色触屏取消不提交，减少动态效果下触屏到顶，点外部关闭', CATALOG.models,
+  async ({ send, evaluate, at, until, click, pill, menu }) => {
+    await pill('max')
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    await evaluate("document.documentElement.dataset.theme = 'dark'")
+    await until(at('composer-options'), '手机输入框')
+    await click(at('composer-options'))
+    await until(`${at('composer-effort-btn')}.offsetHeight > 0`, '展开选项')
+    await menu()
+    const s = at('composer-effort-slider')
+    const r = await evaluate(`${s}.getBoundingClientRect().toJSON()`)
+    assert.ok(r.left >= 0 && r.right <= 390 && r.top >= 0 && r.height >= 40)
+    const touch = (type, x) => send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: r.top + r.height / 2 }] : [] })
+    await touch('touchStart', r.left + 4)
+    await until(`${s}.ariaValueNow === '0'`, '预览默认')
+    await touch('touchCancel')
+    await until(`${s}.ariaValueText === 'max'`, '取消恢复')
+    assert.deepEqual(await evaluate('window.__switches || []'), [])
+    await touch('touchStart', r.left + 4)
+    await touch('touchEnd')
+    await pill('default')
+    await touch('touchStart', r.left + 4)
+    await touch('touchMove', r.right - 4)
+    await touch('touchEnd')
+    await pill('max')
+    await settleFrames(evaluate)
+    assert.deepEqual(await evaluate(`[window.__switches.map(r => r.effort), ${s}.ariaValueText,
+      !!document.querySelector('.ic-effort-dust'), ${s}.querySelector('canvas').style.opacity]`), [['', 'max'], 'max', false, '1'])
+    await touch('touchStart', 4)
+    await touch('touchEnd')
+    await until(`!${s}`, '点击浮层外关闭')
+  })
+
+pageTest('聊天框滑块：未上报档位时保留原值，只有显式恢复默认才清空话题档位', [{ ...OWN, reasoningEfforts: [] }],
+  async ({ w, evaluate, at, until, click, pill, menu }) => {
+    await pill('max')
+    await menu()
+    const panel = at('composer-effort-menu')
+    const slider = at('composer-effort-slider')
+    await until(`${panel}.innerText.includes('${zh['agents.resetEffort']}')`, '未列出档位提示')
+    assert.deepEqual(await evaluate(`[${slider}.ariaValueMax, ${slider}.ariaDisabled,
+      ${panel}.innerText.includes('${zh['models.effortUnreported']}'), ${panel}.innerText.includes('max'),
+      ${panel}.querySelectorAll('[data-level]').length, window.__switches || []]`), ['0', 'true', true, true, 1, []])
+    await click(`${panel}.querySelector('button')`)
+    await pill('default')
+    await until(`!${panel}.querySelector('button')`, '话题恢复默认')
+    assert.deepEqual(await evaluate('window.__switches.map(r => r.effort)'), [''])
+    assert.equal(w.core.db.listAgents().find(a => a.role === 'chief').modelConfigs[0].effort, 'max')
+  })
+
 pageTest('推理档位 C4 真实页面：从旧短写隐藏键恢复，重新隐藏只写完整键，Agent 当前行仍带标记', CATALOG.models,
   async ({ send, evaluate, at, until, click, pill, agentForm, dialog, escape }) => {
     await pill('max')
@@ -907,3 +1038,149 @@ pageTest('推理档位 C4 真实页面：从旧短写隐藏键恢复，重新隐
     await until(current('agent-model-combobox-0-dialog'), 'short catalog spelling stays marked in the agent form')
     assert.deepEqual(await first.rows(), [['', false], [NEON, true], [XENON.id, false]])
   })
+// Advance the actual paint callbacks synchronously. The rest of the page keeps its own clock.
+function burstFrames(travel) {
+  const slider = document.getElementById('agent-effort-0')
+  const weave = slider.querySelector('canvas')
+  const raf = window.requestAnimationFrame
+  const frames = new Map()
+  let now = 0, count = 0
+  function key(key) { slider.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })) }
+  function frame(t) {
+    now = t
+    const pending = [...frames.values()]
+    frames.clear()
+    for (const fn of pending) fn(t)
+    const dust = document.querySelector('.ic-effort-dust')
+    return [Number(weave.style.opacity), Boolean(dust), frames.size]
+  }
+  try {
+    window.requestAnimationFrame = fn => { frames.set(++count, fn); return count }
+    performance.now = () => now
+    key('Home')
+    frame(travel)
+    key('End')
+    const at = ms => frame(2 * travel + ms)
+    const start = at(0)
+    const dust = document.querySelector('.ic-effort-dust')
+    const overlay = [dust.width, dust.height, getComputedStyle(dust).pointerEvents, dust.parentElement === document.body]
+    const times = [start, ...[300, 750, 960, 1030, 1130, 1350].map(at)]
+    key('ArrowLeft')
+    key('End')
+    at(1550)
+    const second = document.querySelector('.ic-effort-dust')
+    for (let i = 0; i < 10; i++) { key('Home'); key('End') }
+    const interrupted = at(1551)
+    const clouds = document.querySelectorAll('.ic-effort-dust').length
+    key('ArrowLeft')
+    return { times, overlay, different: second !== dust, interrupted, clouds, end: at(1700) }
+  } finally {
+    window.requestAnimationFrame = raf
+    delete performance.now
+  }
+}
+
+pageTest('推理滑块：大总管历史最高档静止，真实键盘和拖动、爆散回收、改档中断、切模型去掉不支持的档位',
+  [OWN, { ...XENON, reasoningEfforts: ['none', 'low'] }],
+  async ({ w, send, evaluate, at, click, until, pill, agentForm, dialog }) => {
+    await pill('max')
+    await agentForm()
+    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 850, deviceScaleFactor: 2, mobile: false })
+    const s = at('agent-effort-slider-0')
+    await until(`${s}?.dataset.value === 'max'`, '最大档就绪')
+    await evaluate(`${s}.scrollIntoView({ block: 'center', behavior: 'instant' }); ${s}.focus()`)
+    await waitCssSettled(evaluate, '#agent-effort-0')
+    const box = () => evaluate(`${s}.getBoundingClientRect().toJSON()`)
+    const rect = await box()
+    assert.ok(rect.height >= 32 && rect.width > 100)
+    await assertFramedSlider(evaluate, s)
+    assert.equal(rect.top, await evaluate(`${at('agent-model-combobox-0-input')}.getBoundingClientRect().top`))
+    assert.deepEqual(await evaluate(`(() => {
+      const el = ${s}
+      return [el.id, el.role, el.tabIndex, el.ariaValueMin, el.ariaValueMax, el.ariaValueNow, el.ariaValueText,
+        document.getElementById(el.getAttribute('aria-labelledby')).textContent, getComputedStyle(el).touchAction,
+        document.querySelectorAll('.ic-effort-dust').length]
+    })()`), ['agent-effort-0', 'slider', 0, '0', '5', '5', 'max', zh['agents.reasoningEffort'], 'none', 0])
+    const film = await evaluate(`(${burstFrames})(${TRAVEL_MS})`)
+    assert.deepEqual(film.overlay, [2560, 1700, 'none', true])
+    assert.deepEqual(film.times.map(([opacity, dust, pending]) => [Math.round(100 * opacity), dust, pending]), [
+      [0, true, 1], [0, true, 1], [0, true, 1], [9, true, 1], [50, true, 1], [100, true, 1], [100, false, 0],
+    ])
+    assert.ok(film.different && film.clouds === 1 && film.interrupted[2] === 1)
+    assert.deepEqual(film.end, [1, false, 0])
+    await until(`${s}.dataset.value === 'high'`, '中止后稳定在高档')
+    assert.deepEqual(await box(), rect)
+    for (const [key, value] of [['Home', ''], ['ArrowRight', 'none'], ['ArrowUp', 'low'], ['ArrowDown', 'none'], ['ArrowLeft', '']]) {
+      await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key })
+      assert.equal(await evaluate(`${s}.dataset.value`), value)
+    }
+    const mouse = (type, x, dy = 0) => send('Input.dispatchMouseEvent', { type, x, y: rect.y + rect.height / 2 + dy, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 })
+    const point = await evaluate(`${s}.querySelector('[data-level="medium"]').getBoundingClientRect().x`)
+    await mouse('mousePressed', point)
+    await mouse('mouseReleased', point)
+    assert.equal(await evaluate(`${s}.dataset.value`), 'medium')
+    await mouse('mousePressed', rect.x + 2)
+    await mouse('mouseMoved', rect.right + 12, 44)
+    await mouse('mouseReleased', rect.right + 12, 44)
+    await until(`${s}.dataset.value === 'max'`, '拖到轨道外仍有捕获')
+    const field = dialog(0)
+    await field.open()
+    await click(field.option(XENON.id))
+    await field.shut()
+    await until(`${s}.ariaValueMax === '2'`, '模型的真实档位')
+    assert.deepEqual(await evaluate(`[${s}.dataset.value, ${s}.ariaValueText, !!document.querySelector('.ic-effort-dust')]`), ['', 'default', false])
+    await click(at('btn-save-agent'))
+    await until('window.__saved', '保存大总管默认档')
+    assert.equal(w.core.db.listAgents().find(a => a.role === 'chief').modelConfigs[0].effort, '')
+  })
+
+pageTest('推理滑块：普通 Agent 主备路由独立，暗色触屏、减少动态效果、未列出值重置与单档刷新',
+  [{ ...OWN, reasoningEfforts: ['off', 'max', 'ultra'] }, { ...XENON, reasoningEfforts: [] }],
+  async ({ w, send, evaluate, at, until, click, pill }) => {
+    await pill('max')
+    await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"Agent 团队\"]').click()")
+    const row = at('agent-list-item-agent-builder')
+    await until(row, '普通 Agent')
+    await click(row)
+    const s = at('agent-effort-slider-0'), backup = at('agent-effort-slider-1'), single = at('agent-effort-slider-2')
+    await until(`${s}?.ariaValueMax === '3' && ${backup}?.ariaValueMax === '3' && ${single}?.ariaValueMax === '0'`, '主用与备用路由')
+    await assertFramedSlider(evaluate, backup)
+    await evaluate(`${backup}.focus()`)
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowRight', code: 'ArrowRight' })
+    assert.deepEqual(await evaluate(`[${s}.dataset.value, ${backup}.dataset.value]`), ['off', 'max'])
+    const hint = `${single}.parentElement`
+    const text = await evaluate(`${hint}.innerText`)
+    assert.ok(text.includes(zh['models.effortUnreported']) && text.includes('xhigh') && text.includes(zh['agents.resetEffort']))
+    await click(`${hint}.querySelector('button')`)
+    await until(`!${hint}.querySelector('button')`, '已恢复默认')
+    const previous = await evaluate('window.__refreshes || 0')
+    await evaluate(`${single}.focus()`)
+    await until(`window.__refreshes > ${previous}`, '聚焦缺档线路刷新目录')
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    await evaluate("document.documentElement.dataset.theme = 'dark'")
+    await until(`${s}?.offsetHeight >= 40 && innerWidth === 390`, '手机表单')
+    await evaluate(`${s}.scrollIntoView({ block: 'center', behavior: 'instant' })`)
+    await waitCssSettled(evaluate, '#agent-effort-0')
+    const r = await evaluate(`${s}.getBoundingClientRect().toJSON()`)
+    assert.ok(r.left >= 0 && r.right <= 390)
+    for (const [type, x] of [['touchStart', r.left + 4], ['touchMove', r.right - 4], ['touchEnd']]) {
+      await send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: r.y + r.height / 2 }] : [] })
+    }
+    await until(`${s}.dataset.value === 'ultra'`, '末档按引擎顺序')
+    await settleFrames(evaluate)
+    assert.deepEqual(await evaluate(`(() => {
+      const ball = ${s}.querySelector('canvas')
+      const pixels = ball.getContext('2d').getImageData(ball.width - 40, ball.height / 2 - 5, 10, 10).data
+      return [${backup}.dataset.value, !!document.querySelector('.ic-effort-dust'), ball.style.opacity,
+        pixels.every((v, i) => i % 4 !== 3 || v === 255), ${s}.parentElement.getAnimations({subtree:true}).length]
+    })()`), ['max', false, '1', true, 0])
+    await click(at('btn-save-agent'))
+    await until('window.__saved', '保存普通 Agent')
+    const saved = w.core.db.listAgents().find(a => a.id === 'agent-builder')
+    assert.deepEqual(saved.modelConfigs.map(c => c.effort), ['ultra', 'max', ''])
+  }, db => db.saveAgent({
+    id: 'agent-builder', name: '织光', role: 'builder', harness: 'hermes-acp',
+    modelConfigs: [NEON, NEON, XENON.id].map((model, i) => ({ id: 'cfg-' + i, harness: 'hermes-acp', model, effort: i === 2 ? 'xhigh' : 'off' })),
+  }))

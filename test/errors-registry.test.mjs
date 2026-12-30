@@ -107,6 +107,24 @@ test('E2: registry entries are well-formed, unique, and use stable symbol anchor
   }
 })
 
+test('已本地化的错误建议与登记表逐字匹配，通知和许愿台错误均有对应译文', async () => {
+  const { default: zh } = await import('../frontend/src/lib/i18n/zh.js')
+  const { default: en } = await import('../frontend/src/lib/i18n/en.js')
+  const required = new Set([
+    'NOTIFY_CHANNEL_RETIRED', 'CARD_FORBIDDEN', 'CARD_NOT_FOUND',
+    'CARD_STALE_OFFER', 'CARD_DECISION_PENDING', 'CARD_GATE_PENDING',
+  ])
+  for (const { name, remedy } of ERRORS) {
+    const id = 'remedy.' + name
+    if (!required.has(name) && !Object.hasOwn(zh, id)) continue
+    assert.equal(zh[id], remedy, id)
+    assert.ok(en[id]?.trim(), id)
+    assert.doesNotMatch(en[id], /\p{Script=Han}/u, id)
+    required.delete(name)
+  }
+  assert.equal(required.size, 0)
+})
+
 test('E2: wire values the business layer branches on are pinned', () => {
   // Changing any of these breaks callers (e.g. runtime.test asserts -32001 for a rejected token).
   assert.deepEqual(

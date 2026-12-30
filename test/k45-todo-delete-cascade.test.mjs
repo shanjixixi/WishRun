@@ -326,7 +326,7 @@ test('#45 deleteTodoCascade is one transaction; a stale merging card (no merge i
 test('#45 drawer wording follows the new delete semantics (stop + own worktree + cascade), running cards are deletable', () => {
   const running = todoDeleteConfirmLines({ phase: 'building', worktreePath: '/x/wt', branchName: 'b' }).join('\n')
   assert.match(running, /先停止运行/)
-  assert.match(running, /本工作台创建的隔离工作树会被删除/)
+  assert.match(running, /将删除工作台创建的隔离工作树，未提交的改动无法恢复。已合入的分支一并删除，未合入的分支保留。/)
   assert.match(running, /原样保留/)
   assert.match(running, /定时规则、总管订阅/)
   assert.doesNotMatch(running, /不会被自动清理/)
@@ -337,7 +337,7 @@ test('#45 drawer wording follows the new delete semantics (stop + own worktree +
   }
   const idle = todoDeleteConfirmLines({ phase: 'done' }).join('\n')
   assert.doesNotMatch(idle, /停止运行|工作树/, 'no stop / worktree line for an idle card without a worktree')
-  assert.match(todoDeleteConfirmLines({ phase: 'merging' }).join('\n'), /合入正在执行会拒绝删除/)
+  assert.match(todoDeleteConfirmLines({ phase: 'merging' }).join('\n'), /合入期间无法删除任务卡，请等待合入结束。如果合入已中断，会先停止任务再删除。/)
 
   const report = {
     stopped: [{ ok: true }],

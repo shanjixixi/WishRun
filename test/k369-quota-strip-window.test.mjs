@@ -87,7 +87,7 @@ test('提示保留全部已上报窗口，只给当前显示的那个加标记�
   }
 })
 
-test('没有可用窗口、报错、余额、就绪、未配置、待探活各分支不变，也不带窗口标识', () => {
+test('没有可用窗口、报错、余额、就绪、未配置、待检查各分支不变，也不带窗口标识', () => {
   const unreported = [{ ...claudeBoth[1], usageReported: false }]
   for (const [windows, status, metric, tone] of [
     [[], { balance: '¥20.83' }, '¥20.83', 'ok'],
@@ -96,14 +96,14 @@ test('没有可用窗口、报错、余额、就绪、未配置、待探活各�
     [unreported, { plan: 'SuperGrok' }, 'SuperGrok', 'ok'],
     [[], { status: 'ready', configured: true }, '已就绪', 'ok'],
     [[], { status: 'unconfigured', configured: false }, '未配置', 'muted'],
-    [[], { status: 'checking' }, '待探活', 'muted'],
+    [[], { status: 'checking' }, '待检查', 'muted'],
     [claudeBoth, { status: 'error', error: 'HTTP 401', stale: true }, '异常', 'danger'],
   ]) {
     const c = chip(windows, status)
     assert.deepEqual([c.metric, c.tone, c.pct, c.windowLabel], [metric, tone, null, undefined], JSON.stringify(status))
   }
   assert.match(chip(claudeBoth, { status: 'error', error: 'HTTP 401', stale: true }).tooltip, /上次有效/)
-  assert.equal(selectVisibleQuotaProviders([{ id: 'x', provider: 'kimi', enabled: true }]).visible[0].metric, '待探活')
+  assert.equal(selectVisibleQuotaProviders([{ id: 'x', provider: 'kimi', enabled: true }]).visible[0].metric, '待检查')
 })
 
 test('额度与用量页仍列出全部窗口，徽标与异常计数仍按最紧窗口', () => {

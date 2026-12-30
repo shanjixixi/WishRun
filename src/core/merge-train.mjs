@@ -81,33 +81,48 @@ export function createMergeTrain({
     kind: 'merge.stopped', ...(err?.mergeCancelled ? { cancelled: true } : {}), event: `未合入，已退回待处理：${String(err?.message || err)}`,
   })
 
-  // A rider goes back to its place in the line. One that was stopped or sent back meanwhile leaves the line as well.
-  function getOff(car, reason) {
-    const gone = !isStopping() && !inMerging(car)
-    leaveGate(car.todo.id, { kind: 'merge.queued', ...ticketOf(car), event: reason })
-    unlockCard(car.todo.id)
-    mergeQueue.alight(car.ticket, gone ? { error: cancelled('合入期间任务卡状态已变化，拒绝合入') } : {})
+  // A rider either returns to its place (reason) or leaves with a result. A failed cleanup must not
+  // skip the remaining steps, strand the next rider or replace the lead's error.
+  function releaseRider(car, { reason, landed, error }) {
+    const todoId = car.todo.id
+    const cleanup = (step, action) => {
+      try { action() } catch (err) {
+        log?.warn?.('[core] merge rider cleanup failed', { todoId, step, error: String(err?.message || err) })
+      }
+    }
+    if (reason) {
+      try {
+        if (!isStopping() && !inMerging(car)) error = cancelled('合入期间任务卡状态已变化，拒绝合入')
+        else leaveGate(todoId, { kind: 'merge.queued', ...ticketOf(car), event: reason })
+      } catch (err) {
+        error = err // Could not restore the queue mark. Stop this ticket instead of running it again.
+      }
+    }
+    if (error) cleanup('stop', () => leaveGate(todoId, stopMark(error)))
+    cleanup('unlock', () => unlockCard(todoId))
+    cleanup('alight', () => mergeQueue.alight(car.ticket, { landed, error }))
   }
 
-  // Why a rider cannot stay, judged as part of what lands with `tree`. '' = it can.
-  function whyOff(car, tree) {
+  // Why a rider cannot stay, judged against the final car's tree and scripts. '' = it can.
+  function whyOff(car, landing) {
     if (!inMerging(car)) return '合入期间任务卡状态已变化'
     if (car.facts.planError) return String(car.facts.planError.message)
-    car.pass = judgeMergeFacts(car.todo, car.input, car.claim, car.facts, tree)
+    car.pass = judgeMergeFacts(car.todo, car.input, car.claim, car.facts, landing)
     car.todo = car.pass.todo
     const { verdict, stuck } = car.pass
     return stuck || !(verdict.ok || verdict.needsFullRun) ? verdict.message : ''
   }
 
   // Read every car anew and judge them together. Riders that cannot go on get off; that changes the merge commits
-  // behind them, so the rest is read once more. Returns the cars that stay. What stands against the lead throws.
+  // behind them, so the rest is read once more. Remove riders in place before releasing their tickets:
+  // if the lead is refused on the next pass, run's finally must only see the riders still aboard.
   async function survey(cars, { gating }) {
     for (;;) {
-      let ahead = null
+      let landing
       for (const car of cars) {
-        car.facts = await readMergeFacts(car.todo, car.input, { plan: true, previous: car.facts?.candidate, onto: ahead })
+        car.facts = await readMergeFacts(car.todo, car.input, { plan: true, previous: car.facts?.candidate, onto: landing?.candidate })
         if (!car.facts.candidate) break
-        ahead = car.facts.candidate
+        landing = car.facts
       }
       // Nothing waits from here on, so what is judged is what is true when the caller goes on.
       const [lead, ...riders] = cars
@@ -115,17 +130,17 @@ export function createMergeTrain({
       let off = null
       let reason = ''
       for (const car of lead.facts.candidate ? riders : []) {
-        reason = whyOff(car, ahead.tree)
+        reason = whyOff(car, landing)
         if (reason) { off = car; break }
       }
       if (off) {
-        cars = cars.filter(car => car !== off)
-        getOff(off, `已离开 #${lead.todo.number} 的合入列车，回到合入队列：${reason}`)
+        cars.splice(cars.indexOf(off), 1)
+        releaseRider(off, { reason: `已离开 #${lead.todo.number} 的合入列车，回到合入队列：${reason}` })
         continue
       }
-      lead.pass = await assertMergeable(judgeMergeFacts(lead.todo, lead.input, lead.claim, lead.facts, ahead?.tree), lead.input, { gating })
+      lead.pass = await assertMergeable(judgeMergeFacts(lead.todo, lead.input, lead.claim, lead.facts, landing), lead.input, { gating })
       lead.todo = lead.pass.todo
-      return cars
+      return
     }
   }
 
@@ -183,9 +198,11 @@ export function createMergeTrain({
   // its own runs in its worktree when the merge has the same files, everything else in a disposable worktree.
   // `outcome`: 'passed', recorded on every car; 'split', `cars` is the half to go on with; 'left', a rider was stopped
   // and the result is worth nothing; 'failed', the first failure of a card on its own, which keeps its place and is run
-  // once more. The second settles the card like a failed build gate and wakes the Chief. Every other way out throws.
+  // once more. The second settles the card like a failed build gate and wakes the Chief. Every other way out throws, also
+  // a green run whose manifest does not prove that it was a full one (#573): no test failed, so no card does, and running
+  // the same tree again would not say more.
   async function test(repoKey, cars, { command, gap, failure }) {
-    if (!command || isNonFullTestCommand(command)) throw new Error(NON_FULL_COMMAND_MESSAGE)
+    if (!command || isNonFullTestCommand(command, cars.at(-1).facts.scripts)) throw new Error(NON_FULL_COMMAND_MESSAGE)
     const [lead] = cars
     const solo = cars.length === 1
     const { project, headSha, drift } = lead.pass
@@ -204,8 +221,9 @@ export function createMergeTrain({
       else await checkoutMergeCandidate({ ...place, sha })
       // A card may have been stopped while Git was writing the files.
       result = isStopping() || !cars.every(inMerging) ? { cancelled: true } : await runTrackedTestGate({
-        todoId: lead.todo.id, todoNumber: lead.todo.number, command, cwd, project, bindGitHead: true, baseDrift: drift, depsFrom,
+        todoId: lead.todo.id, todoNumber: lead.todo.number, command, cwd, project, bindGitHead: true, requireFull: true, baseDrift: drift, depsFrom,
         riders: cars.slice(1).map(({ todo }) => todo.id),
+        sources: ownFiles ? [] : cars.map(({ todo, facts }) => ({ worktreePath: todo.worktreePath, headSha: facts.headSha })),
       })
     } finally {
       if (!isDisposed()) clearLiveActivity(lead.todo.id)
@@ -214,10 +232,11 @@ export function createMergeTrain({
     const riderLeft = inMerging(lead) && !cars.every(inMerging)
     if (isStopping() || (result.cancelled && !riderLeft)) throw cancelled('测试门禁已中止，拒绝合入')
     if (!inMerging(lead)) throw cancelled('合入期间任务卡状态已变化，拒绝合入')
-    if (riderLeft) return { outcome: 'left', cars }
+    if (riderLeft) return { outcome: 'left' }
     if (result.gate.headSha !== (ownFiles ? headSha : sha)) throw new Error('工作树 HEAD 在合入前发生变化，请重新审查后再合入')
 
-    const passed = result.gate.executed && result.gate.exitCode === 0
+    const green = result.gate.executed && result.gate.exitCode === 0
+    const passed = green && result.gate.scope === 'full'
     // The record is about the card's commit, like every gate record; `merge` says what it was tested as.
     const recordFor = car => {
       const { baseDrift, ...gate } = result.gate
@@ -244,7 +263,7 @@ export function createMergeTrain({
           timeline: [...db.getTodo(car.todo.id).timeline, { at: clock(), event: `合入前全量测试门禁通过（${what}）：${gate.summary}` }],
         })
       }
-      return { outcome: 'passed', cars }
+      return { outcome: 'passed' }
     }
     if (!solo) {
       // Not on the record of any card: nobody knows yet whose failure it is.
@@ -252,14 +271,19 @@ export function createMergeTrain({
       const kept = cars.slice(0, half(cars.length))
       const event = `合入列车（${what}）的全量测试门禁未通过，拆成两半分别重测，尚不能断定是哪张卡：${result.gate.summary}`
       noteAll(kept, event)
-      for (const car of cars.slice(kept.length)) getOff(car, `${event}。本卡回到合入队列`)
-      return { outcome: 'split', cars: kept }
+      for (const car of cars.splice(kept.length)) releaseRider(car, { reason: `${event}。本卡回到合入队列` })
+      return { outcome: 'split' }
+    }
+
+    if (green && !passed) {
+      suspects.delete(repoKey) // found
+      throw new Error(`合入前全量测试的运行清单核对未通过（${what}）：${result.gate.manifest?.problem || '不是全量'}，拒绝合入`)
     }
 
     const gate = recordFor(lead)
     if (!passed && gate.executed && !failure) {
       noteAll(cars, `合入前全量测试门禁首次未通过（${what}），保留队位并原地重跑 1 次：${gate.summary}`)
-      return { outcome: 'failed', cars, failure: gate }
+      return { outcome: 'failed', failure: gate }
     }
     if (failure) {
       const first = clipChars(failure.summary, MAX_SUMMARY_CHARS / 2 - 40)
@@ -275,7 +299,7 @@ export function createMergeTrain({
         testGate: gate,
         timeline: [...latest.timeline, { at: clock(), event: `合入前全量测试门禁通过（${what}）：${gate.summary}` }],
       })
-      return { outcome: 'passed', cars }
+      return { outcome: 'passed' }
     }
     suspects.delete(repoKey) // found
     const failed = db.updateTodo(latest.id, {
@@ -304,22 +328,24 @@ export function createMergeTrain({
 
   // The base branch has moved. Settling is bookkeeping, one card's trouble with it does not touch the others.
   async function settleAll(cars, merged) {
-    const settled = []
+    let lead
     for (const [i, car] of cars.entries()) {
-      settled.push(await settleMerged(car, merged[i]).then(value => ({ value }), error => ({ error })))
-      if (!car.ticket) continue
-      const { value, error } = settled[i]
-      if (error) leaveGate(car.todo.id, stopMark(error))
-      unlockCard(car.todo.id)
-      mergeQueue.alight(car.ticket, value ? { landed: value } : { error })
+      let result
+      try {
+        result = { landed: await settleMerged(car, merged[i]) }
+      } catch (error) {
+        result = { error }
+      }
+      if (i === 0) lead = result
+      else releaseRider(car, result)
     }
-    if (settled[0].error) throw settled[0].error
-    return settled[0].value
+    if (lead.error) throw lead.error
+    return lead.landed
   }
 
   async function run({ repoKey, ...lead }) {
     const opId = randomBytes(6).toString('hex')
-    let cars = [lead]
+    const cars = [lead]
     let gating = false // in `merging`, Git untouched
     let landing = false // whatever goes wrong now is a failed merge
     let alone = false
@@ -331,7 +357,7 @@ export function createMergeTrain({
       // #365 Test the merge commit, then land that very commit. A base branch somebody else moved gets a new merge
       // commit, tested again unless its files are the same.
       for (;;) {
-        cars = await survey(cars, { gating })
+        await survey(cars, { gating })
         if (lead.facts.planError) {
           startMerge(lead)
           landing = true
@@ -356,16 +382,13 @@ export function createMergeTrain({
             landing = cars.length === 1
             if (landing) throw err
             // One of them stands in the way. The lead goes on alone, the others come first in their turn.
-            for (const car of cars.slice(1)) getOff(car, `#${lead.todo.number} 的合入列车未能落仓，回到合入队列：${String(err.message)}`)
-            cars = [lead]
+            for (const car of cars.splice(1)) releaseRider(car, { reason: `#${lead.todo.number} 的合入列车未能落仓，回到合入队列：${String(err.message)}` })
             alone = true
             continue
           }
           // Git already succeeded. Subsequent bookkeeping is never a merge failure.
           for (const { todo } of cars) suspects.get(repoKey)?.delete(todo.id)
-          const landed = cars
-          cars = [lead]
-          return await settleAll(landed, merged)
+          return await settleAll(cars.splice(0), merged)
         }
         if (passes >= MAX_MERGE_GATE_RUNS) {
           throw new Error(`${owing.message}，已连续重跑 ${passes} 次全量测试门禁，请等基准分支稳定后再合入`)
@@ -382,7 +405,6 @@ export function createMergeTrain({
         boarded = false
         gating = true
         const tested = await test(repoKey, cars, { command: owing.fullCommand, gap: owing.message, failure })
-        cars = tested.cars
         failure = tested.failure || failure
         if (tested.outcome === 'passed') passes += 1
       }
@@ -396,7 +418,7 @@ export function createMergeTrain({
       } else if (gating) leaveGate(lead.todo.id, stopMark(err))
       throw err
     } finally {
-      for (const car of cars.slice(1)) getOff(car, `#${lead.todo.number} 未合入，合入列车解散，回到合入队列`)
+      for (const car of cars.splice(1)) releaseRider(car, { reason: `#${lead.todo.number} 未合入，合入列车解散，回到合入队列` })
     }
   }
 

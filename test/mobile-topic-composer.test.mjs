@@ -262,11 +262,18 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
           continue
         }
         if (panel === 'composer-effort-menu') {
-          await until("!!document.querySelector('[data-testid=composer-effort-high]')", 'efforts from recovered catalog')
+          await until("document.querySelector('#composer-effort-slider')?.ariaValueMax === '2'", 'efforts from recovered catalog')
           assert.deepEqual(await page.evaluate('window.catalogInputs'), [{}, {}])
           assert.equal(await page.evaluate("document.querySelector('[data-testid=composer-effort-btn]').textContent"), 'high')
-          assert.deepEqual(await page.evaluate("Array.from(document.querySelectorAll('.ic-effort-menu-item'), b => b.textContent)"),
+          assert.deepEqual(await page.evaluate("Array.from(document.querySelectorAll('#composer-effort-slider [data-level]'), b => b.title)"),
             ['default', 'low', 'high'])
+          assert.equal(await page.evaluate("document.querySelector('#composer-effort-slider').ariaValueText"), 'high')
+          assert.equal(await page.evaluate(`(() => {
+            const slider = document.querySelector('#composer-effort-slider')
+            const frame = slider.closest('.ic-composer-box').getBoundingClientRect()
+            const r = slider.getBoundingClientRect()
+            return r.left > frame.left && r.right < frame.right && r.top > frame.top && r.bottom < frame.bottom
+          })()`), true, '键盘弹起时滑块完整位于聊天输入框内')
         }
         await click(`[data-testid=${button}]`)
       }

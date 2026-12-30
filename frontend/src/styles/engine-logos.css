@@ -1,0 +1,45 @@
+/* The row owns the slot size. Leave 2px clear on each edge, including in the narrower matrix. */
+.ic-engine-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-primary);
+}
+.ic-engine-logo-svg {
+  display: block;
+  flex-shrink: 0;
+  background: center / contain no-repeat;
+}
+
+[data-engine-logo="amp-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/amp.svg"); }
+[data-engine-logo="antigravity-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/antigravity.svg"); }
+[data-engine-logo="auggie-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/auggie.svg"); }
+[data-engine-logo="claude-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/claude.svg"); }
+[data-engine-logo="cline-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/cline.svg"); }
+:root[data-theme="dark"] [data-engine-logo="cline-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/cline-dark.svg"); }
+[data-engine-logo="codex-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/codex.png"); }
+[data-engine-logo="cursor-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/cursor.svg"); }
+:root[data-theme="dark"] [data-engine-logo="cursor-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/cursor-dark.svg"); }
+[data-engine-logo="devin-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/devin.svg"); }
+[data-engine-logo="dsh-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/dsh.svg"); }
+:root[data-theme="dark"] [data-engine-logo="dsh-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/dsh-dark.svg"); }
+[data-engine-logo="grok-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/grok.png"); }
+[data-engine-logo="hermes-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/hermes.png"); }
+[data-engine-logo="kimi-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/kimi.svg"); }
+[data-engine-logo="opencode-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/opencode.svg"); }
+:root[data-theme="dark"] [data-engine-logo="opencode-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/opencode-dark.svg"); }
+[data-engine-logo="pi-rpc"] .ic-engine-logo-svg { background-image: url("../../assets/engines/pi.svg"); }
+[data-engine-logo="qoder-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/qoder.svg"); }
+[data-engine-logo="qwen-acp"] .ic-engine-logo-svg { background-image: url("../../assets/engines/qwen.svg"); }
+[data-engine-logo="zcode-cli"] .ic-engine-logo-svg { background-image: url("../../assets/engines/zcode.png"); }
+
+/* Devin supplies a black silhouette only. Keep Qwen's deep blue on a light ground. */
+:root[data-theme="dark"] [data-engine-logo="devin-acp"] .ic-engine-logo-svg {
+  filter: invert(1);
+}
+:root[data-theme="dark"] [data-engine-logo="qwen-acp"] .ic-engine-logo-svg {
+  background-color: var(--text-primary);
+  background-size: 90%;
+  border-radius: var(--radius-xs);
+}

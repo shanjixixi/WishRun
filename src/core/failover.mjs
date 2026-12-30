@@ -143,7 +143,7 @@ const SWITCHABLE_RULES = [
   },
   {
     category: 'incompatible_request',
-    label: '请求参数或 effort 不兼容',
+    label: '请求参数或推理深度不受支持',
     pattern: /\b(reasoning[_ ]effort|thinking.*not supported|developer role|invalid parameter|unsupported.*parameter|incompatible request)\b/i,
   },
   {

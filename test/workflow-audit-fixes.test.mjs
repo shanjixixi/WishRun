@@ -507,6 +507,8 @@ test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, e
     assert.equal(engine.db.getTodo(revCard.id).phase, 'review')
     assert.equal(engine.db.getTodo(revCard.id).review.verdict, 'APPROVED')
 
+    // End the review-cache fixture before exercising cleanup of a Git-clean worktree.
+    rmSync(join(wt, '__pycache__', 'x.pyc'))
     // mergeBuild auto-cleans worktree & branch while keeping mergeCommitSha & diffs!
     // #120: a pre-upgrade question must not follow a reviewed card through merge.
     engine.db.db.prepare('UPDATE todos SET question_json = ? WHERE id = ?').run(JSON.stringify({ answeredAt: 0 }), revCard.id)

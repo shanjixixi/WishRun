@@ -313,7 +313,9 @@ test('#383 classify: exactly the release tooling is excluded and listed; look-al
   const lookAlikes = ['scripts/publish-public-release.mjs.md', 'scripts/deploy-release.mjs', 'test/public-release-gate-other.test.mjs', 'docs/publish-public-release.mjs']
   const { exported, excluded } = classify([...RELEASE_TOOLING, ...lookAlikes].map(path => ({ path, mode: '100644', type: 'blob', sha: '0'.repeat(40) })))
   assert.deepEqual(exported.map(x => x.path), lookAlikes)
-  assert.deepEqual(excluded.get('release-tooling').paths, ['scripts/publish-public-release.mjs', 'test/public-release-gate.test.mjs'])
+  assert.deepEqual(excluded.get('release-tooling').paths, [
+    'scripts/publish-public-release.mjs', 'test/audit-c-publish-safety.test.mjs', 'test/public-release-gate.test.mjs',
+  ])
   assert.equal(excluded.get('release-tooling').listPaths, true)
 })
 

@@ -12,7 +12,7 @@ import { registerNativeMcpTools } from '../src/core/mcp-tools.mjs'
 import { parseClaudeUsagePayload } from '../src/core/quota-engine.mjs'
 import { matchQuotaProvidersForAgent, quotaExhaustionFromProviders } from '../src/core/failover.mjs'
 import { evaluatePermissionPolicy } from '../src/harness/acp/adapter.mjs'
-import { formatCardLiveActivity } from '../frontend/src/lib/board-view.js'
+import { SPLIT_CSS_VARS, formatCardLiveActivity } from '../frontend/src/lib/board-view.js'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 import { createFileGate } from './helpers/deterministic.mjs'
 
@@ -598,7 +598,7 @@ test('Bug #7 & Visual CSS audit: OnboardingModal narrows effect deps strictly to
 
   const tokensCss = readFileSync(join(REPO, 'frontend/src/styles/tokens.css'), 'utf8')
   const appCss = readFileSync(join(REPO, 'frontend/src/styles/app.css'), 'utf8')
-  const defined = new Set(['--ic-chat-w'])
+  const defined = new Set(['--ic-chat-w', ...Object.keys(SPLIT_CSS_VARS)])
   for (const m of (tokensCss + '\n' + appCss).matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) defined.add(m[1])
   const missing = []
   for (const m of appCss.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)) {

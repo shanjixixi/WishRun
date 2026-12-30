@@ -57,6 +57,27 @@ export function parseGlobalSkillFrontmatter(text) {
   return { fields, hasFrontmatter: Boolean(m) }
 }
 
+// Ledger only. Relations are declarations, never redirects, approval or prompt input.
+// Like the prompt parser, read only top-level fields in a bounded frontmatter block.
+export function skillDeclarations(head, fields) {
+  const block = String(head).replace(/^\uFEFF/, '').slice(0, HEAD_BYTES).match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1]
+  const names = { aliases: [], replaces: [], replacedBy: [] }
+  let field
+  for (const line of (block || '').split(/\r?\n/)) {
+    const kv = line.match(/^(alias|aliases|replaces|replaced[-_]?by)\s*:\s*(.*)$/i)
+    const item = line.match(/^\s+-\s+(.+)$/)
+    if (kv) field = /^alias/i.test(kv[1]) ? 'aliases' : /^replaces$/i.test(kv[1]) ? 'replaces' : 'replacedBy'
+    else if (!item) field = null
+    if (!field) continue
+    for (const value of (kv?.[2] || item?.[1] || '').replace(/^\[|\]$/g, '').split(',')) {
+      const name = value.trim().replace(/^(['"])(.*)\1$/, '$2')
+      if (/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,127}$/u.test(name) && !names[field].includes(name)) names[field].push(name)
+    }
+  }
+  const parseFailed = !fields.name || !fields.description || /(^\.|\.\.|[\\/\u0000-\u001f])/.test(fields.name)
+  return { parseFailed, ...names }
+}
+
 function readHead(filePath, maxBytes) {
   const fd = openSync(filePath, 'r')
   try {
@@ -125,7 +146,7 @@ export function createSkillLibrary({ dataDir } = {}) {
   }
 
   /** One library entry with its effective status, or null when the directory is not a usable skill. */
-  function loadEntry(name, includeClipping = false) {
+  function loadEntry(name, includeClipping = false, inspect = false) {
     if (!isValidGlobalSkillName(name)) return null
     const dir = join(root, name)
     if (!isRealDir(dir)) return null
@@ -145,6 +166,7 @@ export function createSkillLibrary({ dataDir } = {}) {
     const description = oneLine(fields.description || meta.description || '')
     return {
       name,
+      ...(inspect ? skillDeclarations(body, fields) : {}),
       description: description.slice(0, GLOBAL_SKILL_DESCRIPTION_MAX_CHARS),
       ...(includeClipping ? { descriptionClipped: description.length > GLOBAL_SKILL_DESCRIPTION_MAX_CHARS } : {}),
       status: modifiedSinceApproval ? 'pending' : stored,
@@ -160,23 +182,33 @@ export function createSkillLibrary({ dataDir } = {}) {
     }
   }
 
-  function listGlobalSkills({ status = '', includeClipping = false } = {}) {
+  function listGlobalSkills({ status = '', includeClipping = false, scan } = {}) {
     if (status && !GLOBAL_SKILL_STATUSES.includes(status)) throw new Error(`未知技能状态：${status}`)
-    if (!isRealDir(root)) return []
+    if (!isRealDir(root)) {
+      if (scan) {
+        try { scan.error = Boolean(lstatSync(root, { throwIfNoEntry: false })) } catch { scan.error = true }
+      }
+      return []
+    }
     let entries = []
     try {
       entries = readdirSync(root, { withFileTypes: true })
     } catch {
+      if (scan) scan.error = true
       return []
     }
     const names = entries
       .filter(e => e.isDirectory() && !e.isSymbolicLink() && isValidGlobalSkillName(e.name))
       .map(e => e.name)
       .sort()
-      .slice(0, GLOBAL_SKILL_LIST_MAX)
+    if (scan) scan.unscanned = Math.max(0, names.length - GLOBAL_SKILL_LIST_MAX)
     const out = []
-    for (const n of names) {
-      const entry = loadEntry(n, includeClipping)
+    for (const n of names.slice(0, GLOBAL_SKILL_LIST_MAX)) {
+      const entry = loadEntry(n, includeClipping, Boolean(scan))
+      if (!entry && scan) {
+        if (isRealFile(join(root, n, 'SKILL.md'))) scan.error = true
+        else (scan.missing ??= []).push(n)
+      }
       if (entry && (!status || entry.status === status)) out.push(entry)
     }
     return out

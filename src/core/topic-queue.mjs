@@ -1,5 +1,6 @@
 // One topic queue per orchestrator. The running turns, stop intents and completed turns
 // are the same maps used by settlement and failover, including after an outbox flush.
+import { randomUUID } from 'node:crypto'
 import { MAX_QUEUED_TEXT_CHARS, MAX_TOPIC_MESSAGE_CHARS, clampText } from './diff-budget.mjs'
 import { topicWorkspace } from './project-setup.mjs'
 import { distillProvisionalTitle, isDefaultTopicTitle } from './title-generator.mjs'
@@ -40,6 +41,83 @@ function extractWakeEntries(item) {
   }]
 }
 
+// Only unfinished manual launches need a reservation. The payload stays in topic_queue and the
+// runtime stores messageId in the very INSERT that accepts a turn, even on a brand-new session.
+const HANDOFFS = 'topic_queue_handoffs'
+
+function forgetHandoff(db, id) {
+  const pending = db.getKv(HANDOFFS, {})
+  delete pending[id]
+  if (Object.keys(pending).length) db.setKv(HANDOFFS, pending)
+  else db.deleteKv(HANDOFFS)
+}
+
+function commitTopicQueueBatch(db, topicId, batch, message, notice = null) {
+  return db.withTransaction('topic_queue_handoff', () => {
+    for (const item of batch) db.cancelTopicQueueItem(item.id)
+    if (!message) return null
+    const logged = db.appendTopicMessage(topicId, message)
+    if (notice) db.appendTopicMessage(topicId, notice)
+    if (message.id) forgetHandoff(db, batch[0].id)
+    return logged
+  })
+}
+
+// A missing run leaves the original row (including its position) ready for a later drain.
+// Abandoned and interrupted runs were both accepted. Neither may go back to the model.
+function recoverTopicQueueMessage(db, runtime, item, messageId) {
+  const run = runtime.findTopicRunByMessageId(item.topicId, messageId)
+  if (!run) {
+    forgetHandoff(db, item.id)
+    return null
+  }
+  const meta = { ...item.meta }
+  delete meta.deferredChatLog
+  // A crash immediately after runs INSERT can precede the running flag. In that case #63
+  // has no slot to reset. Leave registered turns and any stop receipt to normal boot recovery.
+  let notice
+  if (run.status === 'abandoned' && !db.getTopic(item.topicId).running
+    && !db.hasAppliedSettlement(run.id) && !runtime.getOutboxEntry(run.id)) {
+    notice = {
+      role: 'system', content: '内核在发送前中断，上一条指令已保留，未自动重发。',
+      meta: {
+        kind: 'run_interrupted', reason: 'kernel_restart', previousRunId: run.id,
+        ...(meta.role === 'executor' ? { role: 'executor', agentId: meta.agentId } : {}),
+      },
+    }
+  }
+  return commitTopicQueueBatch(db, item.topicId, [item], {
+    id: messageId, runId: run.id, role: 'user', content: item.text, meta,
+  }, notice)
+}
+
+function reserveTopicQueueMessage(db, runtime, item) {
+  const pending = db.getKv(HANDOFFS, {})
+  const prior = pending[item.id]
+  if (prior) {
+    // A core write may also have rolled back without a restart. Never dispatch that turn again.
+    const recovered = recoverTopicQueueMessage(db, runtime, item, prior.messageId)
+    if (recovered) return { recovered }
+  }
+  const messageId = `tmsg-${randomUUID()}`
+  pending[item.id] = { topicId: item.topicId, messageId }
+  db.setKv(HANDOFFS, pending)
+  return { messageId }
+}
+
+export function recoverTopicQueueHandoffs(db, runtime, errors) {
+  if (!runtime?.findTopicRunByMessageId) return
+  for (const [id, { topicId, messageId }] of Object.entries(db.getKv(HANDOFFS, {}))) {
+    try {
+      const item = db.listTopicQueue(topicId).find(row => row.id === id)
+      if (item) recoverTopicQueueMessage(db, runtime, item, messageId)
+      else forgetHandoff(db, id)
+    } catch (err) {
+      errors.push({ topicId, error: String(err?.message || err) })
+    }
+  }
+}
+
 export function createTopicQueue({
   db, runtime, workspaceDir, emit, isStopping,
   activeTopicRuns, stoppingTopics, lastCompletedTopicRunId,
@@ -71,9 +149,19 @@ export function createTopicQueue({
     }
   }
 
+  // A queued copy may outlive its ledger entry. Older notifications have no ledger ID.
+  function matchesPendingWake(entry, topicId) {
+    if (!entry.wakeId) return !entry.wakeKey
+    const row = db.getWakeLog(entry.wakeId)
+    if (row?.status !== 'pending' || row.topicId !== topicId) return false
+    if (entry.wakeKey && row.wakeKey !== entry.wakeKey) return false
+    if (entry.expectedPhase && row.phase !== entry.expectedPhase) return false
+    // A minimal queue record may have only the topic and key, with no card or trigger fields.
+    if (!row.todoId && !row.trigger && !row.phase) return true
+    return row.todoId === (entry.todoId || '') && (!entry.trigger || row.trigger === entry.trigger)
+  }
+
   function isObsoleteWakeEntry(entry, topicId) {
-    // A restart can leave a coalesced copy behind after the ledger redelivers one member.
-    if (entry?.wakeId && ['settled', 'dropped'].includes(db.getWakeLog(entry.wakeId)?.status)) return true
     if (!entry?.todoId) return false
     const curTodo = db.getTodo(entry.todoId)
     if (!curTodo) return true
@@ -91,8 +179,9 @@ export function createTopicQueue({
       const allEntries = extractWakeEntries(item)
       const live = []
       for (const e of allEntries) {
+        if (!matchesPendingWake(e, topicId)) continue
         if (isObsoleteWakeEntry(e, topicId)) {
-          if (e.wakeId) db.updateWakeLog(e.wakeId, { status: 'settled' }, { from: ['pending', 'delivered'] })
+          if (e.wakeId) db.updateWakeLog(e.wakeId, { status: 'settled' }, { from: 'pending' })
         } else {
           live.push(e)
         }
@@ -122,12 +211,12 @@ export function createTopicQueue({
         meta: nextMeta,
       }
     }
-    return isObsoleteWakeEntry(meta, topicId) ? null : item
+    return matchesPendingWake(meta, topicId) && !isObsoleteWakeEntry(meta, topicId) ? item : null
   }
 
   function finishQueuedWakes(item, status) {
-    for (const wid of collectMetaWakeIds(item?.meta)) {
-      db.updateWakeLog(wid, { status }, { from: ['pending', 'delivered'] })
+    for (const entry of extractWakeEntries(item)) {
+      if (entry.wakeId && matchesPendingWake(entry, item.topicId)) db.updateWakeLog(entry.wakeId, { status }, { from: 'pending' })
     }
   }
 
@@ -162,6 +251,7 @@ export function createTopicQueue({
     if (topicStopPending(topic)) return null
     // Peek first. An unavailable engine must leave the exact same rows, IDs and order for manual retry.
     const batch = []
+    let messageId
     let size = 0
     for (const next of db.listTopicQueue(topicId)) {
       if (batch.length && !next.meta?.automatedWake) break
@@ -178,6 +268,15 @@ export function createTopicQueue({
       }
       const added = live.text.length + (batch.length ? 6 : 0)
       if (batch.length && size + added > MAX_COALESCED_WAKE_CHARS) break
+      // Manual turns occupy one row. Wakes have their own delivery ledger and can be filtered/combined.
+      if (!live.meta?.automatedWake && live.meta?.deferredChatLog && runtime?.findTopicRunByMessageId) {
+        const reserved = reserveTopicQueueMessage(db, runtime, live)
+        if (reserved.recovered) {
+          emit('core.topic.message', { topicId, message: reserved.recovered })
+          continue
+        }
+        messageId = reserved.messageId
+      }
       batch.push(live)
       size += added
       if (!live.meta?.automatedWake) break
@@ -202,8 +301,15 @@ export function createTopicQueue({
     }
     let launched
     try {
-      launched = launchTopicTurn(topic, combinedText, { meta: combinedMeta, logged: !deferred })
+      launched = launchTopicTurn(topic, combinedText, { meta: combinedMeta, logged: !deferred, messageId })
     } catch (err) {
+      if (messageId) {
+        const accepted = recoverTopicQueueMessage(db, runtime, batch[0], messageId)
+        if (accepted) {
+          emit('core.topic.message', { topicId, message: accepted })
+          return null
+        }
+      }
       db.updateTopic(topicId, { queuePaused: true })
       const reason = clampText(String(err?.message || err), 300)
       const message = db.appendTopicMessage(topicId, {
@@ -214,11 +320,13 @@ export function createTopicQueue({
       emit('core.topic.message', { topicId, message })
       return null
     }
-    for (const item of batch) db.cancelTopicQueueItem(item.id)
-    if (deferred) {
-      const message = db.appendTopicMessage(topicId, { role: 'user', content: combinedText, meta: combinedMeta })
+    const message = commitTopicQueueBatch(db, topicId, batch, deferred ? {
+      role: 'user', content: combinedText, meta: combinedMeta,
+      ...(messageId ? { id: messageId, runId: launched.runId } : {}),
+    } : null)
+    if (message) {
       const liveRun = activeTopicRuns.get(topicId)
-      if (liveRun) {
+      if (liveRun && liveRun.messageId !== message.id) {
         liveRun.messageId = message.id
         runtime?.updateRunSettlementMeta?.(liveRun.runId, { messageId: message.id })
       }
@@ -227,7 +335,7 @@ export function createTopicQueue({
     return launched
   }
 
-  async function sendTopicMessage({ topicId, content, attachments = [], meta = {}, role = 'user', replyToWaiting = false, executorAgentId }) {
+  async function sendTopicMessage({ topicId, content, attachments = [], meta = {}, role = 'user', replyToWaiting = false, executorAgentId }, prepareWake) {
     const topic = db.getTopic(topicId)
     if (!topic) throw new Error(`Topic not found: ${topicId}`)
     const text = String(content || '').trim()
@@ -266,7 +374,13 @@ export function createTopicQueue({
     if (hasPendingTopicOutbox(topic.id)) {
       await flushPendingTopicOutbox({ topicId: topic.id, drainAfter: false })
     }
-    const freshTopic = db.getTopic(topic.id) || topic
+    const current = db.getTopic(topic.id)
+    // Ledger attempts commit only after drift and outbox waits. No await before launch or enqueue below.
+    if (prepareWake) {
+      if (!current?.autopilot || current.archived || !matchesPendingWake(mergedMeta, topic.id)) return null
+      if (!prepareWake()) return null
+    }
+    const freshTopic = current || topic
     // #130 + #254: with an unconfirmed stop or unapplied outbox on any of the topic's sessions a message queues.
     const mustQueue = activeTopicRuns.has(freshTopic.id) || freshTopic.running || freshTopic.queuePaused || stoppingTopics.has(freshTopic.id)
       || topicCompacting(freshTopic)

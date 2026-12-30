@@ -1,6 +1,6 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp, Check, Folder, FolderGit2, RefreshCw, X } from 'lucide-react'
 import { listLocalDirectory } from '../lib/api.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
@@ -20,18 +20,21 @@ export default function DirectoryPickerModal({
   const [pathInput, setPathInput] = useState(initialPath || '')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const requestSeq = useRef(0)
 
   const loadDir = async target => {
+    const seq = ++requestSeq.current
     setLoading(true)
     setError('')
     try {
       const res = await listLocalDirectory(target || '')
-      setData(res)
+      if (seq !== requestSeq.current) return
+      setData({ ...res, seq })
       setPathInput(res.currentPath)
     } catch (err) {
-      setError(String(err?.message || err))
+      if (seq === requestSeq.current) setError(String(err?.message || err))
     } finally {
-      setLoading(false)
+      if (seq === requestSeq.current) setLoading(false)
     }
   }
 
@@ -46,9 +49,12 @@ export default function DirectoryPickerModal({
 
   // Directory loading is strictly keyed to [open, initialPath]: parent SSE re-renders that recreate
   // inline `onClose` callbacks must never re-fetch `/api/fs/list` or clobber the user's typed path.
-  useEffect(() => {
-    if (!open) return
+  useLayoutEffect(() => {
+    if (!open) return undefined
+    setData(null)
+    setPathInput(initialPath || '')
     loadDir(initialPath || '')
+    return () => { requestSeq.current += 1 }
   }, [open, initialPath])
 
   // Escape dismissal is managed independently so updating `onClose` never triggers a directory reload.
@@ -65,6 +71,8 @@ export default function DirectoryPickerModal({
   }, [open])
 
   if (!mounted) return null
+
+  const canSelect = open && !loading && Boolean(data?.currentPath) && pathInput === data.currentPath && data.seq === requestSeq.current
 
   return (
     <div
@@ -188,9 +196,9 @@ export default function DirectoryPickerModal({
           <button
             type="button"
             className="ic-btn primary"
-            disabled={!data?.currentPath}
+            disabled={!canSelect}
             onClick={() => {
-              if (!data?.currentPath) return
+              if (!canSelect || data.seq !== requestSeq.current) return
               onSelect?.(data.currentPath, { path: data.currentPath, isGitRepo: false })
               onClose?.()
             }}

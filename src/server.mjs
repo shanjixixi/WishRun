@@ -26,7 +26,12 @@ import {
   parseAllowedHosts,
   safeJoin,
 } from './http.mjs'
+import { createRemoteAccess } from './core/remote-access/index.mjs'
 import { createAuthGate } from './auth.mjs'
+import { needsAdmin } from './core/accounts.mjs'
+import { createMigrationRoutes } from './migration-routes.mjs'
+import { savedImage } from './core/migration/assets.mjs'
+import { migrationState } from './core/migration/safety.mjs'
 import { runningCommit } from './release-meta.mjs'
 import { HOST_PAGE_CSP, createArtifactRoutes } from './artifact-routes.mjs'
 import { VERSION } from './shared/version.mjs'; import { BRAND_NAME } from './shared/brand.mjs'
@@ -339,7 +344,8 @@ export function listLocalDirectory(rawTargetPath, { core = null } = {}) {
  *   allowedHosts?: string[]|string|Set<string>,
  *   hostSources?: { cli?: string[], settings?: string[] },
  *   webDistDir?: string,
- *   trustProxy?: boolean,  // #72: honour X-Forwarded-Proto/-For (cookie Secure flag, rate-limit IP) behind a proxy
+ *   trustProxy?: boolean,  // Legacy flag never bypasses per-request checks.
+ *   remoteOptions?: object,
  * }} opts
  */
 export function createStandaloneServer({
@@ -351,6 +357,7 @@ export function createStandaloneServer({
   hostSources = null,
   webDistDir = DEFAULT_WEB_DIST_DIR,
   trustProxy = false,
+  remoteOptions,
 } = {}) {
   if (!core || typeof core.dispatchRpc !== 'function') {
     throw new Error('createStandaloneServer: core with dispatchRpc is required')
@@ -359,25 +366,58 @@ export function createStandaloneServer({
   const distRoot = resolve(webDistDir || DEFAULT_WEB_DIST_DIR)
   const dataDir = core.dataDir || core.db?.dataDir || (core.db?.dbPath ? dirname(core.db.dbPath) : '')
   const sessions = resolveSessionAdapter(runtime)
-  const guardPolicy = { allowLan: Boolean(allowLan), allowedHosts: toAllowedHostSet(allowedHosts) }
-  const sseClients = new Set() // Set<{ res, cleanup }>
-  const sessionStreams = new Set() // Set<cleanup>
-  const closeAllStreams = () => {
-    for (const cleanup of [...sessionStreams]) { try { cleanup() } catch {} }
-    sessionStreams.clear()
-    for (const client of [...sseClients]) { try { client.cleanup() } catch {} }
-    sseClients.clear()
+  const startup = new Set(hostSources?.cli ?? toAllowedHostSet(allowedHosts))
+  let manual = parseAllowedHosts(hostSources?.settings ?? core.db?.getSettings?.()?.allowedHosts)
+  let automatic = new Set(), remote
+  const guardPolicy = { allowLan: Boolean(allowLan), allowedHosts: new Set([...startup, ...manual]) }
+  const sseClients = new Set() // Set<{ res, cleanup, accountId }>
+  const sessionStreams = new Set() // Set<cleanup>, each with .host and .accountId
+  /** Closes the streams of one account, or all of them. */
+  const closeStreams = accountId => {
+    const closing = stream => accountId === undefined || stream.accountId === accountId
+    for (const cleanup of [...sessionStreams].filter(closing)) {
+      try { cleanup() } catch {}
+      sessionStreams.delete(cleanup)
+    }
+    for (const client of [...sseClients].filter(closing)) {
+      try { client.cleanup() } catch {}
+      sseClients.delete(client)
+    }
   }
   // #361 Read once: what this process runs cannot change under it.
   const up = { ok: true, pid: process.pid, sha: runningCommit(), startedAt: new Date(performance.timeOrigin).toISOString() }
   // #481 New for every kernel process: a page that sees another one knows that the kernel was restarted.
   const instanceId = randomUUID()
+  const migrations = createMigrationRoutes({core,dataDir,sendJson,readJsonBody})
   const artifactRoutes = createArtifactRoutes({ db: core.db, dataDir, sendJson })
-  const auth = createAuthGate({ db: core.db, trustProxy: Boolean(trustProxy), log, onSessionsRevoked: closeAllStreams })
+  if (trustProxy) log.warn?.('[server] --trust-proxy is restricted to verified local proxies')
+  const auth = createAuthGate({
+    db: core.db, trustProxy: req => Boolean(remote?.trusted(req)), log,
+    onSessionsRevoked: closeStreams, beforeDisable: () => remote?.disconnect(),
+  })
+  const refreshHosts = () => {
+    guardPolicy.allowedHosts = new Set([...startup, ...manual, ...automatic])
+    for (const { res, cleanup } of [...sseClients]) if (!isAllowedHost(res.req.headers.host, guardPolicy)) cleanup()
+    for (const cleanup of [...sessionStreams]) if (!isAllowedHost(cleanup.host, guardPolicy)) cleanup()
+  }
+  const access = () => ({
+    allowLan: guardPolicy.allowLan,
+    allowedHosts: [...guardPolicy.allowedHosts],
+    fromSettings: [...manual],
+    fromCli: [...startup],
+    fromRemote: [...automatic],
+  })
+  const unsubscribe = core.onAllowedHosts?.(value => {
+    manual = parseAllowedHosts(value)
+    refreshHosts()
+    broadcast({ type: 'core.remote.updated' })
+  })
 
   const broadcast = evt => {
     const line = `data: ${JSON.stringify(evt)}\n\n`
+    const owner = core.db?.accounts?.ofEvent(evt.data)
     for (const client of [...sseClients]) {
+      if (owner !== undefined && client.accountId !== owner) continue
       try {
         if (!client.res.writableEnded && !client.res.destroyed) {
           client.res.write(line)
@@ -390,10 +430,11 @@ export function createStandaloneServer({
     }
   }
 
-  const server = createServer(guardRequestHandler(async (req, res) => {
+  const handler = guardRequestHandler(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const rawPath = url.pathname
     let path
+    let accountId // whose workbench this request is about: '' for the administrator, undefined while nobody else has a login
     try {
       path = decodeURIComponent(rawPath)
     } catch {
@@ -401,6 +442,16 @@ export function createStandaloneServer({
     }
 
     try {
+      if (remote?.respond(req, res, sendJson)) return
+      if (remote && automatic.size) await remote.revokeUnsafe()
+      if (req.method === 'GET' && path === '/go' && remote) {
+        if (!isAllowedHost(req.headers.host, guardPolicy) ||
+            (req.headers.origin !== undefined && !isAllowedOrigin(req.headers.origin, req.headers.host, guardPolicy))) {
+          return sendJson(res, 403, { ok: false, code: 'HTTP_ORIGIN_FORBIDDEN' })
+        }
+        const { session } = auth.check(req, '/api/remote-access')
+        return await remote.go(req, res, session, () => sendFile(res, join(distRoot, 'index.html')), sendJson)
+      }
       // Protect all /api/* endpoints (checking both decoded and raw path to block %61pi bypasses)
       if (path.startsWith('/api/') || rawPath.startsWith('/api/') || path === '/api' || rawPath === '/api') {
         const rawHost = req.headers.host !== undefined ? String(req.headers.host) : undefined
@@ -422,7 +473,22 @@ export function createStandaloneServer({
         if (!authCheck.allowed) {
           return sendJson(res, 401, { ok: false, error: '需要登录', code: 'AUTH_REQUIRED' })
         }
-        if (await auth.handle(req, res, path, authCheck, { readJsonBody, sendJson })) return
+        if (core.db?.accounts?.any()) accountId = authCheck.session?.accountId || ''
+        if (accountId && needsAdmin(path)) {
+          return sendJson(res, 403, { ok: false, error: '只有管理员可以进行这项操作', code: 'ACCOUNT_ADMIN_ONLY' })
+        }
+        if (path.startsWith('/api/migrations/')) return await migrations.handle(req,res,path)
+        if (migrations.pending && !['GET','HEAD'].includes(req.method) && path !== '/api/login' && path !== '/api/logout' && path !== '/api/rpc/get-state') {
+          return sendJson(res,409,{ok:false,reason:'migration'})
+        }
+        if (await auth.handle(req, res, path, authCheck, { readJsonBody, sendJson })) {
+          if (path === '/api/auth/settings') await remote?.revokeUnsafe()
+          return
+        }
+        if (remote && (path === '/api/remote-access' || path.startsWith('/api/remote-access/'))) {
+          if (req.method !== 'GET' && migrationState(core.db)?.connections === false) return sendJson(res,409,{ok:false,reason:'migration'})
+          return await remote.handle(req, res, path, () => auth.check(req, path), readJsonBody, sendJson)
+        }
       }
 
       // #361 Liveness for scripts/deploy-watchdog.mjs, which has no login cookie. Outside the /api guard on purpose, so it
@@ -431,7 +497,7 @@ export function createStandaloneServer({
 
       // #359 Published artifacts. Previews sit outside the /api guard and carry their own signed credential.
       if (rawPath.startsWith('/api/artifacts')) {
-        if (await artifactRoutes.serveApi(req, res, rawPath, url.searchParams)) return
+        if (await artifactRoutes.serveApi(req, res, rawPath, url.searchParams, accountId)) return
       } else if (await artifactRoutes.servePublic(req, res, rawPath)) return
 
       // Static SPA & brand assets
@@ -460,13 +526,8 @@ export function createStandaloneServer({
           dbPath: core.db?.dbPath || '',
           mcpToolsCount: core.tools?.size || 0,
           harnesses,
-          // #71: the Host allowlist this process actually enforces (settings edits apply after a restart).
-          access: {
-            allowLan: guardPolicy.allowLan,
-            allowedHosts: [...guardPolicy.allowedHosts],
-            fromSettings: Array.isArray(hostSources?.settings) ? [...hostSources.settings] : [],
-            fromCli: Array.isArray(hostSources?.cli) ? [...hostSources.cli] : [],
-          },
+          // #71: current effective Host allowlist, partitioned by ownership.
+          access: access(),
         })
       }
 
@@ -502,7 +563,7 @@ export function createStandaloneServer({
           if (isMultipart) {
             const parsed = parseMultipartFormData(rawBuf, contentType)
             if (!parsed.file) {
-              throw Object.assign(new Error('未找到上传文件字段 (file)'), {
+              throw Object.assign(new Error('未收到上传文件，请重新选择文件后上传。'), {
                 status: 400,
                 code: 'ATTACHMENT_INVALID',
               })
@@ -663,7 +724,7 @@ export function createStandaloneServer({
       // Read-only project repository relative image asset (for Markdown docs/specs)
       if (req.method === 'GET' && path === '/api/repo-asset') {
         try {
-          const loaded = loadRepoImageAsset({
+          const loaded = savedImage(core.db,dataDir,url.searchParams.get('projectId'),url.searchParams.get('todoId'),url.searchParams.get('path')) || loadRepoImageAsset({
             db: core.db,
             projectId: url.searchParams.get('projectId'),
             relPath: url.searchParams.get('path'),
@@ -707,7 +768,7 @@ export function createStandaloneServer({
         }, SSE_HEARTBEAT_MS)
         heartbeat.unref?.()
 
-        const client = { res, cleanup: null }
+        const client = { res, cleanup: null, accountId: accountId || '' }
         const cleanup = () => {
           if (closed) return
           closed = true
@@ -772,6 +833,8 @@ export function createStandaloneServer({
             if (!res.writableEnded) { try { res.end() } catch {} }
           }
 
+          cleanup.host = req.headers.host
+          cleanup.accountId = accountId || ''
           sessionStreams.add(cleanup)
           req.on('close', cleanup)
           res.on('close', cleanup)
@@ -853,7 +916,9 @@ export function createStandaloneServer({
         const started = Date.now()
         try {
           // #59: optional client view (active topic / page sizes) for any `state` snapshot the RPC returns.
-          const out = await dispatchWorkbenchRpc(core, rpcMatch[1], body, quotaDetection)
+          const authenticatedEdit = rpcMatch[1] === 'save-agent' && Boolean(auth.check(req,path).session)
+          const caller = { ...(authenticatedEdit ? { authenticatedUser: true } : {}), ...(accountId === undefined ? {} : { accountId }) }
+          const out = await dispatchWorkbenchRpc(core, rpcMatch[1], body, quotaDetection, caller)
           return sendJson(res, 200, { ok: true, result: out === undefined ? null : out })
         } catch (err) {
           const status = err?.status || (err?.code === 'RPC_NOT_FOUND' ? 404 : 500)
@@ -936,7 +1001,7 @@ export function createStandaloneServer({
             if (isMultipart) {
               const parsed = parseMultipartFormData(rawBuf, contentType)
               if (!parsed.file) {
-                throw Object.assign(new Error('未找到上传文件字段 (file)'), {
+                throw Object.assign(new Error('未收到上传文件，请重新选择文件后上传。'), {
                   status: 400,
                   code: 'ATTACHMENT_INVALID',
                 })
@@ -996,7 +1061,18 @@ export function createStandaloneServer({
       }
       sendJson(res, status, { ok: false, error, code: 'RPC_INTERNAL_ERROR' })
     }
-  }, { log, label: '[server]' }))
+  }, { log, label: '[server]' })
+  const server = createServer(handler)
+  if (core.orchestrator?.notificationAddress && core.db?.db) {
+    remote = createRemoteAccess({
+      core, dataDir, up, handler, broadcast, access, options: remoteOptions,
+      policy(live, added) {
+        automatic = new Set(live.map(e => new URL(e.origin).hostname))
+        guardPolicy.allowLan = Boolean(allowLan || added)
+        refreshHosts()
+      },
+    })
+  }
 
   return {
     server,
@@ -1008,13 +1084,18 @@ export function createStandaloneServer({
           server.off('error', fail)
           core.orchestrator?.setNotificationOrigin?.(`http://127.0.0.1:${server.address().port}`)
           core.selfUpdater?.setPort(server.address().port)
-          ok(server.address())
+          const bound = server.address()
+          if (remote) remote.start(bound).then(() => ok(bound), fail)
+          else ok(bound)
         })
       })
     },
-    close() {
-      closeAllStreams()
-      return new Promise(ok => server.close(() => ok()))
+    migrationHandoff: migrations.handoff,
+    async close() {
+      unsubscribe?.()
+      closeStreams()
+      await Promise.all([remote?.close(), new Promise(ok => server.close(() => ok()))])
+      await migrations.close()
     },
   }
 }
@@ -1045,7 +1126,10 @@ function initialWorkbenchFrame(core) {
 import { listDetectedQuotaSources, refreshQuotaMonitors, saveQuotaMonitor } from './core/quota-engine.mjs'
 
 // User actions only. Local detection takes no caller-supplied paths or environment.
-function dispatchWorkbenchRpc(core, name, body, quotaDetection) {
+function dispatchWorkbenchRpc(core, name, body, quotaDetection, caller) {
+  if (['save-quota-provider','refresh-all-quotas'].includes(name) && migrationState(core.db)?.connections === false) {
+    throw Object.assign(new Error('迁移后需确认外部连接'),{status:409})
+  }
   switch (name) {
     case 'list-detected-quota-sources':
       // #133 Without a test override, detect Hermes credentials in the profile the model catalog reads.
@@ -1054,7 +1138,9 @@ function dispatchWorkbenchRpc(core, name, body, quotaDetection) {
       return saveQuotaMonitor(core, body?.input || {})
     case 'refresh-all-quotas':
       return refreshQuotaMonitors(core)
-    default:
-      return core.dispatchRpc(name, body?.input, body?.view && typeof body.view === 'object' ? { view: body.view } : undefined)
+    default: {
+      const opts = { ...(body?.view && typeof body.view === 'object' ? { view: body.view } : {}), ...caller }
+      return core.dispatchRpc(name, body?.input, Object.keys(opts).length ? opts : undefined)
+    }
   }
 }

@@ -105,7 +105,7 @@ export default function LoginView({ onLoggedIn }) {
           busyLabel={translate('login.signingIn')}
           data-testid="login-submit"
         />
-        <p className="ic-hint ic-login-foot">{translate('login.forgotYourPasswordRun')} <code className="ic-mono">node main.mjs --set-password</code> {translate('login.onTheKernelHostToReset')}</p>
+        <p className="ic-hint ic-login-foot">{translate('login.forgotYourPasswordRun')} <code className="ic-mono">node main.mjs --set-password</code> {translate('login.onTheKernelHostToReset')} {translate('login.othersAskAdmin')}</p>
       </form>
     </div>
   )

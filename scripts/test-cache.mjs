@@ -5,7 +5,7 @@
 // 键由下列内容算出，任何一项变了就重跑：
 //   文件   测试文件、依赖闭包（scripts/test-graph.mjs，从宽）里每个文件的内容和可执行位，含未跟踪文件，直接读磁盘
 //   运行器 run-tests.mjs 和分轨守卫连同它们 import 的模块、package.json
-//   环境   Node、系统、Git 的版本，npm 记录的前端依赖安装清单，命令行参数，除下面 VOLATILE_ENV 之外的全部环境变量
+//   环境   Node、系统、Git 的版本，npm 记录的前端依赖安装清单，命令行参数，除会话和运行器内务之外的环境变量
 //
 // 闭包会不会漏？结果入库前要过一关：scripts/test-cache-trace.mjs 记下测试运行时真正碰过的路径，只要有一个不在闭包里，
 // 或者测试在仓库里起了子进程（看不见它读什么），结果就不入库。入库的结果因此满足：读过的仓库文件全部在键里，
@@ -27,7 +27,7 @@ import { BIN_DIRS, PACKAGES } from './test-cache-trace.mjs'
 import { dependencyGraph } from './test-graph.mjs'
 import { importClosure } from './test-tiers.mjs'
 
-const SCHEMA = 1
+const SCHEMA = 2
 export const VERIFY_HITS = 3
 export const CACHE_TTL_MS = 7 * 24 * 60 * 60_000
 // 每条记录占一个磁盘块（4 KB），上限约 40 MB。超出时从最早实跑的删起。
@@ -35,13 +35,15 @@ const CACHE_MAX_ENTRIES = 10_000
 const PRUNE_EVERY_MS = 24 * 60 * 60_000
 export const TRACE_URL = new URL('./test-cache-trace.mjs', import.meta.url).href
 
-// 不影响测试结果、但每次运行都可能不同的环境变量。其余变量全部进键：漏掉一个有影响的变量会误用旧结果，多算只会少命中。
-const VOLATILE_ENV = new RegExp(`^(?:${[
-  '_', 'PWD', 'OLDPWD', 'SHLVL', 'TMPDIR', 'TMP', 'TEMP', 'TERM(?:_.*|INFO)?', 'COLORTERM', 'COLUMNS', 'LINES', 'INIT_CWD',
-  'SSH_.*', 'XPC_.*', 'SECURITYSESSIONID', '__CF.*', 'COMMAND_MODE', 'LaunchInstanceID', 'npm_.*', 'PATH',
-  // 门禁和运行器自己设的。渲染相关的几个对用到浏览器夹具的测试另行计入。
-  'IC_GATE_.*', 'IC_FULL_TEST_.*', 'IC_TEST_.*', 'IC_RENDER_SHARED_OWNER_PID', 'IC_RENDER_LOCK_WAIT_MS', 'IC_RENDER_SLOTS',
-].join('|')})$`)
+// 仅排除会话及运行器内务。IC_GATE_ 是门禁回报通道，其他 IC_ 名称和 npm 配置默认进键。
+const VOLATILE_ENV = new Set([
+  '_', 'PWD', 'OLDPWD', 'SHLVL', 'TMPDIR', 'TMP', 'TEMP', 'TERM', 'TERMINFO', 'COLORTERM', 'COLUMNS', 'LINES', 'INIT_CWD',
+  'SSH_AUTH_SOCK', 'XPC_SERVICE_NAME', 'SECURITYSESSIONID', 'COMMAND_MODE', 'LaunchInstanceID', 'PATH',
+  'IC_FULL_TEST_RUN', 'IC_FULL_TEST_WAIT_MS', 'IC_TEST_CACHE', 'IC_TEST_CACHE_DIR', 'IC_TEST_TIER', 'IC_TEST_TRACE_DIR',
+  'INFINITE_CODE_TEST_SESSION',
+  // 用到浏览器夹具的测试另计渲染槽数和等待预算。
+  'IC_RENDER_SHARED_OWNER_PID', 'IC_RENDER_LOCK_WAIT_MS', 'IC_RENDER_SLOTS',
+])
 const BROWSER_FIXTURE = 'test/helpers/real-render.mjs'
 const RUNNER_FILES = ['scripts/run-tests.mjs', 'scripts/test-profile-reporter.mjs', 'test/helpers/tier-guard.mjs']
 // 对这两个目录的整体引用来自产品的路径规则，不是读取。真去读它们的测试会被运行时观察拦下。
@@ -51,6 +53,7 @@ const NOT_SCANNED = new Set(['evidence/', 'docs/'])
 const REASONS = Object.freeze({
   process: '起了看不见输入的子进程或线程',
   outside: '读取了依赖闭包以外的仓库文件',
+  undigested: '读取的文件或目录条目未纳入摘要',
   elsewhere: '读取了仓库和临时目录以外的文件',
   changed: '运行期间输入有变化',
   unseen: '没有留下观察记录',
@@ -64,16 +67,51 @@ const cacheRoot = (env = process.env) => env.IC_TEST_CACHE_DIR || join(homedir()
 const stablePath = path => String(path ?? '').split(delimiter).filter(dir => !/[\\/]node_modules[\\/]\.bin$|node-gyp-bin$/.test(dir)).join(delimiter)
 
 function environmentKey({ env, flags, repoRoot, run }) {
-  const kept = Object.entries(env).filter(([name]) => !VOLATILE_ENV.test(name)).sort(([a], [b]) => (a < b ? -1 : 1))
+  const kept = Object.entries(env)
+    .filter(([name]) => !VOLATILE_ENV.has(name) && !name.startsWith('IC_GATE_'))
+    .sort(([a], [b]) => (a < b ? -1 : 1))
   return JSON.stringify({
     schema: SCHEMA, node: process.version, platform: process.platform, arch: process.arch, os: release(), git: run('--version'),
     flags, path: stablePath(env.PATH), bins: BIN_DIRS.filter(dir => existsSync(dir)), env: kept.map(([name, value]) => [name, String(value).split(repoRoot).join('<root>')]),
   })
 }
 
+function parentDirs(files) {
+  const dirs = new Set([''])
+  for (const path of files) {
+    for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) dirs.add(path.slice(0, i))
+  }
+  return dirs
+}
+
+// Git 清单看不见忽略文件和空目录。只有磁盘上每个条目都能由清单还原，才允许复用枚举结果。
+// 每轮每个目录只检查一次，不进入清单外的子树。
+function directoryCoverage(repoRoot, listed) {
+  const parents = parentDirs(listed)
+  const checked = new Map()
+  return function covered(dir) {
+    if (!parents.has(dir.slice(0, -1))) return false
+    if (!checked.has(dir)) {
+      try {
+        const entries = readdirSync(join(repoRoot, dir), { withFileTypes: true })
+        checked.set(dir, entries.length > 0 && entries.every(entry => {
+          const path = dir + entry.name
+          return entry.isDirectory() ? covered(path + '/') : entry.isFile() && listed.has(path)
+        }))
+      } catch { checked.set(dir, false) }
+    }
+    return checked.get(dir)
+  }
+}
+
 /** 每个测试文件依赖的仓库文件（闭包）及其内容摘要，直接读磁盘。`extra` 是另外要算摘要的文件清单。 */
-export function testInputs(repoRoot, files, known, extra = []) {
-  const { links } = dependencyGraph(repoRoot, files, new Set(known))
+export function testInputs(repoRoot, files, known, extra = [], hasPackageLock = false) {
+  const listed = new Set(known)
+  const covered = directoryCoverage(repoRoot, listed)
+  // 安装清单标明包版本。静态引用的包文件还要逐个计算内容摘要，动态读到的清单外文件不放行。
+  const { links } = dependencyGraph(repoRoot, files, listed, {
+    extraFile: path => hasPackageLock && path.startsWith(`${PACKAGES}/`) && lstatSync(join(repoRoot, path), { throwIfNoEntry: false })?.isFile(),
+  })
   const hashes = new Map()
   const hashOf = file => {
     if (!hashes.has(file)) {
@@ -96,7 +134,9 @@ export function testInputs(repoRoot, files, known, extra = []) {
         }
       }
     }
-    return [start, { files: reached, dirs, digest: digest(reached) }]
+    // 允许枚举的目录也进键。新增忽略文件使目录失去许可，即使测试只看了文件名也不能命中旧结果。
+    const completeDirs = [...dirs].filter(covered).sort()
+    return [start, { files: reached, dirs, completeDirs, digest: digest(reached) }]
   }))
   return { inputs, extra: digest(extra) }
 }
@@ -123,9 +163,10 @@ export function openTestCache({ repoRoot, env = process.env, runEnv = env, flags
     const render = JSON.stringify([runEnv.IC_RENDER_SLOTS ?? '', runEnv.IC_RENDER_LOCK_WAIT_MS ?? ''])
     // 只认 import：运行器提到的路径是清单，不是它的行为。
     const runner = ['package.json', ...RUNNER_FILES.flatMap(file => [...importClosure(repoRoot, file)])]
-    const { inputs, extra } = testInputs(repoRoot, files, known, new Set(runner))
+    const { inputs, extra } = testInputs(repoRoot, files, known, new Set(runner), Boolean(packages))
     return new Map([...inputs].map(([file, closure]) => [file, {
-      ...closure, packages: Boolean(packages), key: sha256([common, extra, closure.files.has(BROWSER_FIXTURE) ? render : '', file, closure.digest].join('\n')),
+      ...closure,
+      key: sha256([common, extra, closure.files.has(BROWSER_FIXTURE) ? render : '', file, closure.digest, JSON.stringify(closure.completeDirs)].join('\n')),
     }]))
   }
 
@@ -150,17 +191,17 @@ export function openTestCache({ repoRoot, env = process.env, runEnv = env, flags
     if (!trace) return REASONS.unseen
     if (trace.processes.length) return REASONS.process
     if (trace.elsewhere.length) return REASONS.elsewhere
-    const { files: reached, dirs, packages } = inputs
-    const parents = new Set([''])
-    for (const path of reached) for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) parents.add(path.slice(0, i))
-    const outside = trace.files.find(seen => {
+    const { files: reached, dirs, completeDirs } = inputs
+    const parents = parentDirs(reached)
+    for (const seen of trace.files) {
       const mark = /^[?/]/.exec(seen)?.[0] ?? ''
       const path = seen.slice(mark.length)
-      if (packages && path.startsWith(`${PACKAGES}/`)) return false
-      if (reached.has(path) || [...dirs].some(dir => `${path}/`.startsWith(dir))) return false
-      return !(mark === '?' && parents.has(path))
-    })
-    return outside === undefined ? '' : REASONS.outside
+      if (reached.has(path) || (mark === '?' && parents.has(path))) continue
+      const under = dir => `${path}/`.startsWith(dir)
+      if (mark === '/' && completeDirs.some(under)) continue
+      return [...dirs].some(under) || path.startsWith(`${PACKAGES}/`) ? REASONS.undigested : REASONS.outside
+    }
+    return ''
   }
 
   const keep = (results, traceDir) => {

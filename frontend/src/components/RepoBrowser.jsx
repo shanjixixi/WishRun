@@ -1,5 +1,5 @@
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Copy, Eye, FileCode2, Folder, GitBranch, GitCommitHorizontal, RefreshCw, WrapText } from 'lucide-react'
 import { copyText, formatShanghaiTime, rpc } from '../lib/api.js'
 import { readDiffWrap, writeDiffWrap } from '../lib/diff-view.js'
@@ -53,7 +53,8 @@ function TreeNodes({ nodes = [], selectedPath, onSelectFile, depth = 0 }) {
   })
 }
 
-export default function RepoBrowser({ project, notify }) {
+/** `short`: the pane is as narrow as one lane, so the first tab has its short name and keeps the full one as its label. */
+export default function RepoBrowser({ project, notify, short = false }) {
   const [subTab, setSubTab] = useState('files')
   const [repoInfo, setRepoInfo] = useState(null)
   const [branches, setBranches] = useState([])
@@ -66,12 +67,22 @@ export default function RepoBrowser({ project, notify }) {
   const [diffWrap, setDiffWrap] = useState(() => readDiffWrap())
   const [loading, setLoading] = useState(false)
 
+  // A full refresh and a branch selection both replace the same history.
+  const latest = useRef({ seq: 0 })
+  const beginRead = useCallback((branch = '') => {
+    const request = { projectId: project?.id, branch, seq: latest.current.seq + 1 }
+    latest.current = request
+    return request
+  }, [project?.id])
+  const isCurrent = useCallback(({ projectId, branch, seq }) => {
+    const current = latest.current
+    return current.projectId === projectId && current.branch === branch && current.seq === seq
+  }, [])
+
   const loadRepo = useCallback(async () => {
+    const request = beginRead()
     if (!project?.id || !project?.repoPath) {
-      setRepoInfo(null)
-      setTree([])
-      setBranches([])
-      setCommits([])
+      setLoading(false)
       return
     }
     setLoading(true)
@@ -82,22 +93,29 @@ export default function RepoBrowser({ project, notify }) {
         rpc('project-tree', { projectId: project.id, depth: 3 }),
         rpc('project-commits', { projectId: project.id, limit: 25 }),
       ])
+      if (!isCurrent(request)) return
       setRepoInfo(info)
       setBranches(br.branches || [])
       setSelectedBranch(br.branches?.find(b => b.current)?.name || project.defaultBranch || '')
       setTree(tr.entries || [])
       setCommits(cm.commits || [])
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      if (isCurrent(request)) notify?.(String(err?.message || err), 'error')
     } finally {
-      setLoading(false)
+      if (isCurrent(request)) setLoading(false)
     }
-  }, [project?.id, project?.repoPath, project?.defaultBranch, notify])
+  }, [project?.id, project?.repoPath, project?.defaultBranch, notify, beginRead, isCurrent])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setRepoInfo(null)
+    setTree([])
+    setBranches([])
+    setSelectedBranch('')
+    setCommits([])
     setSelectedFile(null)
     setCommitDiff(null)
     loadRepo()
+    return () => { latest.current = { seq: latest.current.seq + 1 } }
   }, [loadRepo])
 
   const openFile = async relPath => {
@@ -110,21 +128,26 @@ export default function RepoBrowser({ project, notify }) {
   }
 
   const switchBranchCommits = async branch => {
+    const request = beginRead(branch)
+    setLoading(false)
     setSelectedBranch(branch)
+    setCommits([])
+    setCommitDiff(null)
     try {
-      const cm = await rpc('project-commits', { projectId: project.id, branch, limit: 25 })
-      setCommits(cm.commits || [])
+      const cm = await rpc('project-commits', { projectId: request.projectId, branch, limit: 25 })
+      if (isCurrent(request)) setCommits(cm.commits || [])
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      if (isCurrent(request)) notify?.(String(err?.message || err), 'error')
     }
   }
 
   const openCommitDiff = async sha => {
+    const history = latest.current
     try {
       const diff = await rpc('project-commit-diff', { projectId: project.id, sha })
-      setCommitDiff(diff)
+      if (isCurrent(history)) setCommitDiff(diff)
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      if (isCurrent(history)) notify?.(String(err?.message || err), 'error')
     }
   }
 
@@ -145,8 +168,14 @@ export default function RepoBrowser({ project, notify }) {
       <div className="ic-subtabs">
         <div className="ic-row">
           <div className="ic-tab-group">
-            <button type="button" className={`ic-tab-btn ${subTab === 'files' ? 'active' : ''}`} onClick={() => setSubTab('files')}>
-              {translate('repo.filesReadOnlyHead')}
+            <button
+              type="button"
+              className={`ic-tab-btn ${subTab === 'files' ? 'active' : ''}`}
+              onClick={() => setSubTab('files')}
+              title={short ? translate('repo.filesReadOnlyHead') : undefined}
+              aria-label={short ? translate('repo.filesReadOnlyHead') : undefined}
+            >
+              {translate(short ? 'repo.filesShort' : 'repo.filesReadOnlyHead')}
             </button>
             <button type="button" className={`ic-tab-btn ${subTab === 'commits' ? 'active' : ''}`} onClick={() => setSubTab('commits')}>
               {translate('repo.history')}{commits.length})

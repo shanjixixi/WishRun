@@ -185,7 +185,7 @@ export function isSensitiveLocalPath(realPath, { homeDir = homedir(), dataDir = 
     const realData = tryRealpath(dataDir) || resolve(dataDir)
     const dbBase = normFs(join(realData, 'infinite-code.sqlite'))
     if (targets.some(t => { const nt = normFs(t); return nt === dbBase || nt.startsWith(`${dbBase}-`) })) return true
-    for (const dirPath of [join(realData, 'auth'), join(realData, 'backups'), resolve(realData, '..', 'backups')]) {
+    for (const dirPath of [join(realData, 'auth'), join(realData, '.migration'), join(realData, 'backups'), resolve(realData, '..', 'backups')]) {
       if (matchesRoot(dirPath)) return true
       const realDir = tryRealpath(dirPath)
       if (realDir && matchesRoot(realDir)) return true

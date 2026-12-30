@@ -10,6 +10,7 @@ import { BRAND_NAME } from '../shared/brand.mjs'
 import { compileRedactPatterns, redactText } from '../shared/redact.mjs'
 import { VERSION } from '../shared/version.mjs'
 import { killTree, spawnCli } from './cli-process.mjs'
+import { killRemainingGroup } from './process-tree.mjs'
 import { cliCompanionVersionTarget, cliInstallVersion, cliVersionTarget, refreshCliVersions, requestCliVersion } from './cli-version.mjs'
 import { clearHarnessVersionCache, hermesInstallVersion } from './hermes-version.mjs'
 import { clearInstallIdentityCache } from './install-identity.mjs'
@@ -173,6 +174,7 @@ function defaultExecUpdate({ command, args, env, cwd, timeoutMs, signal, manifes
     let timedOut = false
     let aborted = false
     let child = null
+    let stopping = null
 
     const append = chunk => {
       if (!chunk) return
@@ -184,19 +186,18 @@ function defaultExecUpdate({ command, args, env, cwd, timeoutMs, signal, manifes
       settled = true
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      resolve({
+      const outcome = {
         ...result,
         outputTail: sanitizeUpdateOutput(rawOut, manifestRedact),
-      })
+      }
+      // Keep the update lock until installers that outlived the wrapper have stopped.
+      resolve(stopping ? stopping.then(() => outcome) : outcome)
     }
 
     const kill = () => {
-      if (!child) return
+      if (!child || stopping) return
       killTree(child, 'SIGTERM')
-      const hard = setTimeout(() => {
-        if (child && child.exitCode === null && child.signalCode === null) killTree(child, 'SIGKILL')
-      }, 3000)
-      hard.unref?.()
+      stopping = killRemainingGroup(child, 3000)
     }
 
     const onAbort = () => {

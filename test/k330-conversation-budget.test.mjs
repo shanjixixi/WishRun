@@ -233,11 +233,11 @@ test('#330 会话和任务卡的超长元数据也计入预算', async t => {
 })
 
 test('#330 MCP 完整 HTTP 响应计入 JSON 二次转义，超限明确告知，正常结果保持原样', async t => {
-  const { core, todoId, add, defer } = fixture(t)
+  const { core, sessionId, todoId, add, defer } = fixture(t)
   const bridge = createMcpBridge({ tools: core.tools, makeRun: identity => ({ identity }) })
   await bridge.listen(0)
   defer(() => bridge.close())
-  const url = bridge.urlFor(bridge.issueToken({ sessionId: 'chief' }))
+  const url = bridge.urlFor(bridge.issueToken({ sessionId }))
   const read = async (args = {}) => {
     const params = { name: 'get_todo_conversation', arguments: { todo_id: todoId, ...args } }
     const res = await fetch(url, {

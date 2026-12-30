@@ -14,6 +14,7 @@ import { createCoreEngine, gitExec } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { renderSteps } from './helpers/render-steps.mjs'
 import { settleFrames, waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
 import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
@@ -127,6 +128,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
   mkdirSync(dataDir, { recursive: true })
   let now = Date.UTC(2026, 11, 19, 12, 0, 0) // 2026-12-19 20:00 Asia/Shanghai
   let web, browser, page, engine, runtime
+  const { mark: step, failure } = renderSteps()
   const unwatch = killOnAbort(signal, () => browser?.proc)
   const listeners = new Set()
   const sessions = new Map()
@@ -222,6 +224,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     })
     const { topic } = await engine.dispatchRpc('create-topic', { title: '交付卡片叠全景验收', projectId: autoProj.id })
 
+    step('备卡·自动合入摘要')
     // 1) Backend card on autoProj -> auto-merges cleanly & creates read-only result summary card
     const { todo: backendTodo } = await engine.orchestrator.createTodo({
       projectId: autoProj.id,
@@ -236,6 +239,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     const summaryCard = engine.db.listCards({ todoId: backendTodo.id, kind: 'note' }).cards[0]
     assert.ok(summaryCard, 'read-only auto-merged summary card created')
 
+    step('备卡·界面确认')
     // 2) UI code card on autoProj -> auto-synthesizes UI confirmation delivery card with Before/After compare
     const { todo: uiTodo } = await engine.orchestrator.createTodo({
       projectId: autoProj.id,
@@ -258,6 +262,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     const uiCard = engine.db.findActiveCard({ todoId: uiTodo.id, kind: 'delivery' })
     assert.ok(uiCard && uiCard.evidence.some(e => e.kind === 'before_after'), 'UI card has paired Before/After evidence')
 
+    step('备卡·手动合入')
     // 3) Manual merge code card on manualProj -> APPROVED review auto-synthesizes manual-merge delivery card
     const { todo: manualTodo } = await engine.orchestrator.createTodo({
       projectId: manualProj.id,
@@ -272,6 +277,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     const manualCard = engine.db.findActiveCard({ todoId: manualTodo.id, kind: 'delivery' })
     assert.ok(manualCard, 'manual merge delivery card created')
 
+    step('备卡·部署红线')
     // 4) Deploy redline card -> auto-synthesizes deploy redline delivery card
     const { todo: deployTodo } = await engine.orchestrator.createTodo({
       projectId: autoProj.id,
@@ -282,6 +288,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     const deployCard = engine.db.findActiveCard({ todoId: deployTodo.id, kind: 'delivery' })
     assert.ok(deployCard, 'deploy redline delivery card created')
 
+    step('备卡·方案')
     // 5) Plan card with `withPlan: true` -> auto-synthesizes plan card
     const { todo: planTodo } = await engine.orchestrator.createTodo({
       projectId: autoProj.id,
@@ -296,6 +303,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     const planCard = engine.db.findActiveCard({ todoId: planTodo.id, kind: 'plan' })
     assert.ok(planCard, 'plan card auto-created')
 
+    step('启动浏览器')
     browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     page = await openPage(browser.debugPort)
     await page.send('Page.enable')
@@ -311,6 +319,23 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
           constructor(...args) { super(...args); window.streams.push(this); }
         };
         window.streamOpen = () => window.streams.length > 0 && window.streams.at(-1).readyState === EventSource.OPEN;
+        // The page's own log of requests does not say which card an answer belongs to.
+        window.receipts = [];
+        const request = window.fetch;
+        window.fetch = async (url, init) => {
+          const res = await request(url, init);
+          if (String(url).endsWith('/resolve-card')) {
+            const { cardId, action } = JSON.parse(init.body).input;
+            window.receipts.push({ cardId, action, status: res.status });
+          }
+          return res;
+        };
+        // What a scenario may leave behind on the desk.
+        window.leftovers = () => ({
+          note: document.querySelector('[data-testid="deck-note-input"]')?.value || '',
+          thread: !!document.querySelector('[data-testid="deck-thread-panel"]'),
+          conflict: !!document.querySelector('[data-testid="deck-conflict-banner"]'),
+        });
       `,
     })
     const { send, evaluate } = page
@@ -320,6 +345,8 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile })
       await settleFrames(evaluate, 2)
     }
+    const assertCleanDesk = async () => assert.deepEqual(await evaluate('leftovers()'), { note: '', thread: false, conflict: false },
+      'nothing typed, opened or refused in the scenario before is still there')
     const loadDeckAt = async ({ theme = 'light', lang = 'zh', cardId = '' }) => {
       await evaluate(`(() => {
         try {
@@ -336,25 +363,37 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       }
       await waitCssSettled(evaluate, '[data-testid="card-deck-stage"]')
       await settleFrames(evaluate, 3)
+      await assertCleanDesk()
     }
     // #350 A card that came up by itself takes no click for a moment. #461 Nor does one whose last answer is still being
     // taken in, and that one is only `aria-disabled`.
-    const clickWhenReady = async id => {
-      await wait(`!!document.querySelector('[data-testid="${id}"]:not([disabled], [aria-disabled="true"])')`)
-      await evaluate(`document.querySelector('[data-testid="${id}"]').click(); true`)
+    // Look and click in one turn of the page: the next card can come up between two calls. An answer counts only when it is
+    // this card's own, and the desk is done with it once its row is gone.
+    const decide = async (cardId, action) => {
+      assert.equal(engine.db.getCard(cardId).status, 'open', 'no scenario before has answered this card')
+      await openSpecificCard(cardId)
+      await wait(`(() => {
+        const card = document.querySelector('[data-testid="deck-active-card"]')
+        const button = card?.querySelector('[data-testid="deck-action-${action}"]:not([disabled], [aria-disabled="true"])')
+        if (card?.dataset.cardId !== ${JSON.stringify(cardId)} || !button) return false
+        button.click()
+        return true
+      })()`)
+      await wait(`receipts.some(r => r.cardId === ${JSON.stringify(cardId)})`)
+      assert.deepEqual(await evaluate(`receipts.filter(r => r.cardId === ${JSON.stringify(cardId)})`), [{ cardId, action, status: 200 }])
+      await wait(`!document.querySelector('[data-testid="deck-row-${cardId}"]')
+        && document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId !== ${JSON.stringify(cardId)}`)
     }
     const openSpecificCard = async cardId => {
       const cur = await evaluate(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId || ''`)
-      if (cur === cardId) {
-        await waitCssSettled(evaluate, '[data-testid="deck-active-card"]')
-        await settleFrames(evaluate, 2)
-        return
+      if (cur !== cardId) {
+        await wait(`!!document.querySelector('[data-testid="deck-row-${cardId}"]')`)
+        await evaluate(`document.querySelector('[data-testid="deck-row-${cardId}"]').click(); true`)
       }
-      await wait(`!!document.querySelector('[data-testid="deck-row-${cardId}"]')`)
-      await evaluate(`document.querySelector('[data-testid="deck-row-${cardId}"]').click(); true`)
       await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${JSON.stringify(cardId)}`)
       await waitCssSettled(evaluate, '[data-testid="deck-active-card"]')
       await settleFrames(evaluate, 3)
+      await assertCleanDesk()
     }
 
     const report = { scenarios: [], shots: [] }
@@ -442,6 +481,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       }
     }
 
+    step('桌面·界面确认卡')
     await setViewport(1440, 900, false)
     await loadDeckAt({ theme: 'light', lang: 'zh', cardId: uiCard.id })
 
@@ -449,21 +489,25 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     await wait(`!!document.querySelector('[data-testid="deck-fact-ui-pending"]') && !!document.querySelector('[data-testid="deck-action-confirm_ui"]') && !!document.querySelector('[data-testid="compare-view-sbs"]')`)
     await capture('01-desktop-ui-confirm-zh-light.png', 'Desktop 1440 zh/light: UI confirmation delivery card + Before/After', { theme: 'light', cardId: uiCard.id, cardKind: 'delivery' })
 
+    step('桌面·部署红线卡')
     // Capture 2: Deploy redline delivery card
     await openSpecificCard(deployCard.id)
     await wait(`!!document.querySelector('[data-testid="deck-fact-deploy-redline"]') && !!document.querySelector('[data-testid="deck-action-approve_deploy"]')`)
     await capture('02-desktop-deploy-redline-zh-light.png', 'Desktop 1440 zh/light: Deploy redline delivery card', { theme: 'light', cardId: deployCard.id, cardKind: 'delivery' })
 
+    step('桌面·手动合入卡')
     // Capture 3: Manual merge delivery card
     await openSpecificCard(manualCard.id)
     await wait(`!!document.querySelector('[data-testid="deck-fact-manual-merge"]') && !!document.querySelector('[data-testid="deck-action-approve_merge"]')`)
     await capture('03-desktop-manual-merge-zh-light.png', 'Desktop 1440 zh/light: Manual merge delivery card', { theme: 'light', cardId: manualCard.id, cardKind: 'delivery' })
 
+    step('桌面·自动合入只读摘要')
     // Capture 4: Read-only auto-merged result summary card (non-blocking, no Decline button!)
     await openSpecificCard(summaryCard.id)
     await wait(`!!document.querySelector('[data-testid="deck-readonly-summary-badge"]') && !!document.querySelector('[data-testid="deck-fact-merged-sha"]') && !document.querySelector('[data-testid="deck-btn-decline"]')`)
     await capture('04-desktop-auto-merged-summary-zh-light.png', 'Desktop 1440 zh/light: Read-only auto-merged result summary card', { theme: 'light', cardId: summaryCard.id, cardKind: 'note' })
 
+    step('方案评审·讨论与过期提示')
     // Capture 5: Plan card + one-click Critique -> docked thread shows independent critique reply + stale banner for new revision!
     await openSpecificCard(planCard.id)
     await wait(`!!document.querySelector('[data-testid="deck-btn-critique"]') && !!document.querySelector('[data-testid="deck-action-confirm_plan"]')`)
@@ -475,6 +519,7 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     assert.equal(fullAfterCritique, fullBeforeCritique, 'Critique SSE core.card.revised must stay on #188 delta sync')
     await capture('05-desktop-plan-critique-thread-zh-light.png', 'Desktop 1440 zh/light: Plan card after Critique with live thread', { theme: 'light', cardId: planCard.id, cardKind: 'plan' })
 
+    step('过期 409·提交后工作树变脏')
     // Capture 6: Dark theme zh — stale offer 409 conflict on manual merge card (dirty worktree after card mounted)
     await loadDeckAt({ theme: 'dark', lang: 'zh', cardId: manualCard.id })
     const manualFile = join(engine.db.getTodo(manualTodo.id).worktreePath, 'src', 'engine.mjs')
@@ -498,75 +543,93 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     }
     await evaluate(`document.querySelector('[data-testid="deck-action-approve_merge"]').click(); true`)
     await wait(`!!document.querySelector('[data-testid="deck-conflict-banner"]')`)
-    assert.equal(await evaluate(`window.__icRpcLog.findLast(r => r.name === 'resolve-card')?.status`), 409)
+    assert.deepEqual(await evaluate('receipts'), [{ cardId: manualCard.id, action: 'approve_merge', status: 409 }])
     const keptNote = await evaluate(`document.querySelector('[data-testid="deck-note-input"]')?.value || ''`)
     assert.equal(keptNote, '保留的合入附言草稿', '409 stale conflict must preserve user draft note')
     assert.equal(engine.db.getTodo(manualTodo.id).phase, 'review', '409 stale conflict must not merge')
     await capture('06-desktop-stale-offer-409-zh-dark.png', 'Desktop 1440 zh/dark: 409 stale offer conflict on manual merge', { theme: 'dark', cardId: manualCard.id, cardKind: 'delivery' })
 
+    step('过期 409·恢复可合入')
     // The 409 refresh can still be running git status. Restore only our file without competing for index.lock.
     writeFileSync(manualFile, reviewedContents)
     const cleaned = await engine.orchestrator.syncTodoDeliveryCard(manualTodo.id, { trigger: 'cleaned' })
     assert.equal(cleaned.card.facts.diff.worktreeClean, true)
     assert.equal(cleaned.card.facts.deliveryState.readyToMerge, true)
 
+    step('英文·界面确认卡')
     // Capture 7: English light — UI confirmation delivery card
     await loadDeckAt({ theme: 'light', lang: 'en', cardId: uiCard.id })
     const enTitleText = await evaluate(`document.querySelector('[data-testid="deck-action-confirm_ui"]')?.textContent || ''`)
     assert.match(enTitleText, /Confirm UI/, 'English locale renders translated confirm_ui button')
     await capture('07-desktop-delivery-en-light.png', 'Desktop 1440 en/light: UI confirmation delivery card', { theme: 'light', cardId: uiCard.id, cardKind: 'delivery' })
 
+    step('英文暗色·方案评审')
     // Capture 8: English dark — Plan card with critique section
     await loadDeckAt({ theme: 'dark', lang: 'en', cardId: planCard.id })
     const enCritiqueBtn = await evaluate(`document.querySelector('[data-testid="deck-btn-critique"]')?.textContent || ''`)
     assert.match(enCritiqueBtn, /Critique/, 'English locale renders Critique button')
     await capture('08-desktop-plan-critique-en-dark.png', 'Desktop 1440 en/dark: Plan card with Critique section', { theme: 'dark', cardId: planCard.id, cardKind: 'plan' })
 
+    step('手机·界面确认卡')
     // Capture 9 & 10: Mobile 390×844 — light UI card & dark read-only summary card
     await setViewport(390, 844, true)
     await loadDeckAt({ theme: 'light', lang: 'zh', cardId: uiCard.id })
     await capture('09-mobile-390-ui-confirm-zh-light.png', 'Mobile 390 zh/light: UI confirmation delivery card', { theme: 'light', cardId: uiCard.id, cardKind: 'delivery' })
 
+    step('手机暗色·只读摘要')
     await loadDeckAt({ theme: 'dark', lang: 'zh', cardId: summaryCard.id })
     await capture('10-mobile-390-summary-zh-dark.png', 'Mobile 390 zh/dark: Read-only auto-merged summary card', { theme: 'dark', cardId: summaryCard.id, cardKind: 'note' })
 
+    step('点击·批准部署')
     // Real end-to-end user clicks driving backend flows on desktop!
     await setViewport(1440, 900, false)
     await loadDeckAt({ theme: 'light', lang: 'zh', cardId: deployCard.id })
 
     // Click 1: Approve deploy redline -> sets deployApprovedAt
-    await clickWhenReady('deck-action-approve_deploy')
+    assert.equal(Number(engine.db.getTodo(deployTodo.id).deployApprovedAt || 0), 0, 'only the click below releases the deployment')
+    await decide(deployCard.id, 'approve_deploy')
     await waitUntil(() => Number(engine.db.getTodo(deployTodo.id)?.deployApprovedAt || 0) > 0, { label: 'UI click approves deploy redline' })
 
+    step('点击·确认界面后审查合入')
     // Click 2: Confirm UI -> sets uiConfirmedAt & drives independent review -> auto-merges uiTodo!
-    await openSpecificCard(uiCard.id)
-    await clickWhenReady('deck-action-confirm_ui')
+    await decide(uiCard.id, 'confirm_ui')
     await waitUntil(() => engine.db.getTodo(uiTodo.id)?.phase === 'done', { label: 'UI click confirms UI -> review -> auto-merge' })
     assert.ok(engine.db.getTodo(uiTodo.id).uiConfirmedAt > 0)
     assert.ok(engine.db.getTodo(uiTodo.id).mergeCommitSha)
 
+    step('点击·批准手动合入')
     // Click 3: Approve manual merge -> merges manualTodo into main!
-    await openSpecificCard(manualCard.id)
-    await clickWhenReady('deck-action-approve_merge')
+    await decide(manualCard.id, 'approve_merge')
     await waitUntil(() => engine.db.getTodo(manualTodo.id)?.phase === 'done', { label: 'UI click merges manualTodo into main' })
     assert.ok(engine.db.getTodo(manualTodo.id).mergeCommitSha)
 
+    step('点击·确认方案后执行')
     // Click 4: Confirm plan -> resumes planner session to build!
-    await openSpecificCard(planCard.id)
-    await clickWhenReady('deck-action-confirm_plan')
+    await decide(planCard.id, 'confirm_plan')
     await waitUntil(() => engine.db.getTodo(planTodo.id)?.phase === 'review', { label: 'UI click confirms plan & finishes execution' })
 
+    step('点击·已读摘要')
     // Click 5: Acknowledge read-only auto-merged summary card!
-    await openSpecificCard(summaryCard.id)
-    await clickWhenReady('deck-action-acknowledge')
+    await decide(summaryCard.id, 'acknowledge')
     await waitUntil(() => engine.db.getCard(summaryCard.id)?.status === 'resolved', { label: 'UI click acknowledges summary note' })
 
+    step('收尾·页面零报错')
     const finalErrors = await evaluate(`[...(window.pageErrors || [])]`)
     assert.deepEqual(finalErrors, [], `zero runtime page errors expected: ${finalErrors.join('; ')}`)
     if (evidence) {
       mkdirSync(evidence, { recursive: true })
       writeFileSync(join(evidence, 'report.json'), `${JSON.stringify({ generatedAt: new Date().toISOString(), pageErrors: finalErrors, ...report }, null, 2)}\n`)
     }
+  } catch (err) {
+    throw await failure(err, async () => ({
+      desk: await page?.evaluate(`({
+        card: document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId,
+        rows: [...document.querySelectorAll('[data-row-id]')].map(row => row.dataset.rowId),
+        actions: [...document.querySelectorAll('[data-testid^="deck-action-"]')].map(b => [b.dataset.testid.slice(12), b.disabled, b.ariaDisabled]),
+        receipts, ...leftovers(), stream: streamOpen(), errors: pageErrors,
+      })`),
+      todos: engine?.db.listTodos().map(todo => [todo.title, todo.phase]),
+    }))
   } finally {
     unwatch()
     page?.close?.()

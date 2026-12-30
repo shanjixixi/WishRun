@@ -19,7 +19,8 @@
 //   FAKE_ACP_PROMPT_ERROR_FILE  while this file exists, every ordinary session/prompt answers a JSON-RPC error whose
 //                         message is the file's content (models a provider refusing the turn, e.g. quota exhausted)
 //   FAKE_ACP_PROMPT_ANSWER_FILE  one shot: the next ordinary session/prompt is answered as the file's content says,
-//                         then the file is removed. `no-stop-reason` (success without a stopReason) and
+//                         then the file is removed. `text:<body>` sends a successful, deterministic text response.
+//                         `no-stop-reason` (success without a stopReason) and
 //                         `unknown-execution` (Hermes' JSON-RPC error for a turn whose outcome is unknown) leave the turn
 //                         on in the gateway: with FAKE_ACP_BUSY_FILE its session is marked busy (FAKE_ACP_HANG_STATE) as
 //                         for a "hang" prompt. `admitted-turn-failed` is Hermes' terminal error for an admitted turn that
@@ -477,6 +478,10 @@ rl.on('line', line => {
         const answer = readFileSync(answerFile, 'utf8').trim()
         rmSync(answerFile, { force: true })
         const rpcError = details => send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details } } })
+        if (answer.startsWith('text:')) {
+          text(sid,answer.slice(5))
+          return reply({ stopReason:'end_turn' })
+        }
         if (answer === 'admitted-turn-failed') return rpcError('admitted_turn_failed')
         if (busyFile) markBusy(process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
         text(sid, 'working on it')

@@ -595,8 +595,8 @@ test('review follow-ups: multi-step undo/redo conflict, readd window + merge_arc
 
       // tidyMemories preview emits single-use project-bound planId applied with zero second LLM run
       const mk = orch.db.saveMemory({ scope: 'project', scopeId: proj.id, title: '计划保留', content: '规范正文 1' })
-      const md = orch.db.saveMemory({ scope: 'project', scopeId: proj.id, title: '计划归档', content: '规范正文 1 副本' })
-      const snaps = snapshotMemoriesForTidy(orch.db.listMemories({ status: 'approved', archived: 'exclude' }))
+      const md = orch.db.saveMemory({ scope: 'project', scopeId: proj.id, title: '计划归档', content: '规范正文 1' })
+      const snaps = snapshotMemoriesForTidy(orch.db.listMemories({ scope: 'project', scopeId: proj.id, status: 'approved', archived: 'exclude' }))
       const kRef = snaps.find(s => s.id === mk.id).ref
       const dRef = snaps.find(s => s.id === md.id).ref
       const promptsBefore = adapter.prompts.length

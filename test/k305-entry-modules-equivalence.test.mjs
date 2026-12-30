@@ -147,9 +147,9 @@ test('#305 启动对账：卡片中断、排队补行、话题复位、自主循
   assert.equal(ra.phase, 'failed')
   assert.equal(ra.lastError, '内核重启，运行已中断（中断于构建阶段）')
   assert.deepEqual(lastTimeline(ra), [{
-    at: T0, event: '内核重启，运行已中断：构建未完成，卡片已退回失败（建议处置：在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge）',
+    at: T0, event: '内核重启，运行已中断：构建未完成，卡片已退回失败（建议处置：请在任务卡上选择「继续重跑」或「全新重跑」。若合入中断，请先核对基准分支，再重试合入。）',
     kind: 'run.failed', error: '内核重启，运行已中断（中断于构建阶段）', errorCode: 'KERNEL_RESTART_INTERRUPTED',
-    remedy: '在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge', matchedRuleId: 'K_KERNEL_RESTART_INTERRUPTED', interruptedPhase: 'building',
+    remedy: '请在任务卡上选择「继续重跑」或「全新重跑」。若合入中断，请先核对基准分支，再重试合入。', matchedRuleId: 'K_KERNEL_RESTART_INTERRUPTED', interruptedPhase: 'building',
   }])
   assert.equal(ctx.db.getTodo(b.id).lastError, '内核重启，运行已中断（中断于独立审查阶段）')
   const rc = ctx.db.getTodo(c.id)
@@ -302,13 +302,13 @@ test('#305 孤儿恢复：看门狗把无运行的陈旧运行态卡退回失败
   await ctx.o.tickWatchdog()
   const healed = ctx.db.getTodo(a.id)
   assert.equal(healed.phase, 'failed')
-  assert.equal(healed.lastError, '停滞看门狗：卡片处于运行阶段但内核没有对应运行（孤儿）（中断于独立审查阶段）')
+  assert.equal(healed.lastError, '任务卡显示运行中，但未找到对应的运行记录（中断于独立审查阶段）')
   const [failed] = kindsOf(healed, 'run.failed')
   assert.deepEqual({ ...failed, at: failed.at === T0 }, {
     at: true,
-    event: '停滞看门狗：卡片处于运行阶段但内核没有对应运行（孤儿）：独立审查未完成，卡片已退回失败（建议处置：在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge）',
+    event: '任务卡显示运行中，但未找到对应的运行记录：独立审查未完成，卡片已退回失败（建议处置：请在任务卡上选择「继续重跑」或「全新重跑」。若合入中断，请先核对基准分支，再重试合入。）',
     kind: 'run.failed', error: healed.lastError, errorCode: 'RUN_ORPHANED',
-    remedy: '在卡片点「继续重跑」或「全新重跑」；合入中断的先核对 base 分支再 retry_merge', matchedRuleId: 'K_RUN_ORPHANED', interruptedPhase: 'reviewing',
+    remedy: '请在任务卡上选择「继续重跑」或「全新重跑」。若合入中断，请先核对基准分支，再重试合入。', matchedRuleId: 'K_RUN_ORPHANED', interruptedPhase: 'reviewing',
   })
   const types = ctx.events.map(([type]) => type)
   assert.equal(types[0], 'core.todo.interrupted')

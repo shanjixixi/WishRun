@@ -30,6 +30,7 @@ import {
 } from '../lib/diagnostics-view.js'
 import { harnessAdapterLabel } from '../lib/harness-matrix.js'
 import KbPager from './KbPager.jsx'
+import { SkillHealth } from './SkillLedger.jsx'
 
 function DiagDisclosure({
   icon: Icon,
@@ -171,7 +172,7 @@ function RuntimePulsePanel({ pulse, loading }) {
 
 // #78: the quota half (providers, refresh, pause gate, token usage) moved to QuotaView.jsx (primary nav 额度与用量).
 // This view keeps the runtime diagnostics only and is embedded in Settings -> Advanced & Diagnostics.
-export default function DiagnosticsView({ notify, embedded = false }) {
+export default function DiagnosticsView({ notify, embedded = false, onOpenSkills }) {
   const [diag, setDiag] = useState(null)
   const [pulse, setPulse] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -540,6 +541,7 @@ export default function DiagnosticsView({ notify, embedded = false }) {
           testId="diag-group-skills"
           toggleTestId="diag-toggle-skills"
         >
+          <SkillHealth groups={diag?.teamSkills} onOpen={onOpenSkills} />
           {!diag?.teamSkills?.length ? (
             <div className="ic-inline-empty">
               {translate('diagnostics.noProjectHasALocalRepository')} <code className="ic-md-inline-code">.agents/skills/&lt;name&gt;/SKILL.md</code> {translate('diagnostics.onTheDefaultBranchForAutomatic')}

@@ -4,6 +4,7 @@
 // - Kills the full process tree on timeout or AbortSignal
 // - Extracts bounded failing test case names across node:test, Jest/Vitest, pytest, and Go test
 import { execFile, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   closeSync,
   existsSync,
@@ -21,6 +22,9 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { killTree, pathDirs, windowsShell } from '../harness/cli-process.mjs'
+import { killRemainingGroup } from '../harness/process-tree.mjs'
+import { openRunManifest } from './run-manifest.mjs'
+import { limitNodeTestArgs, manifestDigest } from './test-admission.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_MS } from '../shared/limits.mjs'
 import {
   buildCardTempPrefix,
@@ -39,7 +43,7 @@ const SUMMARY_FAILURE_NAME_CHARS = 80
 const NODE_DECLARATION_FILE = '.node-version'
 const NODE_PROBE_TIMEOUT_MS = 5000
 const NODE_RESOLVE_TIMEOUT_MS = 15000
-const ABORT_KILL_GRACE_MS = 1500
+const KILL_GRACE_MS = 1500
 // The totals scripts/run-tests.mjs prints. A failed run lists the reason of every failure below them (#391), so they are
 // not always its last line.
 const RUNNER_TOTALS = /^\[run-tests\] 共 \d+ 个文件/
@@ -298,6 +302,18 @@ function readCoverage(file) {
   } catch { return {} }
 }
 
+// #573 Written by scripts/run-tests.mjs as its last act, and by the last run when a command starts several. No file means
+// that no such runner came to its end.
+const GATE_RUN_MANIFEST_FILE = 'gate-run-manifest'
+
+function readRunManifest(file, key) {
+  let text
+  try { text = readFileSync(file, 'utf8') } catch (err) {
+    return err.code === 'ENOENT' ? {} : { runManifest: { problem: `清单无法读取（${err.code}）` } }
+  }
+  return { runManifest: openRunManifest(text, key) }
+}
+
 // #466 The live count of a running gate. scripts/run-tests.mjs writes `plan.json` (how many files the run has), and every
 // `node --test` it starts appends one line per finished file to an `*.ndjson` of its own. It is only shown on the card:
 // whatever goes wrong here is swallowed and never changes the result of a gate.
@@ -378,12 +394,14 @@ export async function runDeterministicTestGate({
   todoId = '',
   todoNumber = null,
   tempBase = '',
+  admission = null,
+  manifest = null,
   // Keep the whole stdout (up to this many bytes) on the result as `stdout`, for commands whose output is the answer.
   maxStdoutBytes = 0,
   // #466 Called with GATE_PROGRESS_FIELDS when the live count changed, at most once a second and once more at the end.
   onGateProgress = () => {},
 } = {}) {
-  const cmd = String(command || '').trim()
+  let cmd = String(command || '').trim()
   if (!cmd) {
     return {
       executed: false,
@@ -427,7 +445,16 @@ export async function runDeterministicTestGate({
 
   let shimDir = ''
   let gateTempDir = ''
-  const childEnv = { ...env }
+  const childEnv = { ...env, ...admission?.env }
+  // A project can call Node directly, with no repository runner to consume the grant.
+  // Only edit a plain invocation. Leave arbitrary project shell programs byte-for-byte intact.
+  const native = admission && /^(node(?:\.exe)?|"[^"\r\n]*[\\/]node(?:\.exe)?")[ \t]+(--test(?:[ \t]+[\w./*?=:@%-]+)*)$/i.exec(cmd)
+  if (native) {
+    cmd = native[1] + ' ' + limitNodeTestArgs(native[2].split(/[ \t]+/), admission.limit).join(' ')
+    Object.assign(childEnv, admission.workerEnv)
+  }
+  if (manifest) childEnv.IC_GATE_MANIFEST = manifestDigest(manifest)
+  else delete childEnv.IC_GATE_MANIFEST
   try {
     if (nodeResolution.declared && windows) {
       // Candidates are already named node.exe. Prefer their directory without requiring symlink privileges.
@@ -448,6 +475,8 @@ export async function runDeterministicTestGate({
     childEnv.IC_GATE_QUEUED_FILE = join(gateTempDir, GATE_QUEUED_FILE)
     childEnv.IC_GATE_COVERAGE_FILE = join(gateTempDir, GATE_COVERAGE_FILE)
     childEnv.IC_GATE_PROGRESS_DIR = join(gateTempDir, GATE_PROGRESS_DIR)
+    childEnv.IC_GATE_RUN_MANIFEST_FILE = join(gateTempDir, GATE_RUN_MANIFEST_FILE)
+    childEnv.IC_GATE_RUN_MANIFEST_KEY = randomBytes(32).toString('hex')
   } catch (err) {
     if (shimDir) releaseGateShim(shimDir)
     if (gateTempDir) releaseGateTemp(gateTempDir)
@@ -458,6 +487,7 @@ export async function runDeterministicTestGate({
     let settled = false
     let timedOut = false
     let aborted = false
+    let stopping = null
     let buf = ''
     const stdoutChunks = []
     let stdoutBytes = 0
@@ -469,6 +499,16 @@ export async function runDeterministicTestGate({
     const shellArgs = windows ? ['/d', '/s', '/c', '"' + cmd + '"'] : ['-c', cmd]
 
     let child
+    let trackingFailed = false
+    if (signal?.aborted) {
+      if (shimDir) releaseGateShim(shimDir)
+      releaseGateTemp(gateTempDir)
+      resolvePromise({
+        executed: false, exitCode: 130, aborted: true, summary: '测试门禁已中止', durationMs: Date.now() - startedAt,
+        outputTail: '', failures: [], failureCount: 0, ...nodeInfo,
+      })
+      return
+    }
     try {
       child = spawn(shellBin, shellArgs, {
         cwd,
@@ -483,6 +523,10 @@ export async function runDeterministicTestGate({
       if (gateTempDir) releaseGateTemp(gateTempDir)
       rejectPromise(err)
       return
+    }
+    try { admission?.track(child.pid) } catch {
+      trackingFailed = true
+      killTree(child, 'SIGKILL')
     }
     // #150 / #233: owned temp roots; if the kernel dies mid-gate, hygiene sweep / card cleanup reclaims them once the
     // gate child's process group is gone.
@@ -512,11 +556,16 @@ export async function runDeterministicTestGate({
     const progressTimer = setInterval(reportProgress, GATE_PROGRESS_POLL_MS)
     progressTimer.unref()
 
-    const finish = result => {
+    const finish = async (exitStatus, spawnFailure) => {
       if (settled) return
       settled = true
+      // Redirected helpers do not hold the pipes. Drain this detached group before removing its
+      // temp root, joining any SIGTERM grace already in progress even when close came early.
+      await (stopping ?? killRemainingGroup(child))
       for (const t of timers) clearTimeout(t)
       clearInterval(progressTimer)
+      if (trackingFailed) append('测试进程组登记失败，已停止运行')
+      const result = spawnFailure ?? summarize(trackingFailed ? 1 : exitStatus)
       // Before the directory is gone.
       reportProgress()
       signal?.removeEventListener?.('abort', onAbort)
@@ -566,20 +615,25 @@ export async function runDeterministicTestGate({
         failureCount,
         ...(maxStdoutBytes ? { stdout: stdoutBytes <= maxStdoutBytes ? Buffer.concat(stdoutChunks).toString('utf8') : '' } : {}),
         ...readCoverage(childEnv.IC_GATE_COVERAGE_FILE),
+        // Raw, for proveFullRun() in two-stage-gate.mjs. It is not part of the gate record.
+        ...readRunManifest(childEnv.IC_GATE_RUN_MANIFEST_FILE, childEnv.IC_GATE_RUN_MANIFEST_KEY),
         ...nodeInfo,
         ...(aborted ? { aborted: true } : {}),
         ...(timedOut ? { timedOut: true } : {}),
       }
     }
 
+    function stop() {
+      if (stopping) return
+      killTree(child, 'SIGTERM')
+      stopping = killRemainingGroup(child, KILL_GRACE_MS)
+      timers.push(setTimeout(() => finish(), KILL_GRACE_MS + 1500))
+    }
+
     function onAbort() {
       if (settled || aborted) return
       aborted = true
-      killTree(child, 'SIGTERM')
-      const hard = setTimeout(() => killTree(child, 'SIGKILL'), ABORT_KILL_GRACE_MS)
-      hard.unref?.()
-      timers.push(hard)
-      timers.push(setTimeout(() => finish(summarize(130)), ABORT_KILL_GRACE_MS + 1500))
+      stop()
     }
 
     if (signal?.aborted) {
@@ -602,6 +656,7 @@ export async function runDeterministicTestGate({
     let credited = 0
     let rereads = 0
     const onTimeout = () => {
+      if (settled || aborted) return
       const queued = readQueuedMs(childEnv.IC_GATE_QUEUED_FILE)
       if (queued > credited) {
         timers.push(setTimeout(onTimeout, queued - credited))
@@ -617,14 +672,12 @@ export async function runDeterministicTestGate({
         return
       }
       timedOut = true
-      killTree(child, 'SIGTERM')
-      timers.push(setTimeout(() => killTree(child, 'SIGKILL'), 1500))
-      timers.push(setTimeout(() => finish(summarize(124)), 3000))
+      stop()
     }
     timers.push(setTimeout(onTimeout, effectiveTimeout))
 
     child.on('error', err => {
-      finish({
+      finish(null, {
         executed: true,
         exitCode: 127,
         durationMs: Date.now() - startedAt,
@@ -636,13 +689,9 @@ export async function runDeterministicTestGate({
       })
     })
 
-    child.on('close', exitStatus => finish(summarize(exitStatus)))
+    child.on('close', exitStatus => finish(exitStatus))
     child.on('exit', exitStatus => {
-      timers.push(setTimeout(() => {
-        if (settled) return
-        killTree(child, 'SIGKILL')
-        finish(summarize(exitStatus))
-      }, 1500))
+      if (!settled) timers.push(setTimeout(() => finish(exitStatus), 1500))
     })
   })
 }

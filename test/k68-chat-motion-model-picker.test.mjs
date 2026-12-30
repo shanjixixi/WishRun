@@ -102,14 +102,14 @@ test('#68 source: live body is always mounted, clamp height is not toggled px↔
   const src = read('frontend/src/components/ChatStream.jsx')
   assert.doesNotMatch(src, /\{!collapsed && \(/, 'no conditional unmount of the live body')
   assert.doesNotMatch(src, /style=\{clamped \? \{ maxHeight/, 'no max-height toggle in render')
-  assert.match(src, /useHeightMotion\(bodyRef, \{ open: !collapsed, collapsedPx: 0 \}\)/)
+  assert.match(src, /useHeightMotion\(bodyRef, \{ open: !collapsed, collapsedPx: 0, active: total > 0 \}\)/)
   assert.match(src, /useHeightMotion\(boxRef, \{ open: expanded, active: isLong, collapsedPx: MESSAGE_CLAMP_PX/)
   assert.match(src, /aria-expanded=\{!collapsed\}/)
   assert.match(src, /aria-controls=\{bodyId\}/)
   assert.match(src, /data-testid="live-run-toggle"/)
   // #474 reduced motion is read by lib/motion.js, not by a copy in this file
   assert.match(src, /import \{ isReducedMotion \} from '\.\.\/lib\/motion\.js'/)
-  assert.equal(src.match(/isReducedMotion\(\)/g).length, 2)
+  assert.equal(src.match(/isReducedMotion\(\)/g).length, 3) // panels, phase hand-off and completion delay
   assert.doesNotMatch(src, /prefersReducedMotion|prefers-reduced-motion/)
   assert.match(src, /transitionend/)
   // AssistantMessage.toggle keeps the pre-#68 scrollIntoView after collapsing

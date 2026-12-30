@@ -171,7 +171,7 @@ renderTest('#467 看板运行卡的计划刻度：只在构建中显示、随清
   assert.equal((await read(main)).aria, 'Plan progress 3/7. Now: 补回归测试')
   assert.ok(desktop.every(box => box.height <= 36), `at most two lines: ${q(desktop)}`)
 
-  // 4. Reduced motion switches at once. Filled and current dots stand out from the card in every palette.
+  // 4. Reduced motion switches at once. Both filled dots and pending outlines stand out in every palette.
   const durations = () => evaluate(`getComputedStyle(track(${q(main)}).querySelector('.ic-plan-dot')).transitionDuration.split(',').map(parseFloat)`)
   assert.ok((await durations()).every(s => s > 0 && s <= 0.18), q(await durations()))
   await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
@@ -204,7 +204,7 @@ renderTest('#467 看板运行卡的计划刻度：只在构建中显示、随清
       })()`)
       t.diagnostic(`${palette} ${theme} ${q(ratios)}`)
       assert.ok(ratios.completed >= 3 && ratios.current >= 3, `${palette} ${theme}: ${q(ratios)}`)
-      assert.ok(ratios.pending >= 1.5, `${palette} ${theme}: ${q(ratios)}`)
+      assert.ok(ratios.pending >= 3, `${palette} ${theme}: ${q(ratios)}`)
     }
   }
   assert.deepEqual(await evaluate('pageErrors'), [])

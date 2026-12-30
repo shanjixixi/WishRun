@@ -1,6 +1,6 @@
 // Translate only known kernel UI strings. Keep unrecognized errors, logs and saved fields verbatim.
 import { localeTag, t, tZh } from './index.js'
-import zh, { DOCTOR_LIST, KERNEL_SEPARATOR, EXTRA_FILES_RE, GATE_FAILURE_RE } from './zh.js'
+import zh, { DOCTOR_LIST, KERNEL_SEPARATOR, EXTRA_FILES_RE, GATE_FAILURE_RE, SHARED_ERROR_FORMATS } from './zh.js'
 
 const keys = new Map(Object.entries(zh)
   .filter(([key]) => key.startsWith('remedy.') || key.startsWith('kernel.'))
@@ -30,9 +30,14 @@ function compileFormat(template) {
   return new RegExp(`^${pattern}$`)
 }
 
+// Match the original tool replies in both locales without changing what MCP clients receive.
+const sharedFormats = Object.entries(SHARED_ERROR_FORMATS)
+  .map(([key, template]) => [key, compileFormat(template)])
+
 const formats = Object.entries(zh)
   .filter(([key]) => key.startsWith('kernelFormat.'))
   .map(([key, template]) => [key, compileFormat(template)])
+  .concat(sharedFormats)
 
 export function kernelText(value) {
   return formatKernelText(value, 0)
@@ -48,8 +53,8 @@ export function isKernelPaceAhead(value) {
 function formatKernelText(value, depth) {
   const key = keys.get(value)
   if (key) return t(key)
-  if (localeTag() !== 'en' || depth > 3 || typeof value !== 'string' || !/\p{Script=Han}/u.test(value)) return value
-  for (const [id, pattern] of formats) {
+  if (depth > 3 || typeof value !== 'string' || !/\p{Script=Han}/u.test(value)) return value
+  for (const [id, pattern] of localeTag() === 'en' ? formats : sharedFormats) {
     const match = pattern.exec(value)
     if (!match) continue
     const vars = match.groups

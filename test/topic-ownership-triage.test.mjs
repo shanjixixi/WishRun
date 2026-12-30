@@ -1,7 +1,7 @@
 // @tier render @area topics
 // New topics start independent, the chat header shows and changes a topic's project, and the lead triages an
 // unassigned topic on its first turn (single project → set_topic_project, cross-project / everyday → independent,
-// unsure → ask_user). The board follows the active topic once it gets a project.
+// unsure → ask_user). The active project is the open topic's project (#577, test/k577-topic-project.test.mjs).
 //   A. pure helpers (frontend/src/lib/topic-ownership.js)
 //   B. lead instructions and the rules hot-update notice (src/core/prompts.mjs); the rules version and the numbered
 //      rules stay as they are, #186 omitted-project rows stay attached to the map, and no MCP tool is added
@@ -45,14 +45,17 @@ const agents = [chief, { id: 'owner-a', name: '北辰主程', role: 'builder', h
 
 // ---------------------------------------------------------------- A. pure helpers
 
-test('A1 新建话题一律独立；看板只在「同一话题归属改到某个项目」时跟随', () => {
+test('A1 新建话题一律独立；打开另一个话题或当前话题改归某个项目时，当前项目跟随（#577），其余不动', () => {
   assert.deepEqual(O.newTopicPayload(), { projectId: '' })
   const follow = (prev, next) => O.shouldFollowTopicProject(prev, next)
   assert.equal(follow({ topicId: 't1', projectId: '' }, { topicId: 't1', projectId: 'pA' }), true, 'assigned while open')
   assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: 't1', projectId: 'pB' }), true, 'reassigned while open')
   assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: 't1', projectId: 'pA' }), false, 'unchanged')
   assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: 't1', projectId: '' }), false, 'un-assigning keeps the board')
-  assert.equal(follow({ topicId: 't1', projectId: '' }, { topicId: 't2', projectId: 'pA' }), false, 'switching topics keeps the board')
+  assert.equal(follow({ topicId: 't1', projectId: '' }, { topicId: 't2', projectId: 'pA' }), true, 'another topic brings its project')
+  assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: 't2', projectId: 'pA' }), true, 'also after another project was picked by hand')
+  assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: 't2', projectId: '' }), false, 'a topic without a project keeps the board')
+  assert.equal(follow({ topicId: 't1', projectId: 'pA' }, { topicId: '', projectId: 'pB' }), false, 'no topic, nothing to follow')
   assert.equal(follow({ topicId: '', projectId: '' }, { topicId: 't1', projectId: 'pA' }), false, 'first snapshot keeps the board')
   assert.equal(follow(undefined, undefined), false)
 })
@@ -61,7 +64,7 @@ test('A2 胶囊模型：未归属（有项目时）「未归属 · 自动判断�
   const projects = [projA, projB]
   const un = O.formatTopicOwnershipBadge({ id: 't', projectId: '' }, projects)
   assert.deepEqual([un.kind, un.label, un.compactLabel], ['unassigned', '未归属 · 自动判断', '未归属'])
-  assert.match(un.title, /大总管会在首回合按你的意图判断归属/)
+  assert.equal(un.title, '话题尚未归属项目。总管会在首轮按内容选择项目，跨项目或日常对话保持独立，无法确定时会询问你。点击可手动选择。')
   assert.equal(O.formatTopicOwnershipBadge({ id: 't', projectId: '' }, []).kind, 'none', 'no project: nothing to triage, no pill')
   assert.equal(O.formatTopicOwnershipBadge(null, projects).kind, 'none')
   const pa = O.formatTopicOwnershipBadge({ id: 't', projectId: 'proj-a' }, projects)
@@ -155,7 +158,7 @@ test('C1 接线：新建话题不带当前项目；看板跟随；聊天头与�
   const create = sliceBetween(app, 'const handleCreateTopic = ', 'const handleDeleteTopic')
   assert.match(create, /rpc\('create-topic', \{ \.\.\.newTopicPayload\(\) \}\)/)
   assert.doesNotMatch(create, /activeProjectId/)
-  assert.match(app, /if \(!shouldFollowTopicProject\(prev, next\)\) return\n\s*if \(projects\.some\(p => p\.id === next\.projectId\)\) setActiveProjectId\(next\.projectId\)/)
+  assert.match(app, /if \(shouldFollowTopicProject\(followed, opened\) && topicProject\(openedTopic, projects\)\) setActiveProjectId\(opened\.projectId\)/)
   assert.match(app, /onAssignTopic=\{handleAssignTopic\}/)
   assert.doesNotMatch(sliceBetween(app, '<header className="ic-topbar">', '</header>'), /TopicOwnershipPill|ic-topic-owner/)
   const wb = read('frontend/src/components/WorkbenchView.jsx')

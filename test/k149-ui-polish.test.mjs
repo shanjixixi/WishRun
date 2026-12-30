@@ -10,33 +10,15 @@
 // - Thinking/building motion & full enter/exit closing-state transitions across drawer/modals/popovers + ProjectModal Esc dirty guard
 // - Full 20-color Tide blue palette replacing Pine (parsed per-token assertions + light/dark workbench/drawer/settings)
 // - Sidebar topic tree index strip (>= 44px mobile touch rows & controls, zero overflow, Moon + Tide × light/dark)
-// - Tone UI skill installation & zero-dep / no-Tailwind boundaries
+// See k149-ui-polish-unit and k149-icons for source, pure logic and server-rendered SVG checks.
 // Set IC_K149_EVIDENCE=1 to write screenshots + measurements.json to evidence/k149-ui-polish/.
-import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
-import { boardLaneCounts, computeProgressRingSegments } from '../frontend/src/lib/board-view.js'
-import {
-  ACHIEVEMENT_LOCK_KEY,
-  ACHIEVEMENT_STORAGE_KEY,
-  cardCompletionDay,
-  createGlobalCompletionObserver,
-  crossedMilestones,
-  isAchievementMilestone,
-  localDayKey,
-  recordDailyCompletions,
-  recordDailyCompletionsAtomic,
-  selectAchievementCopy,
-} from '../frontend/src/lib/achievements.js'
-import { maxRevealRadius, runThemeTransition } from '../frontend/src/lib/theme-transition.js'
-import { WELCOME_STORAGE_KEY, shouldPlayWelcome } from '../frontend/src/lib/welcome-gate.js'
-import { buildPaletteCommands, filterPaletteCommands } from '../frontend/src/lib/command-palette.js'
-import { writeLocale } from '../frontend/src/lib/i18n/index.js'
-import { effectiveTokens, parseTokens, toRgb } from './helpers/k49-palette-contrast.mjs'
+import { WELCOME_STORAGE_KEY } from '../frontend/src/lib/welcome-gate.js'
+import { renderSteps } from './helpers/render-steps.mjs'
 import {
   fetchBounded,
   findChromium,
@@ -56,16 +38,6 @@ import { armInPageObserver, reopenMidExit, settleFrames, waitCssSettled, waitUnt
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => readFileSync(join(ROOT, rel), 'utf8')
-
-function memoryStorage(initial = {}) {
-  const map = new Map(Object.entries(initial))
-  return {
-    getItem: k => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => map.set(k, String(v)),
-    removeItem: k => map.delete(k),
-    map,
-  }
-}
 
 // A separate foreground instance of the same fireworks engine provides the two
 // checkpoints. It never touches either workbench's canvas, stats or storage.
@@ -95,376 +67,6 @@ async function observeFrozenWaves(winner, loser, signal) {
     await loser.evaluate("document.getElementById('wave-control').remove()")
   }
 }
-
-test('#149 ProgressRing: proportional unfinished-lane segments, empty/all-done states, single-lane solid fill, and paginated done counts', () => {
-  const empty = computeProgressRingSegments({ counts: { todo: 0, active: 0, review: 0, done: 0, total: 0 } })
-  assert.equal(empty.total, 0)
-  assert.equal(empty.state, 'empty')
-  assert.ok(empty.segments.every(s => s.count === 0 && s.length === 0))
-
-  const allDone = computeProgressRingSegments({ counts: { todo: 0, active: 0, review: 0, done: 5, total: 5 } })
-  assert.equal(allDone.total, 0, '#171 excludes done from ring denominator')
-  assert.equal(allDone.done, 5)
-  assert.equal(allDone.state, 'all-done')
-  assert.equal(allDone.segments.some(s => s.id === 'done'), false)
-  assert.ok(allDone.segments.every(s => s.count === 0 && s.length === 0))
-
-  const singleActive = computeProgressRingSegments({ counts: { todo: 0, active: 3, review: 0, done: 20, total: 23 } })
-  const activeSeg = singleActive.segments.find(s => s.id === 'active')
-  assert.equal(activeSeg.pct, 100)
-  assert.equal(activeSeg.length, 100, 'single non-zero unfinished lane fills full 100% without optical gap')
-
-  const mixed = computeProgressRingSegments({ counts: { todo: 2, active: 1, review: 1, done: 6, total: 10 } })
-  assert.equal(mixed.total, 4)
-  assert.equal(mixed.done, 6)
-  assert.deepEqual(
-    mixed.segments.map(s => [s.id, s.count, s.pct]),
-    [['active', 1, 25], ['review', 1, 25], ['todo', 2, 50]],
-  )
-  assert.equal(mixed.segments[0].start, 0)
-  assert.equal(mixed.segments[1].start, 25)
-  assert.equal(mixed.segments[2].start, 50)
-  assert.ok(mixed.segments.every(s => s.length > 0 && s.length < s.rawPct), 'multi-lane ring inserts subtle optical gaps')
-
-  const todos = [
-    { id: 't1', phase: 'todo' },
-    { id: 't2', phase: 'queued' },
-    { id: 't3', phase: 'confirm' },
-    { id: 'a1', phase: 'building' },
-    { id: 'a2', phase: 'reviewing' },
-    { id: 'r1', phase: 'review' },
-    { id: 'r2', phase: 'failed' },
-    { id: 'd1', phase: 'done' },
-  ]
-  const paged = boardLaneCounts({ todos, progress: { done: 25, total: 32 }, filtered: false })
-  assert.deepEqual(paged, { todo: 3, active: 2, review: 2, done: 25, total: 32 })
-  const filtered = boardLaneCounts({ todos, progress: { done: 25, total: 32 }, filtered: true })
-  assert.deepEqual(filtered, { todo: 3, active: 2, review: 2, done: 1, total: 8 })
-})
-
-test('#149 Achievements: milestones, batch jumps, reload dedup, local day reset, zh/en copy, Web Locks & lease-lock serialization', async () => {
-  assert.equal(isAchievementMilestone(0), false)
-  assert.equal(isAchievementMilestone(1), true)
-  assert.equal(isAchievementMilestone(2), false)
-  assert.equal(isAchievementMilestone(10), true)
-  assert.equal(isAchievementMilestone(50), false)
-  assert.equal(isAchievementMilestone(100), true)
-  assert.equal(isAchievementMilestone(200), true)
-  assert.equal(isAchievementMilestone(300), true)
-  assert.deepEqual(crossedMilestones(0, 1), [1])
-  assert.deepEqual(crossedMilestones(0, 3), [1])
-  assert.deepEqual(crossedMilestones(8, 12), [10])
-  assert.deepEqual(crossedMilestones(99, 102), [100])
-  assert.deepEqual(crossedMilestones(195, 305), [200, 300])
-
-  const store = memoryStorage()
-  const day1 = new Date(2026, 11, 16, 10, 0, 0).getTime()
-  const day2 = new Date(2026, 11, 17, 9, 0, 0).getTime()
-
-  const r1 = recordDailyCompletions([{ id: 'c1', title: '首张任务', updatedAt: 100 }], { storage: store, now: day1 })
-  assert.equal(r1.count, 1)
-  assert.equal(r1.milestone, 1)
-  assert.equal(r1.tier, 'first')
-
-  const dup = recordDailyCompletions([{ id: 'c1', title: '首张任务', updatedAt: 100 }], { storage: store, now: day1 })
-  assert.equal(dup.added, 0)
-  assert.equal(dup.count, 1)
-  assert.equal(dup.milestone, null)
-
-  const batchMid = Array.from({ length: 8 }, (_, i) => ({ id: `c${i + 2}`, title: `任务 ${i + 2}`, updatedAt: 200 + i }))
-  const rMid = recordDailyCompletions(batchMid, { storage: store, now: day1 })
-  assert.equal(rMid.count, 9)
-  assert.equal(rMid.milestone, null)
-
-  const r10 = recordDailyCompletions([{ id: 'c10', title: '第十张', updatedAt: 300 }], { storage: store, now: day1 })
-  assert.equal(r10.count, 10)
-  assert.equal(r10.milestone, 10)
-  assert.equal(r10.tier, 'ten')
-
-  const seed99 = JSON.parse(store.getItem(ACHIEVEMENT_STORAGE_KEY))
-  seed99.count = 99
-  store.setItem(ACHIEVEMENT_STORAGE_KEY, JSON.stringify(seed99))
-  const r100 = recordDailyCompletions([{ id: 'c100', title: '百卡达成', updatedAt: 400 }], { storage: store, now: day1 })
-  assert.equal(r100.count, 100)
-  assert.equal(r100.milestone, 100)
-  assert.equal(r100.tier, 'century')
-
-  assert.notEqual(localDayKey(day1), localDayKey(day2))
-  const rNextDay = recordDailyCompletions([{ id: 'n1', title: '新一天首张', updatedAt: 500 }], { storage: store, now: day2 })
-  assert.equal(rNextDay.count, 1)
-  assert.equal(rNextDay.milestone, 1)
-
-  // Cross-midnight reconnect attribution: a card completed at 23:59:50 on day1 synced at 00:00:05 on day2
-  // belongs strictly to day1 (never pollutes day2 or misfires day2's "first win" celebration).
-  const beforeMidnight = new Date(2026, 11, 16, 23, 59, 50).getTime()
-  const afterMidnight = new Date(2026, 11, 17, 0, 0, 5).getTime()
-  const firstOnDay2 = new Date(2026, 11, 17, 0, 1, 10).getTime()
-  assert.equal(cardCompletionDay({ id: 'mid-1', laneEnteredAt: beforeMidnight }, afterMidnight), localDayKey(beforeMidnight))
-  const midStore = memoryStorage()
-  const lateSync = recordDailyCompletions(
-    [{ id: 'mid-1', title: '午夜前完成卡', laneEnteredAt: beforeMidnight, updatedAt: beforeMidnight }],
-    { storage: midStore, now: afterMidnight },
-  )
-  assert.equal(lateSync.added, 0, 'yesterday completion must not count into today after midnight reconnect')
-  assert.equal(lateSync.count, 0)
-  assert.equal(lateSync.milestone, null)
-  const mixedSync = recordDailyCompletions([
-    { id: 'mid-1', title: '午夜前完成卡', laneEnteredAt: beforeMidnight, updatedAt: beforeMidnight },
-    { id: 'mid-2', title: '次日首张真实完成', laneEnteredAt: firstOnDay2, updatedAt: firstOnDay2 },
-  ], { storage: midStore, now: firstOnDay2 })
-  assert.equal(mixedSync.added, 1)
-  assert.equal(mixedSync.count, 1)
-  assert.equal(mixedSync.milestone, 1)
-  assert.equal(mixedSync.card.id, 'mid-2')
-
-  // Atomic Web Locks serialization + lease-lock fallback serialization (locks: null)
-  const webLockStore = memoryStorage()
-  let lockChain = Promise.resolve()
-  const mockLocks = {
-    request(_name, _opts, cb) {
-      const run = lockChain.then(() => cb())
-      lockChain = run.catch(() => {})
-      return run
-    },
-  }
-  const [a1, a2] = await Promise.all([
-    recordDailyCompletionsAtomic([{ id: 'same-1', title: '并发同卡', updatedAt: 1 }], { storage: webLockStore, locks: mockLocks, now: day1 }),
-    recordDailyCompletionsAtomic([{ id: 'same-1', title: '并发同卡', updatedAt: 1 }], { storage: webLockStore, locks: mockLocks, now: day1 }),
-  ])
-  assert.equal([a1.milestone, a2.milestone].filter(Boolean).length, 1, 'same completion key claims milestone once under Web Locks')
-  assert.equal(JSON.parse(webLockStore.getItem(ACHIEVEMENT_STORAGE_KEY)).count, 1)
-
-  const fallbackStore = memoryStorage()
-  const [f1, f2] = await Promise.all([
-    recordDailyCompletionsAtomic([{ id: 'fb-1', title: '降级锁卡 A', updatedAt: 10 }], { storage: fallbackStore, locks: null, now: day1 }),
-    recordDailyCompletionsAtomic([{ id: 'fb-2', title: '降级锁卡 B', updatedAt: 11 }], { storage: fallbackStore, locks: null, now: day1 }),
-  ])
-  assert.equal([f1.milestone, f2.milestone].filter(Boolean).length, 1)
-  assert.equal(JSON.parse(fallbackStore.getItem(ACHIEVEMENT_STORAGE_KEY)).count, 2, 'lease-lock fallback keeps both distinct counts')
-
-  // Lease-lock timeout marks bestEffort and preserves existing peer keys via monotonic merge
-  const busyStore = memoryStorage()
-  busyStore.setItem(ACHIEVEMENT_LOCK_KEY, JSON.stringify({ owner: 'peer-held', expiresAt: Date.now() + 60000 }))
-  recordDailyCompletions([{ id: 'peer-1', title: '他页已完成', updatedAt: 50 }], { storage: busyStore, now: day1 })
-  const timeoutRes = await recordDailyCompletionsAtomic([{ id: 'local-2', title: '超时合并卡', updatedAt: 51 }], { storage: busyStore, locks: null, now: day1 })
-  assert.equal(timeoutRes.bestEffort, true)
-  const mergedRec = JSON.parse(busyStore.getItem(ACHIEVEMENT_STORAGE_KEY))
-  assert.equal(mergedRec.count, 2)
-  assert.ok(mergedRec.seenKeys.includes('done:peer-1:50') && mergedRec.seenKeys.includes('done:local-2:51'))
-
-  // View-independent global completion observer (decoupled from boardScope / pagination)
-  const obs = createGlobalCompletionObserver()
-  obs.seedBaseline([
-    { id: 'hist-1', phase: 'done', laneEnteredAt: 1000, updatedAt: 1000 },
-    { id: 'hist-2', phase: 'done', laneEnteredAt: 2000, updatedAt: 2000 },
-  ], { hasMore: true })
-  assert.deepEqual(obs.reconcileGlobalDone([
-    { id: 'hist-1', phase: 'done', laneEnteredAt: 1000, updatedAt: 1000 },
-    { id: 'ancient-0', phase: 'done', laneEnteredAt: 500, updatedAt: 500 },
-  ]), [], 'historical & pre-baseline done cards never trigger')
-  const live1 = obs.observeLiveEvent({
-    type: 'core.todo.completed',
-    data: { todo: { id: 'projA-1', title: '跨项目卡 A', phase: 'done', laneEnteredAt: 3000, updatedAt: 3000 } },
-  })
-  assert.equal(live1.length, 1)
-  assert.equal(obs.observeLiveEvent({
-    type: 'core.todo.completed',
-    data: { todo: { id: 'projA-1', title: '跨项目卡 A', phase: 'done', laneEnteredAt: 3000, updatedAt: 3000 } },
-  }).length, 0, 'duplicate live event deduped')
-  assert.equal(obs.reconcileGlobalDone([
-    { id: 'projA-1', title: '跨项目卡 A', phase: 'done', laneEnteredAt: 3000, updatedAt: 3000 },
-    { id: 'projB-2', title: '补齐卡 B', phase: 'done', laneEnteredAt: 4000, updatedAt: 4000 },
-  ]).map(c => c.id).join(','), 'projB-2', 'reconcile catches unseen done card without duplicating SSE-seen card')
-  assert.equal(obs.observeLiveEvent({
-    type: 'core.todo.merged',
-    data: { todo: { id: 'projC-3', title: '合入卡 C', phase: 'done', laneEnteredAt: 5000, updatedAt: 5000 } },
-  }).length, 1, 'core.todo.merged also triggers live observation')
-
-  // Bilingual zh/en copy for all tiers
-  for (const m of [1, 10, 100]) {
-    const zhCopy = selectAchievementCopy(m, { day: '2026-12-16', cardTitle: 'Demo' })
-    assert.ok(zhCopy.badge && zhCopy.title && zhCopy.quote && zhCopy.cardMeta)
-  }
-  const localeStore = memoryStorage()
-  writeLocale('en', localeStore)
-  try {
-    for (const m of [1, 10, 200]) {
-      const enCopy = selectAchievementCopy(m, { day: '2026-12-16', cardTitle: 'Demo' })
-      assert.ok(enCopy.badge && enCopy.title && enCopy.quote)
-      assert.doesNotMatch(enCopy.badge + enCopy.title + enCopy.quote, /\p{Script=Han}/u)
-    }
-  } finally {
-    writeLocale('zh', localeStore)
-  }
-})
-
-test('#149 WelcomeTransition gate: plays once per browser/session, skips under reduced motion, honors ?welcome=0/1', () => {
-  const local = memoryStorage()
-  const sess = memoryStorage()
-  assert.equal(shouldPlayWelcome({ storage: local, session: sess, search: '', reduced: false }), true)
-  assert.equal(local.getItem(WELCOME_STORAGE_KEY), '1')
-  assert.equal(sess.getItem(WELCOME_STORAGE_KEY), '1')
-  assert.equal(shouldPlayWelcome({ storage: local, session: sess, search: '', reduced: false }), false, 'reload must not replay')
-  assert.equal(shouldPlayWelcome({ storage: local, session: sess, search: '?welcome=1', reduced: false }), true, 'test hook forces replay')
-  assert.equal(shouldPlayWelcome({ storage: memoryStorage(), session: memoryStorage(), search: '?welcome=0', reduced: false }), false)
-  assert.equal(shouldPlayWelcome({ storage: memoryStorage(), session: memoryStorage(), search: '', reduced: true }), false)
-  assert.equal(shouldPlayWelcome({ storage: memoryStorage(), session: memoryStorage(), search: '?welcome=1', reduced: true }), false)
-})
-
-test('#149 ThemeTransition math & instant short-circuit without DOM', () => {
-  assert.equal(maxRevealRadius({ x: 0, y: 0 }, 300, 400), 500)
-  assert.equal(maxRevealRadius({ x: 1400, y: 26 }, 1440, 900), Math.ceil(Math.hypot(1400, 874)))
-  let committed = 0
-  const res = runThemeTransition({
-    prevResolved: 'light',
-    nextResolved: 'dark',
-    applyAndCommit: () => { committed += 1; return { pref: 'dark', resolved: 'dark' } },
-  })
-  assert.equal(committed, 1)
-  assert.equal(res.resolved, 'dark')
-})
-
-test('#149 WishRun Orbital Icons: 20 inline SVG components share uniform 20x20 rounded grammar, zero hardcoded colors, zero AI Sparkles/Wand2 clichés', async t => {
-  const frontendDir = join(ROOT, 'frontend')
-  if (!existsSync(join(frontendDir, 'node_modules/esbuild'))) {
-    t.skip('frontend/node_modules not installed')
-    return
-  }
-  const esbuild = createRequire(join(frontendDir, 'package.json'))('esbuild')
-  const tmp = makeTempRoot('ic-k149-icons-')
-  try {
-    const outfile = join(tmp, 'icons.cjs')
-    await esbuild.build({
-      stdin: {
-        contents: [
-          "import React from 'react'",
-          "import { renderToStaticMarkup } from 'react-dom/server'",
-          "import { BRAND_ICON_REGISTRY } from './src/components/Icons.jsx'",
-          'export const rendered = Object.fromEntries(Object.entries(BRAND_ICON_REGISTRY).map(([k, C]) => [k, renderToStaticMarkup(React.createElement(C, { size: 16 }))]))',
-          'export const labeled = renderToStaticMarkup(React.createElement(BRAND_ICON_REGISTRY.board, { size: 16, label: "Board" }))',
-        ].join('\n'),
-        resolveDir: frontendDir,
-        loader: 'jsx',
-      },
-      bundle: true,
-      format: 'cjs',
-      platform: 'node',
-      jsx: 'automatic',
-      outfile,
-      logLevel: 'silent',
-    })
-    const { rendered, labeled } = createRequire(import.meta.url)(outfile)
-    const names = Object.keys(rendered)
-    assert.ok(names.length >= 18, `expected >= 18 brand icons, got ${names.length}`)
-    for (const [name, svg] of Object.entries(rendered)) {
-      assert.match(svg, /^<svg[^>]*viewBox="0 0 20 20"/, `${name} viewBox`)
-      assert.match(svg, /stroke="currentColor"/, `${name} uses currentColor`)
-      assert.match(svg, /stroke-linecap="round"/, `${name} rounded linecap`)
-      assert.match(svg, /aria-hidden="true"/, `${name} decorative aria-hidden`)
-      assert.match(svg, new RegExp(`data-brand-icon="${name}"`), `${name} data attribute`)
-      assert.doesNotMatch(svg, /#[0-9a-f]{3,8}|rgba?\(/i, `${name} zero hardcoded color literals`)
-    }
-    assert.match(labeled, /role="img"/)
-    assert.match(labeled, /aria-label="Board"/)
-    assert.doesNotMatch(labeled, /aria-hidden/)
-  } finally {
-    removeTempRoot(tmp)
-  }
-
-  for (const rel of ['AgentsView.jsx', 'CommandPalette.jsx', 'DocsMemoriesView.jsx', 'MemorySettings.jsx', 'QuotaView.jsx']) {
-    const src = read(`frontend/src/components/${rel}`)
-    assert.doesNotMatch(src, /\b(?:Sparkles|Wand2)\b/, `${rel} must replace cliché AI icon with WishRun OrbitSparkIcon`)
-  }
-})
-
-test('#149 Tide palette (all 20 exact hexes parsed per token) & Tone UI skill boundaries', () => {
-  const cmds = buildPaletteCommands({ palette: 'moon' })
-  assert.ok(filterPaletteCommands(cmds, '晴蓝').some(c => c.id === 'palette:tide'))
-  assert.ok(filterPaletteCommands(cmds, 'tide').some(c => c.id === 'palette:tide'))
-  assert.ok(filterPaletteCommands(cmds, '蓝').some(c => c.id === 'palette:tide'))
-
-  const parsed = parseTokens(read('frontend/src/styles/tokens.css'))
-  const light = parsed.palettes.tide.light.decls
-  const dark = parsed.palettes.tide.dark.decls
-
-  // Exact semantic token bindings for all 10 Tide light colors
-  assert.equal(light['surface-base'].toLowerCase(), '#fffefb')
-  assert.equal(light['surface-panel'].toLowerCase(), '#f5f4f1')
-  assert.equal(light['border-default'].toLowerCase(), '#cccbc8')
-  assert.equal(light['accent-soft'].toLowerCase(), '#d4eaf7')
-  assert.equal(light['border-empty'].toLowerCase(), '#b6ccd8')
-  assert.equal(light['status-todo'].toLowerCase(), '#3b3c3d')
-  assert.equal(light['accent-border'].toLowerCase(), '#71c4ef')
-  assert.equal(light['accent-block'].toLowerCase(), '#00668c')
-  assert.equal(light['text-primary'].toLowerCase(), '#1d1c1c')
-  assert.equal(light['text-secondary'].toLowerCase(), '#313d44')
-
-  const lightValues = new Set(Object.values(light).map(v => v.toLowerCase()))
-  for (const hex of ['#d4eaf7', '#b6ccd8', '#3b3c3d', '#71c4ef', '#00668c', '#1d1c1c', '#313d44', '#fffefb', '#f5f4f1', '#cccbc8']) {
-    assert.ok(lightValues.has(hex), `parsed Tide light block maps ${hex}`)
-  }
-
-  // Exact semantic token bindings for all 10 Tide dark colors (including #ffffff and #e1ffff)
-  assert.equal(dark['surface-base'].toLowerCase(), '#1e1e1e')
-  assert.equal(dark['surface-panel'].toLowerCase(), '#2d2d2d')
-  assert.equal(dark['border-default'].toLowerCase(), '#454545')
-  assert.equal(dark['accent-block'].toLowerCase(), '#0085ff')
-  assert.equal(dark['text-accent'].toLowerCase(), '#69b4ff')
-  assert.equal(dark['accent-block-active'].toLowerCase(), '#e0ffff')
-  assert.equal(dark['accent-border'].toLowerCase(), '#006fff')
-  assert.equal(dark['text-accent-large'].toLowerCase(), '#e1ffff')
-  assert.equal(dark['text-primary'].toLowerCase(), '#ffffff')
-  assert.equal(dark['text-heading'].toLowerCase(), '#ffffff')
-  assert.equal(dark['text-secondary'].toLowerCase(), '#9e9e9e')
-
-  const darkValues = new Set(Object.values(dark).map(v => v.toLowerCase()))
-  for (const hex of ['#0085ff', '#69b4ff', '#e0ffff', '#006fff', '#e1ffff', '#ffffff', '#9e9e9e', '#1e1e1e', '#2d2d2d', '#454545']) {
-    assert.ok(darkValues.has(hex), `parsed Tide dark block maps ${hex}`)
-  }
-
-  // Full Tide dark/light control, badge & hover surface contrast matrix (zero pairs below 4.5:1)
-  const over = (fg, bg) => fg.rgb.map((c, i) => c * fg.a + bg[i] * (1 - fg.a))
-  const lum = rgb => {
-    const [r, g, b] = rgb.map(c => c / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
-  }
-  const cr = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05)
-  const tideDarkEff = effectiveTokens(parsed, 'tide', 'dark')
-  const tideDarkPage = toRgb(tideDarkEff['surface-base']).rgb
-  for (const [fg, bg] of [
-    ['text-secondary', 'surface-control'],
-    ['text-secondary', 'surface-row'],
-    ['text-secondary', 'surface-raised'],
-    ['text-secondary', 'surface-control-hover'],
-    ['text-accent', 'surface-control-hover'],
-    ['text-primary', 'surface-control-hover'],
-    ['text-secondary', 'action-secondary'],
-    ['text-secondary', 'action-secondary-hover'],
-    ['text-accent', 'action-secondary-hover'],
-    ['text-primary', 'action-secondary-hover'],
-  ]) {
-    const bgRgb = over(toRgb(tideDarkEff[bg]), tideDarkPage)
-    const fgRgb = over(toRgb(tideDarkEff[fg]), bgRgb)
-    const ratio = cr(fgRgb, bgRgb)
-    assert.ok(ratio >= 4.5, `Tide dark ${fg}(${tideDarkEff[fg]}) on ${bg}(${tideDarkEff[bg]}) = ${ratio.toFixed(2)} < 4.5`)
-  }
-
-  // Tone UI skill installed cleanly with zero runtime npm deps or Tailwind migration
-  for (const f of [
-    '.agents/skills/tone-ui/SKILL.md',
-    '.agents/skills/tone-ui/LICENSE',
-    '.agents/skills/tone-ui/scripts/tone.mjs',
-    '.agents/skills/tone-ui/references/start.md',
-    '.agents/skills/tone-ui/references/audit-rules.json',
-  ]) {
-    assert.ok(existsSync(join(ROOT, f)), `Tone UI skill file present: ${f}`)
-  }
-  const rootPkg = JSON.parse(read('package.json'))
-  assert.equal(rootPkg.dependencies, undefined)
-  const webPkg = JSON.parse(read('frontend/package.json'))
-  assert.equal(webPkg.dependencies.tailwindcss, undefined)
-  assert.equal(webPkg.devDependencies?.tailwindcss, undefined)
-})
 
 const binary = findChromium()
 const evidence = process.env.IC_K149_EVIDENCE === '1' && evidenceOut('k149-ui-polish')
@@ -526,11 +128,33 @@ function seedWorkbench(dataDir, rootDir) {
 renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按压、全站弹层进退场、晴蓝双色、44px移动话题树、降级渐变、后台烟花冻结与全局解耦跨页签成就', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
-}, async (signal, t) => {
+}, async signal => {
   const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k149-render-')
   const dataDir = join(root, 'data')
   let kernel, browser, page, page2
+  const { mark, failure } = renderSteps()
+  // One sample at each boundary is both the last step's result and the next trigger's starting point.
+  // Do not take a round trip between the milestone signal and hiding the winning tab.
+  const history = []
+  const snapshot = () => Promise.all([page, page2].filter(Boolean).map(tab => tab.evaluate(`(() => {
+    const get = id => document.querySelector('[data-testid="' + id + '"]')
+    const btn = get('btn-send-chat')
+    const fw = window.__icFireworks
+    return {
+      welcome: !!get('welcome-transition'), press: btn?.dataset.pressState, disabled: btn?.disabled,
+      theme: document.documentElement.dataset.theme, mode: window.__icThemeTransition?.lastMode,
+      layers: [...document.querySelectorAll('[data-presence]')].map(el => [el.dataset.testid || el.className, el.dataset.presence]),
+      closing: window.__closingProbe?.animationName, hidden: document.hidden, input: window.__sendReboundProbe,
+      milestone: get('achievement-celebration')?.dataset.milestone, waves: fw?.pendingWaves, timers: fw?.runningTimers,
+    }
+  })()`)))
+  const step = async name => {
+    mark(name)
+    const state = await snapshot()
+    if (history.length) history.at(-1).after = state
+    history.push({ name, before: state })
+  }
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
     const { buildCardId } = seedWorkbench(dataDir, root)
@@ -609,6 +233,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       source: `localStorage.setItem('infinite-code:board-scope', 'project')`,
     })
 
+    await step('欢迎·首次打开')
     // 1. First open: Welcome back transition (non-blocking, skippable, once per browser/session)
     await send('Page.navigate', { url: `${kernel.base}/?theme=light` })
     await wait("Boolean(document.querySelector('[data-testid=welcome-transition]') && document.querySelector('[data-testid=board-tab]'))")
@@ -631,12 +256,14 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("!document.querySelector('[data-testid=welcome-transition]')")
     sharedEvidenceReport.checks.welcome = welcomeCheck
 
+    await step('欢迎·重载不重播')
     // Reload without ?welcome=1 must NOT repeat welcome transition
     await send('Page.navigate', { url: `${kernel.base}/?theme=light` })
     await wait("Boolean(document.querySelector('[data-testid=board-progress-ring]') && document.querySelector('[data-testid=topic-row-tp-pin]') && window.__icWelcome)")
     await settleFrames(evaluate, 2)
     assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=welcome-transition]'))"), false)
 
+    await step('圆环·看板摘要与退场')
     // 2. ProgressRing unfinished-lane segments (#171 excludes done) + BoardSummary color sync + closing presence
     const tabPt = await centerOf('[data-testid=board-tab]')
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tabPt.x, y: tabPt.y })
@@ -669,6 +296,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(summaryClose?.inert, true)
     sharedEvidenceReport.checks.progressRing = ringSync
 
+    await step('侧栏·图标与话题树')
     // 3. WishRun Orbital brand icons + Sidebar topic tree index strip (moon light) + thinking/building
     await evaluate("document.querySelector('[data-testid=topic-show-archived]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topic-row-tp-arch]'))")
@@ -705,6 +333,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await snap('03-desktop-moon-light-tree-icons')
     sharedEvidenceReport.checks.treeAndIcons = treeAndIcons
 
+    await step('话题·思考和构建中')
     // 3b. Select running topic -> upgraded thinking + building card
     await evaluate("document.querySelector('[data-testid=topic-row-tp-run]').click()")
     await wait("Boolean(document.querySelector('[data-testid=live-run-status].is-active')) && Boolean(document.querySelector('.ic-todo-card.has-fx'))")
@@ -713,21 +342,47 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       const card = document.querySelector('.ic-todo-card.has-fx')
       return {
         thinkingText: status?.textContent?.trim() || '',
-        hasOrbit: Boolean(status?.querySelector('.ic-thinking-orbit')),
-        // #462 The orbit ring is the one running mark of the row: dots after the text moved whenever the text changed.
-        endless: [...status?.querySelectorAll('*') || []].filter(el => getComputedStyle(el).animationIterationCount === 'infinite').map(el => el.className),
+        marks: status?.querySelectorAll('.ic-task-dots').length,
+        // The one stationary mark now lights nine points in succession.
+        endless: [...status?.querySelectorAll('*') || []].filter(el => getComputedStyle(el).animationIterationCount === 'infinite').map(el => getComputedStyle(el).animationName),
         hasBuildingCard: Boolean(card),
         cardFxData: card?.dataset?.lane || '',
       }
     })()`)
-    assert.equal(thinkingAndBuild.hasOrbit, true)
-    assert.deepEqual(thinkingAndBuild.endless, ['ic-thinking-orbit-ring'])
+    assert.equal(thinkingAndBuild.marks, 1)
+    assert.deepEqual(thinkingAndBuild.endless, Array(9).fill('ic-task-dot'))
     assert.equal(thinkingAndBuild.hasBuildingCard, true)
     await snap('03b-thinking-building-light')
     sharedEvidenceReport.checks.thinkingAndBuild = thinkingAndBuild
     await evaluate("document.querySelector('[data-testid=topic-row-tp-pin]').click()")
     await wait("document.querySelector('[data-testid=topic-row-tp-pin]').classList.contains('active')")
 
+    // Capture the brief key pulse and the animation in the commit that actually starts it.
+    // With a busy browser both can finish before the CDP key-up acknowledgement reaches Node.
+    const armPress = (requireDisabled = false) => evaluate(`(() => {
+      const btn = document.querySelector('[data-testid=btn-send-chat]')
+      const probe = window.__sendReboundProbe = {}
+      const mo = new MutationObserver(() => {
+        if (btn.dataset.pressState === 'pressing') probe.down ??= performance.now()
+        if (!btn.classList.contains('is-rebounding') || (${requireDisabled} && !btn.disabled)) return
+        Object.assign(probe, {
+          rebound: performance.now(), disabledDuringRebound: btn.disabled,
+          pressState: btn.dataset.pressState, animName: getComputedStyle(btn).animationName,
+        })
+        mo.disconnect()
+      })
+      mo.observe(btn, { attributes: true, attributeFilter: ['class', 'disabled', 'data-press-state'] })
+    })()`)
+    const readRebound = async () => {
+      await wait('window.__sendReboundProbe.rebound != null')
+      const probe = await evaluate('window.__sendReboundProbe')
+      assert.ok(probe.down <= probe.rebound, '按下必须先于回弹')
+      assert.equal(probe.pressState, 'rebounding')
+      assert.equal(probe.animName, 'ic-send-rebound')
+      return probe
+    }
+
+    await step('按压·禁用按钮')
     // 4. Send button physical press & rebound using REAL CDP trusted mouse & keyboard inputs + real form submit
     const sendPtDisabled = await centerOf('[data-testid=btn-send-chat]')
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sendPtDisabled.x, y: sendPtDisabled.y })
@@ -741,11 +396,13 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(disabledPress.pressing, false)
     assert.equal(disabledPress.anim, 'none')
 
+    await step('按压·鼠标按下')
     // Real CDP mouse press -> release -> REAL form submission (button becomes disabled/sending yet rebound completes!)
     await setTextarea('验证真实鼠标点击发送后的按压与弹性回弹')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').disabled")
     const beforeRect = await centerOf('[data-testid=btn-send-chat]')
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: beforeRect.x, y: beforeRect.y })
+    await armPress(true)
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: beforeRect.x, y: beforeRect.y, button: 'left', clickCount: 1 })
     await wait("document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-pressing')")
     await wait(`document.querySelector('[data-testid=btn-send-chat]').getBoundingClientRect().width < ${beforeRect.width - 1}`)
@@ -760,56 +417,39 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.ok(pressedMetrics.width < beforeRect.width)
     assert.equal(pressedMetrics.offsetWidth, Math.round(beforeRect.width))
     await snap('04-send-btn-pressed')
-    // Arm observer to confirm rebound animation continues playing AFTER real submit disables the button
-    await evaluate(`(() => {
-      window.__sendReboundProbe = null
-      const btn = document.querySelector('[data-testid=btn-send-chat]')
-      const capture = () => {
-        if (btn.classList.contains('is-rebounding') && btn.disabled) {
-          window.__sendReboundProbe = {
-            disabledDuringRebound: btn.disabled,
-            pressState: btn.dataset.pressState,
-            animName: getComputedStyle(btn).animationName,
-          }
-          return true
-        }
-        return false
-      }
-      const mo = new MutationObserver(() => { if (capture()) mo.disconnect() })
-      mo.observe(btn, { attributes: true, attributeFilter: ['class', 'disabled', 'data-press-state'] })
-    })()`)
+    await step('回弹·鼠标提交后禁用')
     await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: beforeRect.x, y: beforeRect.y, button: 'left', clickCount: 1 })
-    await wait("Boolean(window.__sendReboundProbe)")
-    const mouseRebound = await evaluate('window.__sendReboundProbe')
+    const mouseRebound = await readRebound()
     assert.equal(mouseRebound.disabledDuringRebound, true, 'rebound must survive post-submit disabled/sending state')
-    assert.equal(mouseRebound.animName, 'ic-send-rebound')
-    assert.equal(mouseRebound.pressState, 'rebounding')
     await snap('05-send-btn-rebound')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
 
+    await step('按压·空格键')
     // Real CDP keyboard Space press + submit on focused send button
     await setTextarea('验证键盘 Space 聚焦按压提交')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').disabled")
     await evaluate("document.querySelector('[data-testid=btn-send-chat]').focus()")
+    await armPress()
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
     await wait("document.querySelector('[data-testid=btn-send-chat]').dataset.pressState === 'pressing'")
+    mark('回弹·空格键')
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
-    await wait("document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
-    const spaceReboundAnim = await evaluate("getComputedStyle(document.querySelector('[data-testid=btn-send-chat]')).animationName")
-    assert.equal(spaceReboundAnim, 'ic-send-rebound')
+    const spaceReboundAnim = (await readRebound()).animName
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
 
+    await step('按压·输入框回车')
     // Real CDP Enter in textarea -> pulse pressing -> rebounding through submit
     await setTextarea('验证输入框 Enter 快捷提交回弹')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').disabled")
+    await armPress()
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    mark('回弹·输入框回车')
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-    await wait("document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
-    const enterReboundAnim = await evaluate("getComputedStyle(document.querySelector('[data-testid=btn-send-chat]')).animationName")
-    assert.equal(enterReboundAnim, 'ic-send-rebound')
+    const enterReboundAnim = (await readRebound()).animName
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
     sharedEvidenceReport.checks.sendPress = { disabledPress, beforeRect, pressedMetrics, mouseRebound, spaceReboundAnim, enterReboundAnim }
 
+    await step('主题·明转暗')
     // 5. Lamp-switch light -> dark (View Transitions API)
     const preThemeLayout = await evaluate(`(() => {
       const r = document.querySelector('.ic-topbar').getBoundingClientRect()
@@ -850,6 +490,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     // 6. Popover / Modal / Drawer smooth closing assertions + ProjectModal Esc dirty-confirm guard
     const closingProbes = { summary: summaryClose }
 
+    await step('弹层·看板筛选')
     // 6a. Board filter popover closing transition
     await evaluate("document.querySelector('[data-testid=btn-board-filter]').click()")
     await wait("Boolean(document.querySelector('[data-testid=board-filter-pop]'))")
@@ -861,6 +502,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.boardFilter?.animationName, 'ic-pop-exit')
     assert.equal(closingProbes.boardFilter?.inert, true)
 
+    await step('弹层·话题右键菜单')
     // 6b. Sidebar topic right-click context menu & assign menu: BOTH enter + exit animations + ConfirmDialog retention
     const openTopicCtx = async rowTestId => {
       await evaluate(`(() => {
@@ -873,6 +515,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await openTopicCtx('topic-row-tp-pin')
     const topicCtxEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=topic-ctx-menu]')).animationName")
     assert.equal(topicCtxEnter, 'ic-pop-enter', 'topic context menu must animate on enter')
+    await step('弹层·归属子菜单')
     // Submenu: topic assign popover enter + exit
     await evaluate("document.querySelector('[data-testid=topic-ctx-assign]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topic-assign-pop]'))")
@@ -895,6 +538,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.topicCtxMenu?.animationName, 'ic-pop-exit')
     assert.equal(closingProbes.topicCtxMenu?.inert, true)
 
+    await step('弹层·删除确认')
     // 6b2. ConfirmDialog via useConfirm(): title & message must NOT flash default/blank while fading out!
     await openTopicCtx('topic-row-tp-norm')
     await evaluate("document.querySelector('[data-testid=topic-ctx-delete]').click()")
@@ -915,6 +559,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.confirmDialog?.inert, true)
     assert.equal(closingProbes.confirmDialog?.retainedText, confirmBefore.message, 'ConfirmDialog must retain message during exit without flashing blank')
 
+    await step('弹层·上下文面板')
     // 6c. Composer context panel closing transition
     await evaluate("document.querySelector('.ic-ctx-ring-btn').click()")
     await wait("Boolean(document.querySelector('[data-testid=ctx-panel]'))")
@@ -925,6 +570,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.ctxPanel?.presence, 'closing')
     assert.equal(closingProbes.ctxPanel?.animationName, 'ic-pop-exit')
 
+    await step('弹层·命令面板')
     // 6d. CommandPalette closing transition
     await evaluate("document.querySelector('[data-testid=topbar-search-trigger]').click()")
     await wait("Boolean(document.querySelector('[data-testid=command-palette]'))")
@@ -943,6 +589,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.commandPalette?.presence, 'closing')
     assert.equal(closingProbes.commandPalette?.animationName, 'ic-modal-exit')
 
+    await step('弹层·任务抽屉')
     // 6e. TodoDetailDrawer (Moon dark) closing transition: verify .ic-drawer itself drives ic-drawer-exit (180ms)
     // 抽屉外框先挂载，详情稍后加载。等真实内容与入场稳定，再截图并发一次按键。
     const openBuildDrawer = async shotName => {
@@ -962,6 +609,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.drawer?.animationName, 'ic-drawer-exit')
     assert.equal(closingProbes.drawer?.inert, true)
 
+    await step('弹层·重渲染中 Esc')
     // 6e2. #328 App re-renders on its own (a toast expiring, a new snapshot). When that lands between two keydown
     // listeners on document, where useDialogFocus listens for the drawer since #457, the drawer must still get this Esc.
     // The listener below is registered before the drawer opens, so it runs first; collapsing the sidebar is App state,
@@ -983,6 +631,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sb-toggle').click()")
     await waitCssSettled(evaluate, '.ic-sidebar', { extraExpr: "el.dataset.rail === 'false'", label: 'sidebar expanded again', signal })
 
+    await step('弹层·项目与目录选择')
     // 6f. ProjectModal + DirectoryPickerModal (nested Esc + rapid reopen/close) + Esc dirty-confirm guard
     await evaluate("document.querySelector('[data-testid=sidebar-new-btn]').click()")
     await wait("Boolean(document.querySelector('[data-testid=new-menu-project]'))")
@@ -998,6 +647,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const dirPickerEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=directory-picker-modal]')).animationName")
     assert.equal(dirPickerEnter, 'ic-modal-enter')
 
+    await step('弹层·目录编辑期间 SSE')
     // Regression guard: edit path input, spy /api/fs/list, trigger real kernel SSE snapshot update -> 0 extra fetches & input preserved!
     const rpcBeforeDirSse = await evaluate(`(() => {
       window.__origFetchForDir = window.fetch
@@ -1025,6 +675,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(dirSseGuard.calls, 0, 'SSE re-render must NOT trigger redundant /api/fs/list calls in DirectoryPickerModal')
     assert.equal(dirSseGuard.val, '/custom-unsaved-dir/draft', 'SSE re-render must NOT overwrite user-edited path in DirectoryPickerModal')
 
+    await step('弹层·目录退场重开')
     // Rapid close -> reopen mid-exit -> clean close (underlying ProjectModal stays open!)
     const dirMidReopen = await reopenMidExit(evaluate, {
       selector: '[data-testid=directory-picker-modal]',
@@ -1058,6 +709,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.projectModal?.presence, 'closing')
     assert.equal(closingProbes.projectModal?.animationName, 'ic-modal-exit')
 
+    await step('弹层·字段提示')
     // 6g. Settings FieldHint help popover (enter, rapid toggle, Esc exit, outside click) + OnboardingModal
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"设置\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=settings-reopen-onboarding]') && document.querySelector('.ic-field-hint-btn'))")
@@ -1086,6 +738,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-topbar-title').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))")
     await wait("!document.querySelector('[data-testid=field-hint-pop]')")
 
+    await step('弹层·新手向导')
     await evaluate("document.querySelector('[data-testid=settings-reopen-onboarding]').click()")
     await wait("Boolean(document.querySelector('[data-testid=onboarding-guide]'))")
     const guideEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=onboarding-guide]')).animationName")
@@ -1098,6 +751,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.onboardingGuide?.animationName, 'ic-modal-exit')
     assert.equal(closingProbes.onboardingGuide?.inert, true)
 
+    await step('弹层·额度供应商')
     // 6h. QuotaProviderModal (backdrop click + rapid reopen + Esc close)
     const quotaAddSel = '[data-testid=quota-add-provider], [data-testid=quota-add-first]'
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"额度与用量\"]').click()")
@@ -1122,6 +776,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.quotaProviderModal?.animationName, 'ic-modal-exit')
     assert.equal(closingProbes.quotaProviderModal?.inert, true)
 
+    await step('弹层·知识详情')
     // 6i. Knowledge detail drawer + nested ImageLightbox + FilePreviewDrawer (all enter/exit + retained title)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"知识库\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=kb-artifacts]'))")
@@ -1135,6 +790,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const kbDrawerEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=kb-detail-drawer]')).animationName")
     assert.equal(kbDrawerEnter, 'ic-drawer-enter')
 
+    await step('弹层·图片预览')
     // Nested ImageLightbox inside RichContent
     await wait("Boolean(document.querySelector('[data-testid=kb-detail-drawer] .ic-media-img'))")
     await evaluate("document.querySelector('[data-testid=kb-detail-drawer] .ic-media-img').click()")
@@ -1151,6 +807,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.ok(closingProbes.imageLightbox?.retainedText.includes('轨道徽章'), 'ImageLightbox retains caption while closing')
     assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=kb-detail-drawer]'))"), true, 'Esc on ImageLightbox must not close underlying detail drawer')
 
+    await step('弹层·文件预览')
     // Nested FilePreviewDrawer inside RichContent
     await evaluate("document.querySelector('[data-testid=kb-detail-drawer] [data-testid=md-file-link]').click()")
     await wait("Boolean(document.querySelector('[data-testid=file-preview-drawer]'))")
@@ -1175,6 +832,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.kbDetailDrawer?.inert, true)
     assert.equal(closingProbes.kbDetailDrawer?.retainedText, '视觉规范核对文档', 'Knowledge detail drawer retains title while closing')
 
+    await step('弹层·模型选择')
     // 6j. ModelCombobox dialog, with the shared modal motion (AgentsView: select agent -> enter + rapid toggle + Esc close)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"Agent 团队\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=agents-list-pane] button'))")
@@ -1204,6 +862,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("Boolean(document.querySelector('[data-testid=kanban-grid]'))")
     sharedEvidenceReport.checks.closingTransitions = closingProbes
 
+    await step('手机·月青话题列表')
     // 7. Mobile 390x844 Moon light & dark minimal topic list (>= 44px touch targets + alignment + zero tree-rail/overflow)
     const measureMobileList = () => evaluate(`(() => {
       const drawer = document.querySelector('.ic-sidebar')
@@ -1245,6 +904,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
 
+    await step('主题·手机月青浅色')
     // Switch Moon to light on mobile 390 -> capture Moon light minimal topic list
     await evaluate("document.querySelector('[data-testid=mobile-tab-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=more-sheet]'))")
@@ -1267,6 +927,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'dark' && !document.documentElement.dataset.themeTransition")
 
+    await step('主题·晴蓝暗色')
     // 8. New Tide (晴蓝) blue palette: dark (settings, workbench, drawer) & light (workbench, drawer, settings)
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"设置\"]').click()")
     await wait("Boolean(document.querySelector('[data-testid=palette-tide]'))")
@@ -1295,6 +956,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("Boolean(document.querySelector('[data-testid=kanban-grid]'))")
     await snap('11-tide-workbench-dark')
 
+    await step('主题·晴蓝对比度')
     // Real Chromium computed-style contrast audit for Tide dark & light search pill + topbar context badge (normal & hovered)
     const measureControlContrast = async label => {
       const readElContrast = sel => evaluate(`(() => {
@@ -1354,11 +1016,13 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     }
 
     const tideDarkControls = await measureControlContrast('Tide dark')
+    await step('主题·晴蓝抽屉')
     // Tide dark TodoDetailDrawer (shot AFTER switching to Tide!)
     await openBuildDrawer('11b-tide-drawer-dark')
     await key('Escape')
     await wait("!document.querySelector('.ic-drawer')")
 
+    await step('主题·无过渡接口时遮罩')
     // Switch to Tide light via FORCED non-ViewTransition fallback path (real Chromium fallback veil verification!)
     await evaluate('window.__origStartVT = document.startViewTransition; document.startViewTransition = undefined')
     await evaluate(`(() => {
@@ -1422,6 +1086,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       lightControls: tideLightControls,
     }
 
+    await step('手机·晴蓝话题树')
     // 9. Mobile 390x844 Tide light & dark topic tree (>= 44px) + real CDP touch send press/rebound
     await send('Emulation.setTouchEmulationEnabled', { enabled: true })
     await size(390, 844)
@@ -1435,18 +1100,20 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sidebar .ic-topic-row').click()")
     await wait("!document.querySelector('.ic-sidebar.open') && document.querySelector('[data-testid=btn-send-chat]')?.offsetHeight > 0")
 
+    await step('按压·触屏')
     // Real CDP touchStart / touchEnd on mobile send button
     await setTextarea('移动端触屏按压验证')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').disabled")
     const touchSendPt = await centerOf('[data-testid=btn-send-chat]')
+    await armPress()
     await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: touchSendPt.x, y: touchSendPt.y }] })
     await wait("document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-pressing')")
+    mark('回弹·触屏')
     await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-    await wait("document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
-    const touchReboundAnim = await evaluate("getComputedStyle(document.querySelector('[data-testid=btn-send-chat]')).animationName")
-    assert.equal(touchReboundAnim, 'ic-send-rebound')
+    const touchReboundAnim = (await readRebound()).animName
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
 
+    await step('手机·更多菜单')
     // Switch mobile Tide to dark + verify the phone's 「更多」 sheet: enter / exit / rapid toggle / Esc focus return / scrim
     await evaluate("document.querySelector('[data-testid=chat-back]').click()")
     await wait("Boolean(document.querySelector('[data-testid=mobile-home]')?.offsetHeight)")
@@ -1487,6 +1154,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('[data-testid=more-scrim]').click()")
     await wait("!document.querySelector('.ic-more-layer')")
 
+    await step('主题·更多菜单转暗')
     // Now switch mobile Tide to dark from the sheet
     await openMore()
     await evaluate("document.querySelector('[data-testid=more-theme]').click()")
@@ -1502,6 +1170,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
 
+    await step('手机·菜单减少动态效果')
     // Reduced-motion check for the sheet before returning to desktop
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
     await wait("matchMedia('(prefers-reduced-motion: reduce)').matches")
@@ -1523,6 +1192,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       reducedSheetAnim,
     }
 
+    await step('主题·减少动态效果')
     // 10. prefers-reduced-motion: reduce (even when startViewTransition is absent: zero veil, zero send transform)
     await send('Emulation.setTouchEmulationEnabled', { enabled: false })
     await size(1440, 900)
@@ -1546,6 +1216,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(reducedCore.veilSeenUnderReduced, false)
     assert.equal(reducedCore.sendTransform, 'none')
 
+    await step('弹层·减少动态效果')
     // Reduced-motion overlay check: modal & Settings FieldHint have animationName === 'none' and unmount immediately on Esc
     await evaluate("document.querySelector('[data-testid=topbar-search-trigger]').click()")
     await wait("Boolean(document.querySelector('[data-testid=command-palette]'))")
@@ -1567,6 +1238,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     reducedCore.fieldHintAnim = reducedFieldHintAnim
     sharedEvidenceReport.checks.reducedMotionCore = reducedCore
 
+    await step('成就·首标签切项目')
     // 11. Decoupled global achievement observation + Fireworks background wave timer freeze + 2-tab race:
     // Scenario 1: Project A card ('td-scope-a') completed while Tab 1 switched to Project B ('aurora') scope ->
     //   observed via App's decoupled global SSE channel (NOT window.__icAchievements.record), counted strictly once,
@@ -1587,6 +1259,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     })()`)
     await wait("document.querySelector('.ic-topbar-title')?.textContent?.includes('极光观测') && !document.querySelector('[data-testid=todo-card-td-scope-a]')")
 
+    await step('成就·第二标签首载')
     // Open Tab 2 fresh directly on default Project A ('atlas') with boardScope='project' (Project B 'td-scope-b' NEVER in initial get-state!)
     page2 = await openPage(browser.debugPort, { newTab: true })
     await page2.send('Page.enable')
@@ -1598,6 +1271,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await page2.send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
     await waitFor(() => page2.evaluate("Boolean(window.__sseOpen && document.querySelector('[data-testid=kanban-grid]') && document.querySelector('[data-testid=todo-card-td-scope-a]') && !document.querySelector('[data-testid=todo-card-td-scope-b]') && window.__icAchievements)"), 'page2 sse open & project-A scope ready')
 
+    await step('成就·双标签争用首张卡')
     // Bring Tab 1 (viewing Project B!) to front, focus composer, then complete Project A card via REAL kernel RPC!
     await send('Page.bringToFront')
     await evaluate("document.querySelector('[data-testid=chat-composer-input]').focus()")
@@ -1615,12 +1289,13 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       readyExpr: "Boolean(document.querySelector('[data-testid=achievement-celebration]')) && (window.__icFireworks?.pendingWaves || 0) > 0",
       timeoutMs: 15_000,
     })
-    let firstWinner, winner, loser, rpcPromise
+    let firstWinner, winner, loser
     try {
       const w1 = evaluate('window.__icAchWin1.promise').then(r => ({ tab: 1, r }))
       const w2 = page2.evaluate('window.__icAchWin2.promise').then(r => ({ tab: 2, r }))
-      rpcPromise = rpc(kernel.base, 'todo-action', { todoId: 'td-scope-a', action: 'complete', force: true })
-      firstWinner = await Promise.race([w1, w2])
+      const rpcPromise = rpc(kernel.base, 'todo-action', { todoId: 'td-scope-a', action: 'complete', force: true })
+      const firstBanner = Promise.race([w1, w2])
+      firstWinner = await Promise.race([firstBanner, rpcPromise.then(() => firstBanner)])
       assert.equal(firstWinner.r.ok, true, 'one tab must celebrate milestone 1 via live core.todo.completed SSE')
       winner = firstWinner.tab === 1 ? page : page2
       loser = firstWinner.tab === 1 ? page2 : page
@@ -1648,9 +1323,10 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       }
 
       // Freeze immediately before wave 2 (260ms) / wave 3 (560ms) can fire!
+      mark('成就·切后台立即停表')
       await loser.send('Page.bringToFront')
+      await rpcPromise
     } finally {
-      await rpcPromise?.catch(() => {})
       await Promise.all([obs1.cleanup(), obs2.cleanup()])
     }
     await waitFor(() => winner.evaluate('document.hidden === true'), 'winner hidden after tab switch')
@@ -1659,6 +1335,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(fwFrozen0.runningTimers, 0, 'visibilitychange must pause pending wave timers immediately')
     assert.ok(fwFrozen0.liveParticles > 0 && fwFrozen0.pendingWaves > 0)
 
+    await step('成就·后台冻结与去重')
     // Cross-tab deduplication & focus checks run while winner's wave timers remain safely frozen in background.
     // Note: winner is intentionally hidden (rAF paused), so only flush frames on the foreground loser tab.
     await waitFor(() => page2.evaluate(`Boolean(document.querySelector('[data-flip-id="td-scope-a"][data-lane="done"]'))`), 'page2 rendered completed td-scope-a')
@@ -1705,6 +1382,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(fwFrozen2.pendingWaves, fwFrozen0.pendingWaves)
     assert.equal(fwFrozen2.frames, fwFrozen0.frames)
 
+    await step('成就·回前台恢复烟花')
     // Bring winner back to foreground -> frozen waves resume and later clean up completely on 4.2s auto-close!
     await winner.send('Page.bringToFront')
     await waitFor(
@@ -1713,12 +1391,14 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     )
     const fwResumed = await winner.evaluate('({ ...window.__icFireworks })')
 
+    await step('成就·自动关闭并清理')
     // Verify natural 4.2s auto-close + complete fireworks canvas, rAF & wave timer cleanup
     await waitFor(
       () => winner.evaluate("!document.querySelector('[data-testid=achievement-celebration]') && !document.querySelector('[data-testid=achievement-fireworks-canvas]') && !window.__icFireworks?.active && window.__icFireworks?.liveParticles === 0 && window.__icFireworks?.pendingWaves === 0 && window.__icFireworks?.runningTimers === 0"),
       '4.2s auto-close & full fireworks DOM/rAF/timer cleanup',
     )
 
+    await step('成就·切回项目不重复计数')
     // Scenario 1 return check: switch Tab 1 back to Project A ('星图工坊') and 'all' scope -> count stays strictly 1!
     await send('Page.bringToFront')
     await evaluate(`(() => {
@@ -1733,6 +1413,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const afterReturn = await evaluate('window.__icAchievements.readAsync()')
     assert.equal(afterReturn.count, 1, 'returning to Project A & all-scope after out-of-scope completion must NEVER double-count')
 
+    await step('成就·跨项目接收')
     // Scenario 2: Both tabs are in Project A ('atlas') scope (Tab 2 opened directly in Project A and NEVER saw Project B!)
     // Complete Project B card 'td-scope-b' via REAL kernel RPC -> App global observer counts it immediately!
     await rpc(kernel.base, 'todo-action', { todoId: 'td-scope-b', action: 'complete', force: true })
@@ -1744,6 +1425,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(afterCrossProj.count, 2)
     assert.ok(afterCrossProj.seenKeys.some(k => k.startsWith('done:td-scope-b:')))
 
+    await step('成就·重载去重')
     // Scenario 3: Reload Tab 2 -> neither historical done cards (td-done-1..3) nor today's completed cards re-trigger!
     await page2.send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
     await waitFor(() => page2.evaluate("Boolean(window.__sseOpen && document.querySelector('[data-testid=kanban-grid]') && window.__icAchievements && (window.__icRpcLog || []).some(r => r.name === 'get-state' && r.ok))"), 'page2 reloaded & initial state applied')
@@ -1756,6 +1438,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(afterReload.rec.count, 2)
     assert.deepEqual(afterReload.rec.milestones, [1])
 
+    await step('成就·跨标签并发入库')
     // Race 2: Concurrent DISTINCT completions across Tab 1 & Tab 2 via atomic IndexedDB recorder (zero lost counts!)
     const [raceRes1, raceRes2] = await Promise.all([
       evaluate(`window.__icAchievements.record([
@@ -1780,11 +1463,18 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(afterDistinct1.seenKeys.length, 9)
     const afterDistinct = afterDistinct1
 
+    await step('成就·第十张减少动态效果')
     // Race 3: Reduced-motion 10th milestone via REAL kernel RPC + Esc dismiss
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
     await page2.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
     await wait("matchMedia('(prefers-reduced-motion: reduce)').matches")
     await waitFor(() => page2.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"), 'reduced motion on page2')
+    // The banner closes by itself after 4.2 s, which would pass for Esc below. Hold that one timer: only the key is left.
+    for (const tab of [page, page2]) await tab.evaluate(`(() => {
+      const timer = window.setTimeout
+      window.__heldAutoClose = 0
+      window.setTimeout = (fn, ms, ...args) => ms === 4200 ? (window.__heldAutoClose += 1, 0) : timer(fn, ms, ...args)
+    })()`)
 
     await rpc(kernel.base, 'todo-action', { todoId: 'td-todo-1', action: 'complete', force: true })
     await waitFor(async () => {
@@ -1823,8 +1513,10 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(m10Tab1.hasCanvas, false)
     assert.equal(m10Tab2.hasCanvas, false)
 
+    await step('成就·Esc 关闭')
     const winner10 = m10Tab1.shown ? page : page2
     await winner10.send('Page.bringToFront')
+    assert.ok(await winner10.evaluate('__heldAutoClose') > 0, 'the automatic close is held')
     if (evidence) {
       const { data } = await winner10.send('Page.captureScreenshot', { format: 'png' })
       writeFileSync(join(evidence, '16-reduced-motion-desktop-light.png'), Buffer.from(data, 'base64'))
@@ -1834,6 +1526,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     }
     await waitFor(() => winner10.evaluate("!document.querySelector('[data-testid=achievement-celebration]')"), 'Esc dismisses achievement')
 
+    history.at(-1).after = await snapshot()
+    sharedEvidenceReport.steps = history
     sharedEvidenceReport.checks.fireworksBackgroundFreeze = {
       frozenParticles: fwFrozen0.liveParticles,
       frozenPendingWaves: fwFrozen0.pendingWaves,
@@ -1859,13 +1553,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       writeFileSync(join(evidence, 'measurements.json'), JSON.stringify(sharedEvidenceReport, null, 2) + '\n')
     }
   } catch (err) {
-    const diagExpr = `JSON.stringify({ hidden: document.hidden, pageHidden: document.documentElement.dataset.pageHidden, card: document.querySelector('[data-testid=achievement-celebration]')?.dataset || null, canvas: Boolean(document.querySelector('[data-testid=achievement-fireworks-canvas]')), fw: window.__icFireworks || null, rec: window.__icAchievements?.read?.() || null })`
-    if (page) {
-      t.diagnostic('page1: ' + await page.evaluate(diagExpr).catch(() => ''))
-      t.diagnostic(await page.evaluate('document.body.innerText.slice(0, 600)').catch(() => ''))
-    }
-    if (page2) t.diagnostic('page2: ' + await page2.evaluate(diagExpr).catch(() => ''))
-    throw err
+    throw await failure(err, async () => ({ before: history.at(-1)?.before, after: await snapshot() }))
   } finally {
     unwatch()
     page2?.close()

@@ -6,10 +6,11 @@
 // - Verifies action bar & primary CTA slot stability ("New document" shares the same primary action slot as "Add memory",
 //   Refresh stays fixed across all 3 tabs, no group jumping/wrapping/overlap/clipping/occlusion, zero horizontal overflow,
 //   zero console/page errors, and interactive modals/panels still work).
+// - A width or a language changed under the open page ends in the same 0px layout as a fresh load.
+// The audit itself and its 0.01px counterexample are in k207-layout-audit.
 // Set IC_K207_EVIDENCE=1 (or =before for baseline capture) to save screenshots & geometry JSON into evidence/k207-knowledge-tabs/.
-import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
@@ -27,38 +28,13 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
-import { openWithPreferences } from './helpers/render-matrix.mjs'
-import { detailLines } from '../scripts/test-tracks.mjs'
+import { openWithPreferences, useWideFont } from './helpers/render-matrix.mjs'
+import { auditScenario, drifts, failureMessage, rectDiff } from './helpers/k207-layout.mjs'
+import { renderSteps } from './helpers/render-steps.mjs'
 import { waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const read = rel => readFileSync(join(ROOT, rel), 'utf8')
-
-test('#207 static contract: DocsMemoriesView preserves testids & app.css remains token-only', () => {
-  const jsx = read('frontend/src/components/DocsMemoriesView.jsx')
-  for (const tid of [
-    'kb-artifacts',
-    'btn-memory-history',
-    'btn-tidy-memories',
-    'kb-filters',
-    'kb-filter-category',
-    'kb-filter-scope',
-    'kb-filter-owner',
-    'kb-sort',
-    'kb-memory-list',
-    'kb-document-list',
-    'artifact-center',
-    'kb-memory-modal',
-    'kb-doc-modal',
-  ]) {
-    assert.ok(jsx.includes(tid), `DocsMemoriesView must preserve ${tid}`)
-  }
-
-  const css = read('frontend/src/styles/app.css').replace(/\/\*[\s\S]*?\*\//g, '')
-  assert.doesNotMatch(css, /#[0-9a-f]{3}(?:[0-9a-f]{3})?(?:[0-9a-f]{2})?(?![0-9a-z_-])/i, 'app.css must stay hex-free')
-  assert.doesNotMatch(css, /\b(?:rgba?|hsla?)\s*\(/i, 'app.css must stay rgb/hsl-free')
-})
 
 const binary = findChromium()
 const evidenceMode = process.env.IC_K207_EVIDENCE || ''
@@ -121,6 +97,11 @@ const PROBE_HELPER = `(() => {
       height: round(r.height),
     }
   }
+  const fontOf = el => {
+    if (!el) return ''
+    const { fontWeight, fontSize, lineHeight, fontFamily } = getComputedStyle(el)
+    return fontWeight + ' ' + fontSize + '/' + lineHeight + ' ' + fontFamily.split(',')[0]
+  }
   const isVisible = el => {
     if (!el) return false
     const cs = getComputedStyle(el)
@@ -138,6 +119,53 @@ const PROBE_HELPER = `(() => {
     return Boolean(hit && (hit === el || el.contains(hit)))
   }
   const overlaps = (a, b) => !(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5)
+
+  const headerParts = () => {
+    const tabs = document.querySelector('[data-testid="kb-artifacts"]')?.closest('.ic-tab-group')?.querySelectorAll('.ic-tab-btn') || []
+    return {
+      'tab "memories"': tabs[0],
+      'tab "documents"': tabs[1],
+      'tab "artifacts"': tabs[2],
+      'refresh button': document.querySelector('.ic-page-inner > :first-child :is([data-testid="kb-btn-refresh"], [aria-label="刷新"], [aria-label="Refresh"])'),
+    }
+  }
+
+  // Armed before a change, it looks at every frame until the header has held still for two. A part that moved on the way
+  // keeps its first frame. Waiting hides no drift: the audit compares where things came to rest.
+  window.__k207Track = () => {
+    const look = () => Object.fromEntries(Object.entries(headerParts()).map(([part, el]) => [part, { rect: rectOf(el), font: fontOf(el) }]))
+    const from = look()
+    const began = performance.now()
+    const track = { frames: 0, first: {}, still: 0 }
+    let last = ''
+    const step = () => {
+      if (window.__k207Tracking !== track) return
+      const now = look()
+      track.frames += 1
+      for (const part of Object.keys(now)) {
+        if (!track.first[part] && JSON.stringify(now[part].rect) !== JSON.stringify(from[part].rect)) {
+          track.first[part] = { frame: track.frames, ms: Math.round(performance.now() - began), ...now[part] }
+        }
+      }
+      const text = JSON.stringify(now)
+      track.still = text === last ? track.still + 1 : 0
+      last = text
+      requestAnimationFrame(step)
+    }
+    window.__k207Tracking = track
+    requestAnimationFrame(step)
+  }
+  window.__k207Settled = async () => {
+    const track = window.__k207Tracking
+    const until = performance.now() + 5000
+    track.still = 0
+    while (track.still < 2) {
+      if (performance.now() > until) throw new Error('the header never held still for two frames: ' + JSON.stringify(track.first))
+      await new Promise(requestAnimationFrame)
+    }
+    window.__k207Tracking = null
+    return { ...window.__k207Measure(), first: track.first }
+  }
 
   window.__k207Measure = () => {
     const pageScroll = document.querySelector('.ic-page-scroll')
@@ -205,12 +233,12 @@ const PROBE_HELPER = `(() => {
       tabGroup: rectOf(tabGroup),
       actionsBar: rectOf(actionsBar),
       tabs: {
-        memories: { text: memBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(memBtn), visible: isVisible(memBtn) },
-        documents: { text: docBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(docBtn), visible: isVisible(docBtn) },
-        artifacts: { text: artifactsBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(artifactsBtn), visible: isVisible(artifactsBtn) },
+        memories: { text: memBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(memBtn), font: fontOf(memBtn), visible: isVisible(memBtn) },
+        documents: { text: docBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(docBtn), font: fontOf(docBtn), visible: isVisible(docBtn) },
+        artifacts: { text: artifactsBtn?.innerText?.trim().replace(/\\s+/g, ' ') || '', rect: rectOf(artifactsBtn), font: fontOf(artifactsBtn), visible: isVisible(artifactsBtn) },
       },
       actions: {
-        refresh: { visible: isVisible(refreshBtn), rect: rectOf(refreshBtn) },
+        refresh: { visible: isVisible(refreshBtn), rect: rectOf(refreshBtn), font: fontOf(refreshBtn) },
         history: { visible: isVisible(historyBtn), rect: rectOf(historyBtn) },
         tidy: { visible: isVisible(tidyBtn), rect: rectOf(tidyBtn) },
         primary: {
@@ -226,136 +254,6 @@ const PROBE_HELPER = `(() => {
     }
   }
 })()`
-
-function rectDiff(a, b) {
-  if (!a || !b) return { missing: true }
-  return {
-    left: Math.round((b.left - a.left) * 100) / 100,
-    right: Math.round((b.right - a.right) * 100) / 100,
-    top: Math.round((b.top - a.top) * 100) / 100,
-    bottom: Math.round((b.bottom - a.bottom) * 100) / 100,
-    width: Math.round((b.width - a.width) * 100) / 100,
-    height: Math.round((b.height - a.height) * 100) / 100,
-  }
-}
-
-function maxAbsDelta(diff) {
-  if (diff.missing) return Infinity
-  return Math.max(...Object.values(diff).map(v => Math.abs(v)))
-}
-
-/** Only the sides that moved: a report shows the first 120 characters of a failure or so. */
-const moved = diff => JSON.stringify(Object.fromEntries(Object.entries(diff).filter(([, delta]) => delta !== 0)))
-
-/** The runner prints a failure as one short line at the end of a run (#391), so the count and the first culprit lead. */
-const failureMessage = failures => `failures=${failures.length}: ${failures.join(' || ')}`
-
-function auditScenario(name, samples) {
-  const failures = []
-  const byTab = Object.fromEntries(samples.map(s => [s.activeTab, s]))
-  const base = byTab.memories
-  if (!base) return [`${name}: missing memories baseline sample`]
-
-  for (const s of samples) {
-    const tag = `${name} [${s.tag || s.activeTab}]`
-    if (s.docOverflowX > 0) failures.push(`${tag}: document horizontal overflow ${s.docOverflowX}px`)
-    if (s.scrollOverflowX > 0) failures.push(`${tag}: page-scroll horizontal overflow ${s.scrollOverflowX}px`)
-    if (s.tabGroupOverflowX > 0) failures.push(`${tag}: tab-group horizontal overflow ${s.tabGroupOverflowX}px`)
-    if (s.overlapPairs.length > 0) failures.push(`${tag}: overlapping header buttons ${JSON.stringify(s.overlapPairs)}`)
-    if (s.clippedButtons.length > 0) failures.push(`${tag}: clipped header buttons ${JSON.stringify(s.clippedButtons)}`)
-    if (s.occludedButtons.length > 0) failures.push(`${tag}: occluded header buttons ${JSON.stringify(s.occludedButtons)}`)
-
-    // Relative order & same single horizontal line for the 3 primary tabs
-    const m = s.tabs.memories.rect
-    const d = s.tabs.documents.rect
-    const a = s.tabs.artifacts.rect
-    if (!m || !d || !a) {
-      failures.push(`${tag}: missing primary tab rect`)
-      continue
-    }
-    if (!(m.left < d.left && d.left < a.left && m.right <= d.left + 0.5 && d.right <= a.left + 0.5)) {
-      failures.push(`${tag}: primary tabs order/adjacency broken (${JSON.stringify({ m, d, a })})`)
-    }
-    if (Math.abs(m.top - d.top) > 0 || Math.abs(d.top - a.top) > 0) {
-      failures.push(`${tag}: primary tabs wrapped to different rows (tops=${m.top},${d.top},${a.top})`)
-    }
-
-    // Strict 0px stability of all 3 primary tabs vs baseline
-    for (const key of ['memories', 'documents', 'artifacts']) {
-      const diff = rectDiff(base.tabs[key].rect, s.tabs[key].rect)
-      if (maxAbsDelta(diff) > 0) {
-        failures.push(`${tag}: tab "${key}" shifted vs baseline: delta=${moved(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(s.tabs[key].rect)})`)
-      }
-    }
-
-    // Refresh button stays fixed across all tabs & refreshes
-    const refDiff = rectDiff(base.actions.refresh.rect, s.actions.refresh.rect)
-    if (!s.actions.refresh.visible || maxAbsDelta(refDiff) > 0) {
-      failures.push(`${tag}: refresh button shifted vs baseline: delta=${moved(refDiff)}`)
-    }
-
-    // Touch targets stay >= 40px on mobile/tablet breakpoints (<= 860px)
-    if (s.vw <= 860) {
-      for (const key of ['memories', 'documents', 'artifacts']) {
-        if (s.tabs[key].rect.height < 40) {
-          failures.push(`${tag}: mobile tab "${key}" height ${s.tabs[key].rect.height} < 40px`)
-        }
-      }
-      if (s.actions.refresh.rect.height < 40 || s.actions.refresh.rect.width < 40) {
-        failures.push(`${tag}: mobile refresh touch box ${s.actions.refresh.rect.width}x${s.actions.refresh.rect.height} < 40px`)
-      }
-      if (s.actions.primary.visible && s.actions.primary.rect.height < 40) {
-        failures.push(`${tag}: mobile primary CTA height ${s.actions.primary.rect.height} < 40px`)
-      }
-    }
-  }
-
-  // Primary CTA slot consistency between memories ("新增记忆") and documents ("新建文档")
-  const memPrim = byTab.memories?.actions?.primary
-  const docPrim = byTab.documents?.actions?.primary
-  if (!memPrim?.visible || !docPrim?.visible) {
-    failures.push(`${name}: primary CTA missing on memories or documents tab`)
-  } else {
-    const pDiff = rectDiff(memPrim.rect, docPrim.rect)
-    if (Math.abs(pDiff.top) > 0 || Math.abs(pDiff.bottom) > 0 || Math.abs(pDiff.right) > 0) {
-      failures.push(`${name}: primary CTA ("新建文档" vs "新增记忆") slot shifted: delta=${moved(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
-    }
-    if (Math.abs(pDiff.left) > 0 || Math.abs(pDiff.width) > 0) {
-      failures.push(`${name}: primary CTA box size/left drifted ("新建文档" vs "新增记忆"): delta=${moved(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
-    }
-  }
-
-  // Artifacts tab hides primary CTA without moving tabs or refresh button
-  if (byTab.artifacts?.actions?.primary?.visible) {
-    failures.push(`${name}: artifacts tab should not display primary create CTA`)
-  }
-
-  return failures
-}
-
-test('#207 #396 the layout audit reports a drift of 0.01px, and the count and the first culprit lead the message', () => {
-  const rect = (left, top = 0) => ({ left, right: left + 80, top, bottom: top + 40, width: 80, height: 40 })
-  const sample = (activeTab, { tabsTop = 0, occludedButtons = [] } = {}) => ({
-    activeTab, vw: 390, docOverflowX: 0, scrollOverflowX: 0, tabGroupOverflowX: 0, overlapPairs: [], clippedButtons: [], occludedButtons,
-    tabs: { memories: { rect: rect(0, tabsTop) }, documents: { rect: rect(80, tabsTop) }, artifacts: { rect: rect(160, tabsTop) } },
-    actions: { refresh: { visible: true, rect: rect(300, 50) }, primary: { visible: activeTab !== 'artifacts', rect: rect(200, 50) } },
-  })
-  const audit = changes => auditScenario('390-zh-light', ['memories', 'documents', 'artifacts'].map(tab => sample(tab, changes[tab])))
-  assert.deepEqual(audit({}), [])
-
-  const shifted = audit({ documents: { tabsTop: 0.01 } })
-  assert.equal(shifted.length, 3)
-  const covered = audit({ memories: { occludedButtons: ['记忆 3'] } })
-  for (const [failures, start] of [
-    [shifted, 'failures=3: 390-zh-light [documents]: tab "memories" shifted vs baseline: delta={"top":0.01,"bottom":0.01}'],
-    [covered, 'failures=1: 390-zh-light [memories]: occluded header buttons ["记忆 3"]'],
-  ]) {
-    const message = failureMessage(failures)
-    assert.ok(message.slice(0, 120).startsWith(start), message)
-    const [, line] = detailLines([{ file: 'test/k207.test.mjs', what: '#207', message }])
-    assert.ok(line.includes(`| ${start}`), line)
-  }
-})
 
 const SCENARIOS = [
   { id: '1440-zh-light', width: 1440, height: 900, lang: 'zh', theme: 'light', captureTabs: ['memories', 'documents', 'artifacts'] },
@@ -378,6 +276,14 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
   const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k207-')
   let kernel, browser, page
+  const { mark: step, failure } = renderSteps()
+  const report = { mode: evidenceMode || 'test', scenarios: {}, countGrowth: {}, inPage: {}, passing: [], failures: [] }
+  // The tables run to their end, so that one run names every width that drifted.
+  let driftedAt = ''
+  const note = (name, failures) => {
+    if (failures.length) driftedAt ||= name
+    report.failures.push(...failures)
+  }
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
     seedKnowledgeBase(join(root, 'data'))
@@ -418,7 +324,9 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       return cs.transform === 'none' && cs.opacity === '1' && panel.getAnimations().every(a => a.playState !== 'running')
     })()`)
 
-    const settleFrame = () => evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    const track = () => evaluate('__k207Track()')
+    /** The header at rest, with the first frame of whatever moved since track(). */
+    const measure = async tag => ({ ...await evaluate('__k207Settled()'), tag })
 
     const openKnowledge = async ({ width, height, lang, theme }) => {
       await setViewport(width, height)
@@ -438,11 +346,12 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       }
       await wait('Boolean(document.querySelector("[data-testid=kb-artifacts]")) && Boolean(document.querySelector("[data-testid=kb-memory-list]"))')
       await waitSettled()
-      await settleFrame()
+      await track()
     }
 
     const clickMainTab = async idx => {
       await evaluate(`(() => {
+        __k207Track()
         const tg = document.querySelector('[data-testid="kb-artifacts"]').closest('.ic-tab-group')
         tg.querySelectorAll('.ic-tab-btn')[${idx}]?.click()
       })()`)
@@ -455,7 +364,6 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       if (expected === 'memories') await wait('Boolean(document.querySelector("[data-testid=kb-memory-list]"))')
       else if (expected === 'documents') await wait('Boolean(document.querySelector("[data-testid=kb-document-list]"))')
       else await wait('Boolean(document.querySelector("[data-testid=artifact-center]"))')
-      await settleFrame()
     }
 
     const snap = async filename => {
@@ -465,16 +373,11 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       writeFileSync(join(evidenceDir, `${filename}.png`), Buffer.from(data, 'base64'))
     }
 
-    const report = {
-      mode: evidenceMode || 'test',
-      browser: (await send('Browser.getVersion')).product,
-      scenarios: {},
-      countGrowth: {},
-      failures: [],
-    }
+    report.browser = (await send('Browser.getVersion')).product
 
     // 1. Multi-viewport × locale × theme tab-switching matrix
     for (const sc of SCENARIOS) {
+      step(`切页·${sc.id}·打开`)
       await openKnowledge(sc)
       const samples = []
       const order = [
@@ -483,14 +386,15 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
         { idx: 2, tab: 'artifacts' },
         { idx: 0, tab: 'memories', tag: 'memories-return' },
       ]
-      for (const step of order) {
-        if (step.tag || step.idx !== 0) await clickMainTab(step.idx)
-        const m = await evaluate('window.__k207Measure()')
-        m.tag = step.tag || step.tab
-        samples.push(m)
-        if (!step.tag && sc.captureTabs.includes(step.tab)) {
-          await snap(`${sc.id}-${step.tab}`)
-        }
+      for (const { idx, tab, tag = tab } of order) {
+        step(`切页·${sc.id}·${tag}`)
+        if (samples.length) await clickMainTab(idx)
+        const sample = await measure(tag)
+        samples.push(sample)
+        // Back in place at rest, so no failure. It is said all the same.
+        const passing = Object.keys(sample.first)
+        if (passing.length && !drifts(tag, samples[0], sample).length) report.passing.push(`${sc.id} [${tag}] ${passing.join(', ')}`)
+        if (tag === tab && sc.captureTabs.includes(tab)) await snap(`${sc.id}-${tab}`)
       }
       const scFailures = auditScenario(sc.id, samples)
       report.scenarios[sc.id] = {
@@ -512,7 +416,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
         },
         failures: scFailures,
       }
-      report.failures.push(...scFailures)
+      note('切页·固定位置', scFailures)
     }
 
     // 2. Count digit growth (1-digit -> 2-digit -> 3-digit) + Refresh button click at 1440 zh & 360 en
@@ -563,9 +467,11 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       }
 
       for (const cfg of growthConfigs) {
+        step(`计数·${cfg.id}·${stage.label}·刷新`)
         await openKnowledge(cfg)
         // Click real Refresh button and verify counts reflect new digits
         await evaluate(`(() => {
+          __k207Track()
           const header = document.querySelector('.ic-page-inner')?.firstElementChild
           const ref = header?.querySelector('[data-testid="kb-btn-refresh"], button[aria-label="刷新"], button[aria-label="Refresh"]')
           ref?.click()
@@ -575,25 +481,17 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
           const btns = tg ? [...tg.querySelectorAll('.ic-tab-btn')] : []
           return Boolean(btns[0]?.innerText?.includes('${stage.targetMemories}') && btns[1]?.innerText?.includes('${stage.targetDocs}'))
         })()`)
-        await settleFrame()
-        const afterMem = await evaluate('window.__k207Measure()')
+        const afterMem = await measure('memories')
+        step(`计数·${cfg.id}·${stage.label}·文档页`)
         await clickMainTab(1)
-        const afterDoc = await evaluate('window.__k207Measure()')
+        const afterDoc = await measure('documents')
         const base = growthBaselines[cfg.id]
         const stageFailures = []
-        for (const [subTag, sample] of [['memories', afterMem], ['documents', afterDoc]]) {
-          for (const key of ['memories', 'documents', 'artifacts']) {
-            const diff = rectDiff(base.tabs[key].rect, sample.tabs[key].rect)
-            if (maxAbsDelta(diff) > 0) {
-              stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] tab "${key}" shifted: ${moved(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(sample.tabs[key].rect)})`)
-            }
-          }
-          const refDiff = rectDiff(base.actions.refresh.rect, sample.actions.refresh.rect)
-          if (maxAbsDelta(refDiff) > 0) {
-            stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] refresh shifted: ${moved(refDiff)}`)
-          }
+        for (const sample of [afterMem, afterDoc]) {
+          const tag = `count-growth ${cfg.id} ${stage.label} [${sample.tag}]`
+          stageFailures.push(...drifts(tag, base, sample))
           if (sample.docOverflowX > 0 || sample.scrollOverflowX > 0 || sample.tabGroupOverflowX > 0) {
-            stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] overflow: doc=${sample.docOverflowX} scroll=${sample.scrollOverflowX} tabs=${sample.tabGroupOverflowX}`)
+            stageFailures.push(`${tag} overflow: doc=${sample.docOverflowX} scroll=${sample.scrollOverflowX} tabs=${sample.tabGroupOverflowX}`)
           }
         }
         report.countGrowth[cfg.id].stages[stage.label] = {
@@ -606,17 +504,55 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
           },
           failures: stageFailures,
         }
-        report.failures.push(...stageFailures)
+        note('计数·固定位置', stageFailures)
       }
     }
 
-    // 3. Interactive smoke: Add memory modal, History panel, New document modal
+    // #585 With three digits, in a font as wide as the one on Linux, and down to the smallest phone: every tab in full.
+    for (const width of [390, 360, 320]) {
+      const id = `${width}-en-wide`
+      step(`宽字体·${id}`)
+      await openKnowledge({ width, height: 740, lang: 'en', theme: 'light' })
+      await useWideFont(evaluate)
+      const sample = await measure(id)
+      report.scenarios[id] = { samples: [sample] }
+      const cut = sample.clippedButtons.map(b => b.label)
+      note('宽字体·放得下', sample.tabGroupOverflowX > 0 || cut.length ? [`${id}: tabs=${sample.tabGroupOverflowX} clipped=${cut}`] : [])
+    }
+
+    // 3. The open page gets another width, then another language. Each must come to rest where a fresh load has it.
+    step('同页·打开')
     await openKnowledge({ width: 1440, height: 900, lang: 'zh', theme: 'light' })
+    const rest = async (what, id, change) => {
+      step(`同页·${what}`)
+      await track()
+      await change()
+      const sample = await measure(what)
+      report.inPage[what] = sample
+      note('同页·固定位置', drifts(`${what} [${id}]`, report.scenarios[id].samples[0], sample))
+    }
+    const resize = (width, height) => async () => {
+      await setViewport(width, height)
+      await wait(`!!document.querySelector('.ic-mobile-menu-btn') === ${width <= 860}`)
+    }
+    const switchLanguage = lang => async () => {
+      await evaluate(`document.querySelector('[data-testid="topbar-locale"]').click()`)
+      await wait(`document.documentElement.lang.startsWith('${lang}')`)
+    }
+    await rest('宽度变 1024', '1024-zh-light', resize(1024, 768))
+    await rest('宽度变 390', '390-zh-light', resize(390, 844))
+    await rest('宽度回到 1440', '1440-zh-light', resize(1440, 900))
+    await rest('文案换成英文', '1440-en-light', switchLanguage('en'))
+    await rest('文案换回中文', '1440-zh-light', switchLanguage('zh'))
+
+    // 4. Interactive smoke: Add memory modal, History panel, New document modal
+    step('操作·修订历史')
     await evaluate(`document.querySelector('[data-testid="btn-memory-history"]')?.click(); true`)
     await wait('Boolean(document.querySelector("[data-testid=memory-history-panel]"))')
     await evaluate(`document.querySelector('[data-testid="btn-memory-history"]')?.click(); true`)
     await wait('!document.querySelector("[data-testid=memory-history-panel]")')
 
+    step('操作·新增记忆弹窗')
     await evaluate(`(() => {
       const header = document.querySelector('.ic-page-inner')?.firstElementChild
       const btn = header?.querySelector('[data-testid="kb-btn-add-memory"], button.ic-btn.primary')
@@ -626,6 +562,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
     await evaluate(`document.querySelector('[data-testid="kb-memory-modal"] .ic-btn.icon.ghost')?.click(); true`)
     await wait('!document.querySelector("[data-testid=kb-memory-modal]")')
 
+    step('操作·新建文档弹窗')
     await clickMainTab(1)
     await evaluate(`(() => {
       const header = document.querySelector('.ic-page-inner')?.firstElementChild
@@ -640,7 +577,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
     const pageErrors = await evaluate('window.__k207Errors || []')
     report.pageErrors = pageErrors
     if (pageErrors.length > 0) {
-      report.failures.push(`browser console/page errors: ${JSON.stringify(pageErrors)}`)
+      note('收尾·页面报错', [`browser console/page errors: ${JSON.stringify(pageErrors)}`])
     }
 
     if (evidenceDir) {
@@ -648,7 +585,17 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       writeFileSync(join(evidenceDir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     }
 
+    if (report.passing.length) t.diagnostic(`途中动过、停下时已回到原位：${report.passing.join('；')}`)
     assert.deepEqual(report.failures, [], failureMessage(report.failures))
+  } catch (err) {
+    // A later step can fail on top of a drift. What came first is reported first, under its own step.
+    if (driftedAt) step(driftedAt)
+    throw await failure(driftedAt ? new Error(failureMessage(report.failures), { cause: err }) : err, () => page?.evaluate(`({
+      width: innerWidth, lang: document.documentElement.lang, theme: document.documentElement.dataset.theme,
+      tab: document.querySelector('[data-testid="kb-primary-tabs"] .active')?.dataset.testid,
+      drawer: !!document.querySelector('.ic-sidebar.open'), modal: document.querySelector('[data-testid$="-modal"]')?.dataset.testid,
+      moved: window.__k207Tracking?.first, errors: window.__k207Errors,
+    })`))
   } finally {
     unwatch()
     page?.close()

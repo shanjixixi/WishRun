@@ -782,12 +782,12 @@ test('#141f: 命名 profile 无模型清单时不回退读取 defaultAdapter.mod
 })
 
 test('#141e: 设置/Agent 配置处对 hermes-acp profile 生效提供完整中英文说明与错误建议', () => {
-  assert.match(zh['agents.hermesProfileHint'], /Hermes profile/)
-  assert.match(en['agents.hermesProfileHint'], /Hermes profile/)
-  assert.match(zh['agents.profileOnlyHermesHint'], /hermes-acp/)
-  assert.match(en['agents.profileOnlyHermesHint'], /hermes-acp/)
-  assert.match(zh['remedy.HERMES_PROFILE_INVALID'], /Hermes profile/)
-  assert.match(en['remedy.HERMES_PROFILE_INVALID'], /Hermes profile/)
+  assert.equal(zh['agents.hermesProfileHint'], '填写已有的 Hermes 环境名称（如 work），可隔离此线路的技能、记忆和全局 MCP 配置。留空使用默认环境。')
+  assert.equal(en['agents.hermesProfileHint'], 'Enter an existing Hermes profile (e.g. work) to isolate skills, memory and global MCP settings for this route. Leave blank for the default profile.')
+  assert.equal(zh['agents.profileOnlyHermesHint'], '仅 Hermes 支持指定环境。其他引擎使用本机 CLI 的登录环境。')
+  assert.equal(en['agents.profileOnlyHermesHint'], 'Only Hermes supports profiles. Other engines use the local CLI login.')
+  assert.equal(zh['remedy.HERMES_PROFILE_INVALID'], '请在 Agent 设置中核对 Hermes 环境名称。环境不存在时可用 hermes profile create 创建。')
+  assert.equal(en['remedy.HERMES_PROFILE_INVALID'], 'Check the Hermes profile name in Agent settings. If the profile is missing, create it with hermes profile create.')
   const src = readFileSync(AGENTS_VIEW_SRC, 'utf8')
   assert.match(src, /translate\('agents\.hermesProfileHint'\)/)
   assert.match(src, /translate\('agents\.profileOnlyHermesHint'\)/)

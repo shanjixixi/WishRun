@@ -5,7 +5,7 @@
 // 3. 重试：可见时 400/800/1000 ms，隐藏时低频，回到可见立即重连，连稳后复位。
 // 4. 内核换实例只报一次；页面离开的长短决定全量还是增量。
 // 5. 全量快照：唤醒时顶替在途请求，先发后到的旧回答不生效。
-// 6. 新前端构建：没有未保存输入才刷新，每个构建只刷新一次。
+// 6. 新前端构建：没有未保存输入才刷新，每个构建只刷新一次。哪些算未保存、怎样才算了结，逐项列在 UNSAVED。
 // 7. 聊天发送：正文只在页面里的每一段时间（请求在途、丢失后补查、已应答但快照未到）都占住页面，内核有了或草稿还回来才放开。
 // 真内核重启与真页面见 test/k481-resume-freshness-render.test.mjs。
 import assert from 'node:assert/strict'
@@ -550,6 +550,76 @@ test('#481 草稿各按各的名字占住页面；释放时连同它输入框里
   other.value = ''
   assert.equal(unsaved(), false, 'the editor left nothing behind')
 })
+
+// What holds the page: { what: [there, ends] }. `there(page)` puts it on the page, each of `ends` takes it away again.
+// `false` for `ends`: nothing would be lost, the page does not wait at all.
+const field = (page, props) => page.type({ text: true, value: '写到一半', ...props })
+const clear = el => { el.value = '' }
+const close = el => { el.isConnected = false }
+const hold = (name, on) => holdPage(name, on, { settles: '.editor' })
+const hidden = page => { close(field(page, { editor: true })); hold('draft', true) }
+const UNSAVED = {
+  '输入框里的文字': [field, { 清空: clear, '提交或关闭表单': close }],
+  '只剩空格的输入框': [page => field(page, { value: '  ' }), false],
+  '可编辑区域里的文字': [page => field(page, { value: undefined, textContent: '写到一半' }), { 清空: el => { el.textContent = '' } }],
+  '弹窗里的勾选': [page => page.type({ dialog: true, value: 'on' }), { '关闭弹窗': close }],
+  '弹窗外的勾选（改了就已保存）': [page => page.type({ value: 'on' }), false],
+  '正在输入的搜索词': [page => (page.activeElement = field(page, { type: 'search' })), { '离开搜索框': (el, page) => { page.activeElement = null } }],
+  '搜过之后留下的搜索词': [page => field(page, { type: 'search' }), false],
+  '输入框已收起的草稿': [hidden, { '提交、清空或放弃': () => hold('draft', false) }],
+  '输入框还在、草稿也登记了': [page => { const el = field(page, { editor: true }); hold('draft', true); return el }, { '保存后随草稿一起放开': () => hold('draft', false) }],
+  '两份收起的草稿': [page => { hidden(page); hold('other', true) }, {
+    '两份都了结': () => { hold('draft', false); assert.equal(hasUnsavedInput(), true, 'one of two'); hold('other', false) },
+  }],
+  '聊天框里的文字': [page => { page.composer.value = '写到一半' }, { '清空或发出': (_, page) => clear(page.composer) }],
+  '聊天框上的附件或引用': [page => { page.chip = {} }, { '发出或移除': (_, page) => { page.chip = null } }],
+  '在途的写请求': [page => { globalThis.fetch = () => new Promise(resolve => { page.answer = resolve }); page.sent = rpc('save-memory', {}) }, {
+    '应答到达': async (_, page) => { page.answer({ ok: true, status: 200, json: async () => ({ ok: true, result: {} }) }); await page.sent },
+  }],
+}
+for (const [what, [there, ends]] of Object.entries(UNSAVED)) {
+  for (const [end, finish] of Object.entries(ends || { '不用等': null })) {
+    test(`#481 换版前逐秒查看：${what}，${end}`, async t => {
+      class Field {
+        isConnected = true
+        constructor(props) { Object.assign(this, props) }
+        matches() { return Boolean(this.text) }
+        closest(selector) { return (selector === '.editor' ? this.editor : selector.includes('role="dialog"') && this.dialog) ? this : null }
+      }
+      globalThis.Element = Field
+      t.after(() => { delete globalThis.Element })
+      const composer = { value: '' }
+      let note
+      const page = Object.assign(document, {
+        composer, activeElement: null, chip: null,
+        querySelector: selector => (selector.includes('chat-composer-input') ? composer : page.chip),
+        addEventListener: (_, fn) => { note = fn }, removeEventListener() {},
+        type(props) { const target = new Field(props); note({ target }); return target },
+      })
+      workbench()
+      last().open().beat('kernel-1', 'aa')
+      t.after(watchEdits())
+      const log = []
+      closing.push(followWebBuild({ build: 'aa', storage: storage(), onWait: () => log.push('wait'), reload: () => log.push('reload') }))
+      const draft = there(page)
+      last().beat('kernel-2', 'bb')
+      if (finish) {
+        for (let look = 0; look < 5; look += 1) {
+          pass(1000)
+          assert.deepEqual(log, ['wait'], `look ${look + 1}`)
+        }
+        await finish(draft, page)
+        assert.deepEqual(log, ['wait'], 'not before the next look')
+        pass(1000)
+      }
+      assert.deepEqual(log, finish ? ['wait', 'reload'] : ['reload'])
+      pass(10_000)
+      assert.equal(log.filter(entry => entry === 'reload').length, 1, 'once')
+      if (draft) close(draft)
+      assert.equal(hasUnsavedInput(), false, 'nothing is left for the next one')
+    })
+  }
+}
 
 /** A tab with one composer, its stored draft and the list useLocalSends keeps, open on topic A, before a new build. */
 function chatTab() {

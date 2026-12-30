@@ -269,7 +269,7 @@ test('#52 watchdog: DB orphans (no in-memory run) are recovered once stale beyon
     const lt = b.db.getTodo(leftover.id)
     assert.equal(lt.phase, 'failed')
     assert.equal(lt.timeline.findLast(e => e?.kind === 'run.failed')?.errorCode, 'RUN_ORPHANED')
-    assert.ok(timelineText(lt).some(x => x.includes('停滞看门狗') && x.includes('孤儿')))
+    assert.ok(timelineText(lt).some(x => x.includes('任务卡显示运行中，但未找到对应的运行记录')))
 
     // Pre-dispatch launch failure rolls the card back immediately to `failed` instead of stranding an orphan in `building`.
     const t2 = (await b.orchestrator.createTodo({ projectId: project.id, title: '进程内孤儿', kind: 'code', agentId: builder.id })).todo

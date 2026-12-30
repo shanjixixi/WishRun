@@ -15,12 +15,16 @@ const LEASE_TTL_MS = 1500
 const LEASE_MAX_WAIT_MS = 800
 const IDB_OPEN_TIMEOUT_MS = 2000
 
+// #578 Everyone counts their own cards: the days of an account other than the administrator's carry its id.
+let account = ''
+export const setAchievementAccount = id => { account = id }
+
 export function localDayKey(now = Date.now()) {
   const d = new Date(now)
   const y = d.getFullYear()
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  return `${y}-${m}-${day}${account && `@${account}`}`
 }
 
 export function isAchievementMilestone(count) {

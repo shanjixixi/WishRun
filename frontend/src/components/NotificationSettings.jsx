@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { BellOff, CheckCircle2, RefreshCw, Send } from 'lucide-react'
 import { formatShanghaiTime, rpc } from '../lib/api.js'
+import { useRemoteStatus } from './useRemoteStatus.js'
 import { t } from '../lib/i18n/index.js'
 
 function Field({ label, value, change, ...props }) {
@@ -112,7 +113,8 @@ function History({ rows, refresh, busy }) {
   )
 }
 
-export default function NotificationSettings({ Switch, notify, onDirtyChange }) {
+export default function NotificationSettings({ Switch, notify, onDirtyChange, onRemote }) {
+  const { data } = useRemoteStatus()
   const [base, setBase] = useState(null)
   const [draft, setDraft] = useState(null)
   const [rows, setRows] = useState([])
@@ -136,10 +138,9 @@ export default function NotificationSettings({ Switch, notify, onDirtyChange }) 
     setBusy(action)
     try {
       if (action === 'save') {
-        const { legacyWebhookConfigured, ...settings } = draft
+        const { legacyWebhookConfigured, boardOrigin, ...settings } = draft
         const saved = await rpc('save-notifications', {
           ...settings, windowMinutes: Number(draft.windowMinutes), minIntervalSec: Number(draft.minIntervalSec),
-          boardOrigin: draft.boardOrigin || window.location.origin,
         })
         accept(saved)
         notify?.(t('push.saved'), 'success')
@@ -208,8 +209,12 @@ export default function NotificationSettings({ Switch, notify, onDirtyChange }) 
                   label={t('push.' + key)} value={draft[key]} change={v => setDraft({ ...draft, [key]: v })} />
               ))}
             </div>
-            <Field type="url" label={t('push.board')} placeholder={window.location.origin}
-              value={draft.boardOrigin} change={boardOrigin => setDraft({ ...draft, boardOrigin })} />
+            <div className="ic-push-field">
+              {t('push.board')}
+              {data && <small>{t('remote.source.' + data.mode)}</small>}
+              <output data-testid="board-origin" className="ic-mono">{data?.board.origin || draft.boardOrigin || '—'}</output>
+              <button type="button" className="ic-btn sm" onClick={onRemote}>{t('remote.notifyLink')}</button>
+            </div>
             <div className="ic-set-section-desc">{t('push.quietHint')}</div>
           </div>
         </section>

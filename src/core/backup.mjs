@@ -127,7 +127,7 @@ const tempNames = dir => readdirSync(dir).filter(name => TEMP_NAME.test(name)).s
  * A `dir` that is a symbolic link is not looked into: what lies behind it is not ours to remove.
  * Returns { busy, entries: [{ name, ...safeRemove result }] }; a dry run writes nothing, not even the lock.
  */
-export async function sweepBackupTemps({ dir, dryRun = false, protect, budget, now = Date.now() } = {}) {
+export async function sweepBackupTemps({ dir, dryRun = false, protect, budget, limit = Infinity, now = Date.now() } = {}) {
   let names
   try { names = isLink(dir) ? [] : tempNames(dir) } catch { return { busy: false, entries: [] } }
   if (!names.length) return { busy: false, entries: [] }
@@ -141,7 +141,10 @@ export async function sweepBackupTemps({ dir, dryRun = false, protect, budget, n
   }
   try {
     const entries = []
-    for (const name of names) entries.push({ name, ...await safeRemove(join(dir, name), { root: dir, protect, dryRun, budget, expect: 'dir' }) })
+    for (const name of names) {
+      if (entries.length >= limit) entries.push({ name, reason: 'batch-limit' })
+      else entries.push({ name, ...await safeRemove(join(dir, name), { root: dir, protect, dryRun, budget, expect: 'dir' }) })
+    }
     return { busy: false, entries }
   } finally {
     lock?.release()

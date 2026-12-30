@@ -20,6 +20,7 @@ import {
   summarizeAutomatedWake,
 } from '../frontend/src/lib/workbench-ui.js'
 import { formatActiveModelLabel } from '../frontend/src/lib/api.js'
+import { writeLocale } from '../frontend/src/lib/i18n/index.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => zhSource(readFileSync(path.join(root, rel), 'utf8'))
@@ -108,8 +109,7 @@ test('formatComposerContextLabel formats used/known/unknown states concisely wit
   })
   assert.equal(used.text, '84% · 200K')
   assert.equal(used.shortText, '84%')
-  assert.match(used.title, /200,000/)
-  assert.match(used.title, /168,000/)
+  assert.equal(used.title, '上下文窗口：200,000 tokens · 已用 168,000 tokens (84%) · 告警阈值 80%')
 
   const knownOnly = formatComposerContextLabel({
     known: true,
@@ -120,10 +120,18 @@ test('formatComposerContextLabel formats used/known/unknown states concisely wit
   })
   assert.equal(knownOnly.text, '200K')
   assert.equal(knownOnly.shortText, '200K')
+  assert.equal(knownOnly.title, '上下文窗口：200,000 tokens · 告警阈值 80%')
 
-  const unknown = formatComposerContextLabel({ known: false, contextWindow: null, contextUsed: null })
-  assert.equal(unknown.text, '窗口 —')
-  assert.match(unknown.title, /未知/)
+  const unknown = { known: false, contextWindow: null, contextUsed: null }
+  assert.deepEqual(formatComposerContextLabel(unknown), {
+    text: '窗口 —', shortText: '—', title: '模型未提供上下文窗口大小',
+  })
+  try {
+    writeLocale('en')
+    assert.deepEqual(formatComposerContextLabel(unknown), {
+      text: 'Window —', shortText: '—', title: 'The model hasn’t reported a context limit.',
+    })
+  } finally { writeLocale('zh') }
 })
 
 test('isAutomatedWakeMessage & summarizeAutomatedWake render concise reminders and never misclassify human messages', () => {

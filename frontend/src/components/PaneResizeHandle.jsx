@@ -1,8 +1,10 @@
 // Shared drag separator for the resizable desktop panes (sidebar width, composer height, card drawer width).
 // Pointer moves are coalesced to one onPreview per animation frame (callers write a CSS variable directly, so a
 // drag never re-renders the pane per move) and onCommit fires once on release; a press without movement calls
-// onCancel instead. Keyboard: arrow keys nudge by 16px (Shift: 64px), Home resets (Escape too, unless the
-// separator sits in a dialog); double-click resets. Callers render it only above 860px, and CSS hides it below.
+// onCancel instead. A native menu, a system screenshot or another app can swallow the release: the gesture then
+// ends at the size last held, on the first sign that the button, the capture or the window focus is gone.
+// Keyboard: arrow keys nudge by 16px (Shift: 64px), Home resets (Escape too, unless the separator sits in a
+// dialog); double-click resets. Callers render it only above 860px, and CSS hides it below.
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   PANE_DRAG_THRESHOLD,
@@ -24,6 +26,7 @@ export default function PaneResizeHandle({
   testId,
   label,
   title,
+  hint,
   valueNow,
   valueMin,
   valueMax,
@@ -36,12 +39,13 @@ export default function PaneResizeHandle({
   onReset,
   onCancel,
   onDragChange,
+  onStep,
 }) {
   const cleanupRef = useRef(null)
   const [dragging, setDragging] = useState(false)
   // The parent re-renders during a drag (snapshots, resize observers); the gesture always calls the latest props.
   const latest = useRef(null)
-  latest.current = { getStart, clamp, onPreview, onCommit, onReset, onCancel, onDragChange }
+  latest.current = { getStart, clamp, onPreview, onCommit, onReset, onCancel, onDragChange, onStep }
   useEffect(() => () => cleanupRef.current?.(), [])
 
   const vertical = orientation !== 'horizontal'
@@ -74,6 +78,7 @@ export default function PaneResizeHandle({
     }
     const onMove = ev => {
       if (ev.pointerId !== pointerId) return
+      if (!(ev.buttons & 1)) return finish()
       const delta = axis(ev) - origin
       if (!moved && Math.abs(delta) < PANE_DRAG_THRESHOLD) return
       moved = true
@@ -84,6 +89,8 @@ export default function PaneResizeHandle({
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', finish)
+      handle.removeEventListener('lostpointercapture', finish)
       if (raf) cancelAnimationFrame(raf)
       raf = 0
       try {
@@ -96,10 +103,13 @@ export default function PaneResizeHandle({
     }
     function onUp(ev) {
       if (ev.pointerId !== pointerId) return
+      // The click that follows a drag lands on whatever is under the pointer (e.g. the drawer backdrop).
+      if (moved) swallowNextClick()
+      finish()
+    }
+    function finish() {
       detach()
       if (moved) {
-        // The click that follows a drag lands on whatever is under the pointer (e.g. the drawer backdrop).
-        swallowNextClick()
         props().onPreview?.(next)
         props().onCommit?.(next)
       } else {
@@ -111,8 +121,10 @@ export default function PaneResizeHandle({
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', finish)
+    handle.addEventListener('lostpointercapture', finish)
     cleanupRef.current = detach
-    props().onPreview?.(next) // pin the current size before the first move: no jump away from auto sizing
+    props().onPreview?.(next, { initial: true }) // pin the current size before the first move
     setDragging(true)
     props().onDragChange?.(true)
   }
@@ -127,11 +139,13 @@ export default function PaneResizeHandle({
       props.onReset?.()
       return
     }
+    if (props.onStep) return props.onStep(action.delta)
     const next = props.clamp(paneSizeFromDelta(Number(props.getStart?.()) || 0, action.delta, sign))
     props.onPreview?.(next)
     props.onCommit?.(next)
   }
 
+  const follow = hint ? e => e.currentTarget.style.setProperty('--edge-y', `${e.nativeEvent.offsetY}px`) : undefined
   return (
     <div
       className={`ic-pane-resize ${vertical ? 'is-vertical' : 'is-horizontal'}${dragging ? ' is-dragging' : ''}${className ? ` ${className}` : ''}`}
@@ -145,6 +159,8 @@ export default function PaneResizeHandle({
       title={title}
       data-testid={testId}
       onPointerDown={onPointerDown}
+      onPointerEnter={follow}
+      onPointerMove={follow}
       onClick={e => e.stopPropagation()}
       onDoubleClick={e => {
         e.preventDefault()
@@ -152,7 +168,9 @@ export default function PaneResizeHandle({
         latest.current.onReset?.()
       }}
       onKeyDown={onKeyDown}
-    />
+    >
+      {hint && <span className="ic-sidebar-hint" aria-hidden="true">{hint}</span>}
+    </div>
   )
 }
 

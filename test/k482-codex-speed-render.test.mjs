@@ -235,7 +235,7 @@ renderTest('#482 速度档：卡片徽标只认回读，配置页仅 Codex 可�
     return { value: el.value, options: [...el.options].map(o => [o.value, o.textContent, o.disabled]), hint: document.getElementById(el.getAttribute('aria-describedby')).textContent, label: el.labels[0].textContent }
   })()`)
   assert.deepEqual(await field(), {
-    value: 'inherit', label: '速度档', hint: '高速档更耗配额，是否生效看会话回读。',
+    value: 'inherit', label: '速度档', hint: '高速档消耗更多额度。实际速度档以会话显示为准。',
     options: [['inherit', '跟随默认', false], ['fast', 'Fast 1.5x 起（更耗配额）', false], ['ultrafast', 'Ultrafast（当前模型不支持）', true], ['off', '标准速度', false]],
   })
   assert.equal(await evaluate("!!byId('model-line-1') && !byId('agent-speed-1')"), true, 'no speed on a route of another engine')
@@ -254,9 +254,9 @@ renderTest('#482 速度档：卡片徽标只认回读，配置页仅 Codex 可�
   // A saved tier its model does not have stays selected and says so.
   db.saveAgent({ ...db.getAgent(editor.id), modelConfigs: [{ id: 'first', ...route(ASTRA, 'ultrafast') }, db.getAgent(editor.id).modelConfigs[1]] })
   for (const [width, lang, hint] of [
-    [1280, 'zh', '目录里该模型没有 Ultrafast，是否生效看会话回读。'],
-    [390, 'zh', '目录里该模型没有 Ultrafast，是否生效看会话回读。'],
-    [320, 'en', 'The catalog lists no Ultrafast for this model. The session confirms the tier.'],
+    [1280, 'zh', '模型未列出 Ultrafast。请在会话中查看实际速度档。'],
+    [390, 'zh', '模型未列出 Ultrafast。请在会话中查看实际速度档。'],
+    [320, 'en', 'This model doesn’t list Ultrafast. Check the session for the active mode.'],
   ]) {
     await agents(width, lang, `document.getElementById('agent-speed-hint-0')?.textContent === ${q(hint)}`)
     const box = await evaluate(`(() => {

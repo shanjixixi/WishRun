@@ -5,13 +5,14 @@ import { VERSION } from '../shared/version.mjs'
 import { quotaGateStatus } from './failover.mjs'
 import { inspectProjectRepoReadOnly } from './git-engine.mjs'
 import { memoryRelevanceEnabled } from './memory-fts.mjs'
-import { listTeamSkills } from './skill-ledger.mjs'
+import { listTeamSkills, SKILLS_ROOT } from './skill-ledger.mjs'
+import { inspectSkillLedger, skillEvidence, skillIndexCoverage } from './skill-coverage.mjs'
 
 // #347 Storage sizes in the diagnostics answer may be this old. The capacity page (get-storage-stats) measures on demand.
 const DIAGNOSTICS_SIZES_MAX_AGE_MS = 5 * 60 * 1000
 
 export function createSystemViews({
-  db, clock, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
+  db, clock, dataDir, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
   runtime, bridge, doctorFn, faults, outboxConflicts,
   pickAgentByRole, listAvailableHarnesses, queuedTodosForAgent, currentWatchdogConfig,
   getAutonomy, launchCapable, loopStats, timelineKinds,
@@ -22,32 +23,49 @@ export function createSystemViews({
     detachedRows, compactingSessions, lastQuotaProbeAt,
   },
 }) {
-  async function collectTeamSkills(projectId = '') {
+  async function collectTeamSkills(projectId = '', accountId) {
     const projects = projectId
       ? [db.getProject(projectId)].filter(Boolean)
-      : db.listProjects()
+      : db.listProjects({ accountId })
     const out = []
     for (const p of projects) {
       if (!p?.repoPath) continue
       const branch = p.defaultBranch || 'main'
       const res = await listTeamSkills(p.repoPath, branch)
+      const index = res.error || res.scan?.error || res.workspace ? null : skillIndexCoverage(res.skills)
       out.push({
         projectId: p.id,
         projectName: p.displayName || p.name,
         branch,
         tipSha: res.tipSha || '',
         cached: Boolean(res.cached),
-        skills: res.skills,
+        skills: res.skills.map(s => ({
+          ...s, source: 'repository', directory: `${SKILLS_ROOT}/${s.dir}`, sha: res.tipSha,
+          indexed: index ? index.listed.includes(s.dir) : null,
+        })),
+        scan: res.scan, index,
+        evidence: index && skillEvidence(clock(), index.total, index.total, index.listed.length),
         error: res.error,
       })
     }
     return out
   }
 
-  async function getSystemConfig() {
-    const settings = db.getSettings()
-    const chief = db.getAgent(settings.chiefAgentId) || pickAgentByRole('', 'chief')
-    const teamSkills = await collectTeamSkills()
+  // Only the explicit workbench detail request reads disk versions and unapproved metadata.
+  async function listSkills({ projectId = '', todoId = '', includeLedger = false, accountId }) {
+    const teamSkills = await collectTeamSkills(projectId, accountId)
+    if (!includeLedger && !todoId) return { teamSkills }
+    const ledger = await inspectSkillLedger({
+      db, dataDir, project: projectId ? db.getProject(projectId) : db.getAdhocProject(accountId),
+      team: projectId ? teamSkills[0] : null, todoId, sampledAt: clock(),
+    })
+    return { teamSkills, ledger }
+  }
+
+  async function getSystemConfig({ accountId } = {}) {
+    const settings = db.getAccountSettings(accountId)
+    const chief = db.getAgent(db.getChiefAgentId(accountId)) || pickAgentByRole('', 'chief', accountId)
+    const teamSkills = await collectTeamSkills('', accountId)
     return {
       brand: BRAND_NAME,
       version: VERSION,
@@ -98,10 +116,11 @@ export function createSystemViews({
   }
 
   // #75: pause state + history for the diagnostics page.
-  function quotaGateDiagnostics() {
+  function quotaGateDiagnostics({ accountId } = {}) {
     const settings = db.getSettings()
-    const active = quotaGateSnapshot()
-    const history = db.listQuotaPauseHistory(20).map(p => ({ ...p, agentName: db.getAgent(p.agentId)?.name || p.agentId }))
+    const mine = p => accountId === undefined || db.accounts.ownerOf({ agentId: p.agentId }) === accountId
+    const active = quotaGateSnapshot().filter(mine)
+    const history = db.listQuotaPauseHistory(20).filter(mine).map(p => ({ ...p, agentName: db.getAgent(p.agentId)?.name || p.agentId }))
     const lastResume = history.find(p => p.resumedAt > 0) || null
     return {
       paused: active.length > 0,
@@ -270,7 +289,7 @@ export function createSystemViews({
   }
 
   return {
-    collectTeamSkills, getSystemConfig, inspectProjectRepo, getAgentLoadStats,
+    collectTeamSkills, listSkills, getSystemConfig, inspectProjectRepo, getAgentLoadStats,
     quotaPauseView, quotaGateSnapshot, quotaGateDiagnostics, runtimeLoad, getDiagnostics,
   }
 }

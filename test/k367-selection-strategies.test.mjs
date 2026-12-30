@@ -131,7 +131,7 @@ test('#367 宽共享模块不装精准：非渲染测试全部保留，渲染只
   const uses = "import { renderTest } from '.|helpers|real-render.mjs'\n"
   for (let i = 0; i < 40; i++) many[named('page', i)] = loads('..|src|shared|wide.mjs', 'render @area board', uses)
   for (let i = 0; i < WIDE_MIN_FILES; i++) many[named('core', i)] = loads('..|src|shared|wide.mjs', 'integration')
-  const { select } = fixture(t, { ...many, 'test|helpers|real-render.mjs': 'export const renderTest = 1' })
+  const { select } = fixture(t, { ...many, 'test|helpers|real-render.mjs': 'export const renderTest = 1', 'test|privacy-scan.test.mjs': loads('.|helpers|none.mjs', 'integration') })
   const report = select({ 'src|shared|wide.mjs': 'export const wide = 2' })
   assert.deepEqual([report.strategy, report.fallback], ['wide', false], report.reason)
   assert.deepEqual(report.wide, [{ file: at('src|shared|wide.mjs'), tests: 40 + WIDE_MIN_FILES }])
@@ -160,6 +160,35 @@ test('#367 全局文件跑全部非渲染测试，渲染只留冒烟和改动牵
   assert.ok(report.files.length < report.total)
   const both = select({ 'package.json': '{ }', 'src|core|quota-engine.mjs': 'export const quota = 2' })
   assert.deepEqual(both.files.filter(file => file.includes('page') || file.includes('board')), [at('test|page.test.mjs')])
+})
+
+test('#568 必测在原有选择之外追加：不占渲染名额，不推高宽共享判定，全局文件也带上', t => {
+  const wideOnly = 'src|shared|wide.mjs'
+  const view = 'frontend|src|components|SettingsView.jsx'
+  const docs = 'frontend|src|components|DocsMemoriesView.jsx'
+  const must = 'test|k273-ui-render.test.mjs'
+  const files = {
+    'test|helpers|real-render.mjs': 'export const renderTest = 1', 'src|shared|edge.mjs': 'export const edge = 1', [view]: '', [docs]: '',
+  }
+  for (const file of [must, 'test|k154-doc-index-retention.test.mjs', 'test|k359-artifacts-render.test.mjs']) files[file] = loads('.|helpers|real-render.mjs', 'render @area ops')
+  for (let i = 0; i < 40; i++) files[named('page', i)] = loads('..|src|shared|wide.mjs', 'render @area board')
+  for (let i = 0; i < WIDE_MIN_FILES; i++) files[named('core', i)] = loads('..|src|shared|wide.mjs', 'integration', i ? "import '..|src|shared|edge.mjs'" : '')
+  const { select } = fixture(t, files)
+
+  const before = select({ [wideOnly]: 'export const wide = 2' })
+  const after = select({ [wideOnly]: 'export const wide = 2', [view]: 'changed' })
+  assert.deepEqual([before.strategy, after.strategy, before.files.includes(at(must))], ['wide', 'wide', false])
+  assert.deepEqual(after.files.filter(file => !before.files.includes(file)), [at(must)], '只多出必测')
+  assert.deepEqual(before.files.filter(file => !after.files.includes(file)), [], '原来选中的一个不少')
+  assert.match(after.reason, /含 1 个必测$/)
+
+  // 差一个就到宽共享阈值，必测不能把它推过去。
+  const edge = select({ 'src|shared|edge.mjs': 'export const edge = 2', [docs]: 'changed' })
+  assert.deepEqual([edge.strategy, edge.tiers.integration.files, edge.tiers.render.files], ['affected', WIDE_MIN_FILES - 1, 2], edge.reason)
+
+  const global = select({ 'package.json': '{ }', [view]: 'changed' })
+  assert.deepEqual([global.strategy, global.fallback, global.tiers.render.files], ['non-render', false, 1])
+  assert.ok(global.files.includes(at(must)))
 })
 
 test('#367 登记为全局的脚本都真实存在，改名后不会悄悄失效', () => {

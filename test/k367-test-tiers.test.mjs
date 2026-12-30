@@ -148,6 +148,23 @@ test('#367 分轨计划：三轨不重不漏，各有并发上限，渲染轨跟
   assert.equal(planTracks(planTestRun([]), classifyTestFile, { env: { IC_TEST_TRACKS: '0' } }), null, 'rollback switch')
 })
 
+test('#564 只有完整套件试用 1/3/3，选测即使要拿全量锁也沿用原分配', t => {
+  const files = TIERS.flatMap(tier => Array.from({ length: 10 }, (_, i) => [`test/${tier}${i}.test.mjs`, `// @tier ${tier}\n`]))
+  const root = fakeRepo(t, Object.fromEntries(files))
+  const workers = (...args) => {
+    const plan = planTestRun(args, root)
+    assert.equal(isFullRun(plan, root), true)
+    const tracks = planTracks(plan, file => classifyTestFile(file, root), { cores: 10, limit: 7, fullSlots: 3, env: {} })
+    return tracks.map(track => Number(track.args.find(arg => arg.startsWith('--test-concurrency=')).split('=')[1]))
+  }
+  assert.deepEqual(workers(), [1, 3, 3])
+  assert.deepEqual(workers('--suite', 'all', '--test-reporter=tap'), [1, 3, 3])
+  assert.deepEqual(workers(...files.slice(1).map(([file]) => file)), [2, 3, 2])
+  assert.deepEqual(workers('--test-name-pattern=one'), [2, 3, 2])
+  assert.deepEqual(workers('--test-skip-pattern', 'two'), [2, 3, 2])
+  assert.deepEqual(workers('--test-only'), [2, 3, 2])
+})
+
 test('#367 任何一轨失败整场就失败，结尾列出失败用例；各轨输出不交错', t => {
   const root = fakeRepo(t, {
     'test/a.test.mjs': `// @tier unit\n${TEST}test('unit breaks', () => { throw Error('x') })\n`,

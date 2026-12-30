@@ -39,10 +39,11 @@ const QUICK_NAV = [
   { id: 'knowledge', view: 'knowledge', get label() { return translate('commands.goToKnowledge') }, keywords: 'docs memory' },
   { id: 'quota', view: 'quota', get label() { return translate('commands.goToQuotaUsage') } },
   { id: 'settings', view: 'settings', opts: { tab: 'general' }, get label() { return translate('commands.settingsGeneral') }, keywords: 'preferences' },
-  { id: 'settings-agents', view: 'settings', opts: { tab: 'agents' }, get label() { return translate('commands.settingsAgentsEngines') }, keywords: 'chief cli charter harness' },
+  { id: 'settings-agents', who: 'admin', view: 'settings', opts: { tab: 'agents' }, get label() { return translate('commands.settingsAgentsEngines') }, keywords: 'chief cli charter harness' },
   { id: 'settings-projects', view: 'settings', opts: { tab: 'projects' }, get label() { return translate('commands.settingsProjects') }, keywords: 'repo git clone' },
-  { id: 'settings-security', view: 'settings', opts: { tab: 'security' }, get label() { return translate('commands.settingsSecurityData') }, keywords: 'auth password host retention' },
-  { id: 'settings-diagnostics', view: 'settings', opts: { tab: 'diagnostics' }, get label() { return translate('commands.settingsAdvancedDiagnostics') }, keywords: 'runtime storage logs' },
+  { id: 'settings-security', who: 'admin', view: 'settings', opts: { tab: 'security' }, get label() { return translate('commands.settingsSecurityData') }, keywords: 'auth password host retention' },
+  { id: 'settings-account', who: 'member', view: 'settings', opts: { tab: 'security' }, get label() { return translate('commands.settingsAccount') }, keywords: 'password account' },
+  { id: 'settings-diagnostics', who: 'admin', view: 'settings', opts: { tab: 'diagnostics' }, get label() { return translate('commands.settingsAdvancedDiagnostics') }, keywords: 'runtime storage logs' },
 ]
 
 function actionIcon(item, resolvedTheme, projectsById) {
@@ -66,6 +67,7 @@ function actionIcon(item, resolvedTheme, projectsById) {
 
 export default function CommandPalette({
   open,
+  member = false,
   phone = false,
   projectId = '',
   projects = [],
@@ -152,7 +154,7 @@ export default function CommandPalette({
 
   const commandGroups = useMemo(() => {
     const all = buildPaletteCommands({
-      quickNav: QUICK_NAV,
+      quickNav: QUICK_NAV.filter(item => !item.who || (item.who === 'member') === member),
       projects,
       topics,
       activeProjectId: projectId,
@@ -165,7 +167,7 @@ export default function CommandPalette({
       palette,
     })
     return groupPaletteCommands(filterPaletteCommands(all, query, { limit: 14 }))
-  }, [localeTag(), projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
+  }, [localeTag(), member, projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
 
   const runAction = item => {
     if (!item) return

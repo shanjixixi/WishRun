@@ -463,7 +463,7 @@ test('#255-2 手动合入（关闭 autoMergeAfterReview + confirmUnreviewedMerge
 
   await assert.rejects(
     () => engine.orchestrator.mergeBuild({ todoId: unrevTodo.id, caller: 'user', confirmUnreviewed: false }),
-    /confirmUnreviewed/,
+    { message: '代码卡尚未通过独立审查。若要未审合入，请再次确认。' },
   )
   const unrevCard = engine.db.findActiveCard({ todoId: unrevTodo.id, kind: 'delivery' })
   assert.ok(unrevCard, 'confirmUnreviewedMerge automatically synthesizes unreviewed_merge delivery card')

@@ -29,6 +29,7 @@ export function reader({ documents, memories }, actor, ranking = 'literal') {
   const tools = registerNativeMcpTools({
     sessionContext: sid => sid === sessionId && role !== 'unknown' ? { role, projectId, agentId } : null,
     db: {
+      adhocProjectId: () => 'proj-adhoc',
       getTodoBySessionId: sid => sid === sessionId && card,
       getTopicBySessionId: sid => sid === sessionId && role === 'chief' && { id: topicId },
       getExecutorTopic: sid => sid === sessionId && role === 'executor' && { id: topicId },

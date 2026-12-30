@@ -2,20 +2,7 @@ import React from 'react'
 import { resolveEngineLogoSpec } from '../lib/engine-logos.js'
 import { t as translate } from '../lib/i18n/index.js'
 
-function renderShape(shape, idx) {
-  const { tag, ...attrs } = shape
-  switch (tag) {
-    case 'circle': return <circle key={idx} {...attrs} />
-    case 'rect': return <rect key={idx} {...attrs} />
-    case 'polygon': return <polygon key={idx} {...attrs} />
-    default: return <path key={idx} {...attrs} />
-  }
-}
-
-/**
- * Accessible local SVG brand emblem for a registered (or unknown/fallback) coding CLI harness.
- * Renders inside a uniform rounded badge plate with automatic light/dark token contrast and zero external assets.
- */
+// The SVG supplies one accessible name in either theme. Only unknown engines need a drawn glyph.
 export default function EngineLogo({
   harnessId = '',
   id = '',
@@ -31,7 +18,6 @@ export default function EngineLogo({
   const displayName = String(name || spec.brand || harnessId || id || engine || '').trim() || spec.brand
   const alt = translate('harnessMatrix.logoAlt', { name: displayName })
   const px = Math.max(16, Number(size) || 24)
-  const glyphSize = Math.round(px * 0.68)
   const keyId = String(harnessId || id || engine || spec.key)
   const cls = [
     'ic-engine-logo',
@@ -49,9 +35,9 @@ export default function EngineLogo({
       data-fallback={spec.isFallback ? 'true' : undefined}
     >
       <svg
-        width={glyphSize}
-        height={glyphSize}
-        viewBox={spec.viewBox}
+        width={px - 4}
+        height={px - 4}
+        viewBox="0 0 24 24"
         fill="none"
         role="img"
         aria-label={alt}
@@ -59,7 +45,12 @@ export default function EngineLogo({
         className="ic-engine-logo-svg"
       >
         <title>{alt}</title>
-        {spec.shapes.map(renderShape)}
+        {spec.isFallback && (
+          <g stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3.6" y="4.8" width="16.8" height="14.4" rx="3.2" />
+            <path d="M7.6 9.6L10.8 12L7.6 14.4M12.6 14.4H16.4" />
+          </g>
+        )}
       </svg>
     </span>
   )

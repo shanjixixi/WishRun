@@ -58,14 +58,18 @@ export function sidebarUpdate(self, release) {
   return { tone: 'offer', action: 'link', label: t('updates.badge', { version: release.latestVersion }), href: release.releaseUrl }
 }
 
-/** `release`: the state of the version check. A change there can change what is offered. */
-export function useSelfUpdate(release) {
+/**
+ * `release`: the state of the version check. A change there can change what is offered. Only the administrator may ask,
+ * so for anyone else (`allowed` false) there never is anything to show.
+ */
+export function useSelfUpdate(release, { allowed = true } = {}) {
   const [state, setState] = useState({ status: null, offlineSince: 0 })
   const [pending, setPending] = useState('')
   const [error, setError] = useState(null)
   const latest = useRef(0) // an answer is only good if nothing was asked after it
 
   const load = useCallback(async () => {
+    if (!allowed) return
     const seq = ++latest.current
     try {
       const status = await rpc('get-self-update', {}, { signal: AbortSignal.timeout(5000) })
@@ -73,7 +77,7 @@ export function useSelfUpdate(release) {
     } catch {
       if (seq === latest.current) setState(prev => ({ ...prev, offlineSince: prev.offlineSince || Date.now() }))
     }
-  }, [])
+  }, [allowed])
 
   const act = useCallback(async (action, input) => {
     setPending(action)
