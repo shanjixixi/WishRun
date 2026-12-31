@@ -4305,11 +4305,6 @@ html:lang(zh) .ic-sidebar .ic-section-head {
   .ic-kanban-col-title { gap: 4px; }
   .ic-kanban-col-actions { gap: 1px; }
   .ic-lane-window-btn { padding-inline: 1px; }
-  .ic-kanban-col .ic-todo-card { padding: var(--space-2); }
-  .ic-kanban-col .ic-todo-card-title { font-size: var(--fs-sm); }
-  .ic-kanban-col .ic-todo-card-head { gap: 4px; }
-  .ic-kanban-col .ic-todo-card-kind { padding-inline: 5px; }
-  .ic-kanban-col .ic-todo-card-phase { padding: 4px 6px; }
 }
 
 .ic-kanban-empty-slot {
@@ -20812,6 +20807,122 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-todo-card[data-when-year="true"] .ic-todo-sched-project,
   .ic-todo-card[data-when-year="true"] .ic-todo-sched-more {
     display: none;
+  }
+}
+
+/* ==========================================================================
+ * Cards follow the width of their lane
+ * Desktop only. Every open lane is a container, so a card knows how wide its own column is: four lanes, two next to
+ * folded ones, or a single one. Two lengths carry it. --lane-tight grows to 1px as a lane gets narrower than the 164px it
+ * has in a 1440px window, --lane-roomy to 2px as it gets wider than 220px, and in between both are 0. Sizes that follow
+ * them move with the divider pixel by pixel; how much text a card shows changes in steps, at 300px and 380px.
+ * A card in flight is on the body, outside the lanes: what changes here has to be in LANE_STYLES in KanbanBoard.jsx.
+ * ========================================================================== */
+.ic-todo-card-progress-text.is-full {
+  display: none;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 861px) {
+  .ic-kanban-col {
+    container: lane / inline-size;
+  }
+
+  .ic-kanban-col .ic-todo-card {
+    --lane-tight: clamp(0px, (164px - 100cqi) / 8, 1px);
+    --lane-roomy: clamp(0px, (100cqi - 220px) / 80, 2px);
+    padding: calc(var(--space-3) - 4 * var(--lane-tight) + var(--lane-roomy)) calc(var(--space-3) - 4 * var(--lane-tight) + 2 * var(--lane-roomy));
+    gap: calc(var(--space-2) + var(--lane-roomy));
+  }
+
+  /* One lane in a narrow board: as wide as a roomy one of four, but the board was made small on purpose. */
+  @container lanes (max-width: 419px) {
+    .ic-kanban-col .ic-todo-card {
+      --lane-tight: clamp(0px, (392px - 100cqi) / 160, 1px);
+      --lane-roomy: 0px;
+    }
+  }
+
+  /* 13px to 16px. */
+  .ic-kanban-col .ic-todo-card-title {
+    font-size: clamp(var(--fs-sm), calc(var(--fs-md) - var(--lane-tight) + var(--lane-roomy)), var(--fs-lg));
+    line-height: calc(1em * var(--line-label) - var(--lane-tight));
+  }
+
+  .ic-kanban-col .ic-todo-card-head {
+    gap: calc(6px - 2 * var(--lane-tight) + var(--lane-roomy));
+  }
+
+  .ic-kanban-col .ic-todo-card-kind {
+    padding-inline: calc(var(--space-2) - 3 * var(--lane-tight));
+  }
+
+  .ic-kanban-col .ic-todo-card-phase {
+    padding-inline: calc(var(--space-2) - 2 * var(--lane-tight) + var(--lane-roomy) / 2);
+  }
+
+  .ic-kanban-col .ic-todo-card-foot {
+    gap: calc(6px + var(--lane-roomy) / 2);
+    padding-top: calc(var(--space-2) + var(--lane-roomy));
+  }
+
+  /* A running card has a ring in its head as well. In a board this narrow the head stays compact at every width, or a long
+   * phase in a wide font pushes the ring out of the card. */
+  @container lanes (max-width: 774px) {
+    .ic-kanban-col .ic-todo-card.has-fx .ic-todo-card-head {
+      gap: 4px;
+    }
+
+    .ic-kanban-col .ic-todo-card.has-fx .ic-todo-card-kind {
+      padding-inline: 5px;
+    }
+
+    .ic-kanban-col .ic-todo-card.has-fx .ic-todo-card-phase {
+      padding-inline: 6px;
+    }
+  }
+
+  /* The narrowest lanes have no room for the kind of a running card next to its phase and its ring: in English it is down
+   * to its padding there and pushes the ring out of the card. The phase itself is never hidden, at any width. */
+  @container lane (max-width: 150px) {
+    .ic-kanban-col .ic-todo-card.has-fx .ic-todo-card-kind {
+      display: none;
+    }
+
+    /* Room for the longest phase in a wide font. */
+    .ic-kanban-col .ic-todo-card.has-fx .ic-todo-card-head {
+      gap: 2px;
+    }
+  }
+
+  @container lanes (min-width: 420px) {
+    @container lane (min-width: 300px) {
+      .ic-kanban-col .ic-todo-card-title {
+        -webkit-line-clamp: 4;
+      }
+
+      .ic-kanban-col .is-full + .ic-todo-card-progress-text {
+        display: none;
+      }
+
+      .ic-kanban-col .ic-todo-card-progress-text.is-full {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+      }
+    }
+
+    @container lane (min-width: 380px) {
+      .ic-kanban-col .ic-todo-card-title {
+        -webkit-line-clamp: 5;
+      }
+
+      .ic-kanban-col .ic-todo-card-progress-text.is-full,
+      .ic-kanban-col .ic-todo-card-remedy-text {
+        -webkit-line-clamp: 3;
+      }
+    }
   }
 }
 

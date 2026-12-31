@@ -112,6 +112,9 @@ function visiblePart(rect, grid, body) {
   return right > left && bottom > top ? { left, top, width: right - left, height: bottom - top } : null
 }
 
+/** All that the width of a lane can change in a card (see "Cards follow the width of their lane" in app.css). */
+const LANE_STYLES = ['padding', 'gap', 'fontSize', 'lineHeight', 'webkitLineClamp', 'whiteSpace', 'display']
+
 function makeGhost(el, to) {
   const ghost = el.cloneNode(true)
   ghost.removeAttribute('data-testid')
@@ -121,16 +124,15 @@ function makeGhost(el, to) {
   ghost.classList.add('ic-flip-ghost')
   ghost.setAttribute('aria-hidden', 'true')
   ghost.inert = true
-  // The body is outside @container lanes. Preserve its compact card layout on the detached copy.
-  const { padding, gap } = getComputedStyle(el)
-  Object.assign(ghost.style, {
-    left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px`, padding, gap,
-  })
-  for (const [selector, prop] of [['.ic-todo-card-title', 'fontSize'], ['.ic-todo-card-phase', 'padding']]) {
-    const src = el.querySelector(selector)
-    const dst = ghost.querySelector(selector)
-    if (src && dst) dst.style[prop] = getComputedStyle(src)[prop]
+  // The body is outside the containers of the board and its lanes, so the copy is given what the card took from them.
+  const copies = [ghost, ...ghost.querySelectorAll('*')]
+  for (const [i, src] of [el, ...el.querySelectorAll('*')].entries()) {
+    const css = getComputedStyle(src)
+    for (const prop of LANE_STYLES) copies[i].style[prop] = css[prop]
+    // Clamped text reads back as flow-root in Chromium, and is only clamped as a -webkit-box.
+    if (css.webkitLineClamp !== 'none' && css.display !== 'none') copies[i].style.display = '-webkit-box'
   }
+  Object.assign(ghost.style, { left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px` })
   return ghost
 }
 
@@ -651,6 +653,8 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
           aria-label={progressTitle}
           data-testid={`todo-card-progress-${card.id}`}
         >
+          {/* A wide lane has room for more than the summary; app.css shows one of the two. */}
+          {progressSummary.endsWith('…') && <span className="ic-todo-card-progress-text is-full">{progressText}</span>}
           <span className="ic-todo-card-progress-text" data-testid={`todo-card-progress-text-${card.id}`}>{progressSummary}</span>
         </div>
       )}

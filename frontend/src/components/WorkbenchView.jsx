@@ -49,6 +49,7 @@ import KanbanBoard, { BoardFilterButton, BoardFilterChips, ProgressRing } from '
 import BoardSummaryTab from './BoardSummary/index.jsx'
 import PaneResizeHandle from './PaneResizeHandle.jsx'
 import {
+  PANE_DRAG_THRESHOLD,
   clampComposerHeight,
   composerHeightBounds,
   measureComposerAvailableHeight,
@@ -155,7 +156,6 @@ import {
 import {
   BOARD_PANE_ID,
   DEFAULT_BOARD_FILTERS,
-  SPLIT_CHAT_MIN,
   SPLIT_CSS_VARS,
   SPLIT_KEY_STEP,
   applyBoardFilters,
@@ -167,6 +167,7 @@ import {
   filterBoardTodos,
   matchesBoardExpandKey,
   readSplitChatWidth,
+  splitChatBounds,
   writeSplitChatWidth,
 } from '../lib/board-view.js'
 import { boardSingleLane } from '../lib/board-single-lane.js'
@@ -307,6 +308,7 @@ export default function WorkbenchView({
   const [boardPaneEl, setBoardPaneEl] = useState(null)
   const [chatWidth, setChatWidth] = useState(() => readSplitChatWidth())
   const [splitDragging, setSplitDragging] = useState(false)
+  const [splitSize, setSplitSize] = useState({ total: 0, chat: 0 })
   const dragCleanupRef = useRef(null)
   const [boardWidth, setBoardWidth] = useState(0)
   const headNarrowRef = useRef(false)
@@ -651,6 +653,20 @@ export default function WorkbenchView({
     return () => ro.disconnect()
   }, [boardPaneEl])
 
+  // What the divider reports is what the page shows. A window that shrinks narrows the chat and leaves the stored width alone.
+  useLayoutEffect(() => {
+    const workbench = workbenchRef.current
+    const chat = chatPaneRef.current
+    if (isPhone || layoutMode !== 'split' || !workbench || !chat || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => {
+      const next = { total: workbench.clientWidth, chat: Math.round(chat.getBoundingClientRect().width) }
+      setSplitSize(prev => (prev.total === next.total && prev.chat === next.chat ? prev : next))
+    })
+    ro.observe(workbench)
+    ro.observe(chat)
+    return () => ro.disconnect()
+  }, [isPhone, layoutMode])
+
   useEffect(() => () => dragCleanupRef.current?.(), [])
 
   // Height the message list and the textarea share. It does not depend on the textarea height, so there is no
@@ -706,12 +722,15 @@ export default function WorkbenchView({
     const startX = e.clientX
     const startW = chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 400
     let next = startW
+    let moved = false
     let raf = 0
     const apply = () => {
       raf = 0
       wb?.style.setProperty('--ic-chat-w', `${next}px`)
     }
     const onMove = ev => {
+      if (!moved && Math.abs(ev.clientX - startX) < PANE_DRAG_THRESHOLD) return
+      moved = true
       next = clampSplitChatWidth(startW + (ev.clientX - startX), wb?.clientWidth || 0)
       if (!raf) raf = requestAnimationFrame(apply)
     }
@@ -725,8 +744,11 @@ export default function WorkbenchView({
     }
     function onUp() {
       detach()
-      apply()
-      commitChatWidth(next)
+      // A press without a drag keeps the stored width, which can be larger than what this window has room for.
+      if (moved) {
+        apply()
+        commitChatWidth(next)
+      }
       setSplitDragging(false)
     }
     window.addEventListener('pointermove', onMove)
@@ -2323,6 +2345,7 @@ export default function WorkbenchView({
   // There the toolbar has two-letter tabs (#472), their full names stay on the buttons.
   const headShort = oneLane && headCompact
   const boardExpanded = layoutMode === 'board'
+  const splitBounds = splitChatBounds(splitSize.total)
 
   return (
     <div
@@ -3511,8 +3534,9 @@ export default function WorkbenchView({
           role="separator"
           aria-orientation="vertical"
           aria-label={translate('workbench.resizeChatAndBoard')}
-          aria-valuemin={SPLIT_CHAT_MIN}
-          aria-valuenow={Math.round(chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 0) || undefined}
+          aria-valuemin={splitBounds.min}
+          aria-valuemax={splitSize.total ? splitBounds.max : undefined}
+          aria-valuenow={splitSize.chat || undefined}
           tabIndex={0}
           title={translate('workbench.dragToResizeChatAndBoard')}
           onPointerDown={startSplitResize}

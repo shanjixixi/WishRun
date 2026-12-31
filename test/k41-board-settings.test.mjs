@@ -23,6 +23,7 @@ import {
   boardHeadNarrow,
   boardProgress,
   clampSplitChatWidth,
+  splitChatBounds,
   doneLaneWindow,
   formatCardModelName,
   laneGridTemplate,
@@ -134,6 +135,10 @@ test('split width clamps chat >= 360 and board >= 280, persists and resets', () 
   assert.equal(clampSplitChatWidth(500, 609), 360)
   assert.equal(clampSplitChatWidth(500), 500)
   assert.equal(clampSplitChatWidth(NaN, 1200), SPLIT_CHAT_MIN)
+  assert.equal(clampSplitChatWidth(9000, 1000.6), 714, 'a fractional window never takes the board below its minimum')
+  assert.deepEqual(splitChatBounds(2308), { min: 360, max: 2022 })
+  assert.deepEqual(splitChatBounds(609), { min: 360, max: 360 })
+  assert.deepEqual(splitChatBounds(), { min: 360, max: Infinity })
   const s = memStore()
   assert.equal(readSplitChatWidth(s), null)
   writeSplitChatWidth(512.4, s)

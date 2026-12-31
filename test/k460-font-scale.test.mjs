@@ -29,12 +29,14 @@ test('#460 tokens.css: six steps, rising from 12px', () => {
   assert.deepEqual(declared, Object.entries(STEPS).map(([name, px]) => [name, `${px}px`]))
 })
 
-test('#460 app.css: every size is a step; two sizes are derived from one and cannot fall below 12px', () => {
+test('#460 app.css: every size is a step; three sizes are derived from steps and cannot fall below 12px', () => {
   const css = read('styles/app.css')
   assert.ok(sizes(css).length > 400, 'the scan sees the stylesheet')
   assert.deepEqual(offScale(css), [
     ['.ic-md-h .ic-md-inline-code', '0.9em'], // code in a heading; the smallest heading is 14px, so 12.6px
     ['.ic-project-avatar', 'max(var(--fs-xs), calc(var(--pa-size) * 0.55))'], // one glyph that grows with its tile
+    // Cards of the desktop board follow the width of their lane: the title from 13px to 16px.
+    ['.ic-kanban-col .ic-todo-card-title', 'clamp(var(--fs-sm), calc(var(--fs-md) - var(--lane-tight) + var(--lane-roomy)), var(--fs-lg))'],
   ])
   // The scan itself: what it has to catch, in every way a size can be written.
   assert.deepEqual(offScale(`
