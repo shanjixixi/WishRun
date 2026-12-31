@@ -1311,6 +1311,8 @@ export const en = {
   'confirmDialog.unsaved': "Unsaved changes",
   'confirmDialog.working': "Working…",
 
+  'content.actualPixels': "Actual pixels, 1:1",
+  'content.actualPixels2': "Actual pixels, 1:1 (1)",
   'content.attachedImage': "Attached image",
   'content.cannotCopyImage': "Cannot copy image",
   'content.cannotCopyLink': "Cannot copy link",
@@ -1323,6 +1325,8 @@ export const en = {
   'content.copyImageToClipboard': "Copy image to clipboard",
   'content.copyLink': "Copy link",
   'content.downloadOriginal': "Download original",
+  'content.fitToWindow': "Fit to window",
+  'content.fitToWindow2': "Fit to window (0)",
   'content.fullImageFailedToLoad': "Full image failed to load",
   'content.fullSize': "Full size",
   'content.imageAccessBlocked': "Image access blocked",

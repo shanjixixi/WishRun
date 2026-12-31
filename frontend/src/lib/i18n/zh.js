@@ -1311,6 +1311,8 @@ export const zh = {
   'confirmDialog.unsaved': "尚未保存",
   'confirmDialog.working': "处理中…",
 
+  'content.actualPixels': "1:1 原始像素",
+  'content.actualPixels2': "1:1 原始像素 (快捷键 1)",
   'content.attachedImage': "附件图片",
   'content.cannotCopyImage': "复制图片失败",
   'content.cannotCopyLink': "复制链接失败",
@@ -1323,6 +1325,8 @@ export const zh = {
   'content.copyImageToClipboard': "复制图片到剪贴板",
   'content.copyLink': "复制链接",
   'content.downloadOriginal': "下载原图",
+  'content.fitToWindow': "适应窗口",
+  'content.fitToWindow2': "适应窗口 (快捷键 0)",
   'content.fullImageFailedToLoad': "大图加载失败",
   'content.fullSize': "大图",
   'content.imageAccessBlocked': "已拦截图片访问",

@@ -6738,8 +6738,10 @@ html:lang(zh) .ic-sidebar .ic-section-head {
   z-index: 95;
 }
 
+/* Fills the window, so that a large screenshot is drawn with as many pixels as the screen has. */
 .ic-lightbox-frame {
-  width: min(980px, 100%);
+  width: 100%;
+  height: calc(100dvh - 40px);
   max-height: calc(100dvh - 40px);
   background: var(--surface-raised);
   border: 1px solid var(--border-strong);
@@ -6773,27 +6775,61 @@ html:lang(zh) .ic-sidebar .ic-section-head {
 
 .ic-lightbox-stage {
   flex: 1;
-  min-height: 340px;
-  overflow: auto;
-  padding: var(--space-6);
+  min-height: 0;
   background: var(--surface-canvas);
   display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
+.ic-lightbox-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-3);
+  display: flex;
+}
+
+/* Auto margins centre the content and drop to 0 once it overflows. `center` would push its top left corner out of reach. */
+.ic-lightbox-scroll > * {
+  margin: auto;
+}
+
+/* Measured right after they change. Reduced motion gives every property a very short transition, and a measurement
+ * taken in it would still see the old size. */
+.ic-lightbox-frame,
+.ic-lightbox-scroll,
 .ic-lightbox-img {
+  transition-property: none;
+}
+
+/* An outline instead of a border: at 1:1 the box has to be exactly as large as the picture. */
+.ic-lightbox-img {
+  flex: none;
   max-width: 100%;
-  max-height: 66vh;
+  max-height: 100%;
   object-fit: contain;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
+  outline: 1px solid var(--border-default);
   background: var(--surface-raised);
-  transition: transform var(--motion-fast) var(--ease-standard);
+  user-select: none;
 }
 
 .ic-lightbox-img.is-svg {
   min-height: 220px;
+}
+
+.ic-lightbox-img.is-sized {
+  max-width: none;
+  max-height: none;
+  min-height: 0;
+}
+
+.ic-lightbox-img.is-pannable {
+  cursor: grab;
+}
+
+.ic-lightbox-img.is-pannable:active {
+  cursor: grabbing;
 }
 
 .ic-lightbox-zoom {
@@ -6824,6 +6860,10 @@ html:lang(zh) .ic-sidebar .ic-section-head {
 }
 
 @media (max-width: 860px) {
+  .ic-lightbox-frame {
+    height: auto;
+  }
+
   .ic-lightbox-bar {
     position: relative;
     gap: var(--space-2);
@@ -6862,12 +6902,17 @@ html:lang(zh) .ic-sidebar .ic-section-head {
     min-width: 90px;
   }
 
-  .ic-lightbox-divider {
+  .ic-lightbox-divider,
+  .ic-lightbox-fit > span {
     display: none;
   }
 
-  .ic-lightbox-stage {
-    min-height: 0;
+  .ic-lightbox-scroll {
+    padding: var(--space-6);
+  }
+
+  .ic-lightbox-img:not(.is-sized) {
+    max-height: 66vh;
   }
 }
 
