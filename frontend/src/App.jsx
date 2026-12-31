@@ -66,6 +66,7 @@ import { changesDeckCards, countPendingCardsByTopic, fetchDeckCards, findPending
 import { withTopicParam } from './lib/topic-locator.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
+import { applyUiScale, readUiScale, showUiScale } from './lib/ui-scale.js'
 import { runThemeTransition } from './lib/theme-transition.js'
 import { isReducedMotion } from './lib/motion.js'
 import { LAYER, PHONE_TABS, countLabel, createPhoneHistory, initialPhoneState, phoneLayers, phoneTabOf, tapPhoneTab } from './lib/phone-nav.js'
@@ -414,10 +415,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }, [])
   // Keep the sidebar and its gesture outside the keyed panel across view switches.
   const bodyRef = useRef(null)
+  const [uiScale, setUiScale] = useState(() => showUiScale(readUiScale()))
+  const handleUiScaleChange = useCallback(next => setUiScale(applyUiScale(next)), [])
   const sidebar = useSidebarMotion(bodyRef, isMobile, sidebarRail, next => {
     setSidebarRail(next)
     writeSidebarRail(next)
-  })
+  }, isMobile ? 1 : uiScale / 100)
   const sidebarWidth = sidebar.width
   const toggleRef = useRef(sidebar.toggle)
   toggleRef.current = sidebar.toggle
@@ -1700,6 +1703,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     onChangeTheme={handleThemeChange}
                     palette={palette}
                     onChangePalette={handlePaletteChange}
+                    uiScale={uiScale}
+                    onChangeUiScale={handleUiScaleChange}
                     onStateUpdated={applySnapshot}
                     onAddProject={() => setProjectModal({ open: true, project: null })}
                     onEditProject={p => setProjectModal({ open: true, project: p })}
@@ -1833,6 +1838,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         harnesses={state?.harnesses || []}
         resolvedTheme={resolvedTheme}
         palette={palette}
+        uiScale={uiScale}
         onClose={() => setCmdOpen(false)}
         onSelectTodo={openTodo}
         onSelectTopic={openChat}
@@ -1847,6 +1853,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           handlePaletteChange(id)
           if (label) notify(translate('app.switchedPaletteTo', { label }), 'success')
         }}
+        onChangeUiScale={handleUiScaleChange}
         onRefreshHarnesses={handleRefreshHarnesses}
         onNavigate={handleNavigate}
       />

@@ -45,6 +45,7 @@ import {
   topicStatsTitle,
 } from '../lib/topic-scope.js'
 import { topicAttentionCounts, unreadTopicIds } from '../lib/topic-unread.js'
+import { uiPx } from '../lib/ui-scale.js'
 
 const UPDATE_ICONS = { offer: ArrowUpCircle, busy: RefreshCw, done: RefreshCw, failed: AlertTriangle }
 
@@ -187,10 +188,10 @@ export default function Sidebar({
   }, [assignMenu])
 
   const openAssignAt = (tp, r) => {
-    const width = 232
+    const width = uiPx(232)
     const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
     const below = r.bottom + 4
-    const top = below + 260 > window.innerHeight ? Math.max(8, r.top - 264) : below
+    const top = below + uiPx(260) > window.innerHeight ? Math.max(8, r.top - uiPx(260) - 4) : below
     setAssignMenu({ topicId: tp.id, left, top, width })
   }
 
@@ -240,9 +241,9 @@ export default function Sidebar({
     // Keyboard (ContextMenu key / Shift+F10) fires with clientX/Y = 0; touch/mobile `⋯` anchor opens by the button.
     const r = e.currentTarget.getBoundingClientRect()
     const fromKeyboard = !fromAnchor && e.clientX === 0 && e.clientY === 0
-    const width = 200
+    const width = uiPx(200)
     const height = 248 // 6 items (#59 added 归档 / 恢复, then the copy-locator item)
-    const menuH = isMobile ? 272 : height
+    const menuH = isMobile ? 272 : uiPx(height)
     const x = fromAnchor ? r.right - width : (fromKeyboard ? r.left + 24 : e.clientX)
     const y = fromAnchor ? r.bottom + 4 : (fromKeyboard ? r.bottom : e.clientY)
     const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
@@ -279,13 +280,13 @@ export default function Sidebar({
     }
     const rect = (e?.currentTarget || newBtnRef.current)?.getBoundingClientRect?.()
     if (!rect) return
-    const width = 212
+    const width = uiPx(212)
     const left = isRail
       ? Math.min(rect.right + 8, window.innerWidth - width - 8)
       : Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
     const top = isRail
-      ? Math.max(8, Math.min(rect.top, window.innerHeight - 230))
-      : Math.min(rect.bottom + 6, window.innerHeight - 230)
+      ? Math.max(8, Math.min(rect.top, window.innerHeight - uiPx(230)))
+      : Math.min(rect.bottom + 6, window.innerHeight - uiPx(230))
     setNewMenu({ left, top, width })
   }
 

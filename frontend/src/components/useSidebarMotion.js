@@ -59,13 +59,16 @@ function bindLayers(body) {
   }
 }
 
-export default function useSidebarMotion(bodyRef, isMobile, rail, onRail) {
+/** `scale` is the display scale (lib/ui-scale.js): the rail and a sidebar that was never dragged follow it. */
+export default function useSidebarMotion(bodyRef, isMobile, rail, onRail, scale = 1) {
+  const railWidth = SIDEBAR_RAIL_WIDTH * scale
+  const defaultWidth = SIDEBAR_WIDTH_DEFAULT * scale
   const [pref, setPref] = useState(readSidebarWidth)
   const [style, setStyle] = useState(readSidebarStyle)
   const active = useRef(null)
   const gesture = useRef(null)
-  const expanded = () => clampSidebarWidth(pref, window.innerWidth)
-  const width = () => rail ? SIDEBAR_RAIL_WIDTH : expanded()
+  const expanded = () => clampSidebarWidth(pref ?? defaultWidth, window.innerWidth)
+  const width = () => rail ? railWidth : expanded()
 
   function clear() {
     const run = active.current
@@ -107,7 +110,7 @@ export default function useSidebarMotion(bodyRef, isMobile, rail, onRail) {
   function animate(next, options) {
     const run = takeOver()
     const from = run.frame
-    const target = next ? SIDEBAR_RAIL_WIDTH : expanded()
+    const target = next ? railWidth : expanded()
     const reduced = isReducedMotion()
     const layout = { base: options?.release || options?.detach ? from.main : expanded(), fadeOnly: reduced }
     const start = performance.now()
@@ -170,7 +173,7 @@ export default function useSidebarMotion(bodyRef, isMobile, rail, onRail) {
     toggle,
     settings: {
       style,
-      isDefault: !rail && (pref == null || pref === SIDEBAR_WIDTH_DEFAULT),
+      isDefault: !rail && (pref == null || pref === Math.round(defaultWidth)),
       select(value) {
         setStyle(value)
         writeSidebarStyle(value)
@@ -179,10 +182,10 @@ export default function useSidebarMotion(bodyRef, isMobile, rail, onRail) {
     },
     handle: {
       valueNow: width(),
-      valueMin: SIDEBAR_RAIL_WIDTH,
+      valueMin: railWidth,
       valueMax: sidebarWidthBounds(window.innerWidth).max,
       getStart: () => active.current?.frame.width ?? width(),
-      clamp: w => Math.max(SIDEBAR_RAIL_WIDTH, Math.min(w, sidebarWidthBounds(window.innerWidth).max)),
+      clamp: w => Math.max(railWidth, Math.min(w, sidebarWidthBounds(window.innerWidth).max)),
       onPreview: preview,
       onCommit(w) {
         const drag = gesture.current

@@ -7,6 +7,7 @@ import {
   Layers,
   MessageSquarePlus,
   RefreshCw,
+  Scaling,
   X,
 } from 'lucide-react'
 import {
@@ -61,6 +62,7 @@ function actionIcon(item, resolvedTheme, projectsById) {
     }
     case 'select-model': return <Cpu size={14} />
     case 'set-palette': return <OrbitPaletteIcon size={14} />
+    case 'set-ui-scale': return <Scaling size={14} />
     default: return null
   }
 }
@@ -77,6 +79,7 @@ export default function CommandPalette({
   harnesses = [],
   resolvedTheme = 'light',
   palette,
+  uiScale,
   onClose,
   onSelectTodo,
   onSelectTopic,
@@ -88,6 +91,7 @@ export default function CommandPalette({
   onSelectModel,
   onToggleTheme,
   onChangePalette,
+  onChangeUiScale,
   onRefreshHarnesses,
   onNavigate,
 }) {
@@ -165,9 +169,10 @@ export default function CommandPalette({
       hiddenModels: hidden,
       resolvedTheme,
       palette,
+      uiScale: phone ? null : uiScale,
     })
     return groupPaletteCommands(filterPaletteCommands(all, query, { limit: 14 }))
-  }, [localeTag(), member, projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
+  }, [localeTag(), member, projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, phone, uiScale, query])
 
   const runAction = item => {
     if (!item) return
@@ -182,6 +187,7 @@ export default function CommandPalette({
       case 'select-project': onSelectProject?.(item.projectId); break
       case 'select-model': onSelectModel?.(item); break
       case 'set-palette': onChangePalette?.(item.paletteId, item.paletteLabel); break
+      case 'set-ui-scale': onChangeUiScale?.(item.scale); break
       case 'navigate': onNavigate?.(item.view, item.opts); break
       case 'todo-hit': onSelectTodo?.(item.todoId); break
       default: break

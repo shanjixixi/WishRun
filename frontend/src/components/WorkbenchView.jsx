@@ -135,6 +135,7 @@ import { watchTouchScroll } from '../lib/touch-scroll.js'
 import { doneLaneMore, serverProgress } from '../lib/state-view.js'
 import { earliestSeq } from '../lib/topic-history.js'
 import { boardTopics } from '../lib/topic-scope.js'
+import { uiPx } from '../lib/ui-scale.js'
 import {
   briefRows,
   briefStartsExpanded,
@@ -1914,7 +1915,7 @@ export default function WorkbenchView({
     if (!btn) return null
     const rect = btn.getBoundingClientRect()
     const vw = window.innerWidth || document.documentElement.clientWidth || 0
-    const width = Math.min(CONTEXT_PANEL_WIDTH, Math.max(240, vw - 16))
+    const width = Math.min(uiPx(CONTEXT_PANEL_WIDTH), Math.max(240, vw - 16))
     // Keep the panel over the chat column when it fits there (it opens from the composer), else the viewport.
     const pane = chatPaneRef.current?.getBoundingClientRect?.()
     const lo = pane && pane.width >= width + 16 ? pane.left + 8 : 8

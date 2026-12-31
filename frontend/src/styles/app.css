@@ -7,6 +7,97 @@
 @import "./migration.css";
 @import "./engine-logos.css";
 
+/* Display scale of the desktop (lib/ui-scale.js): one factor for the whole interface, 1 on phones and at 100%. The tokens
+ * take it here; a length written in px in any of the stylesheets takes it when they are built (lib/ui-scale-css.js), so
+ * write the size it has at 100%. Pictures keep theirs. At 100% the smallest type is the 12px of tokens.css. It gets
+ * smaller only for someone who picks a denser scale, and less than the room around it: below 11px a line is a blur on a
+ * 1x screen. --ui-scale-type is the room a line of that type, or an icon beside it, needs. */
+:root {
+  --ui-scale-pref: 1; /* what this browser chose, set on the page by ui-scale.js */
+  --ui-scale: 1;
+  --ui-scale-type: 1;
+}
+
+@media (min-width: 861px) {
+  :root[data-ui-scale]:not([data-ui-scale='100']) {
+    --ui-scale: var(--ui-scale-pref);
+    --ui-scale-type: max(var(--ui-scale), 11 / 12);
+    --fs-xs: max(11px, calc(12px * var(--ui-scale)));
+    --fs-sm: max(11.5px, calc(13px * var(--ui-scale)));
+    --fs-md: max(12px, calc(14px * var(--ui-scale)));
+    --fs-lg: max(13px, calc(16px * var(--ui-scale)));
+    --fs-xl: calc(18px * var(--ui-scale));
+    --fs-2xl: calc(24px * var(--ui-scale));
+    --space-1: calc(4px * var(--ui-scale));
+    --space-2: calc(8px * var(--ui-scale));
+    --space-3: calc(12px * var(--ui-scale));
+    --space-4: calc(16px * var(--ui-scale));
+    --space-5: calc(20px * var(--ui-scale));
+    --space-6: calc(24px * var(--ui-scale));
+    --space-8: calc(32px * var(--ui-scale));
+    --space-10: calc(40px * var(--ui-scale));
+    --space-12: calc(48px * var(--ui-scale));
+    --space-16: calc(64px * var(--ui-scale));
+    --radius-xs: calc(6px * var(--ui-scale));
+    --radius-sm: calc(8px * var(--ui-scale));
+    --radius-md: calc(10px * var(--ui-scale));
+    --radius-lg: calc(12px * var(--ui-scale));
+    --radius-xl: calc(16px * var(--ui-scale));
+    --radius-card: calc(18px * var(--ui-scale));
+    --icon-detail: calc(12px * var(--ui-scale-type));
+    --icon-tool: calc(16px * var(--ui-scale-type));
+    --icon-nav: calc(20px * var(--ui-scale-type));
+    /* From the narrowest a sidebar can be dragged to, up to what leaves the page its 640px (pane-resize.js). */
+    --sidebar-w: clamp(160px, calc(252px * var(--ui-scale)), max(252px, 100vw - 640px));
+    --sidebar-rail-w: calc(68px * var(--ui-scale));
+    --sidebar-pad-left: calc(16px * var(--ui-scale));
+    --sidebar-row-pad: calc(10px * var(--ui-scale));
+    --sidebar-row-h: calc(32px * var(--ui-scale));
+    --guide-card-width: calc(416px * var(--ui-scale-type));
+    --topbar-height: calc(52px * var(--ui-scale));
+  }
+
+  /* Code in a heading is 0.9 of it, and stays at 11px as well. */
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-md-h {
+    --fs-md: max(12.3px, calc(14px * var(--ui-scale)));
+  }
+
+  /* The box of a picture is as wide as the buttons below it. A small picture does not follow them. */
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-media-img {
+    align-self: flex-start;
+  }
+
+  /* The head of the topic list has no room to spare. Where wide type needs more, the title gives way, not the buttons. */
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-topic-section-head > :first-child {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-topic-section-head > .ic-topic-scope {
+    flex-shrink: 99;
+  }
+
+  :root:is([data-ui-scale^='7'], [data-ui-scale^='8'], [data-ui-scale^='9']):lang(en) .ic-section-head.ic-topic-section-head {
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  /* Its size is set inline, by the component. */
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-project-avatar {
+    width: calc(var(--pa-size) * var(--ui-scale));
+    height: calc(var(--pa-size) * var(--ui-scale));
+    border-radius: calc(var(--pa-size) * 0.3 * var(--ui-scale));
+  }
+
+  /* The count shrinks less than the icon under it. Moving in as well would hide the icon. */
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ic-topic-attn-count {
+    top: calc(-5px * max(1, var(--ui-scale)));
+    right: calc(-5px * max(1, var(--ui-scale)));
+  }
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
 }
@@ -13103,6 +13194,27 @@ button.ic-drawer-dependency-chip:hover {
   font-weight: 400;
   line-height: 1.5;
   box-shadow: var(--shadow-floating);
+}
+
+.ic-scale-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.ic-scale-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ic-scale-value {
+  min-width: 5ch;
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 
 /* Compact horizontal palette swatch strip */

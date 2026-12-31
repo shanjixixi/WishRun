@@ -24,6 +24,7 @@ import {
   Globe,
   Info,
   LogOut,
+  Minus,
   Monitor,
   Plus,
   RefreshCw,
@@ -47,6 +48,7 @@ import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
+import { UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS, UI_SCALE_STEP } from '../lib/ui-scale.js'
 import { MAX_CHIEF_REPLY_MAX_CHARS, MIN_CHIEF_REPLY_MAX_CHARS } from '../../../src/shared/reply-length.mjs'
 import {
   ADV_JUMP_FLIGHT_MS,
@@ -1453,6 +1455,8 @@ export default function SettingsView({
   onChangeTheme,
   palette,
   onChangePalette,
+  uiScale = UI_SCALE_DEFAULT,
+  onChangeUiScale,
   onStateUpdated,
   onAddProject,
   onEditProject,
@@ -2039,6 +2043,57 @@ export default function SettingsView({
                   })}
                 </div>
               </Row>
+              {!phone && (
+                <Row title={translate('settings.displayScale')} desc={translate('settings.displayScaleDesc')} stacked testId="settings-ui-scale-row">
+                  <div className="ic-scale-controls">
+                    <div className="ic-tab-group" role="radiogroup" aria-label={translate('settings.displayScale')}>
+                      {UI_SCALE_PRESETS.map(({ value, label }) => (
+                        <button
+                          key={value}
+                          type="button"
+                          role="radio"
+                          aria-checked={uiScale === value}
+                          className={`ic-tab-btn ${uiScale === value ? 'active' : ''}`}
+                          onClick={() => onChangeUiScale?.(value)}
+                          data-testid={`ui-scale-${value}`}
+                        >
+                          <span>{translate('settings.displayScalePreset', { value, label })}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="ic-scale-stepper" role="group" aria-label={translate('settings.displayScaleStep', { step: UI_SCALE_STEP })}>
+                      <button
+                        type="button"
+                        className="ic-btn icon sm ghost"
+                        disabled={uiScale <= UI_SCALE_MIN}
+                        onClick={() => onChangeUiScale?.(uiScale - UI_SCALE_STEP)}
+                        aria-label={translate('settings.displayScaleSmaller')}
+                        title={translate('settings.displayScaleSmaller')}
+                        data-testid="ui-scale-down"
+                      >
+                        <Minus size={13} />
+                      </button>
+                      <output className="ic-scale-value" data-testid="ui-scale-value">{uiScale}%</output>
+                      <button
+                        type="button"
+                        className="ic-btn icon sm ghost"
+                        disabled={uiScale >= UI_SCALE_MAX}
+                        onClick={() => onChangeUiScale?.(uiScale + UI_SCALE_STEP)}
+                        aria-label={translate('settings.displayScaleLarger')}
+                        title={translate('settings.displayScaleLarger')}
+                        data-testid="ui-scale-up"
+                      >
+                        <Plus size={13} />
+                      </button>
+                    </div>
+                    {uiScale !== UI_SCALE_DEFAULT && (
+                      <button type="button" className="ic-btn sm ghost" onClick={() => onChangeUiScale?.(UI_SCALE_DEFAULT)} data-testid="ui-scale-reset">
+                        {translate('settings.displayScaleReset', { value: UI_SCALE_DEFAULT })}
+                      </button>
+                    )}
+                  </div>
+                </Row>
+              )}
             </Section>
 
             {!member && <>
