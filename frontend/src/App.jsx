@@ -96,6 +96,7 @@ import {
   writeTopicReadCursors,
 } from './lib/topic-unread.js'
 import { newTopicPayload, shouldFollowTopicProject, topicProject } from './lib/topic-ownership.js'
+import { topicArchiveConfirm } from './lib/topic-archive-guard.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -1004,8 +1005,21 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }, [applySnapshot, refreshState, notify])
 
   // #59 Archive / restore (audited by the kernel; an archived topic is never woken). Restoring clears the idle clock.
+  // Archiving asks first while enabled schedules still point at the topic. Restoring never asks.
+  const stateRef = useRef(null)
+  stateRef.current = state
+  const archivingTopicsRef = useRef(new Set())
   const handleArchiveTopic = useCallback(async (topic, archived) => {
+    if (archivingTopicsRef.current.has(topic.id)) return // the first click is still checking, asking or saving
+    archivingTopicsRef.current.add(topic.id)
     try {
+      if (archived) {
+        // Asked of the kernel: a schedule made a moment ago or in another tab may not be in the snapshot yet.
+        const live = await rpc('list-schedules', { enabled: true, withRuns: false }, { signal: AbortSignal.timeout(5000) }).catch(() => null)
+        const snap = stateRef.current
+        const ask = topicArchiveConfirm(topic, live?.schedules || snap?.schedules, snap?.todos)
+        if (ask && !await confirm({ ...ask, detail: ask.lines.map((line, i) => <div key={i}>{line}</div>) })) return
+      }
       const res = await rpc('archive-topic', { topicId: topic.id, archived: Boolean(archived) })
       if (res?.state) applySnapshot(res.state)
       else await refreshState()
@@ -1014,8 +1028,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         : translate('topic.restored', { title: topic.title }), 'success')
     } catch (err) {
       notify(String(err?.message || err), 'error')
+    } finally {
+      archivingTopicsRef.current.delete(topic.id)
     }
-  }, [applySnapshot, refreshState, notify])
+  }, [applySnapshot, confirm, refreshState, notify])
 
   // Address bar follows the active topic (?topic=<id>) through replaceState: no history entry, every other parameter
   // (?todo= …) and the hash kept, and the view is never touched. A reload lands on the same topic through the

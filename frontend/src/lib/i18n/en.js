@@ -4103,6 +4103,15 @@ export const en = {
   'topic.unassigned': "Unassigned “{title}”",
   'topic.unpinned': "Unpinned “{title}”",
 
+  'topicArchive.archiveAnyway': "Archive anyway",
+  'topicArchive.both': "Enabled schedules for “{title}”: {count}. After archiving, topic schedules ({topicCount}) are disabled automatically and no longer wake this topic. If you restore it, enable them again yourself. Card schedules ({cardCount}) still run on time, but their results no longer wake this topic.",
+  'topicArchive.cardOnly': "Enabled schedules on cards in “{title}”: {count}. After archiving, they still run on time, but their results no longer wake this topic.",
+  'topicArchive.cardSchedule': "Card schedule",
+  'topicArchive.more': "… {count} enabled schedules in total",
+  'topicArchive.title': "Archive topic?",
+  'topicArchive.topicOnly': "Enabled schedules for “{title}”: {count}. After archiving, they are disabled automatically and no longer wake this topic. If you restore it, enable them again yourself.",
+  'topicArchive.topicSchedule': "Topic schedule",
+
   'topicBrief.blocker': "Blocker",
   'topicBrief.decision': "Decision",
   'topicBrief.goal': "Goal",

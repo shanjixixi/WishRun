@@ -4103,6 +4103,15 @@ export const zh = {
   'topic.unassigned': "已将话题「{title}」设为未归属",
   'topic.unpinned': "已取消置顶「{title}」",
 
+  'topicArchive.archiveAnyway': "仍要归档",
+  'topicArchive.both': "话题「{title}」有 {count} 条已启用的定时。归档后，{topicCount} 条话题定时会自动停用，不再唤醒这个话题，恢复话题后需要手动重新启用；{cardCount} 条任务卡定时到点仍会执行，但执行结果不会再唤醒这个话题。",
+  'topicArchive.cardOnly': "话题「{title}」下的任务卡有 {count} 条已启用的定时。归档后到点仍会执行，但执行结果不会再唤醒这个话题。",
+  'topicArchive.cardSchedule': "任务卡定时",
+  'topicArchive.more': "……等共 {count} 条已启用定时",
+  'topicArchive.title': "归档话题？",
+  'topicArchive.topicOnly': "话题「{title}」有 {count} 条已启用的定时。归档后会自动停用，不再唤醒这个话题；恢复话题后需要手动重新启用。",
+  'topicArchive.topicSchedule': "话题定时",
+
   'topicBrief.blocker': "阻塞",
   'topicBrief.decision': "待决策",
   'topicBrief.goal': "目标",
